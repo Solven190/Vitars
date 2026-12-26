@@ -16,6 +16,7 @@ impl GxmSceneRenderer {
         guest_attrs: Vec<GuestAttr>,
         packed: Vec<PackedAttr>,
         layout_key: LayoutKey,
+        layout_hash: u64,
         packed_stride: u32,
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
@@ -57,6 +58,7 @@ impl GxmSceneRenderer {
             gxp.vertex_stride,
             packed_stride as usize,
             layout_key,
+            layout_hash,
         );
         let (vertex_buffer, vertex_offset, layout_key) = match probe {
             PackedProbe::Hit {
@@ -95,8 +97,12 @@ impl GxmSceneRenderer {
                 (buffer, offset, layout)
             }
             PackedProbe::Miss { layout } => {
-                let dynamic_key =
-                    RepackKey::new(&gxp.vertices, gxp.vertex_stride, layout.clone());
+                let dynamic_key = RepackKey::with_hash(
+                    &gxp.vertices,
+                    gxp.vertex_stride,
+                    layout.clone(),
+                    layout_hash,
+                );
                 if let Some((_, offset)) = planned.dynamic_packed.get(&dynamic_key) {
                     // Redrawn in this scene: the arena
                     // copy already stands, and the repeat
@@ -110,6 +116,7 @@ impl GxmSceneRenderer {
                         &gxp.vertices,
                         gxp.vertex_stride,
                         &layout,
+                        layout_hash,
                     )
                 {
                     // The second sighting proves the blob
@@ -138,6 +145,7 @@ impl GxmSceneRenderer {
                         &gxp.vertices,
                         gxp.vertex_stride,
                         layout,
+                        layout_hash,
                         built,
                     );
                     // SAFETY: the copy writes every

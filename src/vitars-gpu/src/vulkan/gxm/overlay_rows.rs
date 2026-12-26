@@ -13,17 +13,22 @@ use super::target_spelling::TargetSurface;
 
 /// The descriptor's tight guest rows reconstructed from
 /// the overlay of the surfaces' readbacks, in pass order,
-/// with the descriptor's guest bytes a texel. `None` when
-/// the spelling is not exact or a readback a tight row
-/// touches is not its surface's tight image. The shared
-/// judgement decides exactness, as everywhere.
-pub(super) fn overlay_guest_rows(
+/// with the descriptor's guest bytes a texel, painting
+/// under the judgement's carried verdict: the shape its
+/// covers judgement spelled, where an earlier stage
+/// spelled it, and the one spelling where none did. The
+/// surfaces stand in the order the verdict judged.
+/// `None` when the spelling is not exact or a readback
+/// a tight row touches is not its surface's tight image.
+/// The shared judgement decides exactness, as everywhere.
+pub(super) fn overlay_guest_rows_judged(
     texture: &GxmTexture,
     surfaces: &[(TargetSurface, &[u8])],
+    verdict: &mut OverlayVerdict,
 ) -> Option<(Vec<u8>, usize)> {
     let geometries: Vec<TargetSurface> = surfaces.iter().map(|(surface, _)| *surface).collect();
-    let shape = overlay_judged(texture, &geometries)?;
-    paint_guest_rows(texture, surfaces, &shape)
+    let shape = verdict.judged_shape(texture, &geometries)?;
+    paint_guest_rows(texture, surfaces, shape)
 }
 
 /// The descriptor's guest rows painted from the

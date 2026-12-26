@@ -29,6 +29,32 @@ fn key_of(draw: &GxmDraw) -> DrawStateKey {
     DrawStateKey::of(draw, draw.gxp.as_ref().expect("gxp"), key_scene())
 }
 
+/// The scene half of the bucket hash is constant
+/// across a scene, so a scene's draws spell it once
+/// between them, never once a draw: ten probes under
+/// one scene spend one scene spelling whole, and the
+/// bucket each probe names is the held key's own.
+#[test]
+fn draw_state_probes_spell_the_scene_hash_once_a_scene() {
+    let base = draw([1.0, 0.0, 0.0, 1.0]);
+    let gxp = base.gxp.as_ref().expect("gxp");
+    let bucket = key_of(&base).index_hash();
+    reset_scene_hash_spellings();
+    let scene_hash = key_scene().index_hash();
+    for _ in 0..10 {
+        assert_eq!(
+            DrawStateKey::hash_of(&base, gxp, scene_hash),
+            bucket,
+            "the probe bucket is the held key's bucket"
+        );
+    }
+    assert_eq!(
+        scene_hash_spelling_count(),
+        1,
+        "ten probes, one scene spelling"
+    );
+}
+
 /// Every field `plan_draw` reads through pipeline
 /// selection is in the draw-state key: a draw differing
 /// from the base in exactly one of them is a different
@@ -54,11 +80,13 @@ fn draw_state_key_names_every_field_plan_reads() {
         dual_source: false,
         dual_possible: false,
         state: PlannedDrawState {
+            state_id: 0,
             pipeline: 7,
             linked,
             guest_attrs: Vec::new(),
             packed: Vec::new(),
             layout_key: Vec::new(),
+            layout_hash: layout_hash(&[]),
             packed_stride: 16,
             pair_key: 0,
             viewport: None,
@@ -387,11 +415,13 @@ fn draw_state_cache_restamps_on_device_or_epoch_move() {
         dual_source: false,
         dual_possible: false,
         state: PlannedDrawState {
+            state_id: 0,
             pipeline: 7,
             linked,
             guest_attrs: Vec::new(),
             packed: Vec::new(),
             layout_key: Vec::new(),
+            layout_hash: layout_hash(&[]),
             packed_stride: 16,
             pair_key: 0,
             viewport: None,

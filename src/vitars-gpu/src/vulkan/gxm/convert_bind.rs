@@ -43,12 +43,17 @@ pub(super) fn own_surface_sample_refused(texture: &GxmTexture, target_addr: u32,
 /// to it. Each candidate is judged against the chain
 /// on its own image format, so a spelling whose image
 /// cannot carry the chain falls through to the next.
+/// Coverage answers from `verdict`, the judgement's
+/// carried overlay verdict, so the exact overlay
+/// behind a conversion that fell through spells
+/// nothing the byte or decode parts already spelled.
 pub(super) fn convert_bind(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
     gpus: &[Option<ColourRef>],
     claiming: Option<usize>,
     support: ConvertSupport,
+    verdict: &mut OverlayVerdict,
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
     decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
     encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
@@ -114,7 +119,7 @@ pub(super) fn convert_bind(
     }
     if support.byte
         && byte_view_supported(texture, support)
-        && let Some(parts) = byte_view_parts(texture, surfaces)
+        && let Some(parts) = byte_view_parts_judged(texture, surfaces, verdict)
         && let Some(bind) = byte_bind(texture, gpus, parts, Vec::new(), None, support, encode_ready)
         && chain_honoured(texture, &bind, support)
     {
@@ -128,7 +133,7 @@ pub(super) fn convert_bind(
     if support.byte
         && support.byte_decode
         && let Some(spec) = guest_decode_spec(texture)
-        && let Some(parts) = guest_decode_parts(texture, surfaces)
+        && let Some(parts) = guest_decode_parts_judged(texture, surfaces, verdict)
         && decode_range_fits(texture, &parts, support)
         && decode_ready(spec)
         && let Some(bind) =
@@ -266,6 +271,7 @@ pub(super) fn mixed_byte_bind(
     gpus: &[Option<ColourRef>],
     plan: &MixedPlan,
     support: ConvertSupport,
+    verdict: &mut OverlayVerdict,
     plane_source: &mut dyn FnMut(&PlaneWriter, bool) -> Option<PlaneSource>,
     decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
     encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
@@ -291,7 +297,7 @@ pub(super) fn mixed_byte_bind(
         })
         .collect();
     if byte_view_supported(texture, support)
-        && let Some(parts) = byte_view_parts_mixed(texture, surfaces, &injected)
+        && let Some(parts) = byte_view_parts_mixed(texture, surfaces, &injected, verdict)
         && let Some(patch) = plane_patch_groups(texture, plan, parts.2, plane_source)
         && let Some(bind) = byte_bind(texture, gpus, parts, patch, None, support, encode_ready)
         && chain_honoured(texture, &bind, support)
@@ -302,7 +308,7 @@ pub(super) fn mixed_byte_bind(
     // decodes over the patched scratch the same way.
     if support.byte_decode
         && let Some(spec) = guest_decode_spec(texture)
-        && let Some(parts) = guest_decode_parts_mixed(texture, surfaces, &injected)
+        && let Some(parts) = guest_decode_parts_mixed(texture, surfaces, &injected, verdict)
         && decode_range_fits(texture, &parts, support)
         && decode_ready(spec)
         && let Some(patch) = plane_patch_groups(texture, plan, parts.2, plane_source)

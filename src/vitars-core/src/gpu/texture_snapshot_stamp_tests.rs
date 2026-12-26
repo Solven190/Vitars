@@ -1205,10 +1205,16 @@ fn a_dirty_page_reread_answers_what_a_full_reread_would() {
     snaps.begin_scene();
     snaps.end_scene_for_test();
     mem.guest_store(PAGE + 7, 0xAB);
+    let compared = snaps.insert_compared_bytes;
     let third = {
         let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
         snaps.get_or_read(&ctx, 0, len)
     };
+    assert_eq!(
+        snaps.insert_compared_bytes - compared,
+        0,
+        "the dirty-run compare already proved the change; its insert re-scans nothing"
+    );
     assert!(
         !Arc::ptr_eq(&first, &third),
         "changed bytes are a new buffer"
@@ -1237,6 +1243,55 @@ fn a_dirty_page_reread_answers_what_a_full_reread_would() {
     assert!(
         Arc::ptr_eq(&third, &fourth),
         "an untouched texture is the same buffer"
+    );
+
+    // Scene 5: every page dirty, one byte changed in the
+    // last, so the dirty-run re-read declines and the whole
+    // compare decides. On the baton no guest runs between
+    // that compare and the establishment copy, so the
+    // insert spends the verdict instead of re-scanning to
+    // the difference the compare already found.
+    snaps.begin_scene();
+    snaps.end_scene_for_test();
+    for page in 0..3 {
+        let same = mem.bytes[page * PAGE];
+        mem.guest_store(page * PAGE, same);
+    }
+    mem.guest_store(len - 1, 0xCD);
+    let compared = snaps.insert_compared_bytes;
+    let fifth = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.get_or_read(&ctx, 0, len)
+    };
+    assert_eq!(fifth[len - 1], 0xCD);
+    assert_eq!(
+        snaps.insert_compared_bytes - compared,
+        0,
+        "the whole compare already proved the change; its insert re-scans nothing"
+    );
+
+    // Scene 6: the same shape under parallel resumes,
+    // where a peer may store between the whole compare and
+    // the copy - even back to the held bytes - so the
+    // verdict is not spent and the insert compares whole.
+    snaps.parallel_resumes_live = true;
+    snaps.begin_scene();
+    snaps.end_scene_for_test();
+    for page in 0..3 {
+        let same = mem.bytes[page * PAGE];
+        mem.guest_store(page * PAGE, same);
+    }
+    mem.guest_store(len - 1, 0xEF);
+    let compared = snaps.insert_compared_bytes;
+    let sixth = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.get_or_read(&ctx, 0, len)
+    };
+    assert_eq!(sixth[len - 1], 0xEF);
+    assert_eq!(
+        snaps.insert_compared_bytes - compared,
+        len as u64,
+        "under parallel resumes the insert still compares old against new"
     );
 }
 
@@ -8903,10 +8958,16 @@ fn an_unlent_unchanged_snapshot_compares_without_a_whole_copy() {
     mem.0.guest_store(addr as usize, 7);
     c.reads.set(0);
     c.bytes_read.set(0);
+    let compared = snaps.insert_compared_bytes;
     snaps.begin_scene();
     let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
     let changed = snaps.get_or_read(&ctx, addr, len);
     snaps.end_scene_for_test();
+    assert_eq!(
+        snaps.insert_compared_bytes - compared,
+        0,
+        "the chunk compare already proved the change; its insert re-scans nothing"
+    );
     assert_eq!(changed[0], 7);
     assert!(!Arc::ptr_eq(&changed, &first));
     assert_eq!(
@@ -9084,8 +9145,32 @@ fn a_compare_changed_establishment_carries_its_bytes() {
         snaps.note_compare_changed(&changed);
         c.borrows.set(0);
         c.protects.set(0);
+        let hashed = snaps.identity_counts.hashed_bytes;
+        let compared = snaps.insert_compared_bytes;
         let ctx = ctx_over(regs, vfp, mem);
         let pixels = snaps.get_or_read(&ctx, binding.addr, 2 * PAGE);
+        // The compare already proved these bytes differ
+        // from the held buffer, so the establishment insert
+        // must not re-scan old against new to the first
+        // difference. A declined carry copies live bytes no
+        // compare decided against the held buffer, and its
+        // insert still compares whole.
+        assert_eq!(
+            snaps.insert_compared_bytes - compared,
+            if rewrite.is_some() { 2 * PAGE as u64 } else { 0 },
+            "a proven-changed establishment re-compares nothing in its insert"
+        );
+        // The prover hashed the carried bytes beside its
+        // copy - and the departing held buffer, whose hash
+        // no arrival had paid - so the build hashes nothing
+        // on a carried establishment. A declined carry
+        // copies live bytes the prover never hashed and
+        // pays that one arrival hash here, as before.
+        assert_eq!(
+            snaps.identity_counts.hashed_bytes - hashed,
+            if rewrite.is_some() { 2 * PAGE as u64 } else { 0 },
+            "identity hashing rides the carry, not the build"
+        );
         let mut tex = held[0].clone();
         tex.pixels = pixels;
         let entry = DecodedEntry {
@@ -9102,6 +9187,12 @@ fn a_compare_changed_establishment_carries_its_bytes() {
         snaps.set_insert(key, 9, std::slice::from_ref(&binding), live.clone());
         live
     };
+    let original_id = st
+        .texture_snapshots
+        .lock()
+        .unwrap()
+        .pixels_id(binding.addr, 2 * PAGE);
+    assert_ne!(original_id, 0);
     mem.guest_store(8 * PAGE, 9);
     let live = prove_and_build(&mut mem, &mut regs, &mut vfp, 1, &list, None);
     assert!(!Arc::ptr_eq(&live, &list), "the set rebuilds");
@@ -9145,11 +9236,27 @@ fn a_compare_changed_establishment_carries_its_bytes() {
         (1, 1),
         "a declined carry copies whole in the build, as before"
     );
+    // The original contents return: the held hash the
+    // prover paid at their departure recorded them, and
+    // the carried hash of their return reclaims the
+    // original identity exact.
+    mem.guest_store(8 * PAGE, 3);
+    let live = prove_and_build(&mut mem, &mut regs, &mut vfp, 4, &live, None);
+    assert!(live[0].pixels.iter().all(|&byte| byte == 3));
+    assert_eq!(
+        st.texture_snapshots
+            .lock()
+            .unwrap()
+            .pixels_id(binding.addr, 2 * PAGE),
+        original_id,
+        "returning contents reclaim their identity by the carried hashes"
+    );
 }
 
 /// Carried-establishment bench, ignored, local synthetic:
 /// thirty-two sets of one 128 KiB dependency each, the
-/// guest rewriting a byte of every range a scene, the
+/// guest rewriting the LAST byte of every range a scene -
+/// the late difference an insert re-scan pays whole - the
 /// prover comparing and the establishment re-reading in
 /// turn, the rebuilt list re-filed as the build files it.
 /// Counts printed, not asserted, so the same bench runs
@@ -9188,7 +9295,7 @@ fn compare_carried_establishment_bench() {
     let mut build = std::time::Duration::ZERO;
     for scene in 0..SCENES {
         for binding in &bindings {
-            mem.guest_store(binding.addr as usize, 9 + (scene % 2) as u8);
+            mem.guest_store(binding.addr as usize + LEN - 1, 9 + (scene % 2) as u8);
         }
         snaps.lock().unwrap().begin_scene();
         let tex: Vec<_> = bindings

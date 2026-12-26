@@ -7,7 +7,7 @@ use vitars_platform::gpu::GxmTexture;
 
 use super::guest_row_decode::decode_guest_rows;
 use super::mixed_overlay::MixedPlan;
-use super::overlay_cover::overlay_shape;
+use super::overlay_cover::{OverlayVerdict, overlay_shape};
 use super::overlay_rows::paint_guest_rows;
 use super::plane_geometry::{PlaneBytes, PlaneSegment, PlaneWriter};
 use super::target_spelling::TargetSurface;
@@ -20,15 +20,44 @@ use super::target_spelling::TargetSurface;
 /// injection writer's crossed guest pieces; a byte no
 /// piece covers refuses whole rather than injecting
 /// zeroes where the plane wrote.
+#[cfg(test)]
 pub(super) fn mixed_overlay_sample_bytes(
     texture: &GxmTexture,
     surfaces: &[(TargetSurface, &[u8])],
     plan: &MixedPlan,
     planes: &[(PlaneWriter, PlaneBytes)],
 ) -> Option<Vec<u8>> {
+    mixed_overlay_sample_bytes_judged(
+        texture,
+        surfaces,
+        plan,
+        planes,
+        &OverlayVerdict::default(),
+    )
+}
+
+/// [`mixed_overlay_sample_bytes`] painting under the
+/// judgement's carried verdict: the shape the mixed
+/// plan's covers judgement spelled, where it seeded
+/// the verdict, and the one spelling where none did.
+/// The surfaces stand in the order the verdict judged.
+pub(super) fn mixed_overlay_sample_bytes_judged(
+    texture: &GxmTexture,
+    surfaces: &[(TargetSurface, &[u8])],
+    plan: &MixedPlan,
+    planes: &[(PlaneWriter, PlaneBytes)],
+    verdict: &OverlayVerdict,
+) -> Option<Vec<u8>> {
     let geometries: Vec<TargetSurface> = surfaces.iter().map(|(surface, _)| *surface).collect();
-    let shape = overlay_shape(texture, &geometries)?;
-    let (mut guest_rows, desc_bpp) = paint_guest_rows(texture, surfaces, &shape)?;
+    let spelled;
+    let shape = match verdict.spelled_shape() {
+        Some(shape) => shape,
+        None => {
+            spelled = overlay_shape(texture, &geometries)?;
+            &spelled
+        }
+    };
+    let (mut guest_rows, desc_bpp) = paint_guest_rows(texture, surfaces, shape)?;
     for injection in &plan.injections {
         let plane = &injection.writer;
         let bytes = planes

@@ -55,8 +55,12 @@ pub(in super::super) struct TextureCache<T> {
     /// Entry indices by key, so a lookup scans only the
     /// contents retained under its own key instead of
     /// every retained texture (1444 hits a chain against
-    /// hundreds of entries was plan time).
-    pub(in super::super) index: vitars_platform::fasthash::FxHashMap<TextureCacheKey, Vec<usize>>,
+    /// hundreds of entries was plan time). Fx-hashed:
+    /// a first spelling in its scene probes it once
+    /// under a six-integer key, beside the identity
+    /// dedup index of the same key.
+    pub(in super::super) index:
+        vitars_platform::fasthash::FxHashMap<TextureCacheKey, Vec<usize>>,
     /// Entries retained per texture identity, so a miss
     /// can tell a re-keyed identity from a new one
     /// without scanning every entry.

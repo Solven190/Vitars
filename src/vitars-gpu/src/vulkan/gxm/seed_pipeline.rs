@@ -4,11 +4,39 @@
 use super::*;
 
 impl GxmSceneRenderer {
-    pub(super) fn sampler(&mut self, device: &Device, key: SamplerKey) -> PlanResult<vk::Sampler> {
-        if let Some((sampler, last_used)) = self.state.samplers.get_mut(&key) {
+    /// The sampler for `key`, created on its first
+    /// sighting. A state this scene already probed
+    /// answers from the scene memo beside the index,
+    /// stamping the same eviction tick a probe
+    /// stamped; a state new to the scene probes the
+    /// index, which still creates and refuses exact.
+    /// The memo stands only under 32 states, past
+    /// which its scan would cost what the probe does
+    /// and the scene probes direct.
+    pub(super) fn sampler(
+        &mut self,
+        device: &Device,
+        key: SamplerKey,
+        memo: &mut Vec<(SamplerKey, usize)>,
+    ) -> PlanResult<vk::Sampler> {
+        let memoised = memo.len() < 32;
+        if memoised
+            && let Some(&(_, index)) = memo.iter().find(|(held, _)| *held == key)
+        {
+            debug_assert_eq!(self.state.samplers[index].0, key);
             self.state.cache_tick += 1;
-            *last_used = self.state.cache_tick;
-            return Ok(*sampler);
+            self.state.samplers[index].2 = self.state.cache_tick;
+            return Ok(self.state.samplers[index].1);
+        }
+        #[cfg(test)]
+        note_sampler_probe();
+        if let Some(&index) = self.state.sampler_index.get(&key) {
+            self.state.cache_tick += 1;
+            self.state.samplers[index].2 = self.state.cache_tick;
+            if memoised {
+                memo.push((key, index));
+            }
+            return Ok(self.state.samplers[index].1);
         }
         // Past the soft cap the cache grows until the next
         // chain begin evicts its coldest; only the hard
@@ -57,9 +85,14 @@ impl GxmSceneRenderer {
             unsafe { device.handle().create_sampler(&info, None) }.map_err(VulkanError::from)?;
         self.state.cache_tick += 1;
         self.state.samplers_created += 1;
+        let index = self.state.samplers.len();
         self.state
             .samplers
-            .insert(key, (sampler, self.state.cache_tick));
+            .push((key, sampler, self.state.cache_tick));
+        self.state.sampler_index.insert(key, index);
+        if memoised {
+            memo.push((key, index));
+        }
         Ok(sampler)
     }
     /// The cached composition-seed pipeline for one sample

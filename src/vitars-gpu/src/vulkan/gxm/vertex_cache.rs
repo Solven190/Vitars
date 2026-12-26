@@ -96,6 +96,11 @@ struct ClampEntry {
 }
 
 pub(super) struct VertexCache {
+    // Fx-hashed, as every geometry probe map is: the
+    // keys are allocation identities and integers, the
+    // repack key carrying its layout hash beside the
+    // list, and a settled hit probes both caches once
+    // a draw.
     repacked: vitars_platform::fasthash::FxHashMap<RepackKey, RepackEntry>,
     clamped: vitars_platform::fasthash::FxHashMap<ClampKey, ClampEntry>,
     /// First sightings awaiting a second, weakly: the
@@ -117,10 +122,10 @@ pub(super) struct VertexCache {
 impl VertexCache {
     pub(super) fn new() -> Self {
         Self {
-            repacked: vitars_platform::fasthash::FxHashMap::default(),
-            clamped: vitars_platform::fasthash::FxHashMap::default(),
-            seen_packed: vitars_platform::fasthash::FxHashMap::default(),
-            seen_clamped: vitars_platform::fasthash::FxHashMap::default(),
+            repacked: Default::default(),
+            clamped: Default::default(),
+            seen_packed: Default::default(),
+            seen_clamped: Default::default(),
             bytes: 0,
             hits: 0,
             misses: 0,
@@ -210,11 +215,12 @@ impl VertexCache {
         source: &Arc<[u8]>,
         stride: u32,
         layout: LayoutKey,
+        layout_hash: u64,
     ) -> (
         Option<(Arc<[u8]>, Option<RepackKey>, Option<vk::Buffer>, bool)>,
         LayoutKey,
     ) {
-        let mut key = RepackKey::new(source, stride, layout);
+        let mut key = RepackKey::with_hash(source, stride, layout, layout_hash);
         let Some(entry) = self.repacked.get(&key) else {
             self.misses += 1;
             return (None, std::mem::take(&mut key.layout));
@@ -250,8 +256,9 @@ impl VertexCache {
         stride: u32,
         tail_zero: usize,
         layout: LayoutKey,
+        layout_hash: u64,
     ) -> PackedProbe {
-        let (hit, layout) = self.lookup_packed(source, stride, layout);
+        let (hit, layout) = self.lookup_packed(source, stride, layout, layout_hash);
         let Some((packed, key, buffer, gpu_failed)) = hit else {
             return PackedProbe::Miss { layout };
         };
@@ -327,8 +334,9 @@ impl VertexCache {
         source: &Arc<[u8]>,
         stride: u32,
         layout: &LayoutKey,
+        layout_hash: u64,
     ) -> bool {
-        let key = RepackKey::new(source, stride, layout.clone());
+        let key = RepackKey::with_hash(source, stride, layout.clone(), layout_hash);
         if let Some(seen) = self.seen_packed.get(&key) {
             if seen
                 .upgrade()
@@ -355,6 +363,7 @@ impl VertexCache {
         source: &Arc<[u8]>,
         stride: u32,
         layout: LayoutKey,
+        layout_hash: u64,
         packed: Vec<u8>,
     ) -> (Arc<[u8]>, LayoutKey) {
         let packed: Arc<[u8]> = packed.into();
@@ -370,7 +379,7 @@ impl VertexCache {
         let mut spare = layout.clone();
         spare.clear();
         self.repacked.insert(
-            RepackKey::new(source, stride, layout),
+            RepackKey::with_hash(source, stride, layout, layout_hash),
             RepackEntry {
                 source: source.clone(),
                 packed: packed.clone(),
@@ -536,22 +545,39 @@ mod tests {
         let layout = vec![(0, 1, 4, [0; 4], 44)];
         // A first sighting misses and inserts nothing:
         // the layout returns intact for the arena write.
-        let (hit, returned) = cache.lookup_packed(&source, 32, layout.clone());
+        let (hit, returned) =
+            cache.lookup_packed(&source, 32, layout.clone(), layout_hash(&layout));
         assert!(hit.is_none());
         assert_eq!(returned, layout);
-        assert!(!cache.note_packed_sighting(&source, 32, &layout));
+        assert!(!cache.note_packed_sighting(
+            &source,
+            32,
+            &layout,
+            layout_hash(&layout)
+        ));
         // The second sighting consumes the note and the
         // built blob inserts.
-        assert!(cache.note_packed_sighting(&source, 32, &layout));
-        let (packed, spare) =
-            cache.insert_packed(&source, 32, layout.clone(), vec![9; 16]);
+        assert!(cache.note_packed_sighting(
+            &source,
+            32,
+            &layout,
+            layout_hash(&layout)
+        ));
+        let (packed, spare) = cache.insert_packed(
+            &source,
+            32,
+            layout.clone(),
+            layout_hash(&layout),
+            vec![9; 16],
+        );
         assert_eq!(&*packed, &[9; 16]);
         assert!(spare.is_empty());
         // Same allocation and layout: a hit, the resident
         // state rides the one lookup, and a promotable
         // hit spends its layout keeping the promotion
         // key whole.
-        let (hit, returned) = cache.lookup_packed(&source, 32, layout.clone());
+        let (hit, returned) =
+            cache.lookup_packed(&source, 32, layout.clone(), layout_hash(&layout));
         let (again, key, buffer, failed) = hit.expect("identity hit");
         assert_eq!(&*again, &[9; 16]);
         assert!(key.is_some() && buffer.is_none() && !failed);
@@ -566,7 +592,8 @@ mod tests {
             .gpu_failed = true;
         let probe = layout.clone();
         let probe_ptr = probe.as_ptr();
-        let (hit, returned) = cache.lookup_packed(&source, 32, probe);
+        let (hit, returned) =
+            cache.lookup_packed(&source, 32, probe, layout_hash(&layout));
         let (_, key, _, failed) = hit.expect("settled hit");
         assert!(key.is_none() && failed);
         assert!(returned.is_empty());
@@ -575,15 +602,26 @@ mod tests {
         // spelling is another packed blob: bytes packed
         // native must never answer a repacked draw.
         let respelled = vec![(0, 1, 4, [0; 4], 37)];
-        let (hit, _) = cache.lookup_packed(&source, 32, respelled);
+        let (hit, _) = cache.lookup_packed(
+            &source,
+            32,
+            respelled.clone(),
+            layout_hash(&respelled),
+        );
         assert!(hit.is_none(), "packed spelling divides the cache");
         // Another allocation with the same bytes is
         // another mesh until proven otherwise: it misses,
         // and its first sighting is its own.
         let other: Arc<[u8]> = Arc::from([1u8; 32]);
-        let (hit, _) = cache.lookup_packed(&other, 32, layout.clone());
+        let (hit, _) =
+            cache.lookup_packed(&other, 32, layout.clone(), layout_hash(&layout));
         assert!(hit.is_none());
-        assert!(!cache.note_packed_sighting(&other, 32, &layout));
+        assert!(!cache.note_packed_sighting(
+            &other,
+            32,
+            &layout,
+            layout_hash(&layout)
+        ));
 
         let indices: Arc<[u8]> = Arc::from([0u8, 0, 5, 0]);
         assert!(cache.lookup_clamped(&indices, false, 4).is_none());
@@ -599,6 +637,90 @@ mod tests {
         // sighted on its own.
         assert!(cache.lookup_clamped(&indices, false, 8).is_none());
         assert!(!cache.note_clamped_sighting(&indices, false, 8));
+    }
+
+    /// Every map a geometry probe hashes into stands on
+    /// Fx, never SipHash: a settled hit probes the repack
+    /// and clamp caches once a draw (592 probes a chain
+    /// in the measured shape), a dynamic redraw probes
+    /// the scene maps beside them, and a first or second
+    /// sighting hashes its key five times a side through
+    /// probe, dynamic, sighting note and insert. The
+    /// repack key carries its layout list into every one
+    /// of those hashes. A hit the resident buffers do
+    /// not answer then probes the scene geometry dedup
+    /// map once a side - 592 gets a chain in the same
+    /// shape, beside one insert a blob first placed in
+    /// the scene and one a second sighting - under a
+    /// two-integer identity key, while a resident hit
+    /// and a dynamic redraw never probe it at all.
+    #[test]
+    fn geometry_probe_maps_hash_with_fx() {
+        use std::any::TypeId;
+        fn type_id_of<T: 'static>(_: &T) -> TypeId {
+            TypeId::of::<T>()
+        }
+        let fx = TypeId::of::<
+            std::hash::BuildHasherDefault<vitars_platform::fasthash::FxHasher>,
+        >();
+        let cache = VertexCache::new();
+        assert_eq!(type_id_of(cache.repacked.hasher()), fx, "repacked");
+        assert_eq!(type_id_of(cache.clamped.hasher()), fx, "clamped");
+        assert_eq!(
+            type_id_of(cache.seen_packed.hasher()),
+            fx,
+            "seen packed"
+        );
+        assert_eq!(
+            type_id_of(cache.seen_clamped.hasher()),
+            fx,
+            "seen clamped"
+        );
+        let spares = PlanSpares::default();
+        assert_eq!(
+            type_id_of(spares.geometry.hasher()),
+            fx,
+            "scene geometry dedup"
+        );
+        assert_eq!(
+            type_id_of(spares.dynamic_packed.hasher()),
+            fx,
+            "dynamic packed"
+        );
+        assert_eq!(
+            type_id_of(spares.dynamic_clamped.hasher()),
+            fx,
+            "dynamic clamped"
+        );
+    }
+
+    /// The carried layout hash names the list it came
+    /// from: a key spelled with it hashes and compares
+    /// as the key that priced the list itself, another
+    /// spelling carries another hash, and even a forced
+    /// hash collision never makes two layouts one key -
+    /// equality compares the list whole.
+    #[test]
+    fn carried_layout_hash_names_the_list_it_came_from() {
+        use std::hash::{Hash as _, Hasher as _};
+        let hash_of = |key: &RepackKey| {
+            let mut hasher = vitars_platform::fasthash::FxHasher::default();
+            key.hash(&mut hasher);
+            hasher.finish()
+        };
+        let source: Arc<[u8]> = Arc::from([1u8; 32]);
+        let layout = vec![(0, 1, 4, [0; 4], 44), (16, 2, 2, [0; 4], 37)];
+        let priced = RepackKey::new(&source, 32, layout.clone());
+        let carried =
+            RepackKey::with_hash(&source, 32, layout.clone(), layout_hash(&layout));
+        assert!(priced == carried);
+        assert_eq!(hash_of(&priced), hash_of(&carried));
+        let respelled = vec![(0, 1, 4, [0; 4], 37), (16, 2, 2, [0; 4], 37)];
+        assert_ne!(layout_hash(&layout), layout_hash(&respelled));
+        let colliding =
+            RepackKey::with_hash(&source, 32, respelled, layout_hash(&layout));
+        assert_eq!(hash_of(&priced), hash_of(&colliding), "one bucket");
+        assert!(priced != colliding, "never one blob");
     }
 
     #[test]
@@ -617,14 +739,29 @@ mod tests {
             Arc::downgrade(&dead),
         );
         drop(dead);
-        assert!(!cache.note_packed_sighting(&source, 32, &layout));
+        assert!(!cache.note_packed_sighting(
+            &source,
+            32,
+            &layout,
+            layout_hash(&layout)
+        ));
         // The note now names the live allocation, so its
         // next sighting is genuinely the second.
-        assert!(cache.note_packed_sighting(&source, 32, &layout));
+        assert!(cache.note_packed_sighting(
+            &source,
+            32,
+            &layout,
+            layout_hash(&layout)
+        ));
         // A consumed note starts over: a blob evicted
         // after inserting is sighted afresh, not
         // reinserted on its first return.
-        assert!(!cache.note_packed_sighting(&source, 32, &layout));
+        assert!(!cache.note_packed_sighting(
+            &source,
+            32,
+            &layout,
+            layout_hash(&layout)
+        ));
     }
 
     #[test]
@@ -632,7 +769,13 @@ mod tests {
         let mut cache = VertexCache::new();
         let source: Arc<[u8]> = Arc::from([1u8; 32]);
         let layout = vec![(0, 1, 4, [0; 4], 44)];
-        let _ = cache.insert_packed(&source, 32, layout.clone(), vec![9; 16]);
+        let _ = cache.insert_packed(
+            &source,
+            32,
+            layout.clone(),
+            layout_hash(&layout),
+            vec![9; 16],
+        );
         let key = RepackKey::new(&source, 32, layout);
         // A resident buffer under a fabricated handle: the
         // clear must retire it, never destroy or lose it,

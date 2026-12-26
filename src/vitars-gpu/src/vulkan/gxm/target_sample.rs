@@ -44,7 +44,8 @@
 use vitars_platform::gpu::GxmTexture;
 
 use super::guest_row_decode::decode_guest_rows;
-use super::overlay_rows::overlay_guest_rows;
+use super::overlay_cover::OverlayVerdict;
+use super::overlay_rows::overlay_guest_rows_judged;
 use super::target_spelling::*;
 
 /// The descriptor's image reconstructed from the overlay of
@@ -55,11 +56,23 @@ use super::target_spelling::*;
 /// `Rgba16Float` seam the caller substitutes), so HDR
 /// and small lanes survive; gamma is a byte spelling and
 /// does not darken them.
+#[cfg(test)]
 pub(super) fn overlay_sample_bytes(
     texture: &GxmTexture,
     surfaces: &[(TargetSurface, &[u8])],
 ) -> Option<Vec<u8>> {
-    let (guest_rows, desc_bpp) = overlay_guest_rows(texture, surfaces)?;
+    overlay_sample_bytes_judged(texture, surfaces, &mut OverlayVerdict::default())
+}
+
+/// The sample bytes under the judgement's
+/// carried verdict, as [`overlay_guest_rows_judged`]
+/// spells it.
+pub(super) fn overlay_sample_bytes_judged(
+    texture: &GxmTexture,
+    surfaces: &[(TargetSurface, &[u8])],
+    verdict: &mut OverlayVerdict,
+) -> Option<Vec<u8>> {
+    let (guest_rows, desc_bpp) = overlay_guest_rows_judged(texture, surfaces, verdict)?;
     decode_guest_rows(texture, guest_rows, desc_bpp)
 }
 

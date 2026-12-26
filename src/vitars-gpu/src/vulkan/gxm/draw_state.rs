@@ -201,6 +201,52 @@ impl DrawStateScene {
             ],
         }
     }
+
+    /// This scene half's bucket hash, spelled once a
+    /// scene and carried to every draw probe the
+    /// scene answers: the half is constant across the
+    /// scene, so mixing its eleven words a draw
+    /// re-spelled what the scene already knew, a
+    /// third of the probe hash's serial mixes. A held
+    /// key spells it at insert, once a distinct
+    /// state, and equal halves spell alike either
+    /// way, so the bucket invariant stands.
+    pub(super) fn index_hash(self) -> u64 {
+        #[cfg(test)]
+        note_scene_hash_spelling();
+        let pair = |a: u32, b: u32| u64::from(a) | (u64::from(b) << 32);
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |value: u64| hash = mix_word(hash, value);
+        mix(self.render_pass);
+        mix(pair(self.width, self.height));
+        mix(pair(self.samples, self.scale));
+        mix(pair(self.depth_min_bits, self.depth_scale_bits));
+        mix(pair(self.colour as u32, self.depth_format.as_raw() as u32));
+        mix(pair(self.colour_features, self.limits[0]));
+        mix(u64::from_le_bytes([
+            u8::from(self.alpha_single),
+            u8::from(self.depth_only),
+            u8::from(self.dest_input),
+            u8::from(self.dual_src_blend),
+            u8::from(self.depth_clamp),
+            u8::from(self.shader_float16),
+            u8::from(self.sample_rate_shading),
+            0,
+        ]));
+        for words in self.limits[1..].chunks_exact(2) {
+            mix(pair(words[0], words[1]));
+        }
+        hash
+    }
+}
+
+/// One word into a draw-state bucket hash: the mix
+/// the scene half and the per-draw half share, so a
+/// hash spelled in two sittings is the hash spelled
+/// whole.
+fn mix_word(hash: u64, value: u64) -> u64 {
+    let hash = (hash ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+    hash ^ (hash >> 29)
 }
 
 /// The fragment texture units this draw binds at
@@ -327,7 +373,7 @@ impl DrawStateKey {
     /// a field cost more than the lookup it feeds.
     pub(super) fn index_hash(&self) -> u64 {
         draw_state_hash(
-            self.scene,
+            self.scene.index_hash(),
             (self.vprog.as_ptr() as u64, self.vprog.len()),
             (self.fprog.as_ptr() as u64, self.fprog.len()),
             (self.patched.as_ptr() as u64, self.patched.len()),
@@ -353,9 +399,12 @@ impl DrawStateKey {
 
     /// The bucket a draw indexes under, without owning
     /// its key: a hit clones no program allocation.
-    pub(super) fn hash_of(draw: &GxmDraw, gxp: &GxpRecompile, scene: DrawStateScene) -> u64 {
+    /// `scene_hash` is the scene half's hash, spelled
+    /// once a scene by [`DrawStateScene::index_hash`]
+    /// and carried to every probe.
+    pub(super) fn hash_of(draw: &GxmDraw, gxp: &GxpRecompile, scene_hash: u64) -> u64 {
         draw_state_hash(
-            scene,
+            scene_hash,
             (gxp.vprog.as_ptr() as u64, gxp.vprog.len()),
             (gxp.fprog.as_ptr() as u64, gxp.fprog.len()),
             (
@@ -427,12 +476,36 @@ impl DrawStateKey {
     }
 }
 
+// Scene-half hash spellings a plan spent, for the
+// probe tests: the scene mixes spelled whole,
+// however many draws they bucketed.
+#[cfg(test)]
+thread_local! {
+    static SCENE_HASH_SPELLINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn scene_hash_spelling_count() -> usize {
+    SCENE_HASH_SPELLINGS.with(|spellings| spellings.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_scene_hash_spellings() {
+    SCENE_HASH_SPELLINGS.with(|spellings| spellings.set(0));
+}
+
+#[cfg(test)]
+fn note_scene_hash_spelling() {
+    SCENE_HASH_SPELLINGS.with(|spellings| spellings.set(spellings.get() + 1));
+}
+
 /// The draw-state bucket hash over the per-draw half of
-/// the key, packed a word at a time; see
+/// the key, packed a word at a time, standing on the
+/// scene half's hash spelled before it; see
 /// [`DrawStateKey::index_hash`].
 #[allow(clippy::too_many_arguments)]
 fn draw_state_hash(
-    scene: DrawStateScene,
+    scene_hash: u64,
     vprog: (u64, usize),
     fprog: (u64, usize),
     patched: (u64, usize),
@@ -454,12 +527,8 @@ fn draw_state_hash(
     mem_window_counts: [usize; 2],
     zero_bias_units: u64,
 ) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut mix = |value: u64| {
-        hash ^= value;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        hash ^= hash >> 29;
-    };
+    let mut hash = scene_hash;
+    let mut mix = |value: u64| hash = mix_word(hash, value);
     let pair = |a: u32, b: u32| u64::from(a) | (u64::from(b) << 32);
     mix(vprog.0);
     mix(fprog.0);
@@ -497,28 +566,6 @@ fn draw_state_hash(
     ));
     mix(mem_window_counts[1] as u64);
     mix(zero_bias_units);
-    mix(scene.render_pass);
-    mix(pair(scene.width, scene.height));
-    mix(pair(scene.samples, scene.scale));
-    mix(pair(scene.depth_min_bits, scene.depth_scale_bits));
-    mix(pair(
-        scene.colour as u32,
-        scene.depth_format.as_raw() as u32,
-    ));
-    mix(pair(scene.colour_features, scene.limits[0]));
-    mix(u64::from_le_bytes([
-        u8::from(scene.alpha_single),
-        u8::from(scene.depth_only),
-        u8::from(scene.dest_input),
-        u8::from(scene.dual_src_blend),
-        u8::from(scene.depth_clamp),
-        u8::from(scene.shader_float16),
-        u8::from(scene.sample_rate_shading),
-        0,
-    ]));
-    for words in scene.limits[1..].chunks_exact(2) {
-        mix(pair(words[0], words[1]));
-    }
     hash
 }
 
@@ -588,11 +635,22 @@ impl PartialEq for DrawStateKey {
 /// geometry and textures, so refusal order and the
 /// counters a refused scene leaves do not move.
 pub(super) struct PlannedDrawState {
+    /// The cache entry this state was spelled in,
+    /// named once at insert and never reused: a
+    /// scene's depth-block memo keys on it, so a
+    /// repeat of the state answers its block without
+    /// re-probing the dedup map. Zero names no entry
+    /// yet, before the insert that assigns it.
+    pub(super) state_id: u64,
     pub(super) pipeline: usize,
     pub(super) linked: Arc<vitars_shader::LinkedProgram>,
     pub(super) guest_attrs: Vec<GuestAttr>,
     pub(super) packed: Vec<PackedAttr>,
     pub(super) layout_key: LayoutKey,
+    /// [`layout_hash`] of `layout_key`, spelled where
+    /// the state was planned and carried to every
+    /// geometry probe the state answers.
+    pub(super) layout_hash: u64,
     pub(super) packed_stride: u32,
     pub(super) pair_key: u64,
     pub(super) viewport: Option<(vk::Viewport, vk::Rect2D)>,
@@ -632,6 +690,12 @@ pub(super) struct DrawStateCache {
     /// were spelled under; zero names none yet.
     pub(super) device: u64,
     pub(super) epoch: u64,
+    /// The last state identity handed out. It stands
+    /// across every clear - cap, restamp and pipeline
+    /// eviction alike - so an identity a scene's
+    /// depth-block memo holds can never alias an entry
+    /// spelled after the clear that dropped its own.
+    pub(super) next_id: u64,
 }
 
 impl DrawStateCache {
@@ -670,13 +734,19 @@ impl DrawStateCache {
         self.index.get(&hash).map_or(&[], Vec::as_slice)
     }
 
-    pub(super) fn insert(&mut self, entry: DrawStateEntry) {
+    /// Hold `entry`, naming its state with the next
+    /// identity whole: the entry and the state the
+    /// miss returns to its draw carry the one name.
+    pub(super) fn insert(&mut self, mut entry: DrawStateEntry) -> u64 {
         if self.entries.len() >= DRAW_STATE_CAP {
             self.clear();
         }
+        self.next_id += 1;
+        entry.state.state_id = self.next_id;
         let hash = entry.key.index_hash();
         self.index.entry(hash).or_default().push(self.entries.len());
         self.entries.push(entry);
+        self.next_id
     }
 }
 

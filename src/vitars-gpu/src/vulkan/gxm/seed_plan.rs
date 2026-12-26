@@ -24,7 +24,7 @@ fn exact_identity(surface: TargetSurface, target: &RttTarget) -> bool {
 /// same-extent reformat alone exempt from refusing
 /// where no seed spells exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SeedNeed {
+pub(super) enum SeedNeed {
     None,
     Exempt,
     Required,
@@ -220,6 +220,39 @@ impl OverlapSeed {
     }
 }
 
+/// One pass start's seed judgement, spelled once and
+/// carried through its seed stages: what the start
+/// owes the earlier surfaces, those surfaces with
+/// their standing, and the overlay covers verdict
+/// over the target descriptor and the standing
+/// surfaces in pass order. The GPU seed judges exact
+/// coverage from the verdict and its decode parts
+/// answer from it; where the GPU seed misses, the
+/// CPU seed behind it answers its exact judgement
+/// and its seed bytes from the same spelling, so no
+/// stage re-judges the need or re-spells the covers
+/// verdict a stage before it proved. The standing
+/// surfaces do not move between the stages: the GPU
+/// seed reads the live slots whole and the CPU seed
+/// only fills their CPU bytes.
+pub(super) struct SeedJudgement {
+    pub(super) need: SeedNeed,
+    pub(super) earlier: Vec<(TargetSurface, bool)>,
+    pub(super) verdict: OverlayVerdict,
+}
+
+impl SeedJudgement {
+    pub(super) fn new(target: &RttTarget, live: &[LiveColour]) -> Self {
+        let earlier: Vec<(TargetSurface, bool)> =
+            live.iter().map(|slot| (slot.surface, slot.standing)).collect();
+        Self {
+            need: seed_need(target, &earlier),
+            earlier,
+            verdict: OverlayVerdict::default(),
+        }
+    }
+}
+
 /// The CPU seed for a pass whose tight rows an earlier
 /// surface wrote: the standing overlay's bytes under
 /// the target's own descriptor, materialising only the
@@ -229,35 +262,52 @@ impl OverlapSeed {
 /// bytes reinterpreted under the new format, and never
 /// pays a mid-chain materialisation for them. A
 /// required seed that does not spell refuses.
+#[cfg(test)]
 pub(super) fn overlap_seed(
     target: &RttTarget,
     live: &mut [LiveColour],
     materialize: &dyn Fn(&[ColourRef]) -> Result<Vec<Arc<[u8]>>, VulkanError>,
 ) -> Result<OverlapSeed, VulkanError> {
-    let earlier: Vec<(TargetSurface, bool)> =
-        live.iter().map(|slot| (slot.surface, slot.standing)).collect();
-    let need = seed_need(target, &earlier);
+    overlap_seed_judged(
+        target,
+        live,
+        &mut SeedJudgement::new(target, live),
+        materialize,
+    )
+}
+
+/// The CPU seed answering from the pass start's
+/// carried judgement: the need it judged and the
+/// covers verdict its GPU seed spelled, where it
+/// spelled one.
+pub(super) fn overlap_seed_judged(
+    target: &RttTarget,
+    live: &mut [LiveColour],
+    judgement: &mut SeedJudgement,
+    materialize: &dyn Fn(&[ColourRef]) -> Result<Vec<Arc<[u8]>>, VulkanError>,
+) -> Result<OverlapSeed, VulkanError> {
+    let need = judgement.need;
     if need != SeedNeed::Required {
         return Ok(OverlapSeed::NotNeeded);
     }
     // One line a class a process, on a bit: the seeded
     // path is eligible and steady, so it formats and
     // locks nothing after the first.
-    let unavailable = |bit: u32, class: &'static str| {
+    let unavailable = |judgement: &SeedJudgement, bit: u32, class: &'static str| {
         note_once_bit(bit, || {
             format!(
                 "overlay seed unavailable class {} need {:?} target [{}] {} {}",
                 class,
                 need,
                 target_shape(target),
-                seed_claimer_detail(target, &earlier),
-                standing_detail(&earlier)
+                seed_claimer_detail(target, &judgement.earlier),
+                standing_detail(&judgement.earlier)
             )
         });
         OverlapSeed::Refused
     };
     let Some(descriptor) = target_descriptor(target) else {
-        return Ok(unavailable(1, "descriptor-unmapped"));
+        return Ok(unavailable(judgement, 1, "descriptor-unmapped"));
     };
     let standing: Vec<usize> = live
         .iter()
@@ -267,8 +317,8 @@ pub(super) fn overlap_seed(
         .collect();
     let standing_surfaces: Vec<TargetSurface> =
         standing.iter().map(|&index| live[index].surface).collect();
-    if !exact_overlay_sample(&descriptor, &standing_surfaces) {
-        return Ok(unavailable(2, "not-exact"));
+    if !judgement.verdict.covers(&descriptor, &standing_surfaces, &[]) {
+        return Ok(unavailable(judgement, 2, "not-exact"));
     }
     let mut needed: Vec<usize> = Vec::new();
     for &index in &standing {
@@ -276,7 +326,7 @@ pub(super) fn overlap_seed(
             && live[index].cpu.is_none()
         {
             if live[index].gpu.is_none() {
-                return Ok(unavailable(3, "no-image"));
+                return Ok(unavailable(judgement, 3, "no-image"));
             }
             needed.push(index);
         }
@@ -299,16 +349,17 @@ pub(super) fn overlap_seed(
             )
         })
         .collect();
-    let Some(bytes) = overlay_seed_bytes(target, &surfaces) else {
-        return Ok(unavailable(4, "bytes-refused"));
+    let Some(bytes) = overlay_seed_bytes_judged(target, &surfaces, &mut judgement.verdict)
+    else {
+        return Ok(unavailable(judgement, 4, "bytes-refused"));
     };
     note_once_bit(0, || {
         format!(
             "overlay seed need {:?} target [{}] {} {}",
             need,
             target_shape(target),
-            seed_claimer_detail(target, &earlier),
-            standing_detail(&earlier)
+            seed_claimer_detail(target, &judgement.earlier),
+            standing_detail(&judgement.earlier)
         )
     });
     Ok(OverlapSeed::Bytes(bytes.into()))
@@ -375,13 +426,14 @@ pub(super) fn byte_copies(
 /// writing the attachment the CPU seed's bytes would
 /// upload into. Judged only where the CPU seed itself
 /// is exact - the same need, descriptor and overlay
-/// coverage - so a miss here leaves [`overlap_seed`]
+/// coverage - so a miss here leaves the CPU seed
 /// to answer whole, refusal included, and no shape
 /// seeds on the GPU that the CPU would refuse.
 /// Multisampled and raw64 targets keep the CPU seed:
 /// their load spells per-sample or raw words no
 /// fullscreen decode writes. The pipelines are probed
 /// here, where the CPU seed can still answer.
+#[cfg(test)]
 pub(super) fn gpu_seed(
     target: &RttTarget,
     live: &[LiveColour],
@@ -390,11 +442,32 @@ pub(super) fn gpu_seed(
     decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
     encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
 ) -> Option<SeedPlan> {
-    let earlier: Vec<(TargetSurface, bool)> = live
-        .iter()
-        .map(|slot| (slot.surface, slot.standing))
-        .collect();
-    if seed_need(target, &earlier) != SeedNeed::Required {
+    gpu_seed_judged(
+        target,
+        live,
+        &mut SeedJudgement::new(target, live),
+        support,
+        convert_ready,
+        decode_ready,
+        encode_ready,
+    )
+}
+
+/// The GPU seed answering from the pass start's
+/// carried judgement: the need it judged, its exact
+/// coverage spelled into the judgement's verdict and
+/// the decode parts behind it answering from that
+/// spelling.
+pub(super) fn gpu_seed_judged(
+    target: &RttTarget,
+    live: &[LiveColour],
+    judgement: &mut SeedJudgement,
+    support: ConvertSupport,
+    convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
+    decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
+    encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
+) -> Option<SeedPlan> {
+    if judgement.need != SeedNeed::Required {
         return None;
     }
     let kind = ColourKind::of(target);
@@ -409,7 +482,7 @@ pub(super) fn gpu_seed(
         .map(|(index, _)| index)
         .collect();
     let surfaces: Vec<TargetSurface> = standing.iter().map(|&index| live[index].surface).collect();
-    if !exact_overlay_sample(&descriptor, &surfaces) {
+    if !judgement.verdict.covers(&descriptor, &surfaces, &[]) {
         return None;
     }
     // Every surface the descriptor's tight rows touch
@@ -512,7 +585,8 @@ pub(super) fn gpu_seed(
     spec.float_texels = float_output && !raw_seed;
     spec.byte_texels = wide_byte_seed;
     spec.raw_texels = raw_seed;
-    let parts = guest_decode_parts(&descriptor, &surfaces)?;
+    let parts =
+        guest_decode_parts_judged(&descriptor, &surfaces, &mut judgement.verdict)?;
     if !decode_range_fits(&descriptor, &parts, support) {
         return None;
     }

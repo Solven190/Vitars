@@ -18,6 +18,7 @@ impl GxmSceneRenderer {
         limits: &vk::PhysicalDeviceLimits,
         planned: &PlannedScene,
         state_scene: DrawStateScene,
+        state_scene_hash: u64,
         draw_state: &mut DrawStateCache,
     ) -> PlanResult<PlannedDrawState> {
         // The draw-state cache: a state this scene has
@@ -32,7 +33,7 @@ impl GxmSceneRenderer {
         // plan and read from the gate bytes otherwise.
         let mut dual_source = None;
         let mut hit = None;
-        for &candidate in draw_state.candidates(DrawStateKey::hash_of(draw, gxp, state_scene)) {
+        for &candidate in draw_state.candidates(DrawStateKey::hash_of(draw, gxp, state_scene_hash)) {
             let entry = &draw_state.entries[candidate];
             if !entry.key.matches(draw, gxp, state_scene) {
                 continue;
@@ -64,10 +65,12 @@ impl GxmSceneRenderer {
             let mut layout_key = std::mem::take(&mut self.state.spares.layout_key);
             layout_key.extend_from_slice(&entry.state.layout_key);
             PlannedDrawState {
+                state_id: entry.state.state_id,
                 linked: entry.state.linked.clone(),
                 guest_attrs,
                 packed,
                 layout_key,
+                layout_hash: entry.state.layout_hash,
                 pipeline: entry.state.pipeline,
                 pair_key: entry.state.pair_key,
                 viewport: entry.state.viewport,

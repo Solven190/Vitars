@@ -61,7 +61,7 @@ impl StampMap for CtxStampMap<'_, '_> {
 /// 15.8 GB/s for eight. Identity restoration is the one
 /// place a collision would serve stale texels, so it does
 /// not rest on a single 64-bit fold.
-fn snapshot_content_hash(bytes: &[u8]) -> [u64; 2] {
+pub(super) fn snapshot_content_hash(bytes: &[u8]) -> [u64; 2] {
     let mut hash = [
         0xcbf2_9ce4_8422_2325u64,
         0x8422_2325_cbf2_9ce4,
@@ -147,6 +147,22 @@ pub(super) struct CompareRange {
     pub(super) record_range: bool,
     pub(super) advance_dep: bool,
     pub(super) advance_decoded: bool,
+    /// Whether a changed verdict's carried copy should
+    /// carry its identity hash too: the range is resident
+    /// and not streaming, so the build's insert will hash
+    /// the carried bytes whole to settle their identity -
+    /// bytes the prover has just copied and holds hot,
+    /// against the build reading them cold inside the
+    /// flip settle. Decided here, under the lock, where
+    /// residency and the miss streak are known; a verdict
+    /// the build declines or a streak that moved since
+    /// wastes at most the one prover hash.
+    pub(super) carry_hash: bool,
+    /// Whether the held buffer's identity hash is still
+    /// unpaid, so its departure at that insert would hash
+    /// it whole on the guest thread too and the prover
+    /// pays it beside the copy instead.
+    pub(super) carry_held_hash: bool,
 }
 
 /// A stamp miss's compare plan, taken under the snapshot
@@ -612,6 +628,16 @@ impl TextureSnapshots {
         // The whole compare proved a change: the establishment
         // below is a changed exit, not a fresh one.
         let mut whole_changed = false;
+        // The held buffer a compare already proved the
+        // establishment bytes differ from, for the insert to
+        // spend instead of re-scanning old against new to the
+        // first difference that compare already found. The
+        // whole and unlent verdicts name live bytes the copy
+        // below has yet to take, so they ride only on the
+        // baton, where no guest runs between the two; under
+        // parallel resumes a peer could store the held bytes
+        // back in between, and the insert compares as before.
+        let mut changed_from: Option<Arc<[u8]>> = None;
         // CLONED out of the map rather than borrowed from it: the page-granular re-read below
         // needs `&mut self` (it keeps a scratch buffer and re-stamps), and an `Arc` clone is a
         // refcount where holding the borrow is a restructuring of everything under it.
@@ -664,7 +690,14 @@ impl TextureSnapshots {
                     // stands, and re-inserting it would only
                     // compare it against itself whole.
                     if !Arc::ptr_eq(existing, &carry.bytes) {
-                        self.insert_inner(addr, len, carry.bytes.clone(), None);
+                        self.insert_inner(
+                            addr,
+                            len,
+                            carry.bytes.clone(),
+                            None,
+                            Some(&carry),
+                            Some(&carry.held),
+                        );
                     }
                     carry.bytes
                 }
@@ -677,7 +710,7 @@ impl TextureSnapshots {
                     }
                     let bytes = ctx.read_bytes_arc(addr, len);
                     crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
-                    self.insert_inner(addr, len, bytes.clone(), None);
+                    self.insert_inner(addr, len, bytes.clone(), None, None, None);
                     bytes
                 }
             };
@@ -814,7 +847,14 @@ impl TextureSnapshots {
                         );
                         self.mutable.insert((addr, len));
                         crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
-                        self.insert(addr, len, bytes.clone());
+                        self.insert_inner(
+                            addr,
+                            len,
+                            bytes.clone(),
+                            None,
+                            None,
+                            retained.as_ref(),
+                        );
                         if Self::stamp_recordable(ctx, addr, len, activity) {
                             self.restamp_runs(ctx, addr, len, &runs);
                         }
@@ -866,6 +906,9 @@ impl TextureSnapshots {
                 Some(true) => {
                     whole_changed = true;
                     self.mutable.insert((addr, len));
+                    if !self.parallel_resumes_live {
+                        changed_from = Some(p.clone());
+                    }
                     // Already proved different - the re-read below must not compare again.
                     retained = None;
                 }
@@ -885,7 +928,12 @@ impl TextureSnapshots {
                         );
                         return current;
                     }
-                    Some(false) => unlent_changed = true,
+                    Some(false) => {
+                        unlent_changed = true;
+                        if !self.parallel_resumes_live {
+                            changed_from = Some(p.clone());
+                        }
+                    }
                     None => {}
                 },
             }
@@ -918,18 +966,24 @@ impl TextureSnapshots {
         // re-decode and re-upload an unchanged texture every
         // scene. Same answer, same bytes, one buffer.
         let was_resident = retained.is_some();
-        if let Some(p) = retained
+        if let Some(p) = &retained
             && !unlent_changed
-            && bytes_eq(&raw, &p)
         {
-            if Self::stamp_recordable(ctx, addr, len, activity) {
-                self.restamp(ctx, addr, len);
+            if bytes_eq(&raw, p) {
+                let current = p.clone();
+                if Self::stamp_recordable(ctx, addr, len, activity) {
+                    self.restamp(ctx, addr, len);
+                }
+                note_tex_exit(
+                    &TEX_UNLENT_UNCHANGED,
+                    Some((&TEX_UNLENT_UNCHANGED_BYTES, len as u64)),
+                );
+                return current;
             }
-            note_tex_exit(
-                &TEX_UNLENT_UNCHANGED,
-                Some((&TEX_UNLENT_UNCHANGED_BYTES, len as u64)),
-            );
-            return p;
+            // The copy itself just proved the change against
+            // this held buffer, both immutable now: the
+            // insert spends that verdict at any cadence.
+            changed_from = Some(p.clone());
         }
         // A resident entry the copy proved different, or a
         // whole compare that already did, is a changed
@@ -953,7 +1007,14 @@ impl TextureSnapshots {
         let proven = (!was_resident)
             .then(|| self.stamp_restored_identity(ctx, addr, len))
             .flatten();
-        self.insert_inner(addr, len, bytes.clone(), proven);
+        self.insert_inner(
+            addr,
+            len,
+            bytes.clone(),
+            proven,
+            None,
+            changed_from.as_ref(),
+        );
         if Self::stamp_recordable(ctx, addr, len, activity) {
             self.restamp(ctx, addr, len);
         }
@@ -3849,7 +3910,7 @@ impl TextureSnapshots {
     }
 
     pub(super) fn insert(&mut self, addr: u32, len: usize, bytes: Arc<[u8]>) {
-        self.insert_inner(addr, len, bytes, None);
+        self.insert_inner(addr, len, bytes, None, None, None);
     }
 
     /// The identity a re-read of an evicted range restores
@@ -3877,12 +3938,24 @@ impl TextureSnapshots {
         })
     }
 
+    /// `changed_from` is the held buffer a compare already
+    /// proved `bytes` differ from - the carried verdict
+    /// against its held buffer, the dirty runs against the
+    /// retained one, the whole, unlent or copy compare
+    /// against the resident one. It is spent only where the
+    /// resident entry is still that very buffer,
+    /// pointer-checked here; an evicted or replaced entry
+    /// declines to the equality below, as does every
+    /// establishment no compare decided - a declined carry's
+    /// live copy, an authored picture.
     fn insert_inner(
         &mut self,
         addr: u32,
         len: usize,
         bytes: Arc<[u8]>,
         proven: Option<PixelIdentity>,
+        carried: Option<&CarriedBytes>,
+        changed_from: Option<&Arc<[u8]>>,
     ) {
         if self.bytes + bytes.len() > texture_snapshot_budget() {
             self.evict_textures_to_budget(bytes.len());
@@ -3908,7 +3981,11 @@ impl TextureSnapshots {
         // where a return is possible - a range with a
         // history, or one being replaced - never on a first
         // read, and it runs over bytes this insert has just
-        // copied anyway. Where it is paid it is stored
+        // copied anyway - or, on a carried establishment,
+        // over bytes the prover copied and hashed beside
+        // its verdict, so this thread reads neither buffer
+        // whole to settle what the prover already settled.
+        // Where it is paid it is stored
         // beside the identity it settled ([`PixelIdentity`]),
         // so the buffer's departure records that hash
         // instead of hashing the same bytes a second time;
@@ -3922,12 +3999,37 @@ impl TextureSnapshots {
         let streaming = old.is_some()
             && len >= IDENTITY_STREAM_MIN_BYTES
             && (IDENTITY_STREAM_MISSES..IDENTITY_STREAM_REPROBE).contains(&streak);
+        // A proven change settles the equality without
+        // re-scanning old against new to the first
+        // difference the deciding compare already found -
+        // whole where that difference sits late, beside a
+        // guest frame the compare phase already charges
+        // 12.9-13.6ms. The identity below is the one the
+        // equality's false answer always settled.
+        let proven_changed = match (&old, changed_from) {
+            (Some(old), Some(held)) => Arc::ptr_eq(old, held),
+            _ => false,
+        };
+        let unchanged = if proven_changed {
+            false
+        } else {
+            match &old {
+                Some(old) => {
+                    #[cfg(test)]
+                    {
+                        self.insert_compared_bytes += old.len().min(bytes.len()) as u64;
+                    }
+                    old[..] == bytes[..]
+                }
+                None => false,
+            }
+        };
         let identity = if let Some(proven) = proven.filter(|_| old.is_none()) {
             // Proven unchanged since eviction by stamps (see
             // `stamp_restored_identity`): restored, unhashed.
             self.note_identity(vitars_platform::gpu::TextureIdentityEvent::SnapshotRestored);
             proven
-        } else if old.as_deref() == Some(&bytes[..]) && old_id != 0 {
+        } else if unchanged && old_id != 0 {
             // The resident buffer stands, hash or `None`
             // exactly as it was: re-inserting unchanged
             // contents settles nothing new.
@@ -3952,12 +4054,24 @@ impl TextureSnapshots {
         } else if old.is_some() || self.identity_history.contains_key(&range) {
             let replaced = old.is_some();
             if let Some(old) = &old {
-                match old_identity.and_then(|identity| identity.hash) {
+                // A carried hash is spent only on the exact
+                // buffer it was hashed over, pointer-checked
+                // here rather than trusted from the caller.
+                let carried_held = carried
+                    .filter(|carry| Arc::ptr_eq(old, &carry.held))
+                    .and_then(|carry| carry.held_hash);
+                match old_identity.and_then(|identity| identity.hash).or(carried_held) {
                     Some(hash) => self.record_identity_hash(range, hash, old_id, None),
                     None => self.record_identity(range, old, old_id, None),
                 }
             }
-            let hash = self.hash_identity_bytes(&bytes);
+            let hash = match carried
+                .filter(|carry| Arc::ptr_eq(&bytes, &carry.bytes))
+                .and_then(|carry| carry.hash)
+            {
+                Some(hash) => hash,
+                None => self.hash_identity_bytes(&bytes),
+            };
             let id = match self
                 .identity_history
                 .get(&range)
@@ -5072,6 +5186,28 @@ impl TextureSnapshots {
         let recorded = stamp
             .and_then(|stamp| self.translate_stamp(stamp))
             .or_else(|| resident.then(|| self.stamps.get(&snap).copied()).flatten());
+        // The insert's streaming terms, read here so the
+        // prover hashes only what the build would: a
+        // streaming range mints without hashing, and
+        // hashing its carried copy would be pure prover
+        // waste every scene it changes.
+        let streak = if resident && snap.1 >= IDENTITY_STREAM_MIN_BYTES {
+            self.identity_miss_streak
+                .get(&snap)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let streaming = resident
+            && snap.1 >= IDENTITY_STREAM_MIN_BYTES
+            && (IDENTITY_STREAM_MISSES..IDENTITY_STREAM_REPROBE).contains(&streak);
+        let carry_hash = resident && !streaming;
+        let carry_held_hash = carry_hash
+            && self
+                .pixel_ids
+                .get(&snap)
+                .is_some_and(|identity| identity.id != 0 && identity.hash.is_none());
         Some(CompareRange {
             addr: snap.0,
             held: held.clone(),
@@ -5082,6 +5218,8 @@ impl TextureSnapshots {
             record_range: false,
             advance_dep: false,
             advance_decoded: false,
+            carry_hash,
+            carry_held_hash,
         })
     }
 

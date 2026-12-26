@@ -121,6 +121,9 @@ pub(super) fn ordered(draw: &DrawBinding) -> OrderedBindings {
 /// A hash of exactly what texture-set deduplication
 /// compares: the sampler split and each texture binding's
 /// binding number, texture index and sampler handle.
+/// Fx-mixed, as the bucket map it probes is: planning
+/// hashes it once a draw, and the exact compare still
+/// decides a collision.
 pub(super) fn texture_set_hash(draw: &DrawBinding) -> u64 {
     use ash::vk::Handle as _;
     use std::hash::{Hash, Hasher};

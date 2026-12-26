@@ -162,31 +162,37 @@ pub(super) fn plan_scene_sets(
     let mut draw_texture_set = take_cleared(&mut spares.draw_texture_set);
     draw_texture_set.reserve(draws.len());
     for (index, draw) in draws.iter().enumerate() {
+        // One entry probe a draw: a repeat finds its
+        // representative in the bucket it opens, a
+        // first spelling places through that same
+        // entry, never re-hashing the bucket hash.
         let hash = texture_set_hash(draw);
-        let found = texture_buckets.get(&hash).and_then(|bucket| {
-            bucket.iter().copied().find(|&slot| {
-                let rep = &draws[texture_sets[slot]];
-                rep.samplers == draw.samplers && rep.textures == draw.textures
-            })
-        });
-        draw_texture_set.push(match found {
-            Some(slot) => slot,
-            None => {
+        let slot = match texture_buckets.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let found = entry.get().iter().copied().find(|&slot| {
+                    let rep = &draws[texture_sets[slot]];
+                    rep.samplers == draw.samplers && rep.textures == draw.textures
+                });
+                match found {
+                    Some(slot) => slot,
+                    None => {
+                        texture_sets.push(index);
+                        let slot = texture_sets.len() - 1;
+                        entry.get_mut().push(slot);
+                        slot
+                    }
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 texture_sets.push(index);
                 let slot = texture_sets.len() - 1;
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    texture_buckets.entry(hash)
-                {
-                    let bucket = spares.bucket_pool.pop().unwrap_or_default();
-                    entry.insert(bucket);
-                }
-                texture_buckets
-                    .get_mut(&hash)
-                    .expect("bucket inserted")
-                    .push(slot);
+                let mut bucket = spares.bucket_pool.pop().unwrap_or_default();
+                bucket.push(slot);
+                entry.insert(bucket);
                 slot
             }
-        });
+        };
+        draw_texture_set.push(slot);
     }
 
     // Each draw's bindings in dynamic-offset order, once:
@@ -210,9 +216,12 @@ pub(super) fn plan_scene_sets(
     for (draw, ordered) in draws.iter().zip(&ordered_draws) {
         let bindings = ordered.as_slice();
         let key = group_key(draw, bindings);
-        let slot = match group_index.get(&key) {
-            Some(&slot) => slot,
-            None => {
+        // One entry probe a draw, as the texture
+        // buckets above: a first group places through
+        // the entry its probe opened.
+        let slot = match group_index.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 let mut held = spares.bindings();
                 held.extend(
                     bindings
@@ -231,7 +240,7 @@ pub(super) fn plan_scene_sets(
                     slot: usize::MAX,
                 });
                 let slot = candidates.len() - 1;
-                group_index.insert(key, slot);
+                entry.insert(slot);
                 slot
             }
         };
@@ -731,6 +740,65 @@ mod tests {
         println!(
             "plan mixed 1000 draws: {per_plan:.0} ns/plan, {groups} groups, \
              {sets} sets, {writes} writes (checksum {checksum})"
+        );
+    }
+
+    /// The set-plan maps and the texture-set hash
+    /// stand on Fx, never SipHash: planning probes
+    /// both maps and hashes the texture set once a
+    /// draw - 296 draws a chain in the measured shape,
+    /// at least the 506-553 pipe hits a chain on the
+    /// phone - while a scene's sampler states probe
+    /// their index once a state (8 a chain measured)
+    /// and its depth blocks once a state and tail (64).
+    #[test]
+    fn set_plan_maps_and_texture_hash_use_fx() {
+        use std::any::TypeId;
+        fn type_id_of<T: 'static>(_: &T) -> TypeId {
+            TypeId::of::<T>()
+        }
+        let spares = SetPlanSpares::default();
+        let fx = TypeId::of::<
+            std::hash::BuildHasherDefault<vitars_platform::fasthash::FxHasher>,
+        >();
+        assert_eq!(
+            type_id_of(spares.texture_buckets.hasher()),
+            fx,
+            "texture bucket map hasher"
+        );
+        assert_eq!(
+            type_id_of(spares.group_index.hasher()),
+            fx,
+            "group index map hasher"
+        );
+        // The bucket hash itself: equal texture sets
+        // hash alike under Fx, a differing texture
+        // elsewhere, so buckets stay narrow and the
+        // exact compare still decides a collision.
+        use std::hash::{Hash, Hasher};
+        let sampler = vk::Sampler::null();
+        let textures = [PlannedTextureBind {
+            binding: 0,
+            texture: 7,
+            sampler,
+        }];
+        let held = draw(3, true, &[], &textures);
+        let mut hasher = vitars_platform::fasthash::FxHasher::default();
+        held.samplers.hash(&mut hasher);
+        held.textures.len().hash(&mut hasher);
+        for bind in held.textures {
+            use ash::vk::Handle as _;
+            (bind.binding, bind.texture, bind.sampler.as_raw()).hash(&mut hasher);
+        }
+        assert_eq!(texture_set_hash(&held), hasher.finish());
+        let other_textures = [PlannedTextureBind {
+            binding: 0,
+            texture: 8,
+            sampler,
+        }];
+        assert_ne!(
+            texture_set_hash(&held),
+            texture_set_hash(&draw(3, true, &[], &other_textures))
         );
     }
 

@@ -28,13 +28,27 @@ impl GxmSceneRenderer {
         decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
         encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
     ) -> PlanResult<(ColourStart, Option<usize>, bool)> {
+        // The seed judgement spelled once for the
+        // start: the need, the earlier surfaces and the
+        // covers verdict the GPU seed, its decode parts
+        // and the CPU seed behind a miss all answer
+        // from, instead of each stage judging again.
+        let mut judgement = SeedJudgement::new(target, live);
         // The GPU seed first, where it spells the
         // overlay exact: no fence, no reconstruction, no
         // upload. A miss leaves the CPU seed whole.
-        if let Some(plan) = gpu_seed(target, live, support, convert_ready, decode_ready, encode_ready) {
+        if let Some(plan) = gpu_seed_judged(
+            target,
+            live,
+            &mut judgement,
+            support,
+            convert_ready,
+            decode_ready,
+            encode_ready,
+        ) {
             return Ok((ColourStart::LoadSeed(plan), None, true));
         }
-        match overlap_seed(target, live, materialize)? {
+        match overlap_seed_judged(target, live, &mut judgement, materialize)? {
             OverlapSeed::Bytes(bytes) => {
                 return Ok((ColourStart::LoadCpu(bytes), None, true));
             }
@@ -47,8 +61,6 @@ impl GxmSceneRenderer {
                 // of the log whole. A refusal path, so
                 // the claimer list formats here and the
                 // detail carries it whole.
-                let earlier: Vec<(TargetSurface, bool)> =
-                    live.iter().map(|slot| (slot.surface, slot.standing)).collect();
                 return refuse_detail_keyed(
                     IneligibleReason::ChainShape,
                     format!(
@@ -64,8 +76,8 @@ impl GxmSceneRenderer {
                             target.stride_px,
                             target.format,
                             target.gamma,
-                            seed_claimer_detail(target, &earlier),
-                            standing_detail(&earlier)
+                            seed_claimer_detail(target, &judgement.earlier),
+                            standing_detail(&judgement.earlier)
                         )
                     },
                 );

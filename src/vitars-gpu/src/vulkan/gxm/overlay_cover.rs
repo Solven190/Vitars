@@ -190,6 +190,7 @@ pub(super) fn overlay_covers(
     surfaces: &[TargetSurface],
     extra: &[(u128, u128)],
 ) -> bool {
+    note_covers_judged();
     let lo = shape.rows.first().map_or(0, |row| row.0);
     let hi = shape.rows.last().map_or(0, |row| row.1);
     let mut budget = TARGET_SAMPLE_MAX_INTERVALS - shape.rows.len();
@@ -284,6 +285,14 @@ fn descriptor_row(texture: &GxmTexture, tight: u128, pitch: u128, y: u32) -> (u1
 /// Whether the descriptor's tight rows share a byte with
 /// `[addr, addr + bytes)`. A descriptor too tall to walk
 /// answers yes: a claim is never waved through on size.
+/// The rows are an arithmetic progression - row `y`
+/// starts at the base plus `y` pitches and ends a tight
+/// row later - so the rows meeting the range are one
+/// row interval, priced whole: the first row ending
+/// past the range's start and the last row starting
+/// before its end, and no row is walked however tall
+/// the descriptor or however many plane ranges a
+/// judgement prices it against.
 pub(super) fn descriptor_tight_intersects_range(
     texture: &GxmTexture,
     addr: u32,
@@ -296,10 +305,54 @@ pub(super) fn descriptor_tight_intersects_range(
         return texture.width > 0 && texture.height > 0;
     };
     let (lo, hi) = (addr as u128, addr as u128 + bytes as u128);
-    (0..texture.height).any(|y| {
-        let (start, end, _) = descriptor_row(texture, tight, pitch, y);
-        start < hi && lo < end
-    })
+    let base = texture.data_addr as u128;
+    if pitch == 0 {
+        // Every row is the one row at the base.
+        return base < hi && lo < base + tight;
+    }
+    // The last row starting before the range ends, and
+    // the first row ending past the range starts: a row
+    // meets the range exactly where the two bounds
+    // leave a row between them, inside the height.
+    if hi <= base {
+        return false;
+    }
+    let last = ((hi - 1 - base) / pitch).min(texture.height as u128 - 1);
+    let first = if lo < base + tight {
+        0
+    } else {
+        (lo - tight - base) / pitch + 1
+    };
+    first <= last
+}
+
+// Descriptor tight rows a range judgement walked, for
+// the count test: the rows are an arithmetic
+// progression, so the judgement above prices the row
+// range whole and walks none of them.
+#[cfg(test)]
+thread_local! {
+    static TIGHT_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// The walk this counted is priced whole above; the
+// counter stands so a walk returning fails the count
+// test instead of re-pricing every plane range a row
+// at a time.
+#[cfg(test)]
+#[allow(dead_code)]
+fn note_tight_row_walked() {
+    TIGHT_ROWS_WALKED.with(|walked| walked.set(walked.get() + 1));
+}
+
+#[cfg(test)]
+pub(super) fn tight_rows_walked() -> usize {
+    TIGHT_ROWS_WALKED.with(|walked| walked.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_tight_rows_walked() {
+    TIGHT_ROWS_WALKED.with(|walked| walked.set(0));
 }
 
 /// Whether a surface's tight rows share a byte with the
@@ -384,14 +437,127 @@ pub(super) fn surface_tight_intersects_descriptor(
     }
 }
 
-/// The one overlay judgement every consumer shares: the
-/// descriptor's shape where the overlay of `surfaces`
-/// covers it exactly - slack-anchored with the zero
-/// grace, or far with tight rows alone - and `None`
-/// where it does not. The exact predicate, the byte
-/// reconstruction and the byte-view copies all answer
-/// through here, so no path can claim a spelling another
-/// refuses.
+// Covers judgements spelled, for the count test: one
+// distinct judgement's stages - byte parts, decode
+// parts, the exact overlay, the reconstruction -
+// share one verdict, so the count a stage sequence
+// spells is one, however many stages answer from it.
+#[cfg(test)]
+thread_local! {
+    static COVERS_JUDGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_covers_judged() {
+    COVERS_JUDGED.with(|judged| judged.set(judged.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_covers_judged() {}
+
+#[cfg(test)]
+pub(super) fn covers_judged() -> usize {
+    COVERS_JUDGED.with(|judged| judged.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_covers_judged() {
+    COVERS_JUDGED.with(|judged| judged.set(0));
+}
+
+/// One distinct judgement's overlay verdict, carried
+/// through its stages: the byte parts, the decode
+/// parts behind them, the exact overlay behind a
+/// conversion that fell through and the reconstruction
+/// behind that all answer from the one covers
+/// judgement spelled here, shape included, instead of
+/// each spelling it again; a pass start's seed stages
+/// - the GPU seed's exact judgement and decode parts,
+/// the CPU seed's exact judgement and seed bytes
+/// behind a miss - carry theirs the same way. Judged
+/// lazily, so a stage refusing before coverage - no
+/// routing, no decode spelling, a shader conversion
+/// answering first - pays nothing. One verdict names
+/// one descriptor, one surface list in pass order and
+/// one injected set: the plain stages inject nothing
+/// and the mixed byte and decode parts inject the
+/// same plan's intervals, and no stage answers a
+/// different
+/// question from a verdict another spelled. The mixed
+/// plan ahead of those parts spells the same
+/// judgement to prove itself, so its shape seeds the
+/// verdict rather than the parts spelling it again.
+#[derive(Default)]
+pub(super) struct OverlayVerdict {
+    judged: Option<Option<OverlayShape>>,
+}
+
+impl OverlayVerdict {
+    /// A verdict the mixed plan already spelled: its
+    /// covers judgement over the plan's injected
+    /// intervals proved the shape, so the mixed parts
+    /// behind it answer from the shape instead of
+    /// spelling shape and coverage a second time. A
+    /// plan injecting nothing proved the plain
+    /// judgement, and seeds the plain parts the same
+    /// way; a plan injecting bytes seeds only the
+    /// mixed parts naming those same intervals, never
+    /// a plain answer.
+    pub(super) fn seeded(shape: OverlayShape) -> Self {
+        Self {
+            judged: Some(Some(shape)),
+        }
+    }
+
+    /// The shape a spelled verdict holds, where one
+    /// stands: the mixed reconstruction paints under
+    /// the plan's shape instead of spelling it again.
+    pub(super) fn spelled_shape(&self) -> Option<&OverlayShape> {
+        self.judged.as_ref().and_then(|judged| judged.as_ref())
+    }
+
+    /// Whether the overlay of `surfaces` plus the
+    /// injected intervals covers the descriptor,
+    /// spelling the judgement where no stage has yet.
+    pub(super) fn covers(
+        &mut self,
+        texture: &GxmTexture,
+        surfaces: &[TargetSurface],
+        extra: &[(u128, u128)],
+    ) -> bool {
+        if self.judged.is_none() {
+            self.judged = Some(
+                overlay_shape(texture, surfaces)
+                    .filter(|shape| overlay_covers(shape, surfaces, extra)),
+            );
+        }
+        self.judged.as_ref().expect("judged above").is_some()
+    }
+
+    /// The judged shape where the overlay covers the
+    /// descriptor exactly, for the reconstruction
+    /// painting under it: the shape the covers
+    /// judgement spelled, never a second spelling.
+    pub(super) fn judged_shape(
+        &mut self,
+        texture: &GxmTexture,
+        surfaces: &[TargetSurface],
+    ) -> Option<&OverlayShape> {
+        self.covers(texture, surfaces, &[])
+            .then(|| self.judged.as_ref().expect("judged above").as_ref())
+            .flatten()
+    }
+}
+
+/// The one overlay judgement every consumer shares,
+/// spelled fresh: the descriptor's shape where the
+/// overlay of `surfaces` covers it exactly -
+/// slack-anchored with the zero grace, or far with
+/// tight rows alone - and `None` where it does not.
+/// Consumers answer through a carried verdict spelling
+/// the same shape and coverage, so no path can claim a
+/// spelling another refuses.
+#[cfg(test)]
 pub(super) fn overlay_judged(texture: &GxmTexture, surfaces: &[TargetSurface]) -> Option<OverlayShape> {
     let shape = overlay_shape(texture, surfaces)?;
     overlay_covers(&shape, surfaces, &[]).then_some(shape)
@@ -402,6 +568,7 @@ pub(super) fn overlay_judged(texture: &GxmTexture, surfaces: &[TargetSurface]) -
 /// above. Levels and gamma are the binding's sampler state
 /// and stay the binding's, as they do for an ordinary
 /// texture here.
+#[cfg(test)]
 pub(super) fn exact_overlay_sample(texture: &GxmTexture, surfaces: &[TargetSurface]) -> bool {
     overlay_judged(texture, surfaces).is_some()
 }

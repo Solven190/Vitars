@@ -33,7 +33,7 @@ impl ArenaBytes {
         self.geometry + self.sa + self.window + self.depth + self.pad
     }
 
-    fn add(&mut self, family: ArenaFamily, bytes: u64) {
+    pub(super) fn add(&mut self, family: ArenaFamily, bytes: u64) {
         match family {
             ArenaFamily::Geometry => self.geometry += bytes,
             ArenaFamily::Sa => self.sa += bytes,
@@ -157,7 +157,10 @@ pub(super) fn arena_reserve_estimate(
 impl PlannedScene {
     /// Reserve `len` zeroed arena bytes for `family` at
     /// `align`, counting the bytes and the alignment
-    /// padding before them.
+    /// padding before them. Planning reserves through
+    /// the fields apart where an entry stands, so only
+    /// the accounting test spells this whole.
+    #[cfg(test)]
     pub(super) fn arena_reserve(
         &mut self,
         family: ArenaFamily,

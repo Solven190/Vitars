@@ -477,6 +477,7 @@ impl GxmSceneRenderer {
                     )
                 }),
         );
+        let layout_hash = layout_hash(&layout_key);
         let pair_key = self.state.clip.pair_key(gxp, dual_source);
         let viewport = planned_state_viewport(gxp, draw, planned);
         let stencil_refs = StencilRefs {
@@ -490,16 +491,18 @@ impl GxmSceneRenderer {
         let viewport_enabled = gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED;
         let needs_dest = linked.reads_dest_color && !fragment_elided;
         let depth_head = depth_block_head(scene, gxp, planned, pair_key);
-        draw_state.insert(DrawStateEntry {
+        let state_id = draw_state.insert(DrawStateEntry {
             key,
             dual_source,
             dual_possible: fragment_has_dual_plan(&gxp.fprog),
             state: PlannedDrawState {
+                state_id: 0,
                 pipeline,
                 linked: linked.clone(),
                 guest_attrs: guest_attrs.clone(),
                 packed: packed.clone(),
                 layout_key: layout_key.clone(),
+                layout_hash,
                 packed_stride,
                 pair_key,
                 viewport,
@@ -510,10 +513,12 @@ impl GxmSceneRenderer {
             },
         });
         Ok(PlannedDrawState {
+            state_id,
             linked,
             guest_attrs,
             packed,
             layout_key,
+            layout_hash,
             pipeline,
             pair_key,
             viewport,

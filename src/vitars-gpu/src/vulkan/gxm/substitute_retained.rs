@@ -79,12 +79,18 @@ pub(super) fn substitute_retained(
                         .and_then(|entry| entry.reference(*key))
                 })
                 .collect();
+            // The retained judgement's own verdict,
+            // over the held surfaces: the conversion,
+            // the exact overlay and the reconstruction
+            // answer from the one spelling.
+            let mut verdict = OverlayVerdict::default();
             if let Some(convert) = convert_bind(
                 tex,
                 &geometries,
                 &gpus,
                 Some(held.len() - 1),
                 support,
+                &mut verdict,
                 convert_ready,
                 decode_ready,
                 encode_ready,
@@ -100,7 +106,7 @@ pub(super) fn substitute_retained(
                 });
                 SubstituteAction::Direct
             } else {
-                if exact_overlay_sample(tex, &geometries) {
+                if verdict.covers(tex, &geometries, &[]) {
                     let touching: Vec<TargetSurface> = geometries
                         .iter()
                         .copied()
@@ -164,7 +170,7 @@ pub(super) fn substitute_retained(
                     })
                     .collect();
                 let recon_started = std::time::Instant::now();
-                let reconstructed = overlay_sample_bytes(tex, &surfaces);
+                let reconstructed = overlay_sample_bytes_judged(tex, &surfaces, &mut verdict);
                 claimed.split.recon += recon_started.elapsed();
                 match reconstructed {
                     Some(bytes) => {

@@ -234,6 +234,9 @@ impl WindowPlacement {
 
 /// A hash of exactly what window dedup compares, so a
 /// hit allocates nothing and a collision only compares.
+/// Fx-hashed, as the map it buckets is: the fields are
+/// plain integers spelled once a window binding, and
+/// the exact compare still decides a collision.
 pub(super) fn window_block_hash(
     spec: &[MemWindow],
     captured: &[(u32, Arc<[u8]>)],

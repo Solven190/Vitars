@@ -74,11 +74,23 @@ fn guest_encode_part(
 /// overlay's byte space spells it. The scratch holds the
 /// whole space, so a copied row running past the
 /// descriptor's last byte is harmless.
+#[cfg(test)]
 pub(super) fn byte_view_parts(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
-    byte_view_parts_mixed(texture, surfaces, &[])
+    byte_view_parts_judged(texture, surfaces, &mut OverlayVerdict::default())
+}
+
+/// [`byte_view_parts`] answering coverage from the
+/// judgement's carried verdict, spelled here where
+/// no earlier stage spelled it.
+pub(super) fn byte_view_parts_judged(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    verdict: &mut OverlayVerdict,
+) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
+    byte_view_parts_mixed(texture, surfaces, &[], verdict)
 }
 
 /// [`byte_view_parts`] where plane injections cover the
@@ -91,9 +103,18 @@ pub(super) fn byte_view_parts_mixed(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
     injected: &[(u128, u128)],
+    verdict: &mut OverlayVerdict,
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     let (texel_bytes, components) = byte_view_routing(texture)?;
-    byte_space_parts(texture, surfaces, injected, texel_bytes, components, true)
+    byte_space_parts(
+        texture,
+        surfaces,
+        injected,
+        texel_bytes,
+        components,
+        true,
+        verdict,
+    )
 }
 
 /// The decode spelling for `texture`, where the guest
@@ -124,24 +145,38 @@ pub(super) fn guest_decode_spec(texture: &GxmTexture) -> Option<super::GuestDeco
 /// shader routes - and no alignment owed: it reads
 /// guest bytes at any offset and row pitch the
 /// overlay spells.
+#[cfg(test)]
 pub(super) fn guest_decode_parts(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
-    guest_decode_parts_mixed(texture, surfaces, &[])
+    guest_decode_parts_judged(texture, surfaces, &mut OverlayVerdict::default())
 }
 
-/// [`guest_decode_parts`] where plane injections
+/// The guest decode parts answering coverage from
+/// the judgement's carried verdict: where the byte
+/// parts already spelled it, the decode parts spell
+/// nothing again.
+pub(super) fn guest_decode_parts_judged(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    verdict: &mut OverlayVerdict,
+) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
+    guest_decode_parts_mixed(texture, surfaces, &[], verdict)
+}
+
+/// The guest decode parts where plane injections
 /// cover the descriptor bytes the colour overlay
 /// does not, as [`byte_view_parts_mixed`] spells it.
 pub(super) fn guest_decode_parts_mixed(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
     injected: &[(u128, u128)],
+    verdict: &mut OverlayVerdict,
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     guest_decode_spec(texture)?;
     let texel_bytes = u32::try_from(descriptor_bytes(texture.base_format)?).ok()?;
-    byte_space_parts(texture, surfaces, injected, texel_bytes, 0, false)
+    byte_space_parts(texture, surfaces, injected, texel_bytes, 0, false, verdict)
 }
 
 /// The parts landing the descriptor's guest byte
@@ -159,6 +194,7 @@ fn byte_space_parts(
     texel_bytes: u32,
     components: u32,
     aligned: bool,
+    verdict: &mut OverlayVerdict,
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     // A declared mip chain is the caller's judgement
     // against the image the parts land in
@@ -166,8 +202,7 @@ fn byte_space_parts(
     // either way.
     if (aligned && !texture.row_bytes.is_multiple_of(texel_bytes))
         || float_guest_chain_present(texture)
-        || !overlay_shape(texture, surfaces)
-            .is_some_and(|shape| overlay_covers(&shape, surfaces, injected))
+        || !verdict.covers(texture, surfaces, injected)
     {
         return None;
     }

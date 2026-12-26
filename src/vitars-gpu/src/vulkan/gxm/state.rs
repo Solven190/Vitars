@@ -572,21 +572,26 @@ mod tests {
             draws: Vec::with_capacity(4),
             textures: Vec::with_capacity(2),
             arena: Vec::with_capacity(64),
-            geometry: vitars_platform::fasthash::FxHashMap::default(),
-            dynamic_packed: vitars_platform::fasthash::FxHashMap::default(),
-            sa_banks: vitars_platform::fasthash::FxHashMap::default(),
+            geometry: Default::default(),
+            dynamic_packed: Default::default(),
+            sa_banks: Default::default(),
             sa_dedup_hits: 0,
             sa_dedup_bytes: 0,
-            window_blocks: vitars_platform::fasthash::FxHashMap::default(),
+            window_blocks: Default::default(),
             window_buckets: Vec::new(),
             window_dedup_hits: 0,
             window_dedup_bytes: 0,
             window_fills: Vec::new(),
             depth_blocks: vitars_platform::fasthash::FxHashMap::default(),
+            depth_memo: Vec::new(),
+            sampler_memo: Vec::new(),
+            uniform_lists: Vec::new(),
+            texture_lists: Vec::new(),
+            refill_lists: Vec::new(),
             depth_dedup_hits: 0,
             depth_dedup_bytes: 0,
             arena_bytes: ArenaBytes::default(),
-            dynamic_clamped: vitars_platform::fasthash::FxHashMap::default(),
+            dynamic_clamped: Default::default(),
             staging: Vec::with_capacity(32),
             staging_len: 0,
             staging_writes: Vec::with_capacity(2),
@@ -752,6 +757,30 @@ mod tests {
         assert_eq!(dedup.identity.capacity(), identity_cap);
     }
 
+    /// The pipeline index hashes with Fx, never
+    /// SipHash: every pipe hit probes it once under
+    /// the one integer `index_hash` already mixed -
+    /// 506-553 hits a chain in the measured shape,
+    /// inside a plan of 5.2-6.5ms - while the
+    /// remaining texture dedup classes answer other
+    /// bindings than the 144 identity ones measured,
+    /// and the cache's identity and evicted counts
+    /// answer misses and evictions alone.
+    #[test]
+    fn pipeline_index_hashes_with_fx() {
+        use std::any::TypeId;
+        fn hasher_type<T: 'static>(_: fn(&GxmState) -> &T) -> TypeId {
+            TypeId::of::<T>()
+        }
+        assert_eq!(
+            hasher_type(|state| state.pipeline_index.hasher()),
+            TypeId::of::<
+                std::hash::BuildHasherDefault<vitars_platform::fasthash::FxHasher>,
+            >(),
+            "pipeline index hasher"
+        );
+    }
+
     #[test]
     fn pipeline_index_hash_buckets_equal_keys_together() {
         let key = pipeline_key();
@@ -769,6 +798,30 @@ mod tests {
         assert_ne!(key.index_hash(), other.index_hash());
         let mut other = pipeline_key();
         other.vertex_layout[0].format = vk::Format::R8G8B8A8_UNORM;
+        assert_ne!(key.index_hash(), other.index_hash());
+        // Every field equality compares moves the
+        // bucket, packed spellings included: a field
+        // the hash dropped would widen every bucket
+        // its variants share, and the zero-bias mask
+        // equality compares was such a field.
+        let mut other = pipeline_key();
+        other.zero_bias_units = 1;
+        assert!(key != other);
+        assert_ne!(key.index_hash(), other.index_hash());
+        let mut other = pipeline_key();
+        other.blend_state[6] = 1;
+        assert_ne!(key.index_hash(), other.index_hash());
+        let mut other = pipeline_key();
+        other.stencil[13] = 1;
+        assert_ne!(key.index_hash(), other.index_hash());
+        let mut other = pipeline_key();
+        other.sampler_units.push(0);
+        assert_ne!(key.index_hash(), other.index_hash());
+        let mut other = pipeline_key();
+        other.depth_bias.1 = 1;
+        assert_ne!(key.index_hash(), other.index_hash());
+        let mut other = pipeline_key();
+        other.fragment_elided = true;
         assert_ne!(key.index_hash(), other.index_hash());
     }
 

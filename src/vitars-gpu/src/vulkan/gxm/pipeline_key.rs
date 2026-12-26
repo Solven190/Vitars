@@ -36,20 +36,42 @@ pub(super) struct PlanSpares {
     pub(super) staging_writes: Vec<StagingWrite>,
     pub(super) draws: Vec<PlannedDraw>,
     pub(super) textures: Vec<PlannedTexture>,
-    pub(super) geometry: vitars_platform::fasthash::FxHashMap<(usize, usize), (Arc<[u8]>, u64)>,
+    pub(super) geometry:
+        vitars_platform::fasthash::FxHashMap<(usize, usize), (Arc<[u8]>, u64)>,
     /// The scene dynamic-geometry dedup maps, returned
     /// cleared with the geometry map.
-    pub(super) dynamic_packed: vitars_platform::fasthash::FxHashMap<RepackKey, (Arc<[u8]>, u64)>,
-    pub(super) dynamic_clamped: vitars_platform::fasthash::FxHashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
+    pub(super) dynamic_packed:
+        vitars_platform::fasthash::FxHashMap<RepackKey, (Arc<[u8]>, u64)>,
+    pub(super) dynamic_clamped:
+        vitars_platform::fasthash::FxHashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
     /// The scene SA-bank arena dedup map, returned cleared
     /// with the geometry map.
     pub(super) sa_banks: vitars_platform::fasthash::FxHashMap<(usize, usize), (Arc<[u8]>, u64)>,
     /// The scene window and depth dedup maps, returned
     /// cleared with the geometry map; the window bucket
     /// lists pool beside their map.
-    pub(super) window_blocks: vitars_platform::fasthash::FxHashMap<u64, Vec<WindowPlacement>>,
+    pub(super) window_blocks:
+        vitars_platform::fasthash::FxHashMap<u64, Vec<WindowPlacement>>,
     pub(super) window_buckets: Vec<Vec<WindowPlacement>>,
     pub(super) depth_blocks: vitars_platform::fasthash::FxHashMap<DepthBlockKey, u64>,
+    /// The scene depth-block memo list, returned
+    /// cleared with the depth map.
+    pub(super) depth_memo: Vec<(u64, [u32; 16], u64)>,
+    /// The scene sampler memo list, returned cleared
+    /// with the depth memo.
+    pub(super) sampler_memo: Vec<(SamplerKey, usize)>,
+    /// The planned draws' own binding lists, pooled:
+    /// a draw spells its uniforms, textures and self
+    /// refills into lists a submitted scene hands back
+    /// cleared here, so the next scene's draws refill
+    /// the same allocations instead of allocating a
+    /// list a draw. The pools hold at most the draws
+    /// of the largest chain planned before its scenes
+    /// were absorbed, as the draw spare holds its
+    /// largest scene.
+    pub(super) uniform_lists: Vec<Vec<Binding>>,
+    pub(super) texture_lists: Vec<Vec<PlannedTextureBind>>,
+    pub(super) refill_lists: Vec<Vec<usize>>,
     /// The scene texture dedup indexes, returned cleared
     /// after planning so their maps refill instead of
     /// reallocating a scene.
@@ -143,7 +165,35 @@ impl PlanSpares {
             &mut self.staging_writes,
             std::mem::take(&mut planned.staging_writes),
         );
-        recycle(&mut self.draws, std::mem::take(&mut planned.draws));
+        // The draws' own binding lists pool beside the
+        // lists the scene never spent, cleared: the
+        // next scene's draws refill them instead of
+        // allocating a uniforms list a draw and a
+        // textures list a textured draw, which clearing
+        // the draw spare freed whole. A list that never
+        // allocated has nothing to pool.
+        self.uniform_lists.append(&mut planned.uniform_lists);
+        self.texture_lists.append(&mut planned.texture_lists);
+        self.refill_lists.append(&mut planned.refill_lists);
+        let mut draws = std::mem::take(&mut planned.draws);
+        for draw in &mut draws {
+            let mut uniforms = std::mem::take(&mut draw.uniforms);
+            if uniforms.capacity() > 0 {
+                uniforms.clear();
+                self.uniform_lists.push(uniforms);
+            }
+            let mut textures = std::mem::take(&mut draw.textures);
+            if textures.capacity() > 0 {
+                textures.clear();
+                self.texture_lists.push(textures);
+            }
+            let mut refills = std::mem::take(&mut draw.self_refills);
+            if refills.capacity() > 0 {
+                refills.clear();
+                self.refill_lists.push(refills);
+            }
+        }
+        recycle(&mut self.draws, draws);
         recycle(&mut self.textures, std::mem::take(&mut planned.textures));
         recycle_map(
             &mut self.geometry,
@@ -172,6 +222,11 @@ impl PlanSpares {
         recycle_map(
             &mut self.depth_blocks,
             std::mem::take(&mut planned.depth_blocks),
+        );
+        recycle(&mut self.depth_memo, std::mem::take(&mut planned.depth_memo));
+        recycle(
+            &mut self.sampler_memo,
+            std::mem::take(&mut planned.sampler_memo),
         );
     }
 }
@@ -529,64 +584,77 @@ impl PipelineKey {
     /// draw, whose vertex layouts alone cost more than
     /// the hash.
     pub(super) fn index_hash(&self) -> u64 {
+        // Small fields pack into one word a mix: every
+        // pipe hit pays this hash whole - 506-553 hits
+        // a chain in the measured shape - and a mix a
+        // field spelled some seventy serial multiplies
+        // a hit where the packed spelling spells under
+        // thirty. Packing only ever merges spellings
+        // into a shared bucket, where the exact compare
+        // still decides; equal keys pack alike, so the
+        // bucket invariant stands.
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         let mut mix = |value: u64| {
             hash ^= value;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             hash ^= hash >> 29;
         };
-        mix(self.vprog.len() as u64);
-        mix(self.fprog.len() as u64);
-        mix(self.patched.len() as u64);
-        mix(u64::from(self.colour_masked_off));
-        mix(self.attr_interface);
-        mix(self.vertex_layout.len() as u64);
+        mix(
+            self.vprog.len() as u64
+                ^ (self.fprog.len() as u64).rotate_left(21)
+                ^ (self.patched.len() as u64).rotate_left(42),
+        );
+        mix(self.attr_interface ^ u64::from(self.colour_masked_off));
+        mix(
+            self.vertex_layout.len() as u64
+                ^ (self.sampler_units.len() as u64) << 16
+                ^ (self.vertex_sampler_units.len() as u64) << 32,
+        );
         for attr in &self.vertex_layout {
-            mix(u64::from(attr.location));
-            mix(u64::from(attr.offset));
+            mix(u64::from(attr.location) | u64::from(attr.offset) << 32);
             mix(attr.format.as_raw() as u64);
         }
-        mix(self.sampler_units.len() as u64);
-        for unit in &self.sampler_units {
-            mix(u64::from(*unit));
+        for units in [&self.sampler_units, &self.vertex_sampler_units] {
+            for chunk in units.chunks(8) {
+                let mut word = 0u64;
+                for (place, unit) in chunk.iter().enumerate() {
+                    word |= u64::from(*unit) << (8 * place);
+                }
+                mix(word);
+            }
         }
-        mix(self.vertex_sampler_units.len() as u64);
-        for unit in &self.vertex_sampler_units {
-            mix(u64::from(*unit));
-        }
-        for window in self.mem_windows {
-            mix(match window {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
+        let windows = self
+            .mem_windows
+            .iter()
+            .enumerate()
+            .fold(0u64, |word, (place, window)| {
+                word | match window {
+                    None => 0,
+                    Some(false) => 1,
+                    Some(true) => 2,
+                } << (2 * place)
             });
+        mix(
+            u64::from(self.vsa_lanes)
+                | u64::from(self.fsa_lanes) << 32
+                ^ windows << 24,
+        );
+        mix(self
+            .blend_state
+            .iter()
+            .enumerate()
+            .fold(0u64, |word, (place, byte)| {
+                word | u64::from(*byte) << (8 * place)
+            }));
+        mix(
+            self.depth_bias.0 as u32 as u64
+                | (self.depth_bias.1 as u32 as u64) << 32,
+        );
+        mix(u64::from(self.depth_func) | u64::from(self.primitive) << 32);
+        mix(u64::from(self.cull_mode) | u64::from(self.samples) << 32);
+        for pair in self.stencil.chunks(2) {
+            mix(u64::from(pair[0]) | u64::from(pair[1]) << 32);
         }
-        mix(u64::from(self.vsa_lanes));
-        mix(u64::from(self.fsa_lanes));
-        for word in self.blend_state {
-            mix(u64::from(word));
-        }
-        mix(u64::from(self.fragment_program_enabled));
-        mix(u64::from(self.depth_write));
-        mix(u64::from(self.depth_func));
-        mix(self.depth_bias.0 as i64 as u64);
-        mix(self.depth_bias.1 as i64 as u64);
-        mix(u64::from(self.cull_mode));
-        for word in self.stencil {
-            mix(u64::from(word));
-        }
-        mix(u64::from(self.two_sided));
-        mix(self.depth_format.as_raw() as i64 as u64);
-        mix(match self.colour {
-            ColourKind::Unorm8 => 0,
-            ColourKind::Srgb8 => 1,
-            ColourKind::Float16 => 2,
-            ColourKind::Raw64 => 3,
-        });
-        mix(u64::from(self.alpha_single));
-        mix(u64::from(self.needs_dest));
-        mix(u64::from(self.dest_input));
-        mix(u64::from(self.dual_source));
         let factor = |factor: vitars_shader::module::BlendFactor| match factor {
             vitars_shader::module::BlendFactor::Zero => 0,
             vitars_shader::module::BlendFactor::One => 1,
@@ -594,22 +662,38 @@ impl PipelineKey {
             vitars_shader::module::BlendFactor::SrcAlpha => 3,
             vitars_shader::module::BlendFactor::OneMinusSrcAlpha => 4,
         };
-        match self.dest_blend {
-            None => mix(0),
+        let dest_blend = match self.dest_blend {
+            None => 0,
             Some(blend) => {
-                mix(1);
-                mix(factor(blend.color.src));
-                mix(factor(blend.color.dst));
-                mix(factor(blend.alpha.src));
-                mix(factor(blend.alpha.dst));
+                1 | factor(blend.color.src) << 1
+                    | factor(blend.color.dst) << 4
+                    | factor(blend.alpha.src) << 7
+                    | factor(blend.alpha.dst) << 10
             }
-        }
-        mix(u64::from(self.primitive));
-        mix(u64::from(self.samples));
-        mix(u64::from(self.depth_clamp));
-        mix(u64::from(self.depth_only));
-        mix(u64::from(self.depthless));
-        mix(u64::from(self.fragment_elided));
+        };
+        let colour = match self.colour {
+            ColourKind::Unorm8 => 0,
+            ColourKind::Srgb8 => 1,
+            ColourKind::Float16 => 2,
+            ColourKind::Raw64 => 3,
+        };
+        mix(
+            self.depth_format.as_raw() as u32 as u64
+                | colour << 32
+                | u64::from(self.alpha_single) << 34
+                | u64::from(self.needs_dest) << 35
+                | u64::from(self.dest_input) << 36
+                | u64::from(self.dual_source) << 37
+                | u64::from(self.depth_clamp) << 38
+                | u64::from(self.depth_only) << 39
+                | u64::from(self.depthless) << 40
+                | u64::from(self.fragment_elided) << 41
+                | u64::from(self.fragment_program_enabled) << 42
+                | u64::from(self.depth_write) << 43
+                | u64::from(self.two_sided) << 44
+                | dest_blend << 45,
+        );
+        mix(self.zero_bias_units);
         hash
     }
 }

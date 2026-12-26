@@ -299,21 +299,29 @@ impl GxmSceneRenderer {
             }
         }
         if evict_samplers > 0 {
-            let mut order: Vec<(SamplerKey, u64)> = self
-                .state
-                .samplers
-                .iter()
-                .map(|(key, (_, last_used))| (*key, *last_used))
-                .collect();
-            order.sort_by_key(|(_, last_used)| *last_used);
-            // SAFETY: idled above; nothing submitted uses
-            // the evicted samplers.
-            unsafe {
-                for (key, _) in &order[..evict_samplers] {
-                    if let Some((sampler, _)) = self.state.samplers.remove(key) {
-                        device.handle().destroy_sampler(sampler, None);
+            let mut order: Vec<usize> = (0..self.state.samplers.len()).collect();
+            order.sort_by_key(|&index| self.state.samplers[index].2);
+            let evicted: std::collections::HashSet<usize> =
+                order[..evict_samplers].iter().copied().collect();
+            let mut survivors =
+                Vec::with_capacity(self.state.samplers.len() - evict_samplers);
+            for (index, entry) in self.state.samplers.drain(..).enumerate() {
+                if evicted.contains(&index) {
+                    // SAFETY: idled above; nothing
+                    // submitted uses the evicted samplers.
+                    unsafe {
+                        device.handle().destroy_sampler(entry.1, None);
                     }
+                } else {
+                    survivors.push(entry);
                 }
+            }
+            self.state.samplers = survivors;
+            // The survivors renumber, so the index is
+            // rebuilt over their new places whole.
+            self.state.sampler_index.clear();
+            for (index, (key, _, _)) in self.state.samplers.iter().enumerate() {
+                self.state.sampler_index.insert(*key, index);
             }
         }
         Ok(())

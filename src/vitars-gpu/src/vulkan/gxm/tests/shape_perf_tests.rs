@@ -1742,6 +1742,692 @@ fn descriptor_row_judgements_match_collected_rows() {
     assert!(!descriptor_tight_intersects_range(&tex, 0, 32));
 }
 
+/// The descriptor tight-row range judgement prices its
+/// arithmetic row progression whole: the same verdict
+/// the row walk spelled, swept over placements, pitches
+/// (zero and under the tight row included) and ranges,
+/// walking no row of a tall descriptor either way.
+#[test]
+fn descriptor_tight_range_prices_rows_without_walking_them() {
+    let descriptor = |addr: u32, width: u32, height: u32, row_bytes: u32| {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = width;
+        tex.height = height;
+        tex.base_format = 0x0c;
+        tex.row_bytes = row_bytes;
+        tex.clone()
+    };
+    // The collected-row walk, spelled as the oracle.
+    let oracle = |tex: &GxmTexture, addr: u32, bytes: u64| {
+        addr != 0
+            && bytes != 0
+            && (0..tex.height).any(|y| {
+                let start = tex.data_addr as u128 + y as u128 * tex.row_bytes as u128;
+                start < addr as u128 + bytes as u128
+                    && (addr as u128) < start + tex.width as u128 * 4
+            })
+    };
+    for (addr, width, height, row_bytes) in [
+        (0x1000, 8, 4, 64),
+        (0x1000, 8, 4, 32),
+        (0x1000, 8, 4, 16),
+        (0x1000, 8, 4, 0),
+        (0x1000, 1, 1, 4),
+        (0x1000, 720, 408, 2880),
+        (0xffff_f000, 8, 4, 64),
+    ] {
+        let tex = descriptor(addr, width, height, row_bytes);
+        for range_addr in [
+            0,
+            addr.saturating_sub(64),
+            addr,
+            addr + 16,
+            addr + 32,
+            addr + 63,
+            addr + 64,
+            addr.saturating_add(row_bytes * height.saturating_sub(1)),
+            addr.saturating_add(row_bytes * height),
+            addr.saturating_add(0x10_0000),
+        ] {
+            for bytes in [0u64, 1, 16, 32, 64, 4096, u64::from(u32::MAX)] {
+                assert_eq!(
+                    descriptor_tight_intersects_range(&tex, range_addr, bytes),
+                    oracle(&tex, range_addr, bytes),
+                    "tex {addr:#x} {width}x{height} row {row_bytes} range {range_addr:#x}+{bytes}",
+                );
+            }
+        }
+    }
+    // A tall miss and a tall hit at the last row walk
+    // no rows: the row range is priced, not enumerated.
+    let tex = descriptor(0x8000_0000, 720, 408, 2880);
+    reset_tight_rows_walked();
+    assert!(!descriptor_tight_intersects_range(
+        &tex,
+        0x8000_0000 + 408 * 2880,
+        720 * 408 * 4
+    ));
+    assert!(descriptor_tight_intersects_range(
+        &tex,
+        0x8000_0000 + 407 * 2880 + 2876,
+        4
+    ));
+    assert_eq!(tight_rows_walked(), 0);
+}
+
+/// One distinct judgement's stages share one overlay
+/// covers verdict: the byte parts, the decode parts
+/// behind them, the exact overlay behind a conversion
+/// that fell through, and the reconstruction behind
+/// that spell the covers judgement once between them,
+/// covered or not, and the mixed byte and decode parts
+/// spell their injected verdict once. Every stage
+/// answers as its fresh spelling answers.
+#[test]
+fn overlay_covers_verdict_spelled_once_a_judgement() {
+    let parts_key = |parts: Option<(Vec<ByteViewPart>, u32, u64, u32)>| {
+        parts.map(|(parts, components, offset, texel_bytes)| {
+            (
+                parts
+                    .iter()
+                    .map(|part| (part.index, part.width, part.guest_bpp, part.rows, part.shift))
+                    .collect::<Vec<_>>(),
+                components,
+                offset,
+                texel_bytes,
+            )
+        })
+    };
+    // A covered window: every stage answers, one
+    // covers judgement spelled.
+    let (mut tex, surface, readback) = overlay_window_shape(64, 102, 360, 204);
+    tex.base_format = 0x0c;
+    let oracle_parts = parts_key(byte_view_parts(&tex, &[surface]));
+    let oracle_decode = parts_key(guest_decode_parts(&tex, &[surface]));
+    let oracle_bytes = overlay_sample_bytes(&tex, &[(surface, &readback)]);
+    assert!(oracle_parts.is_some() && oracle_decode.is_some() && oracle_bytes.is_some());
+    reset_covers_judged();
+    let mut verdict = OverlayVerdict::default();
+    assert_eq!(
+        parts_key(byte_view_parts_judged(&tex, &[surface], &mut verdict)),
+        oracle_parts
+    );
+    assert_eq!(
+        parts_key(guest_decode_parts_judged(&tex, &[surface], &mut verdict)),
+        oracle_decode
+    );
+    assert!(verdict.covers(&tex, &[surface], &[]));
+    assert_eq!(
+        overlay_sample_bytes_judged(&tex, &[(surface, &readback)], &mut verdict),
+        oracle_bytes
+    );
+    assert_eq!(covers_judged(), 1, "covered stages share one verdict");
+    // An uncovered window running past the surface:
+    // every stage refuses, one covers judgement
+    // spelled.
+    let (mut tex, surface, readback) = overlay_window_shape(64, 102, 360, 408);
+    tex.base_format = 0x0c;
+    reset_covers_judged();
+    let mut verdict = OverlayVerdict::default();
+    assert!(byte_view_parts_judged(&tex, &[surface], &mut verdict).is_none());
+    assert!(guest_decode_parts_judged(&tex, &[surface], &mut verdict).is_none());
+    assert!(!verdict.covers(&tex, &[surface], &[]));
+    assert!(
+        overlay_sample_bytes_judged(&tex, &[(surface, &readback)], &mut verdict).is_none()
+    );
+    assert_eq!(covers_judged(), 1, "refused stages share one verdict");
+    // A mixed descriptor the injections cover past
+    // the colour surface: the byte and decode parts
+    // spell the injected verdict once.
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x1000;
+    tex.width = 8;
+    tex.height = 8;
+    tex.base_format = 0x0c;
+    tex.row_bytes = 32;
+    tex.gamma = false;
+    let tex = tex.clone();
+    let surface = TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 4,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
+    };
+    let injected = [(0x1080u128, 0x1100u128)];
+    assert!(byte_view_parts(&tex, &[surface]).is_none());
+    reset_covers_judged();
+    let mut verdict = OverlayVerdict::default();
+    assert!(byte_view_parts_mixed(&tex, &[surface], &injected, &mut verdict).is_some());
+    assert!(guest_decode_parts_mixed(&tex, &[surface], &injected, &mut verdict).is_some());
+    assert_eq!(covers_judged(), 1, "mixed stages share one verdict");
+}
+
+/// The mixed plan's covers judgement, spelled in
+/// `judge_mixed_plane` ahead of the mixed parts, is
+/// the judgement's one spelling: the byte parts, the
+/// decode parts behind them and the CPU mixed
+/// reconstruction answer from the verdict it seeds,
+/// and a plan injecting nothing seeds the plain
+/// parts the same way. Every stage answers as its
+/// fresh spelling answers.
+#[test]
+fn mixed_plan_covers_verdict_seeds_the_parts_behind_it() {
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x1000;
+    tex.width = 8;
+    tex.height = 8;
+    tex.base_format = 0x0c;
+    tex.row_bytes = 32;
+    tex.gamma = false;
+    let tex = tex.clone();
+    let surface = TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 4,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
+    };
+    let writer = PlaneWriter {
+        depth_addr: 0x1080,
+        stencil_addr: 0,
+        width: 8,
+        height: 4,
+        stride_samples: 8,
+        guest_format: 0,
+        layout: PlaneLayout::Linear,
+    };
+    let writers = [
+        ByteWriter::Colour(0),
+        ByteWriter::Plane {
+            ranges: writer.ranges(),
+            writer: Some(writer),
+        },
+    ];
+    let injected = [(0x1080u128, 0x1100u128)];
+    let readback: Vec<u8> = (0..128).collect();
+    let planes = vec![(
+        writer,
+        PlaneBytes {
+            segments: vec![PlaneSegment {
+                stencil: false,
+                offset: 0,
+                bytes: (128..256).map(|at| at as u8).collect(),
+            }],
+            copied_bytes: 0,
+        },
+    )];
+    // The fresh spellings, as the oracle.
+    let (oracle_plan, _) = mixed_overlay_plan(&tex, &[surface], &writers).expect("mixed plan");
+    assert_eq!(oracle_plan.injections.len(), 1);
+    let oracle_bytes =
+        mixed_overlay_sample_bytes(&tex, &[(surface, &readback)], &oracle_plan, &planes)
+            .expect("mixed reconstruction");
+    reset_covers_judged();
+    let (plane_intersects, mixed, mixed_injects, mut verdict) =
+        judge_mixed_plane(&tex, 256, false, false, &[surface], &writers).expect("judged");
+    assert!(plane_intersects && mixed_injects);
+    let plan = mixed.expect("mixed plan");
+    assert_eq!(plan.injections.len(), 1);
+    assert_eq!(plan.injections[0].segments, oracle_plan.injections[0].segments);
+    assert!(byte_view_parts_mixed(&tex, &[surface], &injected, &mut verdict).is_some());
+    assert!(guest_decode_parts_mixed(&tex, &[surface], &injected, &mut verdict).is_some());
+    assert_eq!(
+        mixed_overlay_sample_bytes_judged(&tex, &[(surface, &readback)], &plan, &planes, &verdict),
+        Some(oracle_bytes)
+    );
+    assert_eq!(covers_judged(), 1, "the plan's verdict seeds the mixed parts");
+    // A plane a later colour write repainted whole:
+    // the plan injects nothing, its covers judgement
+    // is the plain one, and the plain parts answer
+    // from it.
+    let surface = TargetSurface { height: 8, ..surface };
+    let writers = [
+        ByteWriter::Plane {
+            ranges: writer.ranges(),
+            writer: Some(writer),
+        },
+        ByteWriter::Colour(0),
+    ];
+    reset_covers_judged();
+    let (plane_intersects, mixed, mixed_injects, mut verdict) =
+        judge_mixed_plane(&tex, 256, false, false, &[surface], &writers).expect("judged");
+    assert!(plane_intersects && !mixed_injects);
+    assert!(mixed.expect("mixed plan").injections.is_empty());
+    assert!(byte_view_parts_judged(&tex, &[surface], &mut verdict).is_some());
+    assert!(guest_decode_parts_judged(&tex, &[surface], &mut verdict).is_some());
+    assert_eq!(covers_judged(), 1, "an empty plan seeds the plain parts");
+}
+
+/// One pass start's seed judgement spells its covers
+/// verdict once: the GPU seed's exact judgement, the
+/// decode parts behind it, and - where the GPU seed
+/// misses and the CPU seed answers - the CPU seed's
+/// exact judgement and its seed bytes all answer from
+/// the one spelling, and a refused exact judgement
+/// spells once between the two seeds. A start owing
+/// no seed spells nothing. Every answer is the fresh
+/// spelling's answer.
+#[test]
+fn seed_covers_verdict_spelled_once_a_pass_start() {
+    let _knob = knob_read_lock();
+    let target = |width: u32, height: u32| RttTarget {
+        data_addr: 0x1000,
+        width,
+        height,
+        format: 0,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: width,
+    };
+    let slot = |width: u32, height: u32| {
+        let mut slot = LiveColour::new(TargetSurface {
+            addr: 0x1000,
+            width,
+            height,
+            stride_px: width,
+            format: 0,
+            gamma: false,
+        });
+        slot.gpu = Some(null_colour(width, height).reference(0));
+        slot.cpu = Some(vec![7; width as usize * height as usize * 4].into());
+        slot
+    };
+    let support = ConvertSupport {
+        shader: true,
+        float_shader: true,
+        byte: true,
+        byte_lane: true,
+        byte_word_snorm: true,
+        byte_word_float: true,
+        byte_float32: true,
+        byte_decode: true,
+        byte_decode_range: u64::MAX,
+        byte_encode: true,
+        byte_encode_raw: true,
+        raw_seed: true,
+        mip_unorm: true,
+        mip_srgb: true,
+        mip_half: true,
+    };
+    let no_materialise = |_: &[ColourRef]| -> Result<Vec<Arc<[u8]>>, VulkanError> {
+        panic!("seed bytes are already on the CPU")
+    };
+    // A required seed the GPU composite spells whole:
+    // the exact judgement and the decode parts behind
+    // it share one covers spelling.
+    let whole = target(8, 4);
+    let live = [slot(8, 4), slot(4, 4)];
+    reset_covers_judged();
+    assert!(matches!(
+        gpu_seed_judged(
+            &whole,
+            &live,
+            &mut SeedJudgement::new(&whole, &live),
+            support,
+            &mut |_| true,
+            &mut |_| true,
+            &mut |_| true
+        ),
+        Some(SeedPlan::Decode { .. })
+    ));
+    assert_eq!(covers_judged(), 1, "gpu composite seed spells covers once");
+    // The same seed where the decode pipeline probe
+    // refuses: the GPU seed misses behind its decode
+    // parts and the CPU seed answers, its exact
+    // judgement and seed bytes from the same spelling.
+    let oracle = overlap_seed(&whole, &mut [slot(8, 4), slot(4, 4)], &no_materialise)
+        .expect("seed")
+        .bytes()
+        .expect("oracle seed bytes");
+    reset_covers_judged();
+    let mut live = [slot(8, 4), slot(4, 4)];
+    let mut judgement = SeedJudgement::new(&whole, &live);
+    assert!(gpu_seed_judged(
+        &whole,
+        &live,
+        &mut judgement,
+        support,
+        &mut |_| true,
+        &mut |_| false,
+        &mut |_| true
+    )
+    .is_none());
+    let seed = overlap_seed_judged(&whole, &mut live, &mut judgement, &no_materialise)
+        .expect("seed")
+        .bytes()
+        .expect("cpu seed bytes");
+    assert_eq!(seed, oracle);
+    assert_eq!(covers_judged(), 1, "gpu miss and cpu seed spell covers once");
+    // Rows no standing surface covers: both seeds
+    // refuse on the one exact spelling.
+    let taller = target(8, 8);
+    reset_covers_judged();
+    let mut live = [slot(8, 4)];
+    let mut judgement = SeedJudgement::new(&taller, &live);
+    assert!(gpu_seed_judged(
+        &taller,
+        &live,
+        &mut judgement,
+        support,
+        &mut |_| true,
+        &mut |_| true,
+        &mut |_| true
+    )
+    .is_none());
+    assert!(matches!(
+        overlap_seed_judged(&taller, &mut live, &mut judgement, &no_materialise).expect("seed"),
+        OverlapSeed::Refused
+    ));
+    assert_eq!(covers_judged(), 1, "refused exact spells covers once");
+    // The exact image standing alone owes no seed and
+    // spells no covers judgement.
+    reset_covers_judged();
+    let mut live = [slot(8, 4)];
+    let mut judgement = SeedJudgement::new(&whole, &live);
+    assert!(gpu_seed_judged(
+        &whole,
+        &live,
+        &mut judgement,
+        support,
+        &mut |_| true,
+        &mut |_| true,
+        &mut |_| true
+    )
+    .is_none());
+    assert!(matches!(
+        overlap_seed_judged(&whole, &mut live, &mut judgement, &no_materialise).expect("seed"),
+        OverlapSeed::NotNeeded
+    ));
+    assert_eq!(covers_judged(), 0, "no seed spells no covers");
+}
+
+/// Ignored: a bench, run explicitly. The judgement
+/// stages of one required seed's pass start at a
+/// 360x204 extent over two standing surfaces, 65
+/// starts a run: the GPU composite's exact judgement
+/// and decode parts, and the CPU seed behind a
+/// refused decode probe - exact, decode parts, exact
+/// again and the seed bytes - each spelled fresh a
+/// stage and carried through one verdict. The stages
+/// around the judgement - touching, copies, the
+/// materialisation - are the same both ways and sit
+/// outside the bench. Median a run.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_seed_judgement_carried() {
+    let _knob = knob_read_lock();
+    let target = RttTarget {
+        data_addr: 0x1000,
+        width: 360,
+        height: 204,
+        format: 0,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: 360,
+    };
+    let descriptor = target_descriptor(&target).expect("descriptor");
+    let surface = |width: u32| TargetSurface {
+        addr: 0x1000,
+        width,
+        height: 204,
+        stride_px: width,
+        format: 0,
+        gamma: false,
+    };
+    let surfaces = [surface(360), surface(180)];
+    let readbacks = [vec![7; 360 * 204 * 4], vec![9; 180 * 204 * 4]];
+    let with_bytes: Vec<(TargetSurface, &[u8])> = surfaces
+        .iter()
+        .zip(&readbacks)
+        .map(|(surface, readback)| (*surface, readback.as_slice()))
+        .collect();
+    let gpu_fresh = || {
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            answered += exact_overlay_sample(&descriptor, &surfaces) as usize;
+            answered += guest_decode_parts(&descriptor, &surfaces).is_some() as usize;
+        }
+        answered
+    };
+    let gpu_carried = || {
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            let mut verdict = OverlayVerdict::default();
+            answered += verdict.covers(&descriptor, &surfaces, &[]) as usize;
+            answered +=
+                guest_decode_parts_judged(&descriptor, &surfaces, &mut verdict).is_some()
+                    as usize;
+        }
+        answered
+    };
+    let cpu_fresh = || {
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            answered += exact_overlay_sample(&descriptor, &surfaces) as usize;
+            answered += guest_decode_parts(&descriptor, &surfaces).is_some() as usize;
+            answered += exact_overlay_sample(&descriptor, &surfaces) as usize;
+            answered += overlay_seed_bytes(&target, &with_bytes)
+                .expect("seed bytes")
+                .len();
+        }
+        answered
+    };
+    let cpu_carried = || {
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            let mut verdict = OverlayVerdict::default();
+            answered += verdict.covers(&descriptor, &surfaces, &[]) as usize;
+            answered +=
+                guest_decode_parts_judged(&descriptor, &surfaces, &mut verdict).is_some()
+                    as usize;
+            answered += verdict.covers(&descriptor, &surfaces, &[]) as usize;
+            answered += overlay_seed_bytes_judged(&target, &with_bytes, &mut verdict)
+                .expect("seed bytes")
+                .len();
+        }
+        answered
+    };
+    assert_eq!(gpu_fresh(), 65 * 2);
+    assert_eq!(gpu_carried(), 65 * 2);
+    assert_eq!(cpu_fresh(), cpu_carried());
+    for (name, run) in [
+        ("gpu fresh", &gpu_fresh as &dyn Fn() -> usize),
+        ("gpu carried", &gpu_carried),
+        ("cpu fresh", &cpu_fresh),
+        ("cpu carried", &cpu_carried),
+    ] {
+        let mut ms = Vec::new();
+        for _ in 0..101 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!("bench seed judgement {name}: median {:.4}ms", ms[ms.len() / 2]);
+    }
+}
+
+/// Ignored: a bench, run explicitly. The overlay
+/// covers stages at the phone log's bound count: 65
+/// distinct judgements, each falling through the byte
+/// parts and the decode parts to the exact overlay,
+/// a window descriptor over one standing surface,
+/// spelled fresh a stage and carried through them.
+/// Median a chain.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_overlay_covers_stages_bound() {
+    let (mut tex, surface, _) = overlay_window_shape(64, 102, 360, 204);
+    tex.base_format = 0x0c;
+    let fresh = || {
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            answered += byte_view_parts(&tex, &[surface]).is_some() as usize;
+            answered += guest_decode_parts(&tex, &[surface]).is_some() as usize;
+            answered += exact_overlay_sample(&tex, &[surface]) as usize;
+        }
+        answered
+    };
+    let carried = || {
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            let mut verdict = OverlayVerdict::default();
+            answered += byte_view_parts_judged(&tex, &[surface], &mut verdict).is_some() as usize;
+            answered +=
+                guest_decode_parts_judged(&tex, &[surface], &mut verdict).is_some() as usize;
+            answered += verdict.covers(&tex, &[surface], &[]) as usize;
+        }
+        answered
+    };
+    assert_eq!(fresh(), 65 * 3);
+    assert_eq!(carried(), 65 * 3);
+    for (name, run) in [("fresh", &fresh as &dyn Fn() -> usize), ("carried", &carried)] {
+        let mut ms = Vec::new();
+        for _ in 0..101 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench overlay covers stages {name}: median {:.4}ms",
+            ms[ms.len() / 2]
+        );
+    }
+}
+
+/// Ignored: a bench, run explicitly. The mixed
+/// judgement at the phone log's bound count: 65
+/// distinct judgements, each a 360x204 window over
+/// one standing surface crossing into a plane over
+/// its last sixteen rows, judged whole and falling
+/// through the mixed byte parts to the decode parts,
+/// the parts spelling covers fresh behind the plan
+/// and answering from the verdict the plan seeds.
+/// Median a chain.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_mixed_plan_covers_bound() {
+    let (mut tex, surface, _) = overlay_window_shape(64, 102, 360, 204);
+    tex.base_format = 0x0c;
+    let writer = PlaneWriter {
+        depth_addr: tex.data_addr + 188 * tex.row_bytes,
+        stencil_addr: 0,
+        width: 360,
+        height: 16,
+        stride_samples: 360,
+        guest_format: 0,
+        layout: PlaneLayout::Linear,
+    };
+    let writers = [
+        ByteWriter::Colour(0),
+        ByteWriter::Plane {
+            ranges: writer.ranges(),
+            writer: Some(writer),
+        },
+    ];
+    let range = u64::from(tex.height) * u64::from(tex.row_bytes);
+    // One judgement whole: the plan, its injected
+    // intervals as the mixed bind spells them, and
+    // the byte and decode parts behind it.
+    let judge = |seeded: bool| {
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            let (_, mixed, mixed_injects, verdict) =
+                judge_mixed_plane(&tex, range, false, false, &[surface], &writers)
+                    .expect("judged");
+            let plan = mixed.expect("mixed plan");
+            answered += mixed_injects as usize;
+            let desc_tight = tex.width as usize * 4;
+            let injected: Vec<(u128, u128)> = plan
+                .injections
+                .iter()
+                .flat_map(|injection| &injection.segments)
+                .map(|&(dst, _, len)| {
+                    let start = tex.data_addr as u128
+                        + (dst / desc_tight) as u128 * tex.row_bytes as u128
+                        + (dst % desc_tight) as u128;
+                    (start, start + len as u128)
+                })
+                .collect();
+            let mut verdict = if seeded {
+                verdict
+            } else {
+                OverlayVerdict::default()
+            };
+            answered +=
+                byte_view_parts_mixed(&tex, &[surface], &injected, &mut verdict).is_some()
+                    as usize;
+            answered +=
+                guest_decode_parts_mixed(&tex, &[surface], &injected, &mut verdict).is_some()
+                    as usize;
+        }
+        answered
+    };
+    assert_eq!(judge(false), 65 * 3);
+    assert_eq!(judge(true), 65 * 3);
+    for (name, seeded) in [("fresh", false), ("seeded", true)] {
+        let mut ms = Vec::new();
+        for _ in 0..101 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(judge(seeded));
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench mixed plan covers {name}: median {:.4}ms",
+            ms[ms.len() / 2]
+        );
+    }
+}
+
+/// Ignored: a bench, run explicitly. The mixed-plane
+/// tight-row judgement at the phone log's bound counts:
+/// 65 distinct claimed judgements, each against the
+/// depth and stencil ranges of seven earlier passes
+/// (910 range judgements), a window descriptor and the
+/// whole surface, every range missing the tight rows so
+/// the walk priced every row. Median a chain.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_descriptor_tight_range_bound() {
+    for (name, width, height) in [("window-360x204", 360, 204), ("whole-720x408", 720, 408)] {
+        let (tex, _, _) = overlay_window_shape(64, 102, width, height);
+        let run = || {
+            let mut hits = 0usize;
+            for _ in 0..65 * 14 {
+                hits += descriptor_tight_intersects_range(
+                    &tex,
+                    0x8000_0000 + 0x20_0000,
+                    720 * 408 * 4,
+                ) as usize;
+            }
+            hits
+        };
+        assert_eq!(run(), 0);
+        let mut ms = Vec::new();
+        for _ in 0..101 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench descriptor tight range {name}: median {:.4}ms",
+            ms[ms.len() / 2]
+        );
+    }
+}
+
 /// Plan-rest cost of the measured chain shape: eight
 /// scenes, 37 draws each (296 whole), eight draw states
 /// rotating a scene (solid/textured programs, blend,
@@ -1843,6 +2529,9 @@ fn bench_measured_chain_plan_rest() {
             renderer.state.draw_state_hits,
             renderer.state.draw_state_misses,
         );
+        reset_depth_probes();
+        reset_sampler_probes();
+        reset_sa_probes();
         chain_drawn(
             renderer
                 .draw_chain(&device, &scenes, clear, 64 * 36 * 4)
@@ -1864,6 +2553,19 @@ fn bench_measured_chain_plan_rest() {
             (296, 0),
             "warmed states hit across scenes and frames"
         );
+        // Eight states a scene probe the depth-block
+        // map once each; the other 232 draws answer
+        // from the state memo.
+        assert_eq!(depth_probe_count(), 64, "depth probes a chain");
+        // Eighteen textured draws a scene bind one
+        // sampler state: one index probe a scene, the
+        // other seventeen answering from the memo.
+        assert_eq!(sampler_probe_count(), 8, "sampler probes a chain");
+        // Two stage banks a draw, every allocation
+        // distinct and no dedup hit: one entry probe a
+        // bank, where a lookup-then-insert spelling
+        // hashed each miss twice.
+        assert_eq!(sa_probe_count(), 592, "SA probes a chain");
         let (plan, pipe, geom, tex) = (
             renderer.plan_time - before.0,
             renderer.state.plan_split.pipeline - before.1,

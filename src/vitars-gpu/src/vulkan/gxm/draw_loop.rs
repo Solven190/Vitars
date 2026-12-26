@@ -31,6 +31,10 @@ pub(super) struct DrawLoopFacts<'a> {
     pub(super) uniform_align: usize,
     pub(super) limits: &'a vk::PhysicalDeviceLimits,
     pub(super) state_scene: DrawStateScene,
+    /// The scene half's bucket hash, spelled once
+    /// where the scene assembled it and carried to
+    /// every draw probe.
+    pub(super) state_scene_hash: u64,
     pub(super) window_fills: &'a WindowFills,
 }
 
@@ -78,6 +82,7 @@ impl GxmSceneRenderer {
                 dedup,
                 &drawn,
                 facts.state_scene,
+                facts.state_scene_hash,
                 draw_state,
                 facts.window_fills,
             )? {

@@ -1076,12 +1076,12 @@ fn mixed_tiled_depth_tail_is_exact_at_the_origin_only() {
         ];
         mixed_overlay_plan(tex, &[surface], &writers)
     };
-    let plan = plan_at(0x1_0000, 0xfffc).expect("segment tail");
+    let (plan, _) = plan_at(0x1_0000, 0xfffc).expect("segment tail");
     assert_eq!(plan.injections.len(), 1);
     assert_eq!(plan.injections[0].segments, [(60, 60, 4)]);
     assert!(plan_at(0x1_0002, 0xfffe).is_none(), "crossing the segment end");
     assert!(plan_at(0x1_0004, 0x1_0000).is_none(), "past the segment");
-    let plan = plan_at(0x1_0004, 0x1_0004).expect("later colour over the tail");
+    let (plan, _) = plan_at(0x1_0004, 0x1_0004).expect("later colour over the tail");
     assert!(plan.injections.iter().all(|held| held.segments.is_empty()));
     // The provider's rect guard spells the same rule:
     // origin ranges copy row 0's texels, a range past
@@ -1404,7 +1404,7 @@ fn mixed_mid_plane_intersection_copies_only_its_texels() {
         },
         ByteWriter::Colour(0),
     ];
-    let plan = mixed_overlay_plan(tex, &[surface], &writers).expect("mixed plan");
+    let (plan, _) = mixed_overlay_plan(tex, &[surface], &writers).expect("mixed plan");
     assert_eq!(plan.injections.len(), 1);
     assert_eq!(
         plan.injections[0].segments,

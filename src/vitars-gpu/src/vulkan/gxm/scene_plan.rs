@@ -569,6 +569,7 @@ impl GxmSceneRenderer {
                 uniform_align,
                 limits: &limits,
                 state_scene,
+                state_scene_hash: state_scene.index_hash(),
                 window_fills,
             },
             &mut planned,

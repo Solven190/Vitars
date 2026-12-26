@@ -5,9 +5,10 @@ use vitars_platform::gpu::RttTarget;
 
 use super::draw_state::ColourKind;
 use super::msaa_raw::stored_extent;
-use super::overlay_rows::overlay_guest_rows;
+use super::overlay_cover::OverlayVerdict;
+use super::overlay_rows::overlay_guest_rows_judged;
 use super::target_descriptor::target_descriptor;
-use super::target_sample::overlay_sample_bytes;
+use super::target_sample::overlay_sample_bytes_judged;
 use super::target_sample_budget::filled;
 use super::target_spelling::{TargetSurface, descriptor_is_wide, selector};
 use super::target_texel_decode::{decode_float_rows, decode_float_texel};
@@ -34,9 +35,27 @@ use super::texture::texel_decode::decode_rgba8;
 /// descriptor's seam bytes to the reconstruction
 /// budget, and the float seed at eight bytes a texel
 /// sits within twice it.
+#[cfg(test)]
 pub(super) fn overlay_seed_bytes(
     target: &RttTarget,
     surfaces: &[(TargetSurface, &[u8])],
+) -> Option<Vec<u8>> {
+    overlay_seed_bytes_judged(target, surfaces, &mut OverlayVerdict::default())
+}
+
+/// The seed bytes painting under the pass start's
+/// carried verdict: the shape its exact judgement
+/// spelled over the target descriptor and these
+/// surfaces in this order, where a seed stage spelled
+/// it. The raw64 swizzle zeroing below names no shape
+/// field a spelled verdict read - past the exact
+/// judgement that admitted the seed, its selector is
+/// already the one the shape judged - so the judged
+/// shape stands whole.
+pub(super) fn overlay_seed_bytes_judged(
+    target: &RttTarget,
+    surfaces: &[(TargetSurface, &[u8])],
+    verdict: &mut OverlayVerdict,
 ) -> Option<Vec<u8>> {
     let mut descriptor = target_descriptor(target)?;
     let kind = ColourKind::of(target);
@@ -50,7 +69,7 @@ pub(super) fn overlay_seed_bytes(
         // sample of it reads: decode the guest rows to
         // the byte seam the attachment holds.
         if descriptor_is_wide(descriptor.base_format) {
-            let (guest_rows, desc_bpp) = overlay_guest_rows(&descriptor, surfaces)?;
+            let (guest_rows, desc_bpp) = overlay_guest_rows_judged(&descriptor, surfaces, verdict)?;
             let texels = stored_width as usize * stored_height as usize;
             let written = (guest_rows.len() / desc_bpp).min(texels);
             // SAFETY: the decode writes each written
@@ -74,11 +93,11 @@ pub(super) fn overlay_seed_bytes(
             return (out.len() as u64 == kind.readback_size(stored_width, stored_height))
                 .then_some(out);
         }
-        let bytes = overlay_sample_bytes(&descriptor, surfaces)?;
+        let bytes = overlay_sample_bytes_judged(&descriptor, surfaces, verdict)?;
         return (bytes.len() as u64 == kind.readback_size(stored_width, stored_height))
             .then_some(bytes);
     }
-    let (guest_rows, desc_bpp) = overlay_guest_rows(&descriptor, surfaces)?;
+    let (guest_rows, desc_bpp) = overlay_guest_rows_judged(&descriptor, surfaces, verdict)?;
     let texels = stored_width as usize * stored_height as usize;
     let written = (guest_rows.len() / desc_bpp).min(texels);
     let mut refused = false;

@@ -2299,6 +2299,105 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
     assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
 }
 
+/// A stage's SA bank probes the scene's dedup map
+/// once, hit or miss: the logged chain's banks are
+/// distinct allocations a draw (no sa-dedup hits), so
+/// every bank missed the lookup and then hashed its
+/// identity key a second time to insert the placement
+/// the lookup had just proved absent - two SipHash
+/// probes of one key a stage a draw in plan rest. A
+/// shared bank still dedups exact, and distinct
+/// allocations of one content still place apart.
+/// Hosts without Vulkan skip.
+#[test]
+fn sa_bank_probes_the_dedup_map_once_a_stage() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let (vprog, fprog) = uniform_pair();
+    let make = |vert: Arc<[u8]>, frag: Arc<[u8]>| {
+        let mut d = draw([1.0, 0.0, 0.0, 1.0]);
+        let gxp = d.gxp.as_mut().expect("gxp");
+        gxp.vprog = vprog.clone().into();
+        gxp.fprog = fprog.clone().into();
+        gxp.vert_sa = vert;
+        gxp.frag_sa = frag;
+        d
+    };
+    let intent = PassIntent {
+        retain_depth_sample: false,
+        readback: true,
+        retain_colour: false,
+        adopt_colour: false,
+        scale: 1,
+    };
+    let plan = |renderer: &mut GxmSceneRenderer, draws: Vec<GxmDraw>| {
+        renderer
+            .plan_scene(
+                &device,
+                &scene(draws),
+                ColourStart::Clear([0.0; 4]),
+                intent,
+                &Vec::new(),
+                &Vec::new(),
+            )
+            .expect("scene plans")
+    };
+    let sa_offsets = |planned: &PlannedScene| -> Vec<Vec<u64>> {
+        planned
+            .draws
+            .iter()
+            .map(|d| {
+                d.uniforms
+                    .iter()
+                    .filter(|binding| binding.binding == 0 && binding.set < 2)
+                    .map(|binding| binding.offset)
+                    .collect()
+            })
+            .collect()
+    };
+    // Distinct allocations a stage a draw, the logged
+    // shape: six banks, six probes, six placements,
+    // no dedup hit.
+    let bank = || -> Arc<[u8]> { vec![0u8; 128].into() };
+    reset_sa_probes();
+    let planned = plan(
+        &mut renderer,
+        vec![
+            make(bank(), bank()),
+            make(bank(), bank()),
+            make(bank(), bank()),
+        ],
+    );
+    assert_eq!(sa_probe_count(), 6, "one probe a distinct bank");
+    assert_eq!(planned.sa_dedup_hits, 0);
+    let offsets = sa_offsets(&planned);
+    assert!(offsets.iter().all(|o| o.len() == 2 && o[0] != o[1]));
+    assert_ne!(offsets[0], offsets[1]);
+    assert_ne!(offsets[1], offsets[2]);
+    drop(planned);
+    // One allocation both stages and every draw: six
+    // stage banks, six probes, one placement, five
+    // dedup hits.
+    let shared = bank();
+    reset_sa_probes();
+    let planned = plan(
+        &mut renderer,
+        vec![
+            make(shared.clone(), shared.clone()),
+            make(shared.clone(), shared.clone()),
+            make(shared.clone(), shared.clone()),
+        ],
+    );
+    assert_eq!(sa_probe_count(), 6, "one probe a shared bank");
+    assert_eq!(planned.sa_dedup_hits, 5);
+    let offsets = sa_offsets(&planned);
+    assert!(
+        offsets.iter().all(|o| o == &offsets[0] && o[0] == o[1]),
+        "shared SA bank placed per draw: {offsets:?}"
+    );
+}
+
 /// Draws sharing one captured memory-window allocation
 /// under one spec place its packed block once, and draws
 /// whose depth blocks are identical place that block
@@ -2361,7 +2460,13 @@ fn shared_windows_and_depth_blocks_place_once_in_the_scene_arena() {
         window_draw(shared.clone()),
         window_draw(shared.clone()),
     ]);
+    reset_window_probes();
     let planned = plan(&mut renderer, shared_scene.draws.clone());
+    // One miss probing the early lookup and the entry it
+    // places through, then one probe a dedup hit: the
+    // phone logs 103-117 such hits a chain, and a miss
+    // re-probing get, entry and get_mut pays three.
+    assert_eq!(window_probe_count(), 4, "window probes, shared");
     let offsets = window_offsets(&planned);
     assert_eq!(offsets.len(), 3);
     assert!(
@@ -2373,7 +2478,10 @@ fn shared_windows_and_depth_blocks_place_once_in_the_scene_arena() {
     assert_eq!(planned.window_dedup_bytes, 2 * 80);
     assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
     drop(planned);
-    // Distinct allocations of the same bytes place apart.
+    // Distinct allocations of the same bytes place apart,
+    // two probes a miss and no third to fetch the bucket
+    // the entry already opened.
+    reset_window_probes();
     let planned = plan(
         &mut renderer,
         vec![
@@ -2382,6 +2490,7 @@ fn shared_windows_and_depth_blocks_place_once_in_the_scene_arena() {
             window_draw(bytes.clone().into()),
         ],
     );
+    assert_eq!(window_probe_count(), 6, "window probes, distinct");
     let offsets = window_offsets(&planned);
     assert!(offsets[0] != offsets[1] && offsets[1] != offsets[2]);
     assert_eq!(planned.arena_bytes.window, 3 * 80);
@@ -2457,6 +2566,183 @@ fn shared_windows_and_depth_blocks_place_once_in_the_scene_arena() {
             .expect("shared depth scene draws"),
     );
     assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+}
+
+/// A draw state repeated in a scene probes the
+/// depth-block dedup map once: the block's head, pair
+/// and viewport verdict are the state's own, so a
+/// repeat at the same texture biases spells the key
+/// the first draw already probed - a 28-word SipHash
+/// key a draw in plan rest. A different bias tail
+/// under one state, and a different state spelling
+/// one block, still probe and dedup exact. Hosts
+/// without Vulkan skip.
+#[test]
+fn repeated_draw_state_probes_depth_block_once() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let intent = PassIntent {
+        retain_depth_sample: false,
+        readback: true,
+        retain_colour: false,
+        adopt_colour: false,
+        scale: 1,
+    };
+    let plan = |renderer: &mut GxmSceneRenderer, draws: Vec<GxmDraw>| {
+        renderer
+            .plan_scene(
+                &device,
+                &scene(draws),
+                ColourStart::Clear([0.0; 4]),
+                intent,
+                &Vec::new(),
+                &Vec::new(),
+            )
+            .expect("scene plans")
+    };
+    let offsets = |planned: &PlannedScene| -> Vec<u64> {
+        planned.draws.iter().map(|d| d.depth_block_offset).collect()
+    };
+    // Ten repeats of one state: one probe, one
+    // placement, nine dedup hits.
+    let red = draw([1.0, 0.0, 0.0, 1.0]);
+    reset_depth_probes();
+    let planned = plan(&mut renderer, vec![red.clone(); 10]);
+    assert_eq!(depth_probe_count(), 1, "one probe a repeated state");
+    assert!(offsets(&planned).iter().all(|o| *o == offsets(&planned)[0]));
+    assert_eq!(planned.arena_bytes.depth, 112);
+    assert_eq!(planned.depth_dedup_hits, 9);
+    drop(planned);
+    // A different state spelling the same block still
+    // probes, and the map dedups it exact.
+    let mut restencilled = red.clone();
+    restencilled.gxp.as_mut().expect("gxp").stencil[6] = 5;
+    reset_depth_probes();
+    let planned = plan(&mut renderer, vec![red.clone(), restencilled, red.clone()]);
+    assert_eq!(depth_probe_count(), 2, "one probe a distinct state");
+    assert_eq!(offsets(&planned)[0], offsets(&planned)[1]);
+    assert_eq!(offsets(&planned)[0], offsets(&planned)[2]);
+    assert_eq!(planned.arena_bytes.depth, 112);
+    assert_eq!(planned.depth_dedup_hits, 2);
+    drop(planned);
+    // One state at two bias tails places apart, each
+    // tail probing once however often it repeats.
+    let textured = textured_draw(2, 0.0, 1.0);
+    let biased = |bias: f32| {
+        let mut d = textured.clone();
+        Arc::make_mut(&mut d.gxp.as_mut().expect("gxp").textures)[0].lod_bias = bias;
+        d
+    };
+    reset_depth_probes();
+    let planned = plan(&mut renderer, vec![biased(1.0), biased(2.0), biased(1.0)]);
+    assert_eq!(depth_probe_count(), 2, "one probe a bias tail");
+    assert_ne!(offsets(&planned)[0], offsets(&planned)[1]);
+    assert_eq!(offsets(&planned)[0], offsets(&planned)[2]);
+    assert_eq!(planned.arena_bytes.depth, 2 * 112);
+    assert_eq!(planned.depth_dedup_hits, 1);
+}
+
+/// A sampler state repeated in a scene probes the
+/// sampler index once: the key is a bound texture's
+/// filter, address modes, LOD floor, chain length and
+/// anisotropy alone, so every draw binding that state
+/// re-hashed an eight-field SipHash key a texture in
+/// plan rest. A different state still probes and
+/// creates apart, and every repeat stamps the
+/// eviction tick its probe stamped - a refusal after
+/// repeats leaves the last repeat's tick standing.
+/// Hosts without Vulkan skip.
+#[test]
+fn repeated_sampler_state_probes_index_once_a_scene() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let intent = PassIntent {
+        retain_depth_sample: false,
+        readback: true,
+        retain_colour: false,
+        adopt_colour: false,
+        scale: 1,
+    };
+    let plan = |renderer: &mut GxmSceneRenderer, draws: Vec<GxmDraw>| {
+        renderer.plan_scene(
+            &device,
+            &scene(draws),
+            ColourStart::Clear([0.0; 4]),
+            intent,
+            &Vec::new(),
+            &Vec::new(),
+        )
+    };
+    let samplers = |planned: &PlannedScene| -> Vec<vk::Sampler> {
+        planned
+            .draws
+            .iter()
+            .map(|d| d.textures[0].sampler)
+            .collect()
+    };
+    // Ten repeats of one state: one probe, one
+    // creation, one sampler bound ten times.
+    reset_sampler_probes();
+    let planned = plan(&mut renderer, vec![textured_draw(2, 0.0, 1.0); 10])
+        .expect("repeated sampler scene plans");
+    assert_eq!(sampler_probe_count(), 1, "one probe a repeated state");
+    assert!(samplers(&planned).iter().all(|s| *s == samplers(&planned)[0]));
+    assert_eq!(renderer.state.samplers_created, 1);
+    drop(planned);
+    // Two states alternating probe once each, however
+    // often each repeats, and bind apart exact.
+    reset_sampler_probes();
+    let planned = plan(
+        &mut renderer,
+        vec![
+            textured_draw(2, 0.0, 1.0),
+            textured_draw(3, 0.0, 1.0),
+            textured_draw(2, 0.0, 1.0),
+            textured_draw(3, 0.0, 1.0),
+        ],
+    )
+    .expect("alternating sampler scene plans");
+    assert_eq!(sampler_probe_count(), 2, "one probe a distinct state");
+    let bound = samplers(&planned);
+    assert_eq!(bound[0], bound[2]);
+    assert_eq!(bound[1], bound[3]);
+    assert_ne!(bound[0], bound[1]);
+    assert_eq!(renderer.state.samplers_created, 2);
+    drop(planned);
+    // A refusal after repeats: the unknown address
+    // mode refuses whole, and the repeated state's
+    // eviction tick is its last repeat's, newer than
+    // the state probed before it.
+    reset_sampler_probes();
+    let refused = plan(
+        &mut renderer,
+        vec![
+            textured_draw(3, 0.0, 1.0),
+            textured_draw(2, 0.0, 1.0),
+            textured_draw(2, 0.0, 1.0),
+            textured_draw(9, 0.0, 1.0),
+        ],
+    );
+    assert!(refused.is_err(), "unknown address mode refuses");
+    assert_eq!(sampler_probe_count(), 2, "repeats before a refusal");
+    let tick_of = |addr_u: u32| {
+        renderer
+            .state
+            .samplers
+            .iter()
+            .find(|(key, _, _)| key.addr_u == addr_u)
+            .map(|(_, _, last_used)| *last_used)
+            .expect("sampler held")
+    };
+    assert!(
+        tick_of(2) > tick_of(3),
+        "last repeat stamps the eviction tick: {} vs {}",
+        tick_of(2),
+        tick_of(3)
+    );
+    assert_eq!(renderer.state.samplers_created, 2);
 }
 
 /// Pipeline variants of one linked program - blend state,

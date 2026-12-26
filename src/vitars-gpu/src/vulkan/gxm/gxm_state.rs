@@ -31,10 +31,22 @@ pub(super) struct GxmState {
     pub(super) pipeline_layouts: Vec<([vk::DescriptorSetLayout; 4], vk::PipelineLayout)>,
     /// Pipeline indices by `PipelineKey::index_hash`
     /// bucket, cleared with `pipelines` wherever it is.
-    pub(super) pipeline_index: vitars_platform::fasthash::FxHashMap<u64, Vec<usize>>,
-    /// Samplers by key, with the cache tick of their
-    /// last planning hit or creation.
-    pub(super) samplers: vitars_platform::fasthash::FxHashMap<SamplerKey, (vk::Sampler, u64)>,
+    /// Fx-hashed, as the window-block map is: every
+    /// pipe hit probes it once under the one integer
+    /// the key already mixed.
+    pub(super) pipeline_index:
+        vitars_platform::fasthash::FxHashMap<u64, Vec<usize>>,
+    /// Samplers held, each with its key and the cache
+    /// tick of its last planning hit or creation. The
+    /// list stands beside its index as the pipelines
+    /// stand beside theirs: a scene's sampler memo
+    /// names a held sampler by its place here, so a
+    /// repeat stamps the tick without re-probing the
+    /// index, and eviction renumbers both together.
+    pub(super) samplers: Vec<(SamplerKey, vk::Sampler, u64)>,
+    /// Sampler places by key, rebuilt with `samplers`
+    /// wherever eviction renumbers it.
+    pub(super) sampler_index: vitars_platform::fasthash::FxHashMap<SamplerKey, usize>,
     /// Monotonic tick stamping pipeline and sampler use,
     /// so each cache evicts its own coldest entries.
     pub(super) cache_tick: u64,
@@ -161,7 +173,7 @@ impl Drop for GxmState {
         // SAFETY: as above; samplers and the passes were created on this
         // device and nothing uses them after the idle.
         unsafe {
-            for (sampler, _) in self.samplers.values() {
+            for (_, sampler, _) in &self.samplers {
                 device.destroy_sampler(*sampler, None);
             }
             for passes in &self.render_passes {

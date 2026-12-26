@@ -23,6 +23,7 @@ impl GxmSceneRenderer {
         dedup: &mut TextureDedup,
         drawn: &DrawnRects,
         state_scene: DrawStateScene,
+        state_scene_hash: u64,
         draw_state: &mut DrawStateCache,
         window_fills: &WindowFills,
     ) -> PlanResult<Option<PlannedDraw>> {
@@ -33,10 +34,12 @@ impl GxmSceneRenderer {
             return Ok(None);
         }
         let PlannedDrawState {
+        state_id,
         linked,
         guest_attrs,
         packed,
         layout_key,
+        layout_hash,
         pipeline,
         pair_key,
         viewport,
@@ -55,6 +58,7 @@ impl GxmSceneRenderer {
             limits,
             planned,
             state_scene,
+            state_scene_hash,
             draw_state,
         )?;
         let mem_specs = [
@@ -67,6 +71,7 @@ impl GxmSceneRenderer {
             guest_attrs,
             packed,
             layout_key,
+            layout_hash,
             packed_stride,
             limits,
             planned,
@@ -217,7 +222,15 @@ impl GxmSceneRenderer {
 
         // Uniforms: vertex SA, fragment SA, each stage's
         // memory window at binding 1, then the depth block.
-        let mut uniforms = Vec::with_capacity(5);
+        // The list refills a pooled allocation a submitted
+        // scene handed back cleared;
+        // only a scene the pools cannot cover allocates.
+        let mut uniforms = planned
+            .uniform_lists
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(5));
+        uniforms.clear();
+        uniforms.reserve(5);
         for (set, lanes, source) in [
             (0, linked.vertex_bindings.sa_lane_count, &gxp.vert_sa),
             (1, linked.fragment_bindings.sa_lane_count, &gxp.frag_sa),
@@ -231,22 +244,54 @@ impl GxmSceneRenderer {
             // The guest's bank, zero-padded or truncated
             // to the declared lane extent, in place - once
             // per allocation this scene, however many draws
-            // bind it (see `PlannedScene::sa_banks`).
+            // bind it (see `PlannedScene::sa_banks`). One
+            // entry probe a stage: a miss places the bank
+            // through the entry the probe already opened,
+            // never hashing the identity key a second time
+            // to insert what the lookup proved absent. The
+            // fields stand apart so the arena reserve runs
+            // while the entry stands; a refused reserve
+            // leaves the map and its accounting untouched,
+            // as the lookup-then-insert spelling did.
             let len = (lanes.div_ceil(4) as usize) * 16;
             let key = (Arc::as_ptr(source) as *const u8 as usize, len);
-            let offset = match planned.sa_banks.get(&key) {
-                Some((held, offset)) if Arc::ptr_eq(held, source) => {
-                    planned.sa_dedup_hits += 1;
-                    planned.sa_dedup_bytes += len as u64;
-                    *offset
-                }
-                _ => {
-                    let offset = planned.arena_reserve(ArenaFamily::Sa, len, uniform_align)?;
-                    let take = source.len().min(len);
-                    planned.arena[offset as usize..offset as usize + take]
-                        .copy_from_slice(&source[..take]);
-                    planned.sa_banks.insert(key, (source.clone(), offset));
-                    offset
+            #[cfg(test)]
+            note_sa_probe();
+            let offset = {
+                let PlannedScene {
+                    sa_banks,
+                    arena,
+                    arena_bytes,
+                    sa_dedup_hits,
+                    sa_dedup_bytes,
+                    ..
+                } = planned;
+                match sa_banks.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry)
+                        if Arc::ptr_eq(&entry.get().0, source) =>
+                    {
+                        *sa_dedup_hits += 1;
+                        *sa_dedup_bytes += len as u64;
+                        entry.get().1
+                    }
+                    entry => {
+                        let before = arena.len() as u64;
+                        let offset = arena_reserve(arena, len, uniform_align)?;
+                        arena_bytes.pad += offset - before;
+                        arena_bytes.add(ArenaFamily::Sa, len as u64);
+                        let take = source.len().min(len);
+                        arena[offset as usize..offset as usize + take]
+                            .copy_from_slice(&source[..take]);
+                        match entry {
+                            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                *entry.get_mut() = (source.clone(), offset);
+                            }
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert((source.clone(), offset));
+                            }
+                        }
+                        offset
+                    }
                 }
             };
             uniforms.push(Binding {
@@ -311,7 +356,8 @@ impl GxmSceneRenderer {
             };
             // A per-draw fragment set is sized from this
             // draw's own inputs, as on the wgpu chain.
-            let extents = vitars_shader::module::mem_window_per_draw(spec).then(|| {
+            let per_draw = vitars_shader::module::mem_window_per_draw(spec);
+            let extents = per_draw.then(|| {
                 let addrs: Vec<u32> = captured.iter().map(|(addr, _)| *addr).collect();
                 vitars_shader::reach::per_draw_extents(
                     &gxp.fprog,
@@ -321,29 +367,6 @@ impl GxmSceneRenderer {
                     (planned.width, planned.height),
                 )
             });
-            let align8: Vec<bool> = captured
-                .iter()
-                .map(|window| {
-                    window_fills.iter().any(|fill| {
-                        Arc::ptr_eq(&fill.captured, &window.1)
-                            && fill.addr == window.0
-                            && fill.copies.iter().any(|copy| copy.texel_bytes == 8)
-                    })
-                })
-                .collect();
-            let Some(window_plan) =
-                plan_windows(spec, captured, extents.as_deref(), max_bytes, &align8)
-            else {
-                return refuse_detail(
-                    IneligibleReason::MemoryWindow,
-                    format!(
-                        "stage {set} {} window(s) declared {:?} bytes storage {storage} past {max_bytes}-byte binding range",
-                        spec.len(),
-                        spec.iter().map(|w| w.bytes).collect::<Vec<_>>()
-                    ),
-                );
-            };
-            debug_assert_eq!(window_plan.storage, storage);
             let align = if storage {
                 uniform_align.max(limits.min_storage_buffer_offset_alignment as usize)
             } else {
@@ -355,50 +378,133 @@ impl GxmSceneRenderer {
             // same captured allocations under the same
             // spec binds its offset instead, as an SA bank
             // does; identity is the proof, never content.
+            // A fixed-size block already placed binds
+            // before the align8 scan and the plan's lists:
+            // its length is the spec's bind bytes exact,
+            // the length the plan spells, so a hit needs
+            // neither list. A per-draw block's length
+            // rides the align8 padding, so it probes
+            // through the entry after planning, as a
+            // fixed miss does - one entry a placement,
+            // never get, entry and get_mut apart.
             let hash = window_block_hash(spec, captured, extents.as_deref(), align);
-            let placed = planned.window_blocks.get(&hash).and_then(|bucket| {
-                bucket
-                    .iter()
-                    .find(|held| held.matches(spec, captured, extents.as_deref(), align))
-                    .map(|held| held.offset)
+            let fixed_len = (!per_draw && spec.len() == captured.len())
+                .then(|| vitars_shader::module::mem_window_bind_bytes(spec))
+                .filter(|len| *len <= max_bytes);
+            let placed = fixed_len.and_then(|len| {
+                #[cfg(test)]
+                note_window_probe();
+                planned.window_blocks.get(&hash).and_then(|bucket| {
+                    bucket
+                        .iter()
+                        .find(|held| held.matches(spec, captured, extents.as_deref(), align))
+                        .map(|held| (held.offset, len))
+                })
             });
-            let (offset, fresh) = match placed {
-                Some(offset) => {
+            let (offset, range, fresh_plan) = match placed {
+                Some((offset, len)) => {
                     planned.window_dedup_hits += 1;
-                    planned.window_dedup_bytes += window_plan.len as u64;
-                    (offset, false)
+                    planned.window_dedup_bytes += len;
+                    (offset, len, None)
                 }
                 None => {
-                    let offset =
-                        planned.arena_reserve(ArenaFamily::Window, window_plan.len, align)?;
-                    pack_windows_into(
-                        &window_plan,
-                        spec,
-                        captured,
-                        extents.as_deref(),
-                        &mut planned.arena[offset as usize..offset as usize + window_plan.len],
-                    );
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        planned.window_blocks.entry(hash)
-                    {
-                        let bucket = planned.window_buckets.pop().unwrap_or_default();
-                        entry.insert(bucket);
-                    }
-                    planned
-                        .window_blocks
-                        .get_mut(&hash)
-                        .expect("bucket inserted")
-                        .push(WindowPlacement {
-                            spec: spec.to_vec(),
-                            captured: captured.to_vec(),
-                            extents: extents.clone(),
-                            align,
-                            offset,
-                        });
-                    (offset, true)
+                    let align8: Vec<bool> = captured
+                        .iter()
+                        .map(|window| {
+                            window_fills.iter().any(|fill| {
+                                Arc::ptr_eq(&fill.captured, &window.1)
+                                    && fill.addr == window.0
+                                    && fill.copies.iter().any(|copy| copy.texel_bytes == 8)
+                            })
+                        })
+                        .collect();
+                    let Some(window_plan) =
+                        plan_windows(spec, captured, extents.as_deref(), max_bytes, &align8)
+                    else {
+                        return refuse_detail(
+                            IneligibleReason::MemoryWindow,
+                            format!(
+                                "stage {set} {} window(s) declared {:?} bytes storage {storage} past {max_bytes}-byte binding range",
+                                spec.len(),
+                                spec.iter().map(|w| w.bytes).collect::<Vec<_>>()
+                            ),
+                        );
+                    };
+                    debug_assert_eq!(window_plan.storage, storage);
+                    let range = window_plan.len as u64;
+                    // The fields stand apart so the arena
+                    // reserve and pack run while the entry
+                    // stands; a refused reserve leaves the
+                    // map and its accounting untouched, as
+                    // the lookup-then-insert spelling did.
+                    let (offset, fresh) = {
+                        let PlannedScene {
+                            window_blocks,
+                            window_buckets,
+                            arena,
+                            arena_bytes,
+                            window_dedup_hits,
+                            window_dedup_bytes,
+                            ..
+                        } = planned;
+                        #[cfg(test)]
+                        note_window_probe();
+                        let entry = window_blocks.entry(hash);
+                        let hit = match &entry {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry
+                                .get()
+                                .iter()
+                                .find(|held| {
+                                    held.matches(spec, captured, extents.as_deref(), align)
+                                })
+                                .map(|held| held.offset),
+                            std::collections::hash_map::Entry::Vacant(_) => None,
+                        };
+                        match hit {
+                            Some(offset) => {
+                                *window_dedup_hits += 1;
+                                *window_dedup_bytes += range;
+                                (offset, false)
+                            }
+                            None => {
+                                let before = arena.len() as u64;
+                                let offset = arena_reserve(arena, window_plan.len, align)?;
+                                arena_bytes.pad += offset - before;
+                                arena_bytes.add(ArenaFamily::Window, range);
+                                pack_windows_into(
+                                    &window_plan,
+                                    spec,
+                                    captured,
+                                    extents.as_deref(),
+                                    &mut arena
+                                        [offset as usize..offset as usize + window_plan.len],
+                                );
+                                let placement = WindowPlacement {
+                                    spec: spec.to_vec(),
+                                    captured: captured.to_vec(),
+                                    extents: extents.clone(),
+                                    align,
+                                    offset,
+                                };
+                                match entry {
+                                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                        entry.get_mut().push(placement);
+                                    }
+                                    std::collections::hash_map::Entry::Vacant(entry) => {
+                                        let mut bucket =
+                                            window_buckets.pop().unwrap_or_default();
+                                        bucket.push(placement);
+                                        entry.insert(bucket);
+                                    }
+                                }
+                                (offset, true)
+                            }
+                        }
+                    };
+                    (offset, range, fresh.then_some(window_plan))
                 }
             };
-            if fresh {
+            if let Some(window_plan) = &fresh_plan {
                 // The copies land after the host bytes they
                 // overwrite, in the consuming scene's
                 // command buffer: a deduped block fills
@@ -466,7 +572,7 @@ impl GxmSceneRenderer {
                 set,
                 binding: 1,
                 offset,
-                range: window_plan.len as u64,
+                range,
                 ty: if storage {
                     vk::DescriptorType::STORAGE_BUFFER
                 } else {
@@ -487,34 +593,70 @@ impl GxmSceneRenderer {
         // Identical depth blocks bind one placement, as
         // SA banks do; the key carries the pair and
         // viewport verdict the clip patch reads, so a
-        // shared block patches to one sign exact.
-        let depth_key = DepthBlockKey {
-            words,
-            pair_key,
-            viewport_enabled,
-        };
-        let depth_block_offset = match planned.depth_blocks.get(&depth_key) {
-            Some(offset) => {
+        // shared block patches to one sign exact. The
+        // head, pair and verdict are the draw state's
+        // own, so a state this scene already probed at
+        // this bias tail spells the same key whole and
+        // answers from the memo beside the map, never
+        // re-hashing the 28 words; a state or tail new
+        // to the scene probes the map, which still
+        // dedups distinct states spelling one block.
+        // The memo stands only while its scan stays
+        // cheaper than the probe it replaces: past 64
+        // entries a scene probes the map direct.
+        let bias_tail: [u32; 16] = words[12..].try_into().expect("bias tail");
+        let memoised = state_id != 0 && planned.depth_memo.len() < 64;
+        let memo_hit = memoised.then(|| {
+            planned
+                .depth_memo
+                .iter()
+                .find(|(id, tail, _)| *id == state_id && *tail == bias_tail)
+                .map(|(_, _, offset)| *offset)
+        });
+        let depth_block_offset = match memo_hit {
+            Some(Some(offset)) => {
                 planned.depth_dedup_hits += 1;
                 planned.depth_dedup_bytes += 28 * 4;
-                *offset
+                offset
             }
-            None => {
-                // SAFETY: the twenty-eight words write
-                // every reserved byte whole.
-                let offset = unsafe {
-                    planned.arena_reserve_filled(
-                        ArenaFamily::Depth,
-                        28 * 4,
-                        uniform_align,
-                        |dst| {
-                            for (chunk, word) in dst.chunks_exact_mut(4).zip(words) {
-                                chunk.copy_from_slice(&word.to_le_bytes());
-                            }
-                        },
-                    )?
+            _ => {
+                let depth_key = DepthBlockKey {
+                    words,
+                    pair_key,
+                    viewport_enabled,
                 };
-                planned.depth_blocks.insert(depth_key, offset);
+                #[cfg(test)]
+                note_depth_probe();
+                let offset = match planned.depth_blocks.get(&depth_key) {
+                    Some(offset) => {
+                        planned.depth_dedup_hits += 1;
+                        planned.depth_dedup_bytes += 28 * 4;
+                        *offset
+                    }
+                    None => {
+                        // SAFETY: the twenty-eight words write
+                        // every reserved byte whole.
+                        let offset = unsafe {
+                            planned.arena_reserve_filled(
+                                ArenaFamily::Depth,
+                                28 * 4,
+                                uniform_align,
+                                |dst| {
+                                    for (chunk, word) in
+                                        dst.chunks_exact_mut(4).zip(words)
+                                    {
+                                        chunk.copy_from_slice(&word.to_le_bytes());
+                                    }
+                                },
+                            )?
+                        };
+                        planned.depth_blocks.insert(depth_key, offset);
+                        offset
+                    }
+                };
+                if memoised {
+                    planned.depth_memo.push((state_id, bias_tail, offset));
+                }
                 offset
             }
         };
@@ -534,9 +676,21 @@ impl GxmSceneRenderer {
         // substitute spells, replicated over a cube unit's
         // faces, instead of refusing the scene whole.
         let fragment_samplers = &linked.fragment_bindings.samplers;
-        let mut textures =
-            Vec::with_capacity(fragment_samplers.len() + linked.vertex_bindings.samplers.len());
-        let mut self_refills: Vec<usize> = Vec::new();
+        // The texture and refill lists refill pooled
+        // allocations as the uniforms list above does;
+        // a draw binding no sampler spends no pooled
+        // list and allocates none.
+        let sampler_count = fragment_samplers.len() + linked.vertex_bindings.samplers.len();
+        let mut textures = if sampler_count == 0 {
+            Vec::new()
+        } else {
+            let mut textures = planned.texture_lists.pop().unwrap_or_default();
+            textures.clear();
+            textures.reserve(sampler_count);
+            textures
+        };
+        let mut self_refills: Vec<usize> = planned.refill_lists.pop().unwrap_or_default();
+        self_refills.clear();
         for (stage, units, bound_textures) in [
             (0usize, fragment_samplers, &gxp.textures),
             (1, &linked.vertex_bindings.samplers, &gxp.vertex_textures),
@@ -645,7 +799,7 @@ impl GxmSceneRenderer {
                         (texture, key)
                     }
                 };
-                let sampler = self.sampler(device, key)?;
+                let sampler = self.sampler(device, key, &mut planned.sampler_memo)?;
                 textures.push(PlannedTextureBind {
                     binding: base + i as u32 * 2,
                     texture,

@@ -26,8 +26,13 @@ impl GxmSceneRenderer {
                 pipelines: Vec::new(),
                 set_layouts: Vec::new(),
                 pipeline_layouts: Vec::new(),
-                pipeline_index: vitars_platform::fasthash::FxHashMap::with_capacity_and_hasher(128, Default::default()),
-                samplers: vitars_platform::fasthash::FxHashMap::default(),
+                pipeline_index:
+                    vitars_platform::fasthash::FxHashMap::with_capacity_and_hasher(
+                        128,
+                        Default::default(),
+                    ),
+                samplers: Vec::new(),
+                sampler_index: vitars_platform::fasthash::FxHashMap::default(),
                 cache_tick: 0,
                 pipelines_created: 0,
                 samplers_created: 0,

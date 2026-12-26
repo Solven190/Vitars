@@ -120,7 +120,14 @@ impl ChangedRange {
 /// build copies live bytes, at worst paying the prover's
 /// copy beside its own where the guest rewrote the range
 /// between the two, which the carried and declined exit
-/// counts name on the log.
+/// counts name on the log. The identity hashes the
+/// establishment insert would pay over these bytes -
+/// the carried buffer's own, and the held buffer's
+/// where no arrival paid it - ride the carry on the
+/// same terms, hashed by the prover while the copy is
+/// hot instead of read cold by the build; the plan
+/// names which are owed, so a streaming range whose
+/// insert mints unhashed carries none.
 #[derive(Clone)]
 pub(super) struct CarriedBytes {
     /// The live bytes the prover copied whole.
@@ -129,6 +136,12 @@ pub(super) struct CarriedBytes {
     /// resident entry must still be this buffer, or the
     /// carried one an earlier build established from it.
     pub(super) held: Arc<[u8]>,
+    /// [`Self::bytes`]' identity hash, where the plan
+    /// asked for it - see `CompareRange::carry_hash`.
+    pub(super) hash: Option<[u64; 2]>,
+    /// [`Self::held`]'s identity hash, where its
+    /// departure still owed one.
+    pub(super) held_hash: Option<[u64; 2]>,
     /// Landing accounting over the range, captured after
     /// the compare armed it and before it read a byte.
     pub(super) activity: StampActivity,
@@ -216,6 +229,11 @@ pub(super) struct TextureSnapshots {
     /// on the platform seam.
     #[cfg(test)]
     pub(super) identity_counts: vitars_platform::gpu::TextureIdentityCounts,
+    /// Bytes handed to the insert's old-versus-new equality,
+    /// for exact tests: an establishment already proven
+    /// changed must hand it none.
+    #[cfg(test)]
+    pub(super) insert_compared_bytes: u64,
     /// The RGBA8 a paletted texture expanded to, and the identity minted for THAT buffer -
     /// see [`Self::expanded_palette`]. Keyed by the index buffer's guest range, so one
     /// paletted texture holds one expansion.

@@ -189,6 +189,98 @@ pub(super) struct DepthBlockKey {
     pub(super) viewport_enabled: bool,
 }
 
+// Depth-block dedup probes a plan spent, for the
+// probe tests: a draw probing the scene's depth-block
+// map, however its offset was held.
+#[cfg(test)]
+thread_local! {
+    static DEPTH_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn depth_probe_count() -> usize {
+    DEPTH_PROBES.with(|probes| probes.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_depth_probes() {
+    DEPTH_PROBES.with(|probes| probes.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn note_depth_probe() {
+    DEPTH_PROBES.with(|probes| probes.set(probes.get() + 1));
+}
+
+// Sampler-cache index probes a plan spent, for the
+// probe tests: a bound texture probing the sampler
+// index, however its sampler was held.
+#[cfg(test)]
+thread_local! {
+    static SAMPLER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn sampler_probe_count() -> usize {
+    SAMPLER_PROBES.with(|probes| probes.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_sampler_probes() {
+    SAMPLER_PROBES.with(|probes| probes.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn note_sampler_probe() {
+    SAMPLER_PROBES.with(|probes| probes.set(probes.get() + 1));
+}
+
+// SA-bank dedup probes a plan spent, for the probe
+// tests: a stage's bank probing the scene's SA map,
+// however its offset was held.
+#[cfg(test)]
+thread_local! {
+    static SA_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn sa_probe_count() -> usize {
+    SA_PROBES.with(|probes| probes.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_sa_probes() {
+    SA_PROBES.with(|probes| probes.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn note_sa_probe() {
+    SA_PROBES.with(|probes| probes.set(probes.get() + 1));
+}
+
+// Window-block dedup probes a plan spent, for the
+// probe tests: a stage's windows probing the scene's
+// window-block map, however its offset was held.
+#[cfg(test)]
+thread_local! {
+    static WINDOW_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn window_probe_count() -> usize {
+    WINDOW_PROBES.with(|probes| probes.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_window_probes() {
+    WINDOW_PROBES.with(|probes| probes.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn note_window_probe() {
+    WINDOW_PROBES.with(|probes| probes.set(probes.get() + 1));
+}
+
 /// One GPU window fill planned whole: the standing
 /// surface it reads, resting in transfer-source layout,
 /// and where its texels land in the scene arena.
@@ -315,7 +407,12 @@ pub(super) struct PlannedScene {
     /// scene, by allocation identity: a mesh redrawn in the
     /// scene copies once. The held allocation keeps the
     /// identity from recycling while the scene plans.
-    pub(super) geometry: vitars_platform::fasthash::FxHashMap<(usize, usize), (Arc<[u8]>, u64)>,
+    /// Fx-hashed, as the SA-bank map is: the key is two
+    /// integers probed once a side on every hit the
+    /// resident buffers do not answer, the shape SipHash
+    /// prices dearest.
+    pub(super) geometry:
+        vitars_platform::fasthash::FxHashMap<(usize, usize), (Arc<[u8]>, u64)>,
     /// Arena offsets of first-sighting geometry written
     /// straight into the arena this scene, by source
     /// identity: a dynamic blob redrawn in the scene
@@ -324,8 +421,13 @@ pub(super) struct PlannedScene {
     /// source keeps the identity from recycling while
     /// the scene plans; the clamp map also holds whether
     /// any index clamped, for the repeat's own refusal.
-    pub(super) dynamic_packed: vitars_platform::fasthash::FxHashMap<RepackKey, (Arc<[u8]>, u64)>,
-    pub(super) dynamic_clamped: vitars_platform::fasthash::FxHashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
+    /// Fx-hashed, as the vertex cache they miss into
+    /// is: a miss probes both once a draw beside the
+    /// cache probe that already missed.
+    pub(super) dynamic_packed:
+        vitars_platform::fasthash::FxHashMap<RepackKey, (Arc<[u8]>, u64)>,
+    pub(super) dynamic_clamped:
+        vitars_platform::fasthash::FxHashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
     /// Arena offsets of SA banks already placed this scene,
     /// by allocation identity and declared extent: draws
     /// sharing one bank allocation - the capture hands the
@@ -334,6 +436,8 @@ pub(super) struct PlannedScene {
     /// held allocation keeps the identity from recycling
     /// while the scene plans; content is never compared, so
     /// distinct allocations of identical bytes place apart.
+    /// Fx-hashed: the key is two integers probed once a
+    /// stage bank, the shape SipHash prices dearest.
     pub(super) sa_banks: vitars_platform::fasthash::FxHashMap<(usize, usize), (Arc<[u8]>, u64)>,
     /// SA placements this scene deduped, and the arena bytes
     /// they did not write, for the chain timing line.
@@ -343,7 +447,12 @@ pub(super) struct PlannedScene {
     /// bucketed by identity hash: draws sharing one
     /// captured allocation under one spec pack once.
     /// Bucket lists come from the spares pool.
-    pub(super) window_blocks: vitars_platform::fasthash::FxHashMap<u64, Vec<WindowPlacement>>,
+    /// Fx-hashed, as the SA-bank map is: the key is one
+    /// integer probed once a window binding - 103-117
+    /// dedup hits a chain on the phone - the shape
+    /// SipHash prices dearest.
+    pub(super) window_blocks:
+        vitars_platform::fasthash::FxHashMap<u64, Vec<WindowPlacement>>,
     pub(super) window_buckets: Vec<Vec<WindowPlacement>>,
     pub(super) window_dedup_hits: u64,
     pub(super) window_dedup_bytes: u64,
@@ -355,6 +464,33 @@ pub(super) struct PlannedScene {
     /// Depth blocks already placed this scene, by exact
     /// key: identical blocks bind one offset.
     pub(super) depth_blocks: vitars_platform::fasthash::FxHashMap<DepthBlockKey, u64>,
+    /// The offset each draw state already probed this
+    /// scene, by state identity and bias tail: the
+    /// block's head, pair and viewport verdict are the
+    /// state's own, so a repeat at one tail spells the
+    /// probed key whole and answers here instead of
+    /// re-hashing its 28 words. A state or tail new to
+    /// the scene probes the map above, which still
+    /// dedups distinct states spelling one block.
+    pub(super) depth_memo: Vec<(u64, [u32; 16], u64)>,
+    /// The sampler place each state already probed
+    /// this scene, by exact key: a repeat stamps that
+    /// place's eviction tick and binds its sampler
+    /// without re-hashing the key into the index.
+    /// Places stand whole while a scene plans -
+    /// eviction runs at a chain or scene begin, never
+    /// mid-scene, and creation only appends - so a
+    /// place named here names its sampler until the
+    /// scene's plan ends, refusal included.
+    pub(super) sampler_memo: Vec<(SamplerKey, usize)>,
+    /// Pooled draw binding lists this scene's draws
+    /// refill, taken from the spares at assembly and
+    /// handed back with the draws' own lists when the
+    /// submitted scene is absorbed; see
+    /// [`PlanSpares::uniform_lists`].
+    pub(super) uniform_lists: Vec<Vec<Binding>>,
+    pub(super) texture_lists: Vec<Vec<PlannedTextureBind>>,
+    pub(super) refill_lists: Vec<Vec<usize>>,
     pub(super) depth_dedup_hits: u64,
     pub(super) depth_dedup_bytes: u64,
     /// This scene's arena bytes by family; see
@@ -535,6 +671,11 @@ impl PlannedScene {
             window_dedup_bytes: 0,
             window_fills: Vec::new(),
             depth_blocks: std::mem::take(&mut spares.depth_blocks),
+            depth_memo: std::mem::take(&mut spares.depth_memo),
+            sampler_memo: std::mem::take(&mut spares.sampler_memo),
+            uniform_lists: std::mem::take(&mut spares.uniform_lists),
+            texture_lists: std::mem::take(&mut spares.texture_lists),
+            refill_lists: std::mem::take(&mut spares.refill_lists),
             depth_dedup_hits: 0,
             depth_dedup_bytes: 0,
             arena_bytes: ArenaBytes::default(),
@@ -732,6 +873,119 @@ pub(super) struct PipeStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window-block map hashes with Fx, never
+    /// SipHash: one integer key probed once a window
+    /// binding, 103-117 dedup hits a chain on the
+    /// phone beside the misses that placed them.
+    #[test]
+    fn window_block_map_hashes_with_fx() {
+        use std::any::TypeId;
+        fn type_id_of<T: 'static>(_: &T) -> TypeId {
+            TypeId::of::<T>()
+        }
+        assert_eq!(
+            type_id_of(PlanSpares::default().window_blocks.hasher()),
+            TypeId::of::<std::hash::BuildHasherDefault<vitars_platform::fasthash::FxHasher>>(),
+            "window-block map hasher"
+        );
+    }
+
+    /// A submitted scene's draws hand their binding
+    /// lists back pooled and cleared, beside whatever
+    /// the scene never spent, and the next scene takes
+    /// the pools whole: planning allocated a uniforms
+    /// list a draw and a textures list a textured draw
+    /// - 296 and 144 a chain in the measured shape -
+    /// and absorbing the scene freed every one with
+    /// the draws it cleared. A list that never
+    /// allocated pools nothing.
+    #[test]
+    fn absorb_scene_pools_draw_lists_for_the_next_scene() {
+        fn draw(
+            uniforms: Vec<Binding>,
+            textures: Vec<PlannedTextureBind>,
+            self_refills: Vec<usize>,
+        ) -> PlannedDraw {
+            PlannedDraw {
+                pipeline: 0,
+                vertex_buffer: None,
+                vertex_offset: 0,
+                packed_stride: 0,
+                index_buffer: None,
+                index_offset: 0,
+                index_count: 0,
+                index_type: vk::IndexType::UINT16,
+                uniforms,
+                textures,
+                viewport: vk::Viewport::default(),
+                scissor: vk::Rect2D::default(),
+                stencil_refs: StencilRefs { front: 0, back: 0 },
+                depth_block_offset: 0,
+                pair_key: 0,
+                viewport_enabled: false,
+                needs_dest: false,
+                self_refills,
+            }
+        }
+        let mut spares = PlanSpares::default();
+        spares.uniform_lists.push(Vec::with_capacity(5));
+        let leftover = spares.uniform_lists[0].as_ptr();
+        let mut planned = PlannedScene::assemble(assembly(), &mut spares);
+        assert_eq!(planned.uniform_lists.len(), 1, "assembly takes the pool");
+        assert!(spares.uniform_lists.is_empty());
+        let mut uniforms = Vec::with_capacity(5);
+        uniforms.push(Binding {
+            set: 3,
+            binding: 0,
+            offset: 64,
+            range: 112,
+            ty: vk::DescriptorType::UNIFORM_BUFFER,
+        });
+        let uniforms_ptr = uniforms.as_ptr();
+        let textures = vec![PlannedTextureBind {
+            binding: 0,
+            texture: 7,
+            sampler: vk::Sampler::null(),
+        }];
+        let textures_ptr = textures.as_ptr();
+        let refills = vec![3usize];
+        let refills_ptr = refills.as_ptr();
+        planned.draws.push(draw(uniforms, textures, refills));
+        planned.draws.push(draw(Vec::new(), Vec::new(), Vec::new()));
+        spares.absorb_scene(&mut planned);
+        assert!(planned.draws.is_empty() && spares.draws.is_empty());
+        assert!(
+            planned.uniform_lists.is_empty()
+                && planned.texture_lists.is_empty()
+                && planned.refill_lists.is_empty(),
+            "the scene hands its pools back whole"
+        );
+        let pooled: Vec<_> = spares
+            .uniform_lists
+            .iter()
+            .map(|list| list.as_ptr())
+            .collect();
+        assert_eq!(pooled.len(), 2, "leftover and the draw's list pool");
+        assert!(pooled.contains(&leftover) && pooled.contains(&uniforms_ptr));
+        assert!(
+            spares
+                .uniform_lists
+                .iter()
+                .all(|list| list.is_empty() && list.capacity() >= 5),
+            "pooled uniforms stand cleared at their capacity"
+        );
+        assert_eq!(spares.texture_lists.len(), 1);
+        assert_eq!(spares.texture_lists[0].as_ptr(), textures_ptr);
+        assert!(spares.texture_lists[0].is_empty());
+        assert_eq!(spares.refill_lists.len(), 1);
+        assert_eq!(spares.refill_lists[0].as_ptr(), refills_ptr);
+        assert!(spares.refill_lists[0].is_empty());
+        let planned = PlannedScene::assemble(assembly(), &mut spares);
+        assert_eq!(planned.uniform_lists.len(), 2, "next scene takes the pool");
+        assert_eq!(planned.texture_lists.len(), 1);
+        assert_eq!(planned.refill_lists.len(), 1);
+    }
 
     fn assembly() -> SceneAssembly {
         SceneAssembly {

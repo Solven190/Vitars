@@ -6,7 +6,11 @@ use super::*;
 /// The descriptor reconstructed from the standing
 /// surfaces' overlay, mixed plane injections included,
 /// or `None` where no candidate, plane shape or exact
-/// overlay spelling serves it. Materialisations and
+/// overlay spelling serves it. The exact spelling and
+/// the reconstruction answer from `verdict`, the
+/// judgement's carried overlay verdict, so a
+/// conversion that fell through leaves them nothing
+/// to spell again. Materialisations and
 /// plane crossings are counted into `claimed` as they
 /// are paid.
 #[allow(clippy::too_many_arguments)]
@@ -21,6 +25,7 @@ pub(super) fn substitute_overlay(
     live: &mut [LiveColour],
     claiming: Option<usize>,
     support: ConvertSupport,
+    verdict: &mut OverlayVerdict,
     materialize: &dyn Fn(&[ColourRef]) -> Result<Vec<Arc<[u8]>>, VulkanError>,
     plane_bytes: &dyn Fn(&PlaneRequest<'_>) -> Result<Option<PlaneBytes>, VulkanError>,
     plane_cache: &mut Vec<(PlaneWriter, PlaneBytes)>,
@@ -78,7 +83,7 @@ pub(super) fn substitute_overlay(
     // and a full readback for nothing.
     let overlay = if candidate
         && (!plane_shaped || at_live_base)
-        && (mixed_injects || exact_overlay_sample(tex, standing_surfaces))
+        && (mixed_injects || verdict.covers(tex, standing_surfaces, &[]))
     {
         let touching: Vec<TargetSurface> = standing
             .iter()
@@ -182,13 +187,18 @@ pub(super) fn substitute_overlay(
                 }
             }
             let recon_started = std::time::Instant::now();
-            let bytes =
-                mixed_overlay_sample_bytes(tex, &surfaces, plan, plane_cache);
+            let bytes = mixed_overlay_sample_bytes_judged(
+                tex,
+                &surfaces,
+                plan,
+                plane_cache,
+                verdict,
+            );
             claimed.split.recon += recon_started.elapsed();
             bytes
         } else {
             let recon_started = std::time::Instant::now();
-            let bytes = overlay_sample_bytes(tex, &surfaces);
+            let bytes = overlay_sample_bytes_judged(tex, &surfaces, verdict);
             claimed.split.recon += recon_started.elapsed();
             bytes
         }

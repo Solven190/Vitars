@@ -326,14 +326,15 @@ impl<'a> SubstituteScan<'a> {
                         ));
                         continue;
                     }
-                    let (plane_intersects, mixed, mixed_injects) = judge_mixed_plane(
-                        tex,
-                        range,
-                        plane_shaped,
-                        at_live_base,
-                        &self.standing_surfaces,
-                        self.writers,
-                    )?;
+                    let (plane_intersects, mixed, mixed_injects, mut overlay_verdict) =
+                        judge_mixed_plane(
+                            tex,
+                            range,
+                            plane_shaped,
+                            at_live_base,
+                            &self.standing_surfaces,
+                            self.writers,
+                        )?;
                     let direct_at = direct_standing_bind(tex, &self.standing, self.live);
                     if !mixed_injects
                         && let Some(gpu) = direct_at
@@ -399,6 +400,18 @@ impl<'a> SubstituteScan<'a> {
                     // bytes over it from the retained depth
                     // image, so neither surface crosses to the
                     // CPU for a boundary tail.
+                    // The judgement's overlay verdict,
+                    // seeded by the mixed plan's covers
+                    // spelling where a plan stands and
+                    // carried through the conversion, the
+                    // exact overlay and the reconstruction
+                    // behind it: whichever stage spells
+                    // coverage first, the rest answer from
+                    // it. A mixed judgement's verdict names
+                    // the plan's injections and answers the
+                    // mixed parts alone; the exact overlay
+                    // behind it is short-circuited by the
+                    // injections, never answered from it.
                     if !plane_shaped || at_live_base {
                         let claiming_at =
                             claiming.and_then(|index| self.standing.iter().position(|&held| held == index));
@@ -410,6 +423,7 @@ impl<'a> SubstituteScan<'a> {
                                     &self.standing_gpus,
                                     plan,
                                     self.support,
+                                    &mut overlay_verdict,
                                     &mut *self.plane_source,
                                     &mut *self.decode_ready,
                                     &mut *self.encode_ready,
@@ -422,6 +436,7 @@ impl<'a> SubstituteScan<'a> {
                                 &self.standing_gpus,
                                 claiming_at,
                                 self.support,
+                                &mut overlay_verdict,
                                 &mut *self.convert_ready,
                                 &mut *self.decode_ready,
                                 &mut *self.encode_ready,
@@ -460,6 +475,7 @@ impl<'a> SubstituteScan<'a> {
                         self.live,
                         claiming,
                         self.support,
+                        &mut overlay_verdict,
                         self.materialize,
                         self.plane_bytes,
                         &mut self.memo.plane_cache,

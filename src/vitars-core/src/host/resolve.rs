@@ -1,6 +1,6 @@
 use super::snapshots::{
-    StampDecline, StampDepDedup, StampSetOutcome, memo_sweep_stats, stack_offer_stats,
-    tex_read_stats,
+    StampDecline, StampDepDedup, StampSetOutcome, memo_sweep_stats, snapshot_content_hash,
+    stack_offer_stats, tex_read_stats,
 };
 use super::*;
 
@@ -1976,9 +1976,25 @@ fn carry_changed(
     StampStats::note(&stats.compare_carried);
     StampStats::note_by(&stats.compare_carried_bytes, bytes.len() as u64);
     crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
+    // The identity hashes the build's insert would pay
+    // over these buffers, paid here while the copy is
+    // hot where the plan named them owed. Counted on
+    // the same process-wide seam the insert counts on,
+    // so the log's hashed volume stays the whole volume
+    // whichever thread hashed it.
+    let hash = range.carry_hash.then(|| {
+        vitars_platform::gpu::note_texture_identity_hashed(bytes.len());
+        snapshot_content_hash(&bytes)
+    });
+    let held_hash = range.carry_held_hash.then(|| {
+        vitars_platform::gpu::note_texture_identity_hashed(range.held.len());
+        snapshot_content_hash(&range.held)
+    });
     Some(CarriedBytes {
         bytes,
         held: range.held.clone(),
+        hash,
+        held_hash,
         activity,
         base,
         generation,

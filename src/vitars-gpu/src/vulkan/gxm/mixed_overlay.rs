@@ -54,7 +54,9 @@ pub(super) struct MixedPlan {
 /// A descriptor judged against the mixed byte space:
 /// whether an earlier plane's bytes intersect its tight
 /// rows, the mixed plan spelling them where one does,
-/// and whether that plan injects. A plane byte no plan
+/// whether that plan injects, and the judgement's
+/// overlay verdict seeded with the plan's covers
+/// spelling where a plan stands. A plane byte no plan
 /// spells refuses here, before any colour answer.
 pub(super) fn judge_mixed_plane(
     tex: &GxmTexture,
@@ -63,7 +65,7 @@ pub(super) fn judge_mixed_plane(
     at_live_base: bool,
     standing_surfaces: &[TargetSurface],
     writers: &[ByteWriter],
-) -> PlanResult<(bool, Option<MixedPlan>, bool)> {
+) -> PlanResult<(bool, Option<MixedPlan>, bool, OverlayVerdict)> {
     // A descriptor crossing into an earlier
     // plane is judged against the mixed byte
     // space whole: where a plane byte wrote last
@@ -83,10 +85,21 @@ pub(super) fn judge_mixed_plane(
         }),
         ByteWriter::Colour(_) => false,
     });
-    let mixed = if plane_intersects && (!plane_shaped || at_live_base) {
-        mixed_overlay_plan(tex, standing_surfaces, writers)
+    // The plan proves itself by the covers judgement
+    // over its injected intervals, the same judgement
+    // the mixed byte and decode parts behind it ask:
+    // its shape seeds the verdict those parts and the
+    // reconstruction answer from, instead of each
+    // spelling shape and coverage again. A plan
+    // injecting nothing proved the plain judgement and
+    // seeds the plain stages; no plan seeds nothing.
+    let (mixed, verdict) = if plane_intersects && (!plane_shaped || at_live_base) {
+        match mixed_overlay_plan(tex, standing_surfaces, writers) {
+            Some((plan, shape)) => (Some(plan), OverlayVerdict::seeded(shape)),
+            None => (None, OverlayVerdict::default()),
+        }
     } else {
-        None
+        (None, OverlayVerdict::default())
     };
     let mixed_injects = mixed
         .as_ref()
@@ -101,7 +114,7 @@ pub(super) fn judge_mixed_plane(
         note_mixed_depth_overlap(tex, range, writers);
         return refuse(IneligibleReason::Texture);
     }
-    Ok((plane_intersects, mixed, mixed_injects))
+    Ok((plane_intersects, mixed, mixed_injects, verdict))
 }
 
 /// Judge `texture` against the mixed byte space
@@ -121,12 +134,14 @@ pub(super) fn judge_mixed_plane(
 /// already had. A tiled plane injects its origin
 /// segment alone and blocks the rest of its span,
 /// padding included: which texel a byte past the
-/// segment holds is not established.
+/// segment holds is not established. The shape its
+/// covers judgement proved stands beside the plan, to
+/// seed the verdict the stages behind it answer from.
 pub(super) fn mixed_overlay_plan(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
     writers: &[ByteWriter],
-) -> Option<MixedPlan> {
+) -> Option<(MixedPlan, OverlayShape)> {
     let shape = overlay_shape(texture, surfaces)?;
     let desc_tight = texture.width as usize * shape.desc_bpp;
     let lo = shape.rows.first().map_or(0, |row| row.0);
@@ -329,5 +344,5 @@ pub(super) fn mixed_overlay_plan(
         }
         claimed = merged;
     }
-    overlay_covers(&shape, surfaces, &injected).then_some(MixedPlan { injections })
+    overlay_covers(&shape, surfaces, &injected).then_some((MixedPlan { injections }, shape))
 }
