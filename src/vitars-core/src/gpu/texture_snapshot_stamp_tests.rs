@@ -2993,7 +2993,7 @@ fn stamp_declines_name_their_reason() {
         snaps.begin_scene();
         match snaps.set_validated_stamp_outcome(&lent, 0, key, 9, std::slice::from_ref(binding)) {
             StampSetOutcome::Miss(reason) => reason,
-            StampSetOutcome::Hit(_) => panic!("expected a decline"),
+            StampSetOutcome::Hit(..) => panic!("expected a decline"),
             StampSetOutcome::Activity => panic!("expected a decline, got activity"),
         }
     };
@@ -4536,7 +4536,7 @@ fn overlap_settle_chunks_geometry_and_counts_the_split() {
     );
     let report = settle.report(&st.async_resolve.stamp_stats());
     assert!(report.contains("flip settle: 1 settles 40 draws/settle"), "{report}");
-    assert!(report.contains("stamp hits 40 misses 0 backpressure 0"), "{report}");
+    assert!(report.contains("stamp hits 1 misses 0 backpressure 0"), "{report}");
     st.async_resolve.stop();
     worker.join().expect("stamp worker stops");
 }
@@ -5447,8 +5447,9 @@ fn a_write_after_compare_proof_is_seen_by_the_live_scene() {
 }
 
 /// Repeat sets in one job compare once: span-less draws take
-/// the converted previous answer and span repeats take the
-/// bindings-verified dedup outcome.
+/// the converted previous answer, span repeats take the
+/// stamp dedup's remembered miss and then the compare
+/// dedup's bindings-verified outcome.
 #[test]
 fn compare_dedups_repeat_sets_within_a_job() {
     let binding = stamp_binding();
@@ -5479,7 +5480,7 @@ fn compare_dedups_repeat_sets_within_a_job() {
         }
     }
     let s = stats.snapshot();
-    assert_eq!((s.misses, s.decline_dirty), (38, 38));
+    assert_eq!((s.misses, s.decline_dirty, s.stamp_dedup), (1, 1, 37));
     assert_eq!((s.compare_hits, s.compare_dedup), (1, 37));
     assert_eq!(s.compare_bytes, PAGE as u64, "one compare for forty draws");
 }
@@ -6014,6 +6015,166 @@ fn settle_compare_bench() {
             }
         );
     }
+}
+
+/// A set repeated non-consecutively in one prover job
+/// stamp-proves once: the guest ladder answers repeats from
+/// `valid_scene` and the compare pass dedups its outcomes,
+/// but the stamp pass rescanned every dependency of every
+/// repeat draw - alternating materials, the ordinary draw
+/// order, paid the full dirty scan, activity reads and
+/// stamp inserts per draw. A repeat takes the first proof's
+/// outcome, hit or miss, verified against the exact
+/// bindings; the deferred scene's list is the same list
+/// either way, and a miss still falls to the compare or the
+/// ladder exactly as the first did.
+#[test]
+fn a_repeated_set_stamp_proves_once_a_job() {
+    const LEN: usize = 32 * PAGE;
+    let mut mem = StampedMemory::new(1400 * PAGE, Counters::default());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let mut bindings = Vec::new();
+    let mut lists = Vec::new();
+    for i in 0..2 {
+        let addr = ((8 + i * 40) * PAGE) as u32;
+        mem.bytes[addr as usize..addr as usize + LEN].fill(3);
+        let key = fold_set_key(
+            9,
+            std::slice::from_ref(&TextureBinding {
+                unit: 0,
+                addr,
+                words: [0x1111_2222, 0x3333_4444, 0, 0],
+                from_precomputed: false,
+            }),
+        );
+        let (binding, list) = kept_set(
+            &mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, LEN, key, 9,
+        );
+        bindings.push(binding);
+        lists.push(list);
+    }
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    // Clean repeats: two proofs for thirty-two draws, every
+    // draw answering its own set's kept list.
+    snaps.lock().unwrap().begin_scene();
+    let tex: Vec<_> = (0..32)
+        .map(|i| deferred_tex(&bindings[i % 2], true))
+        .collect();
+    let mut job = StampJob::for_test(1, tex);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    for (i, out) in job.out.iter().enumerate() {
+        match out.as_ref().map(|t| &t.frag) {
+            Some(TexSet::Hit(list)) => {
+                assert!(Arc::ptr_eq(list, &lists[i % 2]), "draw {i} kept list")
+            }
+            _ => panic!("draw {i} stamp-proves"),
+        }
+    }
+    let s = stats.snapshot();
+    assert_eq!(
+        (s.hits, s.misses, s.stamp_dedup),
+        (2, 0, 30),
+        "one stamp proof a set a job"
+    );
+    // Dirty repeats with no lent memory to compare over: the
+    // miss is remembered too, so the decline scan runs once
+    // a set and every repeat still misses to the ladder.
+    for binding in &bindings {
+        mem.guest_store(binding.addr as usize, 3);
+    }
+    snaps.lock().unwrap().begin_scene();
+    let tex: Vec<_> = (0..32)
+        .map(|i| deferred_tex(&bindings[i % 2], true))
+        .collect();
+    let mut job = StampJob::for_test(2, tex);
+    let stats = StampStats::default();
+    prove_stamp_job(&snaps, &lent.handle(0), None, &mut job, &stats);
+    assert!(
+        job.out
+            .iter()
+            .all(|out| matches!(out.as_ref().map(|t| &t.frag), Some(TexSet::Miss(..)))),
+        "every dirty repeat misses to the ladder"
+    );
+    let s = stats.snapshot();
+    assert_eq!(
+        (s.hits, s.misses, s.stamp_dedup, s.decline_dirty, s.compare_no_lent),
+        (0, 2, 30, 2, 2),
+        "one stamp decline a set a job"
+    );
+}
+
+/// Repeated-set bench, ignored, local synthetic: fifty
+/// scenes of 512 draws cycling thirty-two clean 128 KiB
+/// sets, the alternating-material shape. Counts printed,
+/// not asserted, so the same bench runs before and after a
+/// dedup change; times are this host's, not a phone's.
+#[test]
+#[ignore]
+fn repeated_set_stamp_bench() {
+    const SETS: usize = 32;
+    const DRAWS: usize = 512;
+    const LEN: usize = 32 * PAGE;
+    const SCENES: usize = 50;
+    let mut mem = StampedMemory::new(1400 * PAGE, Counters::default());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let mut bindings = Vec::new();
+    for i in 0..SETS {
+        let addr = ((8 + i * 40) * PAGE) as u32;
+        mem.bytes[addr as usize..addr as usize + LEN].fill(3);
+        let key = fold_set_key(
+            9,
+            std::slice::from_ref(&TextureBinding {
+                unit: 0,
+                addr,
+                words: [0x1111_2222, 0x3333_4444, 0, 0],
+                from_precomputed: false,
+            }),
+        );
+        let (binding, _) = kept_set(
+            &mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, LEN, key, 9,
+        );
+        bindings.push(binding);
+    }
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    let stats = StampStats::default();
+    let mut prove_total = std::time::Duration::ZERO;
+    for scene in 0..SCENES {
+        snaps.lock().unwrap().begin_scene();
+        let tex: Vec<_> = (0..DRAWS)
+            .map(|i| deferred_tex(&bindings[i % SETS], true))
+            .collect();
+        let mut job = StampJob::for_test(scene as u64 + 1, tex);
+        let started = std::time::Instant::now();
+        prove_stamp_job(
+            &snaps,
+            &lent.handle(0),
+            Some((&mut mem, 0)),
+            &mut job,
+            &stats,
+        );
+        prove_total += started.elapsed();
+        assert!(
+            job.out
+                .iter()
+                .all(|out| matches!(out.as_ref().map(|t| &t.frag), Some(TexSet::Hit(_))))
+        );
+    }
+    let s = stats.snapshot();
+    eprintln!(
+        "repeated set stamp bench (local synthetic): {SCENES} scenes of {DRAWS} draws cycling {SETS} clean sets, prover {prove_total:?}, stamp hits {}, misses {}, stamp dedup {}",
+        s.hits, s.misses, s.stamp_dedup
+    );
 }
 
 /// Compare-record bench, ignored, local synthetic: the

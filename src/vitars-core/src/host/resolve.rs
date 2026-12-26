@@ -391,6 +391,10 @@ impl SettleStatsSnapshot {
 pub struct StampStats {
     pub(super) hits: std::sync::atomic::AtomicU64,
     pub(super) misses: std::sync::atomic::AtomicU64,
+    /// Repeat sets one job's stamp dedup answered from the
+    /// first proof's outcome, hit or miss, instead of
+    /// rescanning every dependency per draw.
+    pub(super) stamp_dedup: std::sync::atomic::AtomicU64,
     pub(super) activity_declines: std::sync::atomic::AtomicU64,
     pub(super) retries: std::sync::atomic::AtomicU64,
     pub(super) queued: std::sync::atomic::AtomicU64,
@@ -442,6 +446,7 @@ pub struct StampStats {
 pub struct StampStatsSnapshot {
     pub hits: u64,
     pub misses: u64,
+    pub stamp_dedup: u64,
     pub activity_declines: u64,
     pub retries: u64,
     pub queued: u64,
@@ -477,6 +482,7 @@ impl StampStats {
         StampStatsSnapshot {
             hits: self.hits.load(Relaxed),
             misses: self.misses.load(Relaxed),
+            stamp_dedup: self.stamp_dedup.load(Relaxed),
             activity_declines: self.activity_declines.load(Relaxed),
             retries: self.retries.load(Relaxed),
             queued: self.queued.load(Relaxed),
@@ -542,11 +548,12 @@ impl StampStatsSnapshot {
     pub fn report(&self) -> String {
         let tex = tex_read_stats();
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
+            "stamp prover: queued {} applied {} hits {} misses {} stamp-dedup {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
             self.queued,
             self.applied,
             self.hits,
             self.misses,
+            self.stamp_dedup,
             self.activity_declines,
             self.retries,
             self.backpressure,
@@ -1453,6 +1460,28 @@ fn prove_tex_chunks(
     let _t = crate::perf::scope(crate::perf::Phase::DrawTextureBind);
     let (mut prev, mut prev_vert, mut raw) = (None, None, Vec::new());
     let mut tex_out = Vec::with_capacity(tex.len());
+    // One stamp proof a distinct set a job, as the compare
+    // pass below dedups its outcomes and the guest ladder
+    // answers repeats from `valid_scene`: a repeat draw of
+    // one set in this deferred scene takes the first proof's
+    // outcome, verified against the exact bindings, instead
+    // of rescanning every dependency - dirty pages, landing
+    // accounting either side, stamp inserts - per draw.
+    // Alternating materials are the ordinary draw order and
+    // only consecutive repeats took the span-less shortcut.
+    // The list is this scene's either way; a remembered miss
+    // still falls to the compare or the ladder exactly as
+    // the first did, and a hit's dropped units re-note on
+    // the cadence a re-proof would have kept. The guest
+    // ladder's own form is untouched: under parallel resumes
+    // it must re-prove against a peer core's stores.
+    let mut stamp_dedup: FxHashMap<
+        (u64, u64),
+        Vec<(
+            Arc<[TextureBinding]>,
+            Option<(Arc<[crate::capture::BoundTexture]>, Arc<[u8]>)>,
+        )>,
+    > = FxHashMap::default();
     for draws in tex.chunks(chunk) {
         let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
         crate::perf::snaps_taken(crate::site!());
@@ -1462,7 +1491,27 @@ fn prove_tex_chunks(
             &mut prev,
             &mut prev_vert,
             &mut raw,
-            &mut |snaps, key, tag, binds| stamp_validate(snaps, stamps, stats, key, tag, binds),
+            &mut |snaps, key, tag, binds| {
+                if let Some(outcome) = stamp_dedup
+                    .get(&(key, tag))
+                    .and_then(|seen| seen.iter().find(|(held, _)| **held == *binds))
+                    .map(|(_, outcome)| outcome.clone())
+                {
+                    StampStats::note(&stats.stamp_dedup);
+                    return outcome.map(|(list, drop_codes)| {
+                        for &code in &*drop_codes {
+                            note_texture_drop(code as usize);
+                        }
+                        list
+                    });
+                }
+                let outcome = stamp_validate(snaps, stamps, stats, key, tag, binds);
+                stamp_dedup
+                    .entry((key, tag))
+                    .or_default()
+                    .push((binds.into(), outcome.clone()));
+                outcome.map(|(list, _)| list)
+            },
         ));
     }
     // The compare pass, in draw order: a span-less draw takes
@@ -1822,12 +1871,12 @@ fn stamp_validate(
     key: u64,
     tag: u64,
     binds: &[TextureBinding],
-) -> Option<Arc<[crate::capture::BoundTexture]>> {
+) -> Option<(Arc<[crate::capture::BoundTexture]>, Arc<[u8]>)> {
     for attempt in 1..=STAMP_MAX_ATTEMPTS {
         match snaps.set_validated_stamp_outcome(stamps.map(), stamps.base(), key, tag, binds) {
-            StampSetOutcome::Hit(list) => {
+            StampSetOutcome::Hit(list, drop_codes) => {
                 StampStats::note(&stats.hits);
-                return Some(list);
+                return Some((list, drop_codes));
             }
             StampSetOutcome::Miss(reason) => {
                 StampStats::note(&stats.misses);

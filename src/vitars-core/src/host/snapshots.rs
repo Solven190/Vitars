@@ -192,7 +192,10 @@ pub(super) enum StampDecline {
 /// overlapped the scan - the one decline a bounded retry can
 /// turn into a proof, since the landing itself is brief.
 pub(super) enum StampSetOutcome {
-    Hit(Arc<[crate::capture::BoundTexture]>),
+    /// The kept list and its dropped units' codes, so a
+    /// repeat answered from a job dedup re-notes the drops
+    /// on the same cadence a re-proof would have.
+    Hit(Arc<[crate::capture::BoundTexture]>, Arc<[u8]>),
     Miss(StampDecline),
     Activity,
 }
@@ -4018,9 +4021,11 @@ impl TextureSnapshots {
     /// draw with a list proven for the live scene without a
     /// dirty check; writing it would let the live scene skip
     /// its own check on this proof's strength. Every call
-    /// therefore runs the dependency scans, and the guest
-    /// thread's next `set_validated` re-proves once more -
-    /// cheaply, from the stamps this proof refreshed.
+    /// therefore runs the dependency scans - a repeat set in
+    /// one prover job is answered by that job's dedup before
+    /// it reaches here - and the guest thread's next
+    /// `set_validated` re-proves once more, cheaply, from
+    /// the stamps this proof refreshed.
     ///
     /// The production caller is [`Self::set_validated_stamp_outcome`],
     /// which keeps the decline's reason for the bounded retry;
@@ -4036,7 +4041,7 @@ impl TextureSnapshots {
         bindings: &[TextureBinding],
     ) -> Option<Arc<[crate::capture::BoundTexture]>> {
         match self.set_validated_stamp_outcome(map, base, key, tag, bindings) {
-            StampSetOutcome::Hit(list) => Some(list),
+            StampSetOutcome::Hit(list, _) => Some(list),
             StampSetOutcome::Miss(_) | StampSetOutcome::Activity => None,
         }
     }
@@ -4080,7 +4085,7 @@ impl TextureSnapshots {
             };
             (e.list.clone(), e.drop_codes.clone())
         };
-        let mut outcome = StampSetOutcome::Hit(list);
+        let mut outcome = StampSetOutcome::Hit(list, drop_codes.clone());
         // A panic inside the scan (the stamp worker's tex-failed
         // post) must not strand the borrowed deps: put them back
         // before resuming, so the guest ladder that recovers the
@@ -4110,7 +4115,7 @@ impl TextureSnapshots {
                 }
             }
         }));
-        if matches!(outcome, StampSetOutcome::Hit(_)) {
+        if matches!(outcome, StampSetOutcome::Hit(..)) {
             for dep in &deps {
                 if let Some(e) = self.decoded.get_mut(&dep.key) {
                     e.used_frame = self.frame_seq;
@@ -4121,14 +4126,14 @@ impl TextureSnapshots {
             e.deps = Some(deps);
             // Recency only: `valid_scene` stays the guest
             // thread's, as the note above requires.
-            if matches!(outcome, StampSetOutcome::Hit(_)) {
+            if matches!(outcome, StampSetOutcome::Hit(..)) {
                 e.proven_frame = self.frame_seq;
             }
         }
         if let Err(payload) = proved {
             std::panic::resume_unwind(payload);
         }
-        if matches!(outcome, StampSetOutcome::Hit(_)) {
+        if matches!(outcome, StampSetOutcome::Hit(..)) {
             for &code in &*drop_codes {
                 note_texture_drop(code as usize);
             }
