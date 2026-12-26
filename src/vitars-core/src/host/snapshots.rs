@@ -211,8 +211,14 @@ pub(super) enum StampSetOutcome {
 }
 
 /// One dependency's stamp proof, in the same three forms.
+/// A proof carries the landing accounting's completed count
+/// from its own after-scan read beside the stamp it earned:
+/// the compare a sibling dependency falls to may skip
+/// re-scanning this range only while that count stands, so
+/// the count it checks against is the proof's, not a later
+/// read a landing could have completed inside.
 pub(super) enum StampProof {
-    Proven((u8, u64)),
+    Proven((u8, u64), u64),
     Declined(StampDecline),
     Activity,
 }
@@ -258,12 +264,52 @@ enum StampDepVerdict {
         recorded: u8,
         scene_stamp: u8,
         generation: u64,
+        /// Landings completed over the range at the proof's
+        /// after-scan accounting read - see [`StampProof`].
+        completed: u64,
     },
     Dirty {
         held: Arc<[u8]>,
         recorded: u8,
         generation: u64,
     },
+}
+
+impl StampDepDedup {
+    /// The completed count a clean verdict for this range
+    /// proved under, where one transfers to a compare naming
+    /// its dirty runs since `recorded`: same range and held
+    /// buffer, same generation, and the verdict proved clean
+    /// since an epoch at or under `recorded`, so no page the
+    /// compare would name is dirty. The caller still checks
+    /// the landing accounting against the count returned -
+    /// a landing completing after the proof may have written
+    /// the range, and only an unchanged count says none did.
+    pub(super) fn proven_clean_completed(
+        &self,
+        base: u32,
+        addr: u32,
+        len: usize,
+        held: &Arc<[u8]>,
+        recorded: u8,
+        generation: u64,
+    ) -> Option<u64> {
+        match self.verdicts.get(&(base, addr, len, held.as_ptr() as usize)) {
+            Some(StampDepVerdict::Proven {
+                held: proven,
+                recorded: since,
+                generation: proven_generation,
+                completed,
+                ..
+            }) if Arc::ptr_eq(proven, held)
+                && *proven_generation == generation
+                && *since <= recorded =>
+            {
+                Some(*completed)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Epoch arms that offered the stacks, and stack pages offered
@@ -1132,7 +1178,8 @@ impl TextureSnapshots {
             let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
             map.dirty_since(off as usize, snap.1, recorded) == Some(false)
         };
-        if map.stamp_activity_range(off as usize, snap.1) != activity {
+        let after = map.stamp_activity_range(off as usize, snap.1);
+        if after != activity {
             return StampProof::Activity;
         }
         if !clean {
@@ -1159,7 +1206,7 @@ impl TextureSnapshots {
                 self.checked_this_scene.insert(snap);
             }
         }
-        StampProof::Proven((self.scene_stamp, self.stamp_generation))
+        StampProof::Proven((self.scene_stamp, self.stamp_generation), after.completed)
     }
 
     /// A copied stamp in the current generation's numbering,
@@ -1235,6 +1282,7 @@ impl TextureSnapshots {
                 recorded: since,
                 scene_stamp,
                 generation,
+                completed,
             }) if Arc::ptr_eq(proven, held)
                 && *generation == self.stamp_generation
                 && *scene_stamp == self.scene_stamp
@@ -1253,7 +1301,10 @@ impl TextureSnapshots {
                         self.checked_this_scene.insert(snap);
                     }
                 }
-                return StampProof::Proven((self.scene_stamp, self.stamp_generation));
+                return StampProof::Proven(
+                    (self.scene_stamp, self.stamp_generation),
+                    *completed,
+                );
             }
             Some(StampDepVerdict::Dirty {
                 held: declined,
@@ -1272,7 +1323,7 @@ impl TextureSnapshots {
             map, base, snap, stamp, used_frame, held, scene_scoped,
         );
         match &proof {
-            StampProof::Proven((scene_stamp, generation)) => {
+            StampProof::Proven((scene_stamp, generation), completed) => {
                 dedup.verdicts.insert(
                     key,
                     StampDepVerdict::Proven {
@@ -1280,6 +1331,7 @@ impl TextureSnapshots {
                         recorded,
                         scene_stamp: *scene_stamp,
                         generation: *generation,
+                        completed: *completed,
                     },
                 );
             }
@@ -1325,7 +1377,7 @@ impl TextureSnapshots {
             Some(p) => p.indices.clone(),
             None => held.clone(),
         };
-        let stamp = match match &mut dedup {
+        let (stamp, completed) = match match &mut dedup {
             Some(dedup) => self.prove_range_deduped(
                 dedup,
                 map,
@@ -1346,7 +1398,7 @@ impl TextureSnapshots {
                 scene_scoped,
             ),
         } {
-            StampProof::Proven(stamp) => stamp,
+            StampProof::Proven(stamp, completed) => (stamp, completed),
             declined => return declined,
         };
         if let Some(p) = palette {
@@ -1371,11 +1423,11 @@ impl TextureSnapshots {
                     scene_scoped,
                 ),
             } {
-                StampProof::Proven(stamp) => p.stamp = Some(stamp),
+                StampProof::Proven(stamp, _) => p.stamp = Some(stamp),
                 declined => return declined,
             }
         }
-        StampProof::Proven(stamp)
+        StampProof::Proven(stamp, completed)
     }
 
     /// [`Self::prove_inputs_clean_map`] on the guest thread.
@@ -1400,7 +1452,7 @@ impl TextureSnapshots {
             palette,
             true,
         ) {
-            StampProof::Proven(stamp) => Some(stamp),
+            StampProof::Proven(stamp, _) => Some(stamp),
             StampProof::Declined(_) | StampProof::Activity => None,
         }
     }
@@ -4303,7 +4355,7 @@ impl TextureSnapshots {
                     dep.palette.as_mut(),
                     false,
                 ) {
-                    StampProof::Proven(stamp) => dep.stamp = Some(stamp),
+                    StampProof::Proven(stamp, _) => dep.stamp = Some(stamp),
                     StampProof::Declined(reason) => {
                         outcome = StampSetOutcome::Miss(reason);
                         break;

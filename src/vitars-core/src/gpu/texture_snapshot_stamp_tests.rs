@@ -23,6 +23,8 @@ struct Counters {
     protect_ranges: Rc<RefCell<Vec<(usize, usize)>>>,
     /// Landing-accounting reads through the lent memory.
     activity_reads: Rc<Cell<u32>>,
+    /// Dirty-run scans named through the lent memory.
+    runs_scans: Rc<Cell<u32>>,
 }
 
 /// Guest memory with a working dirty map: one byte per page holding the epoch of the last
@@ -224,6 +226,7 @@ impl GuestMemory for StampedMemory {
         stamp: u8,
         out: &mut Vec<(usize, usize)>,
     ) -> Option<()> {
+        self.c.runs_scans.set(self.c.runs_scans.get() + 1);
         if len == 0 {
             return Some(());
         }
@@ -5617,6 +5620,90 @@ fn kept_sets_sharing_a_range(
     out
 }
 
+/// Kept sets each holding a clean dependency first and a
+/// second dependency beside it, every range distinct: the
+/// shape a compare pays for when one dependency of a set is
+/// written identically and the other is not written at all.
+fn kept_sets_clean_then_own(
+    mem: &mut StampedMemory,
+    snaps: &mut TextureSnapshots,
+    regs: &mut [u32; REG_COUNT],
+    vfp: &mut [u32; VFP_ARG_COUNT],
+    sets: usize,
+    clean_len: usize,
+) -> Vec<(Vec<TextureBinding>, Arc<[crate::capture::BoundTexture]>)> {
+    let words = [0x1111_2222, 0x3333_4444, 0, 0];
+    let mut out = Vec::new();
+    for i in 0..sets {
+        let clean = ((8 + i * 40) * PAGE) as u32;
+        let own = ((44 + i * 40) * PAGE) as u32;
+        mem.bytes[clean as usize..clean as usize + clean_len].fill(3);
+        mem.bytes[own as usize..own as usize + PAGE].fill(4);
+        let bindings = vec![
+            TextureBinding {
+                unit: 0,
+                addr: clean,
+                words,
+                from_precomputed: false,
+            },
+            TextureBinding {
+                unit: 1,
+                addr: own,
+                words,
+                from_precomputed: false,
+            },
+        ];
+        let ctx = ctx_over(regs, vfp, mem);
+        snaps.begin_scene();
+        let mut list = Vec::new();
+        for (unit, addr, len) in [(0, clean, clean_len), (1, own, PAGE)] {
+            let pixels = snaps.get_or_read(&ctx, addr, len);
+            let tex = crate::capture::BoundTexture {
+                unit,
+                base_format: 0x0c,
+                swizzle: 0,
+                tex_type: 3,
+                width: 64,
+                height: 64,
+                stride: 256,
+                faces: 1,
+                face_bytes: len as u32,
+                levels: 1,
+                declared_levels: 1,
+                data_addr: addr,
+                pixels,
+                pixels_id: 7,
+                u_addr_mode: 0,
+                v_addr_mode: 0,
+                lod_bias: 0,
+                lod_min: 0,
+                min_filter: 0,
+                mag_filter: 0,
+                mip_filter: 0,
+                gamma: 0,
+                yuv_profile: 0,
+            };
+            snaps.decoded.insert(
+                (addr, words),
+                DecodedEntry {
+                    res: Ok(tex.clone()),
+                    snap: Some((addr, len)),
+                    valid_scene: snaps.scene_seq,
+                    stamp: snaps.proof_stamp((addr, len)),
+                    used_frame: snaps.frame_seq,
+                    palette: None,
+                },
+            );
+            list.push(tex);
+        }
+        let list: Arc<[crate::capture::BoundTexture]> = list.into();
+        let key = fold_set_key(9, &bindings);
+        snaps.set_insert(key, 9, &bindings, list.clone());
+        out.push((bindings, list));
+    }
+    out
+}
+
 /// A sampler-block span binding every binding at its unit.
 fn sampler_span_of(bindings: &[TextureBinding]) -> Box<[u8]> {
     let mut span = vec![0u8; 16 * 24];
@@ -6425,6 +6512,167 @@ fn stamp_proof_dedups_a_dep_shared_across_sets_in_a_job() {
     );
     let s = stats.snapshot();
     assert_eq!((s.misses, s.decline_dirty, s.stamp_dep_dedup), (4, 4, 3));
+}
+
+/// A dependency the stamp proof proved clean in this job is
+/// not run-scanned again by the compare the set's other
+/// dependency fell to: the proof already scanned every page
+/// of it, and the compare naming its dirty runs rescanned
+/// them all to learn there are none, beside the landing
+/// accounting either side. The clean verdict transfers on
+/// the dep dedup's terms - same range, same held buffer,
+/// same generation, recorded at or after the epoch it proved
+/// clean since - and only while no landing has completed
+/// over the range since the proof's own accounting read, so
+/// a writer landing between the passes names its runs fresh
+/// exactly as it did before.
+#[test]
+fn compare_does_not_rescan_a_dep_the_proof_proved_clean() {
+    const SETS: usize = 4;
+    let c = Counters::default();
+    let mut mem = StampedMemory::new((16 + SETS * 40) * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let sets = kept_sets_clean_then_own(&mut mem, &mut snaps, &mut regs, &mut vfp, SETS, 32 * PAGE);
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    // The second dependency of each set written identically:
+    // the clean first dependency proves, the set declines
+    // dirty on the second, and the compare decides it.
+    for (bindings, _) in &sets {
+        mem.guest_store(bindings[1].addr as usize, 4);
+    }
+    snaps.lock().unwrap().begin_scene();
+    let tex: Vec<_> = sets
+        .iter()
+        .map(|(bindings, _)| {
+            Some(Box::new(DeferredTextures {
+                span: Some(sampler_span_of(bindings)),
+                fheader: 9,
+                want: 0,
+                albedo: None,
+                vert: None,
+            }))
+        })
+        .collect();
+    let mut job = StampJob::for_test(1, tex);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    for (out, (_, list)) in job.out.iter().zip(&sets) {
+        match out.as_ref().map(|t| &t.frag) {
+            Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, list)),
+            _ => panic!("every set answers its kept list"),
+        }
+    }
+    assert_eq!(
+        c.runs_scans.get(),
+        SETS as u32,
+        "only the dirty dependency of each set names its runs"
+    );
+    let s = stats.snapshot();
+    assert_eq!(
+        (s.misses, s.compare_hits, s.compare_recorded, s.compare_clean_dedup),
+        (4, 4, 4, 4)
+    );
+    // The recording stands: the next scene stamp-proves every
+    // set with no compare at all.
+    snaps.lock().unwrap().begin_scene();
+    let tex: Vec<_> = sets
+        .iter()
+        .map(|(bindings, _)| {
+            Some(Box::new(DeferredTextures {
+                span: Some(sampler_span_of(bindings)),
+                fheader: 9,
+                want: 0,
+                albedo: None,
+                vert: None,
+            }))
+        })
+        .collect();
+    let mut job = StampJob::for_test(2, tex);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    assert!(
+        job.out
+            .iter()
+            .all(|out| matches!(out.as_ref().map(|t| &t.frag), Some(TexSet::Hit(_)))),
+        "every set stamp-proves the next scene"
+    );
+    assert_eq!(stats.snapshot().hits, SETS as u64);
+}
+
+/// Clean-dep compare bench, ignored, local synthetic:
+/// thirty-two sets a scene, each a clean 128 KiB dependency
+/// beside a page written identically, re-dirtied every scene
+/// so every scene stamp-proves the clean dependency, declines
+/// on the written one and compare-proves the set. Run scans
+/// asserted exact, times this host's, not a phone's.
+#[test]
+#[ignore]
+fn clean_dep_compare_bench() {
+    const SETS: usize = 32;
+    const SCENES: usize = 50;
+    let c = Counters::default();
+    let mut mem = StampedMemory::new((16 + SETS * 40) * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let sets = kept_sets_clean_then_own(&mut mem, &mut snaps, &mut regs, &mut vfp, SETS, 32 * PAGE);
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    let stats = StampStats::default();
+    let started = std::time::Instant::now();
+    for scene in 0..SCENES {
+        for (bindings, _) in &sets {
+            mem.guest_store(bindings[1].addr as usize, 4);
+        }
+        snaps.lock().unwrap().begin_scene();
+        let tex: Vec<_> = sets
+            .iter()
+            .map(|(bindings, _)| {
+                Some(Box::new(DeferredTextures {
+                    span: Some(sampler_span_of(bindings)),
+                    fheader: 9,
+                    want: 0,
+                    albedo: None,
+                    vert: None,
+                }))
+            })
+            .collect();
+        let mut job = StampJob::for_test(scene as u64 + 1, tex);
+        prove_stamp_job(
+            &snaps,
+            &lent.handle(0),
+            Some((&mut mem, 0)),
+            &mut job,
+            &stats,
+        );
+        assert!(
+            job.out
+                .iter()
+                .all(|out| matches!(out.as_ref().map(|t| &t.frag), Some(TexSet::Hit(_))))
+        );
+    }
+    let s = stats.snapshot();
+    eprintln!(
+        "clean dep compare bench (local synthetic): {SCENES} scenes of {SETS} sets, clean 128 KiB dep beside a dirty page, prover {:?}, runs scans {}, compare hits {}, compare bytes {}",
+        started.elapsed(),
+        c.runs_scans.get(),
+        s.compare_hits,
+        s.compare_bytes
+    );
+    assert_eq!(s.compare_hits, (SETS * SCENES) as u64);
 }
 
 /// Shared-dep stamp bench, ignored, local synthetic:

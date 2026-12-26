@@ -431,6 +431,12 @@ pub struct StampStats {
     /// them again - the shared-dependency repeat the set
     /// dedup cannot see, named beside the bytes it saves.
     pub(super) compare_range_dedup: std::sync::atomic::AtomicU64,
+    /// Ranges a job's compare answered from the stamp
+    /// proof's clean verdict on the same range instead of
+    /// naming their dirty runs again - the clean dependency
+    /// beside the written one a set fell to the compare on,
+    /// named beside the scans it saves.
+    pub(super) compare_clean_dedup: std::sync::atomic::AtomicU64,
     pub(super) compare_declines: std::sync::atomic::AtomicU64,
     /// Declines the compare decided by differing bytes, whose
     /// changed range rides the miss to the apply rebuild.
@@ -477,6 +483,7 @@ pub struct StampStatsSnapshot {
     pub compare_hits: u64,
     pub compare_dedup: u64,
     pub compare_range_dedup: u64,
+    pub compare_clean_dedup: u64,
     pub compare_declines: u64,
     pub compare_changed: u64,
     pub compare_no_lent: u64,
@@ -515,6 +522,7 @@ impl StampStats {
             compare_hits: self.compare_hits.load(Relaxed),
             compare_dedup: self.compare_dedup.load(Relaxed),
             compare_range_dedup: self.compare_range_dedup.load(Relaxed),
+            compare_clean_dedup: self.compare_clean_dedup.load(Relaxed),
             compare_declines: self.compare_declines.load(Relaxed),
             compare_changed: self.compare_changed.load(Relaxed),
             compare_no_lent: self.compare_no_lent.load(Relaxed),
@@ -563,7 +571,7 @@ impl StampStatsSnapshot {
     pub fn report(&self) -> String {
         let tex = tex_read_stats();
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} stamp-dedup {} stamp-dep-dedup {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-range-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
+            "stamp prover: queued {} applied {} hits {} misses {} stamp-dedup {} stamp-dep-dedup {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-range-dedup {} compare-clean-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
             self.queued,
             self.applied,
             self.hits,
@@ -586,6 +594,7 @@ impl StampStatsSnapshot {
             self.compare_hits,
             self.compare_dedup,
             self.compare_range_dedup,
+            self.compare_clean_dedup,
             self.compare_declines,
             self.compare_changed,
             self.compare_no_lent,
@@ -1596,6 +1605,7 @@ fn prove_tex_chunks(
                 stats,
                 &mut dedup,
                 &mut range_dedup,
+                &dep_dedup,
                 &mut scratch,
                 &mut compare_scratch,
                 t.fheader as u64,
@@ -1611,6 +1621,7 @@ fn prove_tex_chunks(
                 stats,
                 &mut dedup,
                 &mut range_dedup,
+                &dep_dedup,
                 &mut scratch,
                 &mut compare_scratch,
                 VERTEX_STAGE_TAG,
@@ -1634,6 +1645,7 @@ fn compare_convert(
     stats: &StampStats,
     dedup: &mut FxHashMap<(u64, u64), Vec<(Arc<[TextureBinding]>, CompareOutcome)>>,
     range_dedup: &mut RangeDedup,
+    dep_dedup: &StampDepDedup,
     scratch: &mut Vec<u8>,
     compare_scratch: &mut CompareScratch,
     tag: u64,
@@ -1687,6 +1699,7 @@ fn compare_convert(
             scratch,
             compare_scratch,
             range_dedup,
+            dep_dedup,
         ) {
             CompareRanges::Equal(recordable) => recordable,
             CompareRanges::Changed(addr, len) => {
@@ -1755,6 +1768,13 @@ struct CompareScratch {
     /// Landing accounting over each fresh range, taken
     /// after its arm and before its compare.
     activity: Vec<StampActivity>,
+    /// `(offset, len, completed)` per range answered from
+    /// the stamp proof's clean verdict: the recording
+    /// re-reads their accounting after the compare, as a
+    /// fresh range's is re-read, so a landing completing
+    /// over one while its siblings compared declines the
+    /// recording instead of being recorded over.
+    clean_skipped: Vec<(usize, usize, u64)>,
 }
 
 /// Live guest bytes against each held buffer, dirty runs
@@ -1803,9 +1823,14 @@ struct CompareScratch {
 /// A range an earlier set of the job decided is not
 /// named, armed or compared again - see [`RangeVerdict`]
 /// for the terms its verdict transfers on, recording
-/// included. The ranges counter and the arm spans count
-/// only the ranges actually compared, with the dedup
-/// counter beside them naming the repeats.
+/// included. A range this job's stamp proof proved clean
+/// is not named again either, on the dep dedup's terms and
+/// while no landing has completed over it since the
+/// proof's accounting read: its dirty runs are none, its
+/// bytes are the held buffer's, and a landing since the
+/// proof names them fresh instead. The ranges counter and
+/// the arm spans count only the ranges actually compared,
+/// with the dedup counters beside them naming the repeats.
 fn compare_ranges(
     mem: &mut (dyn GuestMemory + '_),
     base: u32,
@@ -1816,6 +1841,7 @@ fn compare_ranges(
     scratch: &mut Vec<u8>,
     compare: &mut CompareScratch,
     dedup: &mut RangeDedup,
+    dep_dedup: &StampDepDedup,
 ) -> CompareRanges {
     let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
     let mem_len = mem.len();
@@ -1852,6 +1878,7 @@ fn compare_ranges(
     // range repeated inside one plan is its own first
     // verdict, decided by the fresh compare below.
     compare.fresh.clear();
+    compare.clean_skipped.clear();
     let mut remembered_recordable = true;
     let mut remembered_changed: Option<(u32, usize)> = None;
     for (index, range) in ranges.iter().enumerate() {
@@ -1859,6 +1886,33 @@ fn compare_ranges(
         if compare.fresh.iter().any(|&at| key_of(&ranges[at]) == key) {
             StampStats::note(&stats.compare_range_dedup);
             continue;
+        }
+        // A range the stamp proof proved clean this job:
+        // naming its runs would rescan every page to learn
+        // there are none. The verdict transfers only while
+        // the landing accounting stands at the proof's own
+        // completed count with nothing in flight - a writer
+        // landing between the passes, or still landing,
+        // names its runs fresh below.
+        if let Some(recorded) = range.recorded
+            && let Some(off) = offset(range)
+            && let Some(completed) = dep_dedup.proven_clean_completed(
+                base,
+                range.addr,
+                range.held.len(),
+                &range.held,
+                recorded,
+                generation,
+            )
+        {
+            let activity = mem.stamp_activity_range(off, range.held.len());
+            if activity.quiescent() && activity.completed == completed {
+                StampStats::note(&stats.compare_clean_dedup);
+                compare
+                    .clean_skipped
+                    .push((off, range.held.len(), completed));
+                continue;
+            }
         }
         match dedup.get(&key) {
             Some(RangeVerdict::Equal {
@@ -1995,6 +2049,15 @@ fn compare_ranges(
                     stamp: plan_stamp,
                 },
             );
+        }
+        // A clean-skipped range's recording terms are the
+        // fresh ranges' own, read at the same point: no
+        // landing in flight over it and none completed
+        // since the proof's accounting read. The hit stands
+        // either way; only the recording declines.
+        for &(off, len, completed) in &compare.clean_skipped {
+            let activity = mem.stamp_activity_range(off, len);
+            recordable &= activity.quiescent() && activity.completed == completed;
         }
         recordable
     };
