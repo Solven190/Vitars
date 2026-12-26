@@ -1,0 +1,419 @@
+# Vulkan renderer restructure
+
+Design and gates for rebuilding the GXM on Vulkan renderer from zero.
+This document is the binding plan for that work. Code follows it; where
+code and this document disagree, one of them is fixed in the same commit
+that notices.
+
+## Decision
+
+The direct Vulkan renderer is rebuilt from zero, in one big commit,
+with the same current progress: every scene shape that renders today
+renders the same, every refusal that fires today still fires with the
+same name and count, and nothing the phone has proven is lost.
+
+Vita3K is the reference for organisation, shape and performance only:
+how its renderer is divided, what it caches, and where its per-frame
+cost sits. It is GPL and Vitars is MIT, so no code, tables or assets
+are copied from it. Behaviour is re-derived from GXM semantics and
+from Vitars own tests and phone logs.
+
+## Honest scope
+
+A from-zero renderer that preserves current progress is a programme,
+not one session. The current renderer is 49,559 non-test lines in 153
+files (170 files and 82,294 lines including 26,434 test lines), and
+its correctness is spread across refusal families, retained surfaces,
+MSAA grid handling and sampled-surface rules that took many phone
+cycles to prove. Rewriting that blind, in one sitting, would trade
+known behaviour for unknown behaviour.
+
+So the work is staged, and this document is stage zero:
+
+1. This design, with the target tree, the contracts that must not
+   change, and the gates each later step must pass.
+2. Oracle tests ported first: the existing test suite is the
+   specification of current progress (see Migration).
+3. The new renderer built beside the old one, dual-run against it on
+   lavapipe with pixel comparison.
+4. One big commit that swaps the new renderer in and deletes the old
+   tree, only after the gates below pass.
+5. Phone proof on the Samsung A15 before anything else is removed,
+   in particular before the wgpu twin is deleted.
+
+The one big commit is the swap, not the whole programme. Landing it
+safely is what the gates are for. No speed gain is claimed for this
+document or for the swap itself; gains are claimed only from measured
+frame times, old against new, on the same workload.
+
+## Why the current shape cannot stay
+
+Measured facts from the audit of the current tree:
+
+- 49,559 non-test lines in 153 files, median file 239 lines. The
+  division is by accident of growth, not by lifetime or responsibility.
+- 103 glob imports flatten the namespace, so ownership of a type or
+  function is not visible at its use site.
+- The same ladder shape repeats under different names: `chain_*`
+  (13 files, 3,088 lines), the convert ladder (16 files, 5,389 lines),
+  `depth_*` (12 files, 3,254 lines), the CPU reconstruction ladder
+  (25 files, 6,475 lines), a plan/record split spread over 13 + 15
+  files, and about 1,711 lines of diagnostics.
+- The wgpu twin is another 27,796 non-test lines. Its deletion is
+  gated (see Migration) and is not part of the swap commit.
+
+The reference shape is about 11 Vulkan files of 200 to 1,100 lines
+each, divided by lifetime: device and present, scene lifecycle,
+per-draw recording, three caches, translation tables, and the screen
+renderer. That division, not any of its code, is what Vitars adopts.
+
+## Target tree
+
+One module, `src/vitars-gpu/src/vulkan/`, 11 to 14 files. Each file
+owns one lifetime. Line budgets are non-test lines; most files land
+at 300 to 600, none above about 1,000. A file that wants to grow past
+its budget is split by responsibility, never by ladder step.
+
+| File | Budget | Owns |
+|---|---|---|
+| `mod.rs` | 150 | Public seam: renderer construction, scene entry, present entry, refusal reporting. Re-exports only. |
+| `device.rs` | 500 | Instance, device, queues, memory allocator, capability probing, persisted driver pipeline cache file. |
+| `frame.rs` | 500 | Frame slots, fences, semaphores, command pools, ring buffers for per-frame uploads. |
+| `scene.rs` | 600 | Scene lifecycle: prerender and render command pair, pass begin and end, draw submission order. |
+| `draw.rs` | 600 | Per-draw recording: state binding, vertex and index setup, draw and dispatch calls. |
+| `surface_cache.rs` | 700 | Colour and depth surfaces keyed by guest address range, framebuffer cache, casted texture views of surfaces. |
+| `texture_cache.rs` | 700 | Guest textures: identity proof, upload, format conversion, sampled views. |
+| `pipeline_cache.rs` | 600 | Pipeline key hash, dynamic state, async compile, disk cache. |
+| `translate.rs` | 800 | GXM to Vulkan translation tables: formats, blend, depth and stencil, raster, sampler state. |
+| `descriptors.rs` | 400 | Fixed descriptor set layouts, pooled frame-scoped sets, rewind after fences. |
+| `screen.rs` | 500 | Present: swapchain, scaling and filtering of the final surface. |
+| `refusal.rs` | 300 | The refusal contract: reason enum, counting, structured log records. |
+| `shader.rs` | 500 | SPIR-V module creation and the fixed SPIR-V rules below. |
+
+Tests live beside the file they test, in a `tests` submodule or a
+sibling `*_tests.rs`, and do not count against the budgets. There are
+no glob imports between these files; every use names its module.
+
+Total target: roughly 6,500 to 7,500 non-test lines, against 49,559
+today. That is a consequence of removing duplicated ladders, not a
+goal in itself. If a responsibility genuinely needs more, the budget
+is raised in this document with the reason, in the open.
+
+## Module responsibilities
+
+One renderer state owns everything with a lifetime longer than a
+scene: the device, the frame slots, the three caches (surface,
+texture, pipeline), the descriptor pools and the screen renderer.
+Nothing else owns Vulkan objects. Scenes and draws borrow from that
+state; they never create device-level objects of their own.
+
+- `device.rs` is the only file that talks to instance and device
+  creation. Capability decisions (features, limits, driver quirks for
+  Mali-G57 class hardware) are made here once and read elsewhere as
+  plain values.
+- `frame.rs` owns everything that rotates per frame in flight.
+- `scene.rs` owns one GXM scene from begin to end. It decides
+  eligibility as a whole (see Refusal contract) before recording
+  anything.
+- `draw.rs` records one draw at a time into the scene command buffer.
+  It allocates nothing per draw (see Descriptor discipline).
+- The three caches are the only places that create images, views,
+  framebuffers and pipelines. A cache hit is the normal path; a miss
+  is logged with its key.
+- `translate.rs` is pure: GXM state in, Vulkan state out, no device
+  handles, fully unit-testable without a GPU.
+- `refusal.rs` is the single definition of why a scene does not run
+  on Vulkan. No other file invents a reason.
+
+## Frame flow
+
+1. The guest submits a scene. `scene.rs` judges the whole scene
+   against the refusal contract first. An ineligible scene is refused
+   whole, named and counted, and falls back exactly as today. No
+   partial scene is ever recorded.
+2. An eligible scene records into a prerender and render command pair
+   in the current frame slot: prerender handles uploads, surface
+   transitions and casted views; render handles the passes and draws.
+3. Surfaces are acquired from the surface cache by guest address
+   range. Retained colour and depth contents are loaded, not cleared,
+   where the guest semantics say so; depth and stencil use
+   FORCE_LOAD and FORCE_STORE behaviour as today.
+4. Draws bind pipeline (pipeline cache), descriptors (pooled sets)
+   and vertex data (ring buffer), then record. State that Vulkan
+   allows as dynamic state stays dynamic and is not baked into the
+   pipeline key.
+5. Scene end stores surfaces back, schedules any materialisation the
+   guest will read, and submits. The frame slot fence marks when its
+   pools and ring space may be rewound.
+6. Present goes through `screen.rs`: the final surface is scaled and
+   filtered to the swapchain. Present never waits on scene work
+   beyond the frame slot fences.
+
+## Surface cache
+
+- Keyed by guest address range, separately for colour and depth,
+  matching how the guest names its render targets.
+- Retained surfaces: colour and depth contents survive between scenes
+  exactly as today. A surface is invalidated only by guest writes the
+  emulator observes, never by age alone.
+- Depth and stencil keep FORCE_LOAD and FORCE_STORE semantics.
+- MSAA surfaces keep the stored-grid expand and contract behaviour:
+  the guest-visible grid and the device grid are reconciled in this
+  cache, in one place, not per draw.
+- Casted textures: a surface sampled as a texture gets a casted view
+  from this cache. Sampled earlier surfaces keep all current cases:
+  direct, overlay, mixed, self-window and dest-input. Each case is a
+  named branch here with its own oracle test.
+- Framebuffers are cached by their attachment set and render pass,
+  and die with their surfaces.
+- The materialisation escape hatch stays: when the guest must read a
+  surface on the CPU, the cache materialises it and says so in the
+  log. It is a correctness path, not an error.
+
+## Texture cache
+
+- Identity is proven, not assumed: a cached texture is reused only
+  when the guest bytes and descriptor prove it is the same texture,
+  as today. A failed proof is an upload, not a guess.
+- Uploads go through the frame ring buffer where size allows, and
+  through a staged path otherwise. No per-draw allocation.
+- Format conversion lives here and in `translate.rs` only. The
+  convert ladder of the old tree (16 files) becomes one table-driven
+  conversion with per-format tests.
+
+## Pipeline cache
+
+- The key is a hash of the truncated pipeline record: only the state
+  Vulkan bakes into a pipeline. Dynamic state is excluded from the
+  key and set at record time.
+- Compilation is async where the driver allows, with the synchronous
+  path as the correctness fallback. A draw never waits on a compile
+  that could have started at scene begin; scene begin pre-warms the
+  pipelines its draws will need.
+- The persisted driver pipeline cache file keeps its current format
+  discipline: header validation and atomic saves, so a clean install
+  or a corrupt file costs a recompile, never a crash.
+- Binding layout is fixed and shared with `descriptors.rs`; a layout
+  change is a cache version change.
+
+## Descriptor discipline
+
+- Fixed set roles, defined once: one set for per-draw uniforms and
+  textures, one for storage and image bindings, as the binding layout
+  requires. Layouts are pre-created at device init.
+- Sets come from pools scoped to a frame slot and are rewound only
+  after that slot fence signals. No set is freed individually, and no
+  draw allocates a set outside the pool.
+- Descriptor writes are batched per draw into the pooled set. The
+  per-draw cost target is a handful of writes and one bind.
+
+## Frame slots
+
+- A fixed number of frames in flight (the reference shape uses a
+  MAX_FRAMES_RENDERING style constant; Vitars picks its count from
+  phone measurement, starting at 2).
+- Each slot owns its command pools, descriptor pool, ring buffer
+  segment and fence. Reuse waits on the fence, never on the whole
+  device.
+- Ring buffers and memory mapping are the only per-frame upload
+  mechanisms. Per-draw allocation of buffers, sets or command buffers
+  is a defect, and a test counts allocations on the recording path.
+
+## Refusal contract
+
+This contract does not change in the restructure. It is the progress
+the swap must preserve.
+
+- The 21 `IneligibleReason` refusal families stay, with the same
+  names, the same whole-scene judgement, and the same counting and
+  structured log records naming the condition and its values.
+- A refused scene falls back exactly as today. The new renderer does
+  not get to refuse more, or less, than the old one on the same
+  workload. Dual-run comparison checks refusal counts scene by scene,
+  not just pixels.
+- Removing a refusal family is separate work, done one family at a
+  time with its own tests, after the swap. It is never bundled into
+  the restructure.
+
+## SPIR-V rules
+
+Preserved exactly:
+
+- No ADJUST_COORDINATE_SPACE.
+- `force_loop_bounding` stays false.
+- SPIR-V 1.3 with f16 where the current path uses it.
+- The binding layout the pipeline and descriptor code share.
+
+These live in `shader.rs` as named constants with the reason beside
+each, so a future reader does not have to rediscover them from a
+black screen.
+
+## Migration sequence and gates
+
+Each step is a commit or a small series. A step does not start until
+the previous gate passes, and the swap does not land until every gate
+before it passes.
+
+1. **Design (this document).** Gate: reviewed against the audit facts
+   and the refusal contract.
+2. **Oracle tests ported first.** The current suite is the
+   specification: `vitars-gpu` has 510 `#[test]` functions, 55
+   ignored benches, 455 running by default. Before new renderer code,
+   the tests that pin refusal reasons, surface retention, MSAA grid
+   behaviour, sampled-surface cases, texture identity and SPIR-V
+   rules are identified and made runnable against either renderer.
+   Gate: the oracle set passes on the old renderer, unchanged.
+3. **New renderer beside the old.** Built file by file to the target
+   tree, behind the existing seam, selected by a knob that defaults
+   to the old renderer. Gate: workspace Clippy clean, oracle tests
+   pass against the new renderer.
+4. **Dual-run pixel comparison on lavapipe.** The same scenes render
+   through both renderers on the local software Vulkan and compare
+   pixel for pixel, with refusal counts compared scene by scene.
+   Gate: zero pixel differences on the oracle scenes, zero refusal
+   count differences, and the full `vitars-gpu` suite green under
+   lavapipe with `VITARS_REQUIRE_VULKAN=1`.
+5. **Speed measurement.** The ignored benches run old against new on
+   the same host, and the per-frame cost ledger (plan, compare,
+   substitute scan, submit) is compared. Gate: no measured regression
+   on the recording path; any regression is explained or fixed before
+   the swap, not after.
+6. **The swap: one big commit.** New renderer becomes the default,
+   old tree deleted in the same commit. Gate: gates 2 to 5 green on
+   the exact tree being committed, CI green after push.
+7. **Phone proof.** A build from the swap commit is tested on the
+   Samsung A15 in Uncharted and the other titles already used for
+   graphics proof. Gate: correct graphics and frame times at least
+   as good as the pre-swap build, judged from the phone log.
+8. **wgpu deletion, separately.** Only after refusal counts are zero
+   on the phone workload, graphics are phone-proven correct, shared
+   helpers are extracted, and Ali gives fresh say-so. The wgpu twin
+   (27,796 non-test lines) is never deleted as part of the swap.
+
+If a gate fails, work stops at that gate and the failure is reported
+with its evidence. The old renderer stays the default until gate 6,
+so a failed attempt costs nothing on the phone.
+
+## Performance ledger and arithmetic
+
+Current phone measurement (Samsung A15, Helio G99, Mali-G57,
+Uncharted heavy scene, about 14 FPS):
+
+| Cost | Time |
+|---|---|
+| Guest frame | 53.6 to 56.0 ms |
+| Vulkan compare | 12.9 to 13.6 ms |
+| Substitute scan | 6.8 to 8.4 ms |
+| Plan | 5.2 to 6.5 ms |
+| Submit | 4.1 to 4.9 ms |
+| 30 FPS budget | 33.3 ms |
+
+The arithmetic is the honest part: the guest frame alone, 53.6 to
+56.0 ms, already exceeds the whole 33.3 ms budget for 30 FPS. A
+Vulkan rewrite alone cannot reach 30 FPS in this scene, and this
+document does not claim it can.
+
+What the rewrite can buy:
+
+- The compare, substitute scan and plan costs (together roughly
+  25 to 28 ms of CPU work in the log) exist because the old shape
+  re-judges and re-plans what a cache keyed by address range and a
+  hash of truncated state would answer directly. The target shape
+  attacks exactly those: surface and texture identity by cache
+  lookup, pipeline identity by hash, eligibility judged once per
+  scene, no per-draw allocation. How much of the 25 to 28 ms that
+  removes is measured at gate 5 and on the phone at gate 7, not
+  promised here.
+- Submit cost falls if command recording is one pass with pooled
+  descriptors instead of plan then record.
+- Compile stalls fall if pipelines pre-warm at scene begin and the
+  persisted cache is hit.
+
+What it cannot buy:
+
+- Guest CPU time. The 53.6 to 56.0 ms guest frame needs its own
+  work (engine, HLE, threading) and is untouched by this design.
+- Mali-G57 GPU time for the scene itself. Correct graphics at native
+  resolution cost what they cost; the rewrite removes CPU overhead
+  around the GPU work, not the GPU work.
+- 30 FPS by itself. Reaching 30 needs the guest frame under budget
+  as well. The rewrite is necessary for the Vulkan side of that, and
+  not sufficient.
+
+Every speed claim after this document names its workload, its old
+and new numbers, and whether it was measured on the host, on
+lavapipe, or on the phone. Host and lavapipe numbers never stand in
+for phone FPS.
+
+## Test plan
+
+Exact commands, run from the repository root. Cargo is in
+`~/.cargo/bin`.
+
+Vulkan suite on lavapipe (the local software Vulkan; it proves
+correctness, never Mali behaviour or phone FPS):
+
+```sh
+VK_ICD_FILENAMES=$HOME/workspace/vitars-local-vulkan/lvp_icd.json \
+VITARS_REQUIRE_VULKAN=1 cargo test -p vitars-gpu --locked
+```
+
+Workspace Clippy, all targets, warnings denied:
+
+```sh
+VITARS_BOOST_DIR=$HOME/workspace/vitars-local-vulkan/boost-1.83.0 \
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+Benches (55 ignored tests) run explicitly, old against new, at
+gate 5:
+
+```sh
+VK_ICD_FILENAMES=$HOME/workspace/vitars-local-vulkan/lvp_icd.json \
+VITARS_REQUIRE_VULKAN=1 cargo test -p vitars-gpu --locked -- --ignored
+```
+
+CI (`android.yml`) runs workspace Clippy and the Android arm64 build.
+It runs no `cargo test`, so a green CI never proves the renderer; the
+lavapipe suite and the phone do. Each gate report states which of
+these actually ran.
+
+Fail-before, pass-after is the standard for any test added during the
+migration: a new oracle test must fail against the behaviour it pins
+down before it passes against the fix or the new renderer.
+
+## Risks
+
+- **Silent behaviour drift.** The old tree encodes phone-proven
+  behaviour that no test pins down yet. Mitigation: oracle tests
+  first (gate 2), dual-run pixel and refusal comparison (gate 4),
+  phone proof before deletions (gates 7 and 8).
+- **Refusal count changes.** A new renderer that quietly refuses
+  more scenes looks correct and runs slower through the fallback.
+  Mitigation: refusal counts are compared scene by scene at gate 4
+  and read from the phone log at gate 7.
+- **Mali driver differences.** Lavapipe passing proves nothing about
+  Mali-G57. Mitigation: capability decisions isolated in
+  `device.rs`, SPIR-V rules preserved as constants, phone proof as a
+  hard gate.
+- **Cache invalidation bugs.** Address-range surface keys and texture
+  identity proof are where stale graphics come from. Mitigation:
+  identity proof kept, invalidation only from observed guest writes,
+  sampled-surface cases each with an oracle test.
+- **Scope creep into guest performance.** The guest frame is the
+  bigger cost and the temptation is to chase it inside this work.
+  Mitigation: this programme is the Vulkan renderer only; guest work
+  is separate, and the ledger above keeps the two apart.
+- **The big commit hiding breakage.** One swap commit is what was
+  ordered, and it is also where review is hardest. Mitigation: the
+  commit contains no behaviour change that dual-run has not already
+  compared, and its message lists the gate evidence.
+- **Deleting the fallback early.** Without wgpu there is no safety
+  net for refused scenes. Mitigation: gate 8 conditions, in order,
+  with fresh say-so.
+
+## Next step
+
+Gate 2: identify and port the oracle tests, starting with the refusal
+families and the sampled-surface cases, and report the list before
+new renderer code begins.
