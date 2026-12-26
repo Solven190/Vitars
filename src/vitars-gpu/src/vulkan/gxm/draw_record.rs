@@ -4,35 +4,6 @@
 
 use super::*;
 
-/// The vertex bind already issued: its buffer and the
-/// bound offset under it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct BoundVertex {
-    buffer: vk::Buffer,
-    offset: u64,
-}
-
-/// The index bind already issued: its buffer, the bound
-/// offset under it and the element width it binds in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct BoundIndex {
-    buffer: vk::Buffer,
-    offset: u64,
-    ty: vk::IndexType,
-}
-
-/// The descriptor state already bound: the pipeline
-/// layout the sets bind through, the four set handles,
-/// and the dynamic offsets they bind with. Layouts are
-/// shared by shape, so a pipeline change to a variant
-/// of the same layout leaves the sets bound.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct BoundSets {
-    layout: vk::PipelineLayout,
-    sets: [vk::DescriptorSet; 4],
-    offsets: DynamicOffsets,
-}
-
 /// Record every planned draw in order, counting the binds
 /// it actually makes. The caller has begun the pass and
 /// ends it after; recording is on the live command buffer
@@ -52,7 +23,7 @@ pub(super) unsafe fn record_draws(
     resume_pass: Option<vk::RenderPass>,
     clears: &[vk::ClearValue],
 ) -> BindCounts {
-    let mut binds = BindCounts::default();
+    let mut sync = DrawSync::new();
     // SAFETY: as the caller's recording contract.
     unsafe {
         // Destination reads split the pass: the attachment
@@ -63,24 +34,6 @@ pub(super) unsafe fn record_draws(
         // too, and every draw dirties the copy again.
         let mut dest_dirty = true;
         let mut dest_copied = false;
-        // Dynamic state already bound: a run of draws
-        // through one pipeline at one viewport rebinds
-        // only its descriptor sets and buffers.
-        let mut bound_pipeline: Option<usize> = None;
-        let mut bound_sets: Option<BoundSets> = None;
-        // Vertex and index binds judge apart: an index
-        // placement moves `firstIndex`, not the bind,
-        // and a vertex placement moves `vertexOffset`
-        // past its bound remainder. Both stand across
-        // a destination copy, which binds nothing, and
-        // a self refill, whose conversion binds only
-        // the pipeline, sets, viewport and scissor
-        // reset below; stencil stands with them.
-        let mut bound_vertex: Option<BoundVertex> = None;
-        let mut bound_index: Option<BoundIndex> = None;
-        let mut bound_viewport: Option<[u32; 6]> = None;
-        let mut bound_scissor: Option<vk::Rect2D> = None;
-        let mut bound_stencil: Option<StencilRefs> = None;
         for ((draw, sets), offsets) in
             planned.draws.iter().zip(draw_sets).zip(draw_offsets)
         {
@@ -128,11 +81,11 @@ pub(super) unsafe fn record_draws(
                     .clear_values(clears);
                 d.cmd_begin_render_pass(command, &resume_begin, vk::SubpassContents::INLINE);
                 // The conversion bound its own pipeline,
-                // sets and dynamic viewport and scissor.
-                bound_pipeline = None;
-                bound_sets = None;
-                bound_viewport = None;
-                bound_scissor = None;
+                // sets and dynamic viewport and scissor;
+                // vertex, index and stencil binds stand
+                // across it, as they stand across a
+                // destination copy, which binds nothing.
+                sync.after_convert();
             }
             if draw.needs_dest && planned.dest_input {
                 // The input attachment reads the colour
@@ -277,126 +230,29 @@ pub(super) unsafe fn record_draws(
                 dest_copied = true;
             }
             let cached = &renderer.state.pipelines[draw.pipeline];
-            if bound_pipeline != Some(draw.pipeline) {
-                d.cmd_bind_pipeline(
-                    command,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    cached.pipeline
-                );
-                bound_pipeline = Some(draw.pipeline);
-                binds.pipeline += 1;
-            }
-            // Shared sets rebind only where a handle or
-            // a dynamic offset moved; a lone texture-set
-            // change binds set 2 alone.
-            let bound = BoundSets {
-                layout: cached.layout,
-                sets: *sets,
-                offsets: *offsets,
-            };
-            if bound_sets != Some(bound) {
-                let texture_only = bound_sets.is_some_and(|held| {
-                    held.layout == bound.layout
-                        && held.sets[0] == bound.sets[0]
-                        && held.sets[1] == bound.sets[1]
-                        && held.sets[3] == bound.sets[3]
-                        && held.offsets == bound.offsets
-                });
-                if texture_only {
-                    d.cmd_bind_descriptor_sets(
-                        command,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        cached.layout,
-                        2,
-                        &sets[2..3],
-                        &[],
-                    );
-                    binds.descriptor_texture += 1;
-                } else {
-                    d.cmd_bind_descriptor_sets(
-                        command,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        cached.layout,
-                        0,
-                        sets,
-                        &offsets.values[..offsets.count],
-                    );
-                    binds.descriptor_full += 1;
-                }
-                bound_sets = Some(bound);
-            }
-            let viewport = [
-                draw.viewport.x.to_bits(),
-                draw.viewport.y.to_bits(),
-                draw.viewport.width.to_bits(),
-                draw.viewport.height.to_bits(),
-                draw.viewport.min_depth.to_bits(),
-                draw.viewport.max_depth.to_bits(),
-            ];
-            if bound_viewport != Some(viewport) {
-                d.cmd_set_viewport(command, 0, &[draw.viewport]);
-                bound_viewport = Some(viewport);
-                binds.viewport += 1;
-            }
-            if bound_scissor != Some(draw.scissor) {
-                d.cmd_set_scissor(command, 0, &[draw.scissor]);
-                bound_scissor = Some(draw.scissor);
-                binds.scissor += 1;
-            }
-            if bound_stencil != Some(draw.stencil_refs) {
-                d.cmd_set_stencil_reference(
-                    command,
-                    vk::StencilFaceFlags::FRONT,
-                    draw.stencil_refs.front,
-                );
-                d.cmd_set_stencil_reference(
-                    command,
-                    vk::StencilFaceFlags::BACK,
-                    draw.stencil_refs.back,
-                );
-                bound_stencil = Some(draw.stencil_refs);
-                binds.stencil += 1;
-            }
-            let vertex_buffer = draw.vertex_buffer.unwrap_or(res.ring.arena_buffer());
-            let (vertex_bound, vertex_offset) =
-                vertex_bind(draw.vertex_offset, draw.packed_stride);
-            let vertex = BoundVertex {
-                buffer: vertex_buffer,
-                offset: vertex_bound,
-            };
-            if bound_vertex != Some(vertex) {
-                d.cmd_bind_vertex_buffers(command, 0, &[vertex_buffer], &[vertex_bound]);
-                bound_vertex = Some(vertex);
-                binds.vertex += 1;
-            }
-            let index_buffer = draw.index_buffer.unwrap_or(res.ring.arena_buffer());
-            let (index_bound, first_index) =
-                index_bind(draw.index_offset, draw.index_type);
-            let index = BoundIndex {
-                buffer: index_buffer,
-                offset: index_bound,
-                ty: draw.index_type,
-            };
-            if bound_index != Some(index) {
-                d.cmd_bind_index_buffer(
-                    command,
-                    index_buffer,
-                    index_bound,
-                    draw.index_type,
-                );
-                bound_index = Some(index);
-                binds.index += 1;
-            }
-            d.cmd_draw_indexed(
+            sync.record(
+                d,
                 command,
-                draw.index_count,
-                1,
-                first_index,
-                vertex_offset,
-                0,
+                &DrawRecord {
+                    pipeline_index: draw.pipeline,
+                    pipeline: cached.pipeline,
+                    layout: cached.layout,
+                    sets,
+                    offsets: *offsets,
+                    viewport: draw.viewport,
+                    scissor: draw.scissor,
+                    stencil_refs: draw.stencil_refs,
+                    vertex_buffer: draw.vertex_buffer.unwrap_or(res.ring.arena_buffer()),
+                    vertex_offset: draw.vertex_offset,
+                    packed_stride: draw.packed_stride,
+                    index_buffer: draw.index_buffer.unwrap_or(res.ring.arena_buffer()),
+                    index_offset: draw.index_offset,
+                    index_count: draw.index_count,
+                    index_type: draw.index_type,
+                },
             );
             dest_dirty = true;
         }
     }
-    binds
+    sync.binds()
 }

@@ -45,15 +45,6 @@ pub(super) struct SetGroup {
     pub(super) bindings: Vec<Binding>,
 }
 
-/// One draw's dynamic offsets, in binding order, with
-/// how many of the five slots bind: empty where its
-/// layouts are not dynamic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct DynamicOffsets {
-    pub(super) values: [u32; 5],
-    pub(super) count: usize,
-}
-
 /// The scene's draw descriptor sets, exact for pool
 /// accounting: groups, deduplicated texture sets, per-draw
 /// dynamic offsets, and the counts allocation and writes

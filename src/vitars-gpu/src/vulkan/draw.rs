@@ -22,6 +22,7 @@ use super::frame::{
     allocate_primary_command, begin_command, create_command_pool, create_fence, submit_locked,
     wait_fence,
 };
+use super::shader::{create_shader_module, wgsl_to_spirv};
 use super::{Device, VulkanError};
 
 use crate::present_scale::{
@@ -311,74 +312,6 @@ fn choose_depth_format(offered: &[(vk::Format, vk::FormatFeatureFlags)]) -> Opti
                 && features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
         })
     })
-}
-
-/// Translate WGSL to the SPIR-V words a Vulkan shader module takes. The
-/// module is validated before translation, so a shader the recompiler
-/// would not have shipped is refused here with its reason, never handed
-/// to the driver to reject opaquely. The direct shaders are authored in
-/// Vulkan clip space, so Naga's WebGPU coordinate adjustment, which
-/// negates position y by default, is off: left on it double-flipped
-/// guest scenes against the clip fixup's own y negation, and the
-/// present quad had to pre-flip to compensate.
-pub(crate) fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, VulkanError> {
-    wgsl_to_spirv_entry(wgsl, None)
-}
-
-/// As [`wgsl_to_spirv`], translating one named entry
-/// point alone where one is named: an elided fragment
-/// never reaches the words, so neither the SPIR-V
-/// writer nor the driver compiles its body.
-pub(crate) fn wgsl_to_spirv_entry(
-    wgsl: &str,
-    entry: Option<&str>,
-) -> Result<Vec<u32>, VulkanError> {
-    let module =
-        naga::front::wgsl::parse_str(wgsl).map_err(|e| VulkanError::Shader(e.to_string()))?;
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .map_err(|e| VulkanError::Shader(e.to_string()))?;
-    let mut options = naga::back::spv::Options {
-        // Float16 types need SPIR-V 1.3, which a device
-        // offering shader float16 (Vulkan 1.1 or newer)
-        // accepts; everything else stays at the 1.0 floor
-        // every device here was opened against.
-        lang_version: if wgsl.contains("enable f16") {
-            (1, 3)
-        } else {
-            (1, 0)
-        },
-        // No forced loop bounding. Naga's default wraps
-        // every loop in a 64-bit iteration counter - a
-        // vec2 load, compare, decrement and store on
-        // EVERY iteration, plus an extra break block -
-        // as a WebGPU safety measure against shaders
-        // that never terminate. These shaders are the
-        // guest's own and the renderer's conversions:
-        // a guest loop that never terminates hangs the
-        // console's GPU too, and the counter's bound is
-        // 2^64 iterations, which no watchdog lets a draw
-        // reach, so the counter changes no terminating
-        // program's result. It only taxes every
-        // iteration of every guest tap, bone and
-        // conversion loop, and its extra block stands
-        // between the driver and unrolling a fixed-trip
-        // loop.
-        force_loop_bounding: false,
-        ..Default::default()
-    };
-    options
-        .flags
-        .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
-    let pipeline = entry.map(|entry_point| naga::back::spv::PipelineOptions {
-        shader_stage: naga::ShaderStage::Vertex,
-        entry_point: entry_point.to_string(),
-    });
-    naga::back::spv::write_vec(&module, &info, &options, pipeline.as_ref())
-        .map_err(|e| VulkanError::Shader(e.to_string()))
 }
 
 /// Memory type the resource may use (`type_bits`) carrying every
@@ -1216,9 +1149,7 @@ fn create_textured_pipeline(
     res: &mut DrawResources,
 ) -> Result<(), VulkanError> {
     let words = textured_spirv(filter)?;
-    let module_info = vk::ShaderModuleCreateInfo::default().code(words);
-    // SAFETY: module_info and the words it borrows outlive the call.
-    res.shader_module = unsafe { d.create_shader_module(&module_info, None) }?;
+    res.shader_module = create_shader_module(d, words)?;
     let set_layouts = [descriptor_layout];
     // The fragment stage's source extent, present filter
     // mode and seam scale, thirty-two bytes every device

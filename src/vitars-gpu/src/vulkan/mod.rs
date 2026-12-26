@@ -28,10 +28,12 @@ mod device;
 mod device_formats;
 mod device_instance;
 mod draw;
+pub(crate) mod draw_sync;
 pub(crate) mod frame;
 mod gxm;
 pub(crate) mod refusal;
 pub(crate) mod scene;
+pub(crate) mod shader;
 pub(crate) mod translate;
 #[cfg(test)]
 pub(crate) mod oracle_fixtures;

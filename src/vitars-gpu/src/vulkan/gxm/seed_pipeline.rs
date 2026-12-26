@@ -304,9 +304,7 @@ impl GxmSceneRenderer {
         let mut layout = vk::PipelineLayout::null();
         let mut render_pass = vk::RenderPass::null();
         let built = (|| -> Result<vk::Pipeline, VulkanError> {
-            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
-            // SAFETY: module_info and the words it borrows outlive the call.
-            module = unsafe { d.create_shader_module(&module_info, None) }?;
+            module = create_shader_module(&d, &words)?;
             let layout_info = vk::PipelineLayoutCreateInfo::default();
             // SAFETY: layout_info outlives the call.
             layout = unsafe { d.create_pipeline_layout(&layout_info, None) }?;

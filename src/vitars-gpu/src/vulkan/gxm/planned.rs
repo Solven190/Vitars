@@ -5,13 +5,6 @@
 
 use super::*;
 
-/// A draw's stencil references, front face then back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct StencilRefs {
-    pub(super) front: u32,
-    pub(super) back: u32,
-}
-
 /// One sampled image a planned draw binds in set 2:
 /// its binding, the planned texture index and the
 /// sampler. The sampler binding follows the image
@@ -463,7 +456,7 @@ pub(super) struct PlannedScene {
     pub(super) window_fills: Vec<PlannedWindowFill>,
     /// Depth blocks already placed this scene, by exact
     /// key: identical blocks bind one offset.
-    pub(super) depth_blocks: vitars_platform::fasthash::FxHashMap<DepthBlockKey, u64>,
+    pub(super) depth_blocks: HashMap<DepthBlockKey, u64>,
     /// The offset each draw state already probed this
     /// scene, by state identity and bias tail: the
     /// block's head, pair and viewport verdict are the

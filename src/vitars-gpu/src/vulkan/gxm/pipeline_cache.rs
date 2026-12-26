@@ -211,10 +211,7 @@ impl GxmState {
         let entry = &mut self.spirv_cache[index];
         if entry.module == vk::ShaderModule::null() {
             let started = std::time::Instant::now();
-            let info = vk::ShaderModuleCreateInfo::default().code(&entry.words);
-            // SAFETY: info and the words it borrows outlive the call.
-            let created =
-                unsafe { device.create_shader_module(&info, None) }.map_err(VulkanError::from);
+            let created = create_shader_module(device, &entry.words);
             self.pipe_stats.driver_create += started.elapsed();
             entry.module = created?;
         }
@@ -232,11 +229,7 @@ impl GxmState {
         if self.trivial_fragment == vk::ShaderModule::null() {
             let words = wgsl_to_spirv("@fragment fn fs_main() {}")
                 .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
-            let info = vk::ShaderModuleCreateInfo::default().code(&words);
-            // SAFETY: info and the words it borrows outlive the call.
-            self.trivial_fragment =
-                unsafe { device.create_shader_module(&info, None) }
-                    .map_err(VulkanError::from)?;
+            self.trivial_fragment = create_shader_module(device, &words)?;
         }
         Ok(self.trivial_fragment)
     }
@@ -836,11 +829,7 @@ impl AuxShared {
         }
         let words = wgsl_to_spirv(wgsl)
             .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
-        let info = vk::ShaderModuleCreateInfo::default().code(&words);
-        // SAFETY: info and the words it borrows outlive the call.
-        let module =
-            unsafe { device.create_shader_module(&info, None) }
-                .map_err(VulkanError::from)?;
+        let module = create_shader_module(device, &words)?;
         self.modules.push((wgsl.to_string(), module));
         Ok(module)
     }

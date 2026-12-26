@@ -445,7 +445,7 @@ pub(super) fn dest_input_spirv(words: &[u32], multisampled: bool) -> Option<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vulkan::draw::wgsl_to_spirv;
+    use crate::vulkan::shader::wgsl_to_spirv;
 
     const WGSL: &str = "
         @group(2) @binding(0) var tex: texture_2d<f32>;

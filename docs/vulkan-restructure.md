@@ -486,5 +486,35 @@ split waits for the dual-run gate to prove it; planning
 and judging a scene, the record sequencing inside each
 half, surface registration at submission and the chain
 entry loop stay with the caches and draw recording that
-own their types. `draw.rs` is next, behind the existing
-seam with the old renderer still the default.
+own their types. `draw.rs` landed sixth under the staging
+name `draw_sync.rs`, because the old `draw.rs` still
+carries the present quad under the target draw name and
+push tooling cannot delete it in the same commit: the
+per-draw recording whole where it was one spelling - the
+bound pipeline, descriptor sets with the texture-only
+rebind, viewport by float bits, scissor, stencil
+references, vertex and index binds with their placement
+spellings, the indexed draw, the bind ledger, and the
+convert cut dropping only what the conversion bound -
+with the stencil references, dynamic offsets and bind
+counts it names, called by the old draw record so bind
+order, counts and the draw call are unchanged, and oracle
+tests pinning the sets decision, the convert cut and the
+viewport key. `shader.rs` landed with it, its target
+name free: WGSL to SPIR-V translation with the SPIR-V
+rules as named constants (no coordinate adjustment,
+`force_loop_bounding` false, SPIR-V 1.3 with f16 and the
+1.0 floor otherwise) and shader module creation, called
+by the present quad, the pipeline cache and the seed
+pipeline, so the words and modules are unchanged.
+Recorded as staying in the old tree: the present quad,
+its filter shaders and push spelling, the generic
+buffer and image helpers, and the swapchain stay in the
+old `draw.rs` and `swapchain.rs` until `screen.rs`, when
+`draw_sync.rs` takes the draw name; planning a draw, the
+destination-read copy and self-window refill that split
+the pass, and the seed, conversion and expansion records
+stay with the caches that own their types; the clip
+fixup judgement stays until the planned-draw types it
+names move. `surface_cache.rs` is next, behind the
+existing seam with the old renderer still the default.
