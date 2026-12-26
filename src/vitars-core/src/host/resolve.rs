@@ -420,6 +420,11 @@ pub struct StampStats {
     /// settle's ladder still paid for.
     pub(super) compare_hits: std::sync::atomic::AtomicU64,
     pub(super) compare_dedup: std::sync::atomic::AtomicU64,
+    /// Ranges a job's compare answered from an earlier
+    /// set's verdict on the same range instead of comparing
+    /// them again - the shared-dependency repeat the set
+    /// dedup cannot see, named beside the bytes it saves.
+    pub(super) compare_range_dedup: std::sync::atomic::AtomicU64,
     pub(super) compare_declines: std::sync::atomic::AtomicU64,
     /// Declines the compare decided by differing bytes, whose
     /// changed range rides the miss to the apply rebuild.
@@ -464,6 +469,7 @@ pub struct StampStatsSnapshot {
     pub decline_range: u64,
     pub compare_hits: u64,
     pub compare_dedup: u64,
+    pub compare_range_dedup: u64,
     pub compare_declines: u64,
     pub compare_changed: u64,
     pub compare_no_lent: u64,
@@ -500,6 +506,7 @@ impl StampStats {
             decline_range: self.decline_range.load(Relaxed),
             compare_hits: self.compare_hits.load(Relaxed),
             compare_dedup: self.compare_dedup.load(Relaxed),
+            compare_range_dedup: self.compare_range_dedup.load(Relaxed),
             compare_declines: self.compare_declines.load(Relaxed),
             compare_changed: self.compare_changed.load(Relaxed),
             compare_no_lent: self.compare_no_lent.load(Relaxed),
@@ -548,7 +555,7 @@ impl StampStatsSnapshot {
     pub fn report(&self) -> String {
         let tex = tex_read_stats();
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} stamp-dedup {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
+            "stamp prover: queued {} applied {} hits {} misses {} stamp-dedup {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-range-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
             self.queued,
             self.applied,
             self.hits,
@@ -569,6 +576,7 @@ impl StampStatsSnapshot {
             self.decline_range,
             self.compare_hits,
             self.compare_dedup,
+            self.compare_range_dedup,
             self.compare_declines,
             self.compare_changed,
             self.compare_no_lent,
@@ -1399,6 +1407,33 @@ enum CompareOutcome {
     Declined,
 }
 
+/// One range verdict a job's compare remembers, keyed by
+/// the range's address, held buffer and length: distinct
+/// sets sharing a dependency - alternating materials over
+/// one texture - take the first set's verdict on that range
+/// instead of naming its dirty runs, re-arming its pages
+/// and comparing its bytes again. The held buffer rides
+/// the verdict so its address cannot be reused by another
+/// buffer while the job remembers it, and a repeat checks
+/// the pointer, not the key alone. An equal verdict
+/// carries the generation and plan stamp it was proven
+/// under: recording a later set's stamp on its strength
+/// is exact only in that generation and at or under that
+/// stamp, the terms [`compare_ranges`] states.
+enum RangeVerdict {
+    Equal {
+        held: Arc<[u8]>,
+        recordable: bool,
+        generation: u64,
+        stamp: u8,
+    },
+    Changed(Arc<[u8]>),
+    Declined,
+}
+
+/// A job's remembered range verdicts - see [`RangeVerdict`].
+type RangeDedup = FxHashMap<(u32, usize, usize), RangeVerdict>;
+
 /// Bytes compared per chunk of one range. The snapshot lock is
 /// already released for the compare, so the chunk bounds the
 /// scratch a backing that cannot lend its bytes needs, and
@@ -1516,10 +1551,12 @@ fn prove_tex_chunks(
     }
     // The compare pass, in draw order: a span-less draw takes
     // the previous draw's converted answer, as the stamp pass
-    // cloned its unconverted one, and a repeat set takes the
-    // job dedup's outcome instead of comparing again.
+    // cloned its unconverted one, a repeat set takes the
+    // job dedup's outcome instead of comparing again, and a
+    // range distinct sets share takes its first verdict.
     let mut dedup: FxHashMap<(u64, u64), Vec<(Arc<[TextureBinding]>, CompareOutcome)>> =
         FxHashMap::default();
+    let mut range_dedup = RangeDedup::default();
     let mut scratch: Vec<u8> = Vec::new();
     let mut compare_scratch = CompareScratch::default();
     let mut prev: Option<TexSet> = None;
@@ -1539,6 +1576,7 @@ fn prove_tex_chunks(
                 lent_reborrow(&mut lent),
                 stats,
                 &mut dedup,
+                &mut range_dedup,
                 &mut scratch,
                 &mut compare_scratch,
                 t.fheader as u64,
@@ -1553,6 +1591,7 @@ fn prove_tex_chunks(
                 lent_reborrow(&mut lent),
                 stats,
                 &mut dedup,
+                &mut range_dedup,
                 &mut scratch,
                 &mut compare_scratch,
                 VERTEX_STAGE_TAG,
@@ -1575,6 +1614,7 @@ fn compare_convert(
     lent: Option<(&mut (dyn GuestMemory + '_), u32)>,
     stats: &StampStats,
     dedup: &mut FxHashMap<(u64, u64), Vec<(Arc<[TextureBinding]>, CompareOutcome)>>,
+    range_dedup: &mut RangeDedup,
     scratch: &mut Vec<u8>,
     compare_scratch: &mut CompareScratch,
     tag: u64,
@@ -1622,9 +1662,12 @@ fn compare_convert(
             mem,
             base,
             &plan.ranges,
+            plan.scene_stamp,
+            plan.generation,
             stats,
             scratch,
             compare_scratch,
+            range_dedup,
         ) {
             CompareRanges::Equal(recordable) => recordable,
             CompareRanges::Changed(addr, len) => {
@@ -1682,6 +1725,8 @@ enum CompareRanges {
 /// so the compare allocates none of them per set.
 #[derive(Default)]
 struct CompareScratch {
+    /// Range indices no remembered verdict answered.
+    fresh: Vec<usize>,
     /// `(range index, start, end)` per run to compare.
     runs: Vec<(usize, usize, usize)>,
     /// Absolute `(start, end)` spans to arm, merged.
@@ -1732,15 +1777,26 @@ struct CompareScratch {
 /// against the recording. A backing that tracks no epoch
 /// records nothing: its arming and accounting are the
 /// trait defaults' claims, not a map's.
+///
+/// A range an earlier set of the job decided is not
+/// named, armed or compared again - see [`RangeVerdict`]
+/// for the terms its verdict transfers on, recording
+/// included. The ranges counter and the arm spans count
+/// only the ranges actually compared, with the dedup
+/// counter beside them naming the repeats.
 fn compare_ranges(
     mem: &mut (dyn GuestMemory + '_),
     base: u32,
     ranges: &[super::snapshots::CompareRange],
+    plan_stamp: u8,
+    generation: u64,
     stats: &StampStats,
     scratch: &mut Vec<u8>,
     compare: &mut CompareScratch,
+    dedup: &mut RangeDedup,
 ) -> CompareRanges {
     let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
+    let mem_len = mem.len();
     let offset = |range: &super::snapshots::CompareRange| {
         range
             .addr
@@ -1748,21 +1804,81 @@ fn compare_ranges(
             .map(|off| off as usize)
             .filter(|off| {
                 off.checked_add(range.held.len())
-                    .is_some_and(|end| end <= mem.len())
+                    .is_some_and(|end| end <= mem_len)
             })
     };
-    // Validate every range before arming any: an unmapped
-    // range declines the compare whole, and arming a prefix
-    // of a declined plan would still be safe but is work
-    // no proof asked for.
-    for range in ranges {
-        if offset(range).is_none() {
+    let key_of = |range: &super::snapshots::CompareRange| {
+        (
+            range.addr,
+            range.held.as_ptr() as usize,
+            range.held.len(),
+        )
+    };
+    // Ranges an earlier set of this job already decided
+    // take that verdict: the same address, the same held
+    // buffer, the same deferred scene, exactly the terms a
+    // repeat set takes its first outcome on. A changed or
+    // declined verdict transfers whole. An equal verdict
+    // transfers its recording only in its own generation
+    // and at or under its plan stamp - a wrap or rebase
+    // renumbers the map the equality was read against, so
+    // that range compares fresh, and a newer plan stamp
+    // could sit above a store that landed after the first
+    // compare armed its range and stamped the epoch then
+    // current, so the hit stands unrecorded and counted
+    // skipped rather than recording over that store. A
+    // range repeated inside one plan is its own first
+    // verdict, decided by the fresh compare below.
+    compare.fresh.clear();
+    let mut remembered_recordable = true;
+    let mut remembered_changed: Option<(u32, usize)> = None;
+    for (index, range) in ranges.iter().enumerate() {
+        let key = key_of(range);
+        if compare.fresh.iter().any(|&at| key_of(&ranges[at]) == key) {
+            StampStats::note(&stats.compare_range_dedup);
+            continue;
+        }
+        match dedup.get(&key) {
+            Some(RangeVerdict::Equal {
+                held,
+                recordable,
+                generation: proven,
+                stamp,
+            }) if *proven == generation && Arc::ptr_eq(held, &range.held) => {
+                StampStats::note(&stats.compare_range_dedup);
+                remembered_recordable &= *recordable && plan_stamp <= *stamp;
+            }
+            Some(RangeVerdict::Changed(held)) if Arc::ptr_eq(held, &range.held) => {
+                StampStats::note(&stats.compare_range_dedup);
+                remembered_changed.get_or_insert((range.addr, range.held.len()));
+            }
+            Some(RangeVerdict::Declined) => {
+                StampStats::note(&stats.compare_range_dedup);
+                return CompareRanges::Declined;
+            }
+            _ => compare.fresh.push(index),
+        }
+    }
+    // Validate every fresh range before arming any: an
+    // unmapped range declines the compare whole, and
+    // arming a prefix of a declined plan would still be
+    // safe but is work no proof asked for. A remembered
+    // changed range then decides the set without arming
+    // or comparing the fresh ranges beside it, on the
+    // same terms.
+    for &index in &compare.fresh {
+        if offset(&ranges[index]).is_none() {
+            dedup.insert(key_of(&ranges[index]), RangeVerdict::Declined);
             return CompareRanges::Declined;
         }
     }
+    if let Some((addr, len)) = remembered_changed {
+        return CompareRanges::Changed(addr, len);
+    }
     compare.runs.clear();
     compare.spans.clear();
-    for (index, range) in ranges.iter().enumerate() {
+    for &index in &compare.fresh {
+        let range = &ranges[index];
         let off = offset(range).expect("validated above");
         compare.named.clear();
         let named = range.recorded.is_some_and(|epoch| {
@@ -1813,15 +1929,45 @@ fn compare_ranges(
         arm_spans += 1;
         arm_pages += (((span_end - 1) >> DIRTY_SHIFT) - (span_start >> DIRTY_SHIFT) + 1) as u64;
     }
-    StampStats::note_by(&stats.compare_ranges, ranges.len() as u64);
+    StampStats::note_by(&stats.compare_ranges, compare.fresh.len() as u64);
     StampStats::note_by(&stats.compare_arm_spans, arm_spans);
     StampStats::note_by(&stats.compare_arm_pages, arm_pages);
-    let activity: Vec<_> = ranges
+    let activity: Vec<_> = compare
+        .fresh
         .iter()
-        .map(|range| {
+        .map(|&index| {
+            let range = &ranges[index];
             mem.stamp_activity_range(offset(range).expect("validated above"), range.held.len())
         })
         .collect();
+    // Remember the fresh ranges before `upto` in fresh
+    // order as equal, each with its own recording terms:
+    // the landing accounting over it quiescent and
+    // unchanged across the compare that read it, as the
+    // whole-plan verdict required of every range.
+    let remember_equal = |mem: &mut (dyn GuestMemory + '_),
+                          dedup: &mut RangeDedup,
+                          upto: usize| {
+        let epoch = mem.dirty_epoch().is_some();
+        for (at, &index) in compare.fresh.iter().take(upto).enumerate() {
+            let range = &ranges[index];
+            let before = activity[at];
+            dedup.insert(
+                key_of(range),
+                RangeVerdict::Equal {
+                    held: range.held.clone(),
+                    recordable: epoch
+                        && before.quiescent()
+                        && mem.stamp_activity_range(
+                            offset(range).expect("validated above"),
+                            range.held.len(),
+                        ) == before,
+                    generation,
+                    stamp: plan_stamp,
+                },
+            );
+        }
+    };
     for &(index, start, end) in &compare.runs {
         let range = &ranges[index];
         let off = offset(range).expect("validated above");
@@ -1840,14 +1986,28 @@ fn compare_ranges(
                 }
             };
             if !equal {
+                let upto = compare
+                    .fresh
+                    .iter()
+                    .position(|&at| at == index)
+                    .expect("a compared range is fresh");
+                remember_equal(mem, dedup, upto);
+                dedup.insert(
+                    key_of(range),
+                    RangeVerdict::Changed(range.held.clone()),
+                );
                 return CompareRanges::Changed(range.addr, range.held.len());
             }
             at += n;
         }
     }
+    let fresh = compare.fresh.len();
+    remember_equal(mem, dedup, fresh);
     CompareRanges::Equal(
-        mem.dirty_epoch().is_some()
-            && ranges.iter().zip(&activity).all(|(range, before)| {
+        remembered_recordable
+            && mem.dirty_epoch().is_some()
+            && compare.fresh.iter().zip(&activity).all(|(&index, before)| {
+                let range = &ranges[index];
                 before.quiescent()
                     && mem.stamp_activity_range(
                         offset(range).expect("validated above"),

@@ -5485,6 +5485,188 @@ fn compare_dedups_repeat_sets_within_a_job() {
     assert_eq!(s.compare_bytes, PAGE as u64, "one compare for forty draws");
 }
 
+/// Kept sets sharing unit 0's range, each with its own unit 1:
+/// the alternating-material shape whose sets differ but whose
+/// largest dependency is one texture. Returns each set's
+/// bindings and kept list. The shared range is `shared_len`
+/// at 8 pages, each own range one page from 64 pages up.
+fn kept_sets_sharing_a_range(
+    mem: &mut StampedMemory,
+    snaps: &mut TextureSnapshots,
+    regs: &mut [u32; REG_COUNT],
+    vfp: &mut [u32; VFP_ARG_COUNT],
+    sets: usize,
+    shared_len: usize,
+) -> Vec<(Vec<TextureBinding>, Arc<[crate::capture::BoundTexture]>)> {
+    let words = [0x1111_2222, 0x3333_4444, 0, 0];
+    let shared = (8 * PAGE) as u32;
+    mem.bytes[shared as usize..shared as usize + shared_len].fill(3);
+    let mut out = Vec::new();
+    for i in 0..sets {
+        let own = ((64 + i * 2) * PAGE) as u32;
+        mem.bytes[own as usize..own as usize + PAGE].fill(4);
+        let bindings = vec![
+            TextureBinding {
+                unit: 0,
+                addr: shared,
+                words,
+                from_precomputed: false,
+            },
+            TextureBinding {
+                unit: 1,
+                addr: own,
+                words,
+                from_precomputed: false,
+            },
+        ];
+        let ctx = ctx_over(regs, vfp, mem);
+        snaps.begin_scene();
+        let mut list = Vec::new();
+        for (unit, addr, len) in [(0, shared, shared_len), (1, own, PAGE)] {
+            let pixels = snaps.get_or_read(&ctx, addr, len);
+            let tex = crate::capture::BoundTexture {
+                unit,
+                base_format: 0x0c,
+                swizzle: 0,
+                tex_type: 3,
+                width: 64,
+                height: 64,
+                stride: 256,
+                faces: 1,
+                face_bytes: len as u32,
+                levels: 1,
+                declared_levels: 1,
+                data_addr: addr,
+                pixels,
+                pixels_id: 7,
+                u_addr_mode: 0,
+                v_addr_mode: 0,
+                lod_bias: 0,
+                lod_min: 0,
+                min_filter: 0,
+                mag_filter: 0,
+                mip_filter: 0,
+                gamma: 0,
+                yuv_profile: 0,
+            };
+            snaps.decoded.insert(
+                (addr, words),
+                DecodedEntry {
+                    res: Ok(tex.clone()),
+                    snap: Some((addr, len)),
+                    valid_scene: snaps.scene_seq,
+                    stamp: snaps.proof_stamp((addr, len)),
+                    used_frame: snaps.frame_seq,
+                    palette: None,
+                },
+            );
+            list.push(tex);
+        }
+        let list: Arc<[crate::capture::BoundTexture]> = list.into();
+        let key = fold_set_key(9, &bindings);
+        snaps.set_insert(key, 9, &bindings, list.clone());
+        out.push((bindings, list));
+    }
+    out
+}
+
+/// A sampler-block span binding every binding at its unit.
+fn sampler_span_of(bindings: &[TextureBinding]) -> Box<[u8]> {
+    let mut span = vec![0u8; 16 * 24];
+    for binding in bindings {
+        let at = binding.unit as usize * 24;
+        span[at..at + 4].copy_from_slice(&binding.addr.to_le_bytes());
+        for (i, w) in binding.words.iter().enumerate() {
+            span[at + 4 + i * 4..at + 8 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    span.into_boxed_slice()
+}
+
+/// Distinct sets in one job sharing a dependency compare its
+/// range once: the set dedup cannot answer a different set,
+/// but the shared range's verdict - same address, same held
+/// buffer, same deferred scene - is the first compare's,
+/// exactly as a repeat set takes its first outcome. The own
+/// ranges still compare, both hits record, and the next
+/// scene stamp-proves both sets.
+#[test]
+fn compare_dedups_a_range_shared_across_sets_in_a_job() {
+    let mut mem = StampedMemory::new(128 * PAGE, Counters::default());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let sets = kept_sets_sharing_a_range(&mut mem, &mut snaps, &mut regs, &mut vfp, 2, 2 * PAGE);
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    // Every range written identically: both sets decline
+    // dirty and fall to the compare.
+    mem.guest_store(8 * PAGE, 3);
+    mem.guest_store(64 * PAGE, 4);
+    mem.guest_store(66 * PAGE, 4);
+    snaps.lock().unwrap().begin_scene();
+    let tex: Vec<_> = sets
+        .iter()
+        .map(|(bindings, _)| {
+            Some(Box::new(DeferredTextures {
+                span: Some(sampler_span_of(bindings)),
+                fheader: 9,
+                want: 0,
+                albedo: None,
+                vert: None,
+            }))
+        })
+        .collect();
+    let mut job = StampJob::for_test(1, tex);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    for (out, (_, list)) in job.out.iter().zip(&sets) {
+        match out.as_ref().map(|t| &t.frag) {
+            Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, list)),
+            _ => panic!("every set answers its kept list"),
+        }
+    }
+    let s = stats.snapshot();
+    assert_eq!((s.misses, s.decline_dirty, s.compare_hits), (2, 2, 2));
+    assert_eq!(
+        s.compare_bytes,
+        (3 * PAGE) as u64,
+        "the shared range compares once, each own range once"
+    );
+    assert_eq!(s.compare_recorded, 2, "both hits record their stamps");
+    assert_eq!(s.compare_range_dedup, 1, "one shared range answered twice");
+    // The recorded stamps prove the next scene whole.
+    snaps.lock().unwrap().begin_scene();
+    let tex: Vec<_> = sets
+        .iter()
+        .map(|(bindings, _)| {
+            Some(Box::new(DeferredTextures {
+                span: Some(sampler_span_of(bindings)),
+                fheader: 9,
+                want: 0,
+                albedo: None,
+                vert: None,
+            }))
+        })
+        .collect();
+    let mut job = StampJob::for_test(2, tex);
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    let s = stats.snapshot();
+    assert_eq!((s.hits, s.compare_hits), (2, 2), "no second compare");
+    assert_eq!(s.compare_bytes, (3 * PAGE) as u64);
+}
+
 /// A paletted set compare-proves over both its ranges: the
 /// palette written identically proves, the palette changed
 /// declines, and only the palette's dirty page compares.
@@ -6175,6 +6357,77 @@ fn repeated_set_stamp_bench() {
         "repeated set stamp bench (local synthetic): {SCENES} scenes of {DRAWS} draws cycling {SETS} clean sets, prover {prove_total:?}, stamp hits {}, misses {}, stamp dedup {}",
         s.hits, s.misses, s.stamp_dedup
     );
+}
+
+/// Shared-range compare bench, ignored, local synthetic:
+/// thirty-two sets sharing one dirty-identical 128 KiB
+/// range, each with its own dirty page, re-dirtied every
+/// scene so every scene compare-proves. Counts printed and
+/// asserted exact, times are this host's, not a phone's.
+#[test]
+#[ignore]
+fn shared_range_compare_bench() {
+    const SETS: usize = 32;
+    const LEN: usize = 32 * PAGE;
+    const SCENES: usize = 50;
+    let mut mem = StampedMemory::new(256 * PAGE, Counters::default());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let sets = kept_sets_sharing_a_range(&mut mem, &mut snaps, &mut regs, &mut vfp, SETS, LEN);
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    let stats = StampStats::default();
+    let started = std::time::Instant::now();
+    for scene in 0..SCENES {
+        for page in 0..32 {
+            mem.guest_store((8 + page) * PAGE, 3);
+        }
+        for i in 0..SETS {
+            mem.guest_store((64 + i * 2) * PAGE, 4);
+        }
+        snaps.lock().unwrap().begin_scene();
+        let tex: Vec<_> = sets
+            .iter()
+            .map(|(bindings, _)| {
+                Some(Box::new(DeferredTextures {
+                    span: Some(sampler_span_of(bindings)),
+                    fheader: 9,
+                    want: 0,
+                    albedo: None,
+                    vert: None,
+                }))
+            })
+            .collect();
+        let mut job = StampJob::for_test(scene as u64 + 1, tex);
+        prove_stamp_job(
+            &snaps,
+            &lent.handle(0),
+            Some((&mut mem, 0)),
+            &mut job,
+            &stats,
+        );
+        assert!(
+            job.out
+                .iter()
+                .all(|out| matches!(out.as_ref().map(|t| &t.frag), Some(TexSet::Hit(_))))
+        );
+    }
+    let s = stats.snapshot();
+    eprintln!(
+        "shared range compare bench (local synthetic): {SCENES} scenes of {SETS} sets sharing a dirty-identical 128 KiB range in {:?}, compare hits {}, compare bytes {}, arm spans {}, range dedup {}",
+        started.elapsed(),
+        s.compare_hits,
+        s.compare_bytes,
+        s.compare_arm_spans,
+        s.compare_range_dedup
+    );
+    assert_eq!(s.compare_hits, (SETS * SCENES) as u64);
+    assert_eq!(
+        s.compare_bytes,
+        (SCENES * (LEN + SETS * PAGE)) as u64,
+        "the shared range compares once a scene, each own page once"
+    );
+    assert_eq!(s.compare_range_dedup, (SCENES * (SETS - 1)) as u64);
 }
 
 /// Compare-record bench, ignored, local synthetic: the
