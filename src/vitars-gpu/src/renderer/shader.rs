@@ -38,11 +38,10 @@
 //!
 //! What this file does not do yet, named: guest draws do
 //! not record through it (attributes, textures, state,
-//! MSAA and retained surfaces are their own slices), and
-//! the clip-w verdict measurement
-//! (interpreting vertex programs over a pass) stays with
-//! the measurement code that feeds [`ClipWMode`] its
-//! measured answer. No Vulkan handles live here; the
+//! MSAA and retained surfaces are their own slices).
+//! The clip-w verdict measurement that feeds
+//! [`ClipWMode`] its measured answer stands in
+//! `clip`. No Vulkan handles live here; the
 //! caller creates the module from the words, as the
 //! pipeline cache will own that lifetime at the swap.
 

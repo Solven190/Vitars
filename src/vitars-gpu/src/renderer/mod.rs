@@ -100,7 +100,14 @@
 //! barrier, and the SPIR-V rewrite that redeclares
 //! the destination as a subpass input and turns its
 //! fetches into reads at the fragment's coordinate,
-//! refusing an unrecognised module whole), and
+//! refusing an unrecognised module whole), `clip`
+//! (the clip-w measurement feed: a pair interpreted
+//! over its own mesh against the inputs the module
+//! is given, the pass verdict taken over perspective
+//! draws, evidence cached by pair and settled by
+//! target with a retry backoff, and the sign and
+//! depth fit patched into each draw's clip factors
+//! and block words), and
 //! `dual_run` (the
 //! gate-4 comparison harness: refusal
 //! name and count scene by scene over extracted facts,
@@ -115,6 +122,7 @@
 //! renderer, and this module changes nothing a phone can see
 //! until the gates above say otherwise.
 
+pub mod clip;
 pub mod core;
 pub mod device;
 pub mod draw;
@@ -184,6 +192,8 @@ pub struct Foundation {
     /// The orientation the live presentation declares;
     /// identity until a swapchain judges otherwise.
     pub orientation: transform::Orientation,
+    /// The clip-w measurement feed and its caches.
+    pub clip: clip::ClipFeed,
 }
 
 #[cfg(test)]
@@ -219,6 +229,7 @@ mod tests {
         assert_eq!(foundation.staging.head(), 0);
         assert_eq!(foundation.uniforms.head(), 0);
         assert_eq!(foundation.orientation, transform::Orientation::Identity);
+        assert_eq!(foundation.clip.mode(), shader::ClipWMode::Auto);
         assert_eq!(
             foundation.draw.pool().capacity(draw::SetRole::Draw),
             draw::DRAW_SETS_PER_SLOT
