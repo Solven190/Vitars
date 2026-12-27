@@ -1833,3 +1833,35 @@ graveyard and pools, Android frame-loop wiring, guest
 speed on a workload and the phone, phone proof, then
 the one swap commit; wgpu deletion separate after
 that. Speed gain zero on a phone, download no.
+
+Vertex samplers landed next, over the recorder, with
+`renderer/guest_sampler_test.rs` beside the guest tests
+(new file: the sampler shapes are one responsibility and
+neither guest test file grows past its budget): one
+sampler a stage binds a single-level tight RGBA8
+texture judged whole by the same texture plan, the
+vertex pair standing after the fragment pair in the
+sampler set where both stand and at pair 0 alone, the
+upload barrier naming the vertex stage beside the
+fragment, and the descriptor pool sized for both pairs
+beside a copied destination. The vertex fetch reads
+level 0 whole, so no bias lane stands for it; the
+fragment bias still rides the clip block. A second
+vertex sampler, a mipmapped vertex texture and a
+declared sampler with nothing bound refuse whole
+named. Pixel-exact on lavapipe against the proven
+renderer for the vertex fetch deciding per vertex,
+linear filtering with repeat addressing, both stages
+sampling with the vertex texel encoding the fragment
+coordinate crossed so a swapped pair order paints
+differently, and a vertex-sampled draw beside a plain
+textured draw; the guest bench now also prices a
+vertex-sampler and both-stages scene old against new
+on lavapipe only. Swap gate: 0 pass, 3 partial, 7
+blocked. Remaining, named: more attribute formats and
+sampler units, scene chains, present, chain finish and
+deferral, readback and writeback to guest memory,
+graveyard and pools, Android frame-loop wiring, guest
+speed on a workload and the phone, phone proof, then
+the one swap commit; wgpu deletion separate after
+that. Speed gain zero on a phone, download no.

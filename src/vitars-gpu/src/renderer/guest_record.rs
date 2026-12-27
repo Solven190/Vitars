@@ -83,7 +83,8 @@ struct GuestPipelineKey {
     frag_sa: bool,
     vert_window: Option<bool>,
     frag_window: Option<bool>,
-    textured: bool,
+    fragment_textured: bool,
+    vertex_textured: bool,
     stride: u32,
     attributes: Vec<(u32, u32)>,
     cull_word: u32,
@@ -122,7 +123,8 @@ impl GuestPipelineKey {
             frag_sa: !draw.frag_sa.is_empty(),
             vert_window: draw.vert_window.as_ref().map(|block| block.storage),
             frag_window: draw.frag_window.as_ref().map(|block| block.storage),
-            textured: draw.texture.is_some(),
+            fragment_textured: draw.fragment_texture.is_some(),
+            vertex_textured: draw.vertex_texture.is_some(),
             stride: draw.stride,
             attributes: draw.attributes.clone(),
             cull_word: draw.state.cull.word(),
@@ -164,7 +166,9 @@ struct GuestObjects {
     /// fill copies into.
     window_buffers: [Option<vk::Buffer>; 2],
     geometry: vk::Buffer,
-    texture: Option<GuestTextureObjects>,
+    /// The bound textures in pair order: fragment
+    /// first, vertex after it, either standing alone.
+    textures: [Option<GuestTextureObjects>; 2],
 }
 
 struct GuestTextureObjects {
@@ -224,7 +228,8 @@ impl Recorder {
         // The binding layout the shader plan spells: SA
         // sets where lanes stand, a memory window beside
         // its SA bank where the program loads guest
-        // memory, one sampler pair where a texture binds,
+        // memory, a sampler pair a stage where a texture
+        // binds, the vertex pair after the fragment pair,
         // the clip set always. Plain (not dynamic)
         // descriptors: sets are per-scene here.
         let bindings = guest_bindings(&BindingShape {
@@ -234,8 +239,8 @@ impl Recorder {
                 draw.vert_window.as_ref().map(|block| block.storage),
                 draw.frag_window.as_ref().map(|block| block.storage),
             ],
-            fragment_samplers: usize::from(draw.texture.is_some()),
-            vertex_samplers: 0,
+            fragment_samplers: usize::from(draw.fragment_texture.is_some()),
+            vertex_samplers: usize::from(draw.vertex_texture.is_some()),
             needs_dest: draw.needs_dest,
             dest_input: plan.dest_input,
             max_uniform_dynamic: 0,
@@ -554,14 +559,14 @@ impl Recorder {
                 descriptor_count: (draws * 2).max(1),
             },
             vk::DescriptorPoolSize {
-                // A bound texture and a copied destination
-                // can stand in one draw.
+                // A fragment texture, a vertex texture and
+                // a copied destination can stand in one draw.
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (draws * 2).max(1),
+                descriptor_count: (draws * 3).max(1),
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: draws.max(1),
+                descriptor_count: (draws * 2).max(1),
             },
         ];
         if plan.dest_input {
@@ -611,7 +616,7 @@ impl Recorder {
             self.commit_guest_surfaces(plan);
         }
         for object in objects {
-            if let Some(texture) = object.texture {
+            for texture in object.textures.into_iter().flatten() {
                 self.destroy_guest_texture(texture);
             }
             for (buffer, memory) in object.buffers {
@@ -782,41 +787,57 @@ impl Recorder {
         buffers.push((buffer, memory));
         let geometry = buffer;
 
-        let texture = match &draw.texture {
-            None => None,
-            Some(plan) => {
-                let objects = self.guest_texture(plan)?;
-                let image_info = [vk::DescriptorImageInfo::default()
-                    .image_view(objects.view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                let sampler_info = [vk::DescriptorImageInfo::default().sampler(objects.sampler)];
-                unsafe {
-                    self.device.update_descriptor_sets(
-                        &[
-                            vk::WriteDescriptorSet::default()
-                                .dst_set(sets[2])
-                                .dst_binding(0)
-                                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                                .image_info(&image_info),
-                            vk::WriteDescriptorSet::default()
-                                .dst_set(sets[2])
-                                .dst_binding(1)
-                                .descriptor_type(vk::DescriptorType::SAMPLER)
-                                .image_info(&sampler_info),
-                        ],
-                        &[],
-                    );
+        // The sampler pairs in binding order, fragment
+        // first and vertex after it: a stage standing
+        // alone takes pair 0, both standing the vertex
+        // pair follows the fragment pair whole.
+        let mut textures: [Option<GuestTextureObjects>; 2] = [None, None];
+        let mut pair = 0u32;
+        for (slot, bound) in textures
+            .iter_mut()
+            .zip([&draw.fragment_texture, &draw.vertex_texture])
+        {
+            let Some(plan) = bound else { continue };
+            let objects = match self.guest_texture(plan) {
+                Ok(objects) => objects,
+                Err(why) => {
+                    for built in textures.into_iter().flatten() {
+                        self.destroy_guest_texture(built);
+                    }
+                    return Err(why);
                 }
-                Some(objects)
+            };
+            let image_info = [vk::DescriptorImageInfo::default()
+                .image_view(objects.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let sampler_info = [vk::DescriptorImageInfo::default().sampler(objects.sampler)];
+            unsafe {
+                self.device.update_descriptor_sets(
+                    &[
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(sets[2])
+                            .dst_binding(pair * 2)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&image_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(sets[2])
+                            .dst_binding(pair * 2 + 1)
+                            .descriptor_type(vk::DescriptorType::SAMPLER)
+                            .image_info(&sampler_info),
+                    ],
+                    &[],
+                );
             }
-        };
+            *slot = Some(objects);
+            pair += 1;
+        }
         Ok(GuestObjects {
             pipeline,
             sets,
             buffers,
             window_buffers,
             geometry,
-            texture,
+            textures,
         })
     }
 
@@ -1235,58 +1256,65 @@ impl Recorder {
             }
             unsafe {
                 for (draw, object) in plan.draws.iter().zip(objects) {
-                    let (Some(texture_plan), Some(texture)) = (&draw.texture, &object.texture)
-                    else {
-                        continue;
-                    };
-                    self.device.cmd_pipeline_barrier(
-                        self.prerender,
-                        vk::PipelineStageFlags::TOP_OF_PIPE,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[colour_barrier(
-                            texture.image,
-                            vk::ImageLayout::UNDEFINED,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        )
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
-                    );
-                    self.device.cmd_copy_buffer_to_image(
-                        self.prerender,
-                        texture.staging,
-                        texture.image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[vk::BufferImageCopy::default()
-                            .image_subresource(vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: 0,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })
-                            .image_extent(vk::Extent3D {
-                                width: texture_plan.width,
-                                height: texture_plan.height,
-                                depth: 1,
-                            })],
-                    );
-                    self.device.cmd_pipeline_barrier(
-                        self.prerender,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[colour_barrier(
+                    for (texture_plan, texture) in
+                        [&draw.fragment_texture, &draw.vertex_texture]
+                            .into_iter()
+                            .zip(&object.textures)
+                    {
+                        let (Some(texture_plan), Some(texture)) = (texture_plan, texture)
+                        else {
+                            continue;
+                        };
+                        self.device.cmd_pipeline_barrier(
+                            self.prerender,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[colour_barrier(
+                                texture.image,
+                                vk::ImageLayout::UNDEFINED,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            )
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
+                        );
+                        self.device.cmd_copy_buffer_to_image(
+                            self.prerender,
+                            texture.staging,
                             texture.image,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        )
-                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-                    );
-                    self.scene.note_prerender_op()?;
+                            &[vk::BufferImageCopy::default()
+                                .image_subresource(vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                })
+                                .image_extent(vk::Extent3D {
+                                    width: texture_plan.width,
+                                    height: texture_plan.height,
+                                    depth: 1,
+                                })],
+                        );
+                        self.device.cmd_pipeline_barrier(
+                            self.prerender,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::VERTEX_SHADER
+                                | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[colour_barrier(
+                                texture.image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            )
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                        );
+                        self.scene.note_prerender_op()?;
+                    }
                 }
                 // The seed: the retained picture samples
                 // into every attachment sample, then the

@@ -32,9 +32,10 @@
 //! denies (multisampled, the opt-out knob, a format or
 //! limit short of the in-place spelling; the dual-source
 //! and recovered-blend lowerings blend in the unit and
-//! read nothing), and at most one fragment
-//! sampler bound to a single-level RGBA8 texture. The
-//! colour picture is retained at its stored extent and a
+//! read nothing), and at most one sampler a stage, each
+//! bound to a single-level RGBA8 texture, the vertex
+//! pair standing after the fragment pair in the sampler
+//! set. The colour picture is retained at its stored extent and a
 //! later scene composes onto it; a raw grid seeds and
 //! expands per sample; depth FORCE_LOAD and FORCE_STORE
 //! hand the retained surface over, split load and store
@@ -882,6 +883,73 @@ impl GuestRecorder {
         })
     }
 
+    /// One bound texture judged whole for either stage:
+    /// unit 0, single-level tight RGBA8, descriptor and
+    /// sampler from the `texture` judgement, staging
+    /// placed in the ring the slot rewinds.
+    fn plan_texture(
+        &mut self,
+        bound: &vitars_platform::gpu::GxpTex,
+    ) -> Result<GuestTexturePlan, GuestError> {
+        if bound.unit != 0 {
+            return Err(unsupported("bound texture is not unit 0"));
+        }
+        let tex = &bound.tex;
+        if tex.texel != TexelSeam::Rgba8 || tex.gamma || tex.levels != 1 || tex.faces != 1 {
+            return Err(unsupported("texture is not single-level RGBA8"));
+        }
+        if tex.row_bytes != tex.width * 4 {
+            return Err(unsupported("texture rows are not tight"));
+        }
+        let descriptor = Descriptor {
+            width: tex.width,
+            height: tex.height,
+            faces: tex.faces,
+            seam: tex.texel,
+            gamma: tex.gamma,
+            base_format: tex.base_format,
+            min_filter_linear: tex.min_filter_linear,
+            mag_filter_linear: tex.mag_filter_linear,
+            addr_mode_u: tex.addr_mode_u,
+            addr_mode_v: tex.addr_mode_v,
+            lod_min: tex.lod_min,
+            levels: tex.levels,
+            mip_filter: tex.mip_filter,
+            guest_bytes_unwritten: tex.guest_bytes_unwritten,
+            guest_mips: None,
+        };
+        let shape = judge_descriptor(
+            &descriptor,
+            false,
+            TextureLimits {
+                max_dimension_2d: self.recorder.max_image_dimension_2d(),
+                max_dimension_cube: self.recorder.max_image_dimension_2d(),
+                max_array_layers: 2048,
+            },
+            Claims::default(),
+            MipKnobs::default(),
+        )
+        .map_err(|refusal| GuestError::Refused {
+            reason: refusal.reason,
+            detail: format!("texture detail {}", refusal.detail),
+        })?;
+        if shape.levels != 1 || tex.rgba.len() != shape.expected_bytes {
+            return Err(unsupported("texture texels do not match its shape"));
+        }
+        self.staging
+            .place(shape.expected_bytes, 4)
+            .map_err(|refusal| GuestError::Refused {
+                reason: refusal.reason,
+                detail: format!("staging detail {}", refusal.detail),
+            })?;
+        Ok(GuestTexturePlan {
+            width: tex.width,
+            height: tex.height,
+            texels: tex.rgba.to_vec(),
+            sampler: judge_sampler(&descriptor, shape.levels, true, 1),
+        })
+    }
+
     fn plan_draw(
         &mut self,
         draw: &GxmDraw,
@@ -911,8 +979,8 @@ impl GuestRecorder {
         // Store windows refuse whole in the eligibility
         // judgement before planning, by name, as on the
         // proven path; nothing here binds a mirror.
-        if !gxp.vertex_textures.is_empty() {
-            return Err(unsupported("vertex program samples a texture"));
+        if gxp.vertex_textures.len() > 1 {
+            return Err(unsupported("more than one vertex sampler is bound"));
         }
         if gxp.textures.len() > 1 {
             return Err(unsupported("more than one fragment sampler is bound"));
@@ -957,14 +1025,19 @@ impl GuestRecorder {
             reason: IneligibleReason::LinkFailed,
             detail: format!("{why:?}"),
         })?;
-        if !linked.vertex_bindings.samplers.is_empty() {
-            return Err(unsupported("vertex program declares samplers"));
-        }
-        if linked.fragment_bindings.samplers.len() != gxp.textures.len() {
+        if linked.vertex_bindings.samplers.len() != gxp.vertex_textures.len()
+            || linked.fragment_bindings.samplers.len() != gxp.textures.len()
+        {
             return Err(unsupported("declared samplers do not match bound textures"));
         }
-        if let Some(sampler) = linked.fragment_bindings.samplers.first()
-            && (sampler.unit != 0 || sampler.cube || sampler.raw || sampler.coords != 2)
+        if linked
+            .vertex_bindings
+            .samplers
+            .iter()
+            .chain(&linked.fragment_bindings.samplers)
+            .any(|sampler| {
+                sampler.unit != 0 || sampler.cube || sampler.raw || sampler.coords != 2
+            })
         {
             return Err(unsupported("sampler is not a plain 2D unit 0"));
         }
@@ -1152,7 +1225,7 @@ impl GuestRecorder {
                 frag_window.as_ref().map(|block| block.storage),
             ],
             fragment_samplers: linked.fragment_bindings.samplers.len(),
-            vertex_samplers: 0,
+            vertex_samplers: linked.vertex_bindings.samplers.len(),
             needs_dest,
             dest_input,
             max_uniform_dynamic: 0,
@@ -1331,69 +1404,18 @@ impl GuestRecorder {
             })
             .collect();
 
-        // Texture: descriptor and sampler judged, staging
-        // placed, texels exact.
-        let texture = match gxp.textures.first() {
+        // Textures, a stage at a time in pair order:
+        // descriptor and sampler judged, staging placed,
+        // texels exact. The vertex fetch reads level 0
+        // whole, so no bias lane stands for it; the
+        // fragment bias rides the clip block below.
+        let fragment_texture = match gxp.textures.first() {
             None => None,
-            Some(bound) => {
-                if bound.unit != 0 {
-                    return Err(unsupported("bound texture is not unit 0"));
-                }
-                let tex = &bound.tex;
-                if tex.texel != TexelSeam::Rgba8 || tex.gamma || tex.levels != 1 || tex.faces != 1 {
-                    return Err(unsupported("texture is not single-level RGBA8"));
-                }
-                if tex.row_bytes != tex.width * 4 {
-                    return Err(unsupported("texture rows are not tight"));
-                }
-                let descriptor = Descriptor {
-                    width: tex.width,
-                    height: tex.height,
-                    faces: tex.faces,
-                    seam: tex.texel,
-                    gamma: tex.gamma,
-                    base_format: tex.base_format,
-                    min_filter_linear: tex.min_filter_linear,
-                    mag_filter_linear: tex.mag_filter_linear,
-                    addr_mode_u: tex.addr_mode_u,
-                    addr_mode_v: tex.addr_mode_v,
-                    lod_min: tex.lod_min,
-                    levels: tex.levels,
-                    mip_filter: tex.mip_filter,
-                    guest_bytes_unwritten: tex.guest_bytes_unwritten,
-                    guest_mips: None,
-                };
-                let shape = judge_descriptor(
-                    &descriptor,
-                    false,
-                    TextureLimits {
-                        max_dimension_2d: self.recorder.max_image_dimension_2d(),
-                        max_dimension_cube: self.recorder.max_image_dimension_2d(),
-                        max_array_layers: 2048,
-                    },
-                    Claims::default(),
-                    MipKnobs::default(),
-                )
-                .map_err(|refusal| GuestError::Refused {
-                    reason: refusal.reason,
-                    detail: format!("texture detail {}", refusal.detail),
-                })?;
-                if shape.levels != 1 || tex.rgba.len() != shape.expected_bytes {
-                    return Err(unsupported("texture texels do not match its shape"));
-                }
-                self.staging
-                    .place(shape.expected_bytes, 4)
-                    .map_err(|refusal| GuestError::Refused {
-                        reason: refusal.reason,
-                        detail: format!("staging detail {}", refusal.detail),
-                    })?;
-                Some(GuestTexturePlan {
-                    width: tex.width,
-                    height: tex.height,
-                    texels: tex.rgba.to_vec(),
-                    sampler: judge_sampler(&descriptor, shape.levels, true, 1),
-                })
-            }
+            Some(bound) => Some(self.plan_texture(bound)?),
+        };
+        let vertex_texture = match gxp.vertex_textures.first() {
+            None => None,
+            Some(bound) => Some(self.plan_texture(bound)?),
         };
 
         // Uniforms: SA banks judged and placed, padded to
@@ -1510,7 +1532,8 @@ impl GuestRecorder {
             frag_window,
             window_fills,
             clip_block,
-            texture,
+            fragment_texture,
+            vertex_texture,
             viewport: transform.viewport,
             scissor: transform.scissor,
             state,
@@ -1526,6 +1549,9 @@ mod window_tests;
 #[cfg(test)]
 #[path = "guest_dest_test.rs"]
 mod dest_tests;
+#[cfg(test)]
+#[path = "guest_sampler_test.rs"]
+mod sampler_tests;
 #[cfg(test)]
 #[path = "guest_retained_test.rs"]
 mod retained_tests;

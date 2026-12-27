@@ -76,7 +76,15 @@ pub struct GuestDrawPlan {
     /// reads its captured bytes whole.
     pub window_fills: Vec<GuestWindowFill>,
     pub clip_block: [u8; 112],
-    pub texture: Option<GuestTexturePlan>,
+    /// The one fragment sampler's texture, where the
+    /// fragment program declares one; its pair stands
+    /// first in the sampler set.
+    pub fragment_texture: Option<GuestTexturePlan>,
+    /// The one vertex sampler's texture, where the
+    /// vertex program declares one; its pair stands
+    /// after every fragment pair in the sampler set, the
+    /// stages numbering their units independently.
+    pub vertex_texture: Option<GuestTexturePlan>,
     pub viewport: [f32; 4],
     pub scissor: [i32; 4],
     pub state: JudgedState,
@@ -336,7 +344,10 @@ pub fn judge_guest_plan(
                 return Err(PlanRefusal::GuestShape);
             }
         }
-        if let Some(texture) = &draw.texture {
+        for texture in [&draw.fragment_texture, &draw.vertex_texture]
+            .into_iter()
+            .flatten()
+        {
             let wanted = u64::from(texture.width)
                 .checked_mul(u64::from(texture.height))
                 .and_then(|count| count.checked_mul(4));

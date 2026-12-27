@@ -112,7 +112,8 @@ pub const SWAP_GATES: &[SwapGate] = &[
                depth and stencil, pixel-exact, and \
                guest-memory windows in either stage, filling \
                from an earlier retained surface where one \
-               stands); \
+               stands, and a vertex sampler alone and beside \
+               a fragment sampler); \
                the rest \
                of the guest shape is not yet compared",
     },
@@ -157,9 +158,13 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    own-surface, retained-depth, \
                    texel-splitting and missing-capture \
                    windows and store windows refusing under \
-                   the proven families",
-        owed: "the rest of the guest shape: vertex \
-               samplers, \
+                   the proven families; one sampler a stage \
+                   binds a single-level RGBA8 texture, the \
+                   vertex pair after the fragment pair, \
+                   pixel-exact alone, linear-repeating, \
+                   both stages sampling and beside a plain \
+                   textured draw",
+        owed: "the rest of the guest shape: \
                more attribute formats and sampler units, \
                chains of scenes, and wiring into the \
                Android frame loop",
