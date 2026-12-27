@@ -434,6 +434,37 @@ pub fn expand_wgsl(samples: u32) -> String {
     )
 }
 
+/// The resolve shader: a fullscreen triangle over the
+/// raster extent averaging each stored grid block
+/// whole, texel by texel with no filtering, so the
+/// picture a presenter reads is the sample average
+/// exact as a multisample resolve stores it.
+pub fn resolve_wgsl(samples: u32) -> String {
+    let (scale_x, scale_y) = grid_scale(samples);
+    let mut loads = String::new();
+    for y in 0..scale_y {
+        for x in 0..scale_x {
+            if !loads.is_empty() {
+                loads.push_str(" + ");
+            }
+            loads.push_str(&format!(
+                "textureLoad(grid_src, base + vec2<i32>({x}, {y}), 0)"
+            ));
+        }
+    }
+    format!(
+        "@group(0) @binding(0) var grid_src: texture_2d<f32>;\n\
+         @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
+         \x20   let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
+         \x20   return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);\n\
+         }}\n\
+         @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
+         \x20   let base = vec2<i32>(vec2<u32>(pos.xy) * vec2<u32>({scale_x}u, {scale_y}u));\n\
+         \x20   return ({loads}) / {samples}.0;\n\
+         }}\n"
+    )
+}
+
 /// The composition-seed shader: a fullscreen triangle
 /// over the raster extent loading the retained texel
 /// exactly, no filtering inventing a colour the

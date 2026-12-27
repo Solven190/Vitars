@@ -119,6 +119,7 @@ impl Recorder {
         &mut self,
         clear: [f32; 4],
         key: ColourKey,
+        picture: (u32, u32),
         generation: u64,
         display_extent: (u32, u32),
         orientation: Orientation,
@@ -127,7 +128,7 @@ impl Recorder {
     ) -> Result<Vec<u8>, RecorderError> {
         let plan = judge_final_image(
             clear,
-            (key.width, key.height),
+            picture,
             display_extent,
             orientation,
             scaling,
@@ -141,13 +142,16 @@ impl Recorder {
             ));
         };
         self.wait_presented()?;
+        let (view, image, resolve) = self.stage_present_final(key, picture, image, view)?;
         self.prepare_present_final(&plan, view)?;
         let format = vk::Format::R8G8B8A8_UNORM;
         self.ensure_present_offscreen(plan.image_extent, format)?;
         let target = self.present_offscreen.as_ref().expect("ensured");
         let (pass, framebuffer, extent) = (target.pass, target.framebuffer, target.extent);
         let outcome = self.submit_present_offscreen(|recorder, command| {
-            recorder.record_present_final(command, pass, framebuffer, extent, format, &plan, image)
+            recorder.record_present_final(
+                command, pass, framebuffer, extent, format, &plan, image, resolve,
+            )
         });
         self.finish_present_final(outcome.as_ref().ok().map(|_| {
             super::super::present::PresentOutcome::Presented

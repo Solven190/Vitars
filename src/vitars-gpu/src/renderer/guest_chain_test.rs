@@ -104,24 +104,48 @@ fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], wha
             );
         }
         if at + 1 < count {
-            assert!(ours.final_image.is_none(), "{what} intermediate final image");
+            assert!(
+                ours.final_image.is_none(),
+                "{what} intermediate final image"
+            );
         }
         if ours.raw_msaa && at + 1 == count {
-            // A raw final grid: the proven chain
-            // resolves a picture to present, this slice
-            // hands back the stored grid bytes alone and
-            // no final image, so the byte counts name
-            // the two extents instead of matching.
-            assert!(ours.final_image.is_none(), "{what} raw final image");
-            assert_eq!(
-                proven.rgba.len(),
-                (ours.width * ours.height * 4) as usize,
-                "{what} proven resolved picture"
-            );
-            assert!(
-                ours.rgba.len() > proven.rgba.len(),
-                "{what} stored grid bytes"
-            );
+            // A raw final grid: where it presents in
+            // place the final image names the stored
+            // grid and the resolved picture and no bytes
+            // stand behind it, the resolved pixels
+            // comparing where the shape presents them;
+            // where it cannot, the stored grid bytes
+            // stand alone against the proven resolved
+            // picture, so the byte counts name the two
+            // extents instead of matching.
+            match ours.final_image {
+                Some(image) => {
+                    assert_eq!(
+                        (image.width, image.height),
+                        (ours.width, ours.height),
+                        "{what} raw resolved extent"
+                    );
+                    assert_eq!(
+                        image.stored_width, ours.stride_px,
+                        "{what} raw stored extent"
+                    );
+                    assert!(image.stored_width > image.width, "{what} raw grid columns");
+                    assert!(image.stored_height >= image.height, "{what} raw grid rows");
+                    assert!(ours.rgba.is_empty(), "{what} raw final bytes dropped");
+                }
+                None => {
+                    assert_eq!(
+                        proven.rgba.len(),
+                        (ours.width * ours.height * 4) as usize,
+                        "{what} proven resolved picture"
+                    );
+                    assert!(
+                        ours.rgba.len() > proven.rgba.len(),
+                        "{what} stored grid bytes"
+                    );
+                }
+            }
             continue;
         }
         match proven.final_image {
@@ -889,10 +913,26 @@ fn final_image_presents_in_place_and_refuses_stale() {
         "fresh final image presents"
     );
 
-    // A raw final grid hands back its grid bytes and no
-    // final image, target for target with the proven
-    // chain.
-    let mut raw = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000);
+    // A raw final grid presents in place: its final
+    // image names the stored grid, no bytes stand
+    // behind it, and presenting resolves the grid on
+    // the GPU. A diagonal edge leaves texels whose
+    // samples disagree, so the resolved picture
+    // compares the sample average whole against the
+    // proven chain's resolved bytes. Lavapipe carries
+    // no 2x framebuffer count, so the 2-sample raw
+    // grid cannot dual-run here, as elsewhere.
+    let mut edge = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    edge.gxp.as_mut().expect("gxp").vertices = vertices_at(
+        [
+            [-1.0, -1.0, 0.0, 1.0],
+            [0.13, -1.0, 0.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ],
+        [1.0, 0.0, 0.0, 1.0],
+    )
+    .into();
+    let mut raw = at_addr(scene(vec![edge]), 0x4000);
     raw.target.as_mut().expect("target").multisample = 2;
     raw.target.as_mut().expect("target").msaa_downscale = false;
     raw.target.as_mut().expect("target").stride_px = 16;
@@ -901,7 +941,12 @@ fn final_image_presents_in_place_and_refuses_stale() {
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
     let ours = guest.execute_chain(&chain, clear, 64).expect("raw chain");
     assert_same_targets(&ours, &proven, "raw final");
-    assert!(ours[0].final_image.is_none(), "raw grid is not a picture");
-    assert!(!ours[0].rgba.is_empty(), "grid bytes named");
+    assert!(ours[0].final_image.is_some(), "raw final image stands");
+    assert!(ours[0].rgba.is_empty(), "raw grid bytes dropped");
+    assert_eq!(
+        final_pixels(&mut guest, &ours[0]).as_slice(),
+        &*proven[0].rgba,
+        "raw resolved picture exact"
+    );
     eprintln!("{}", guest.summary());
 }

@@ -374,17 +374,19 @@ impl Recorder {
         &mut self,
         clear: [f32; 4],
         key: ColourKey,
+        picture: (u32, u32),
         generation: u64,
         scaling: Scaling,
     ) -> Result<PresentOutcome, RecorderError> {
         let filter = vitars_platform::knobs::present_filter();
-        self.present_final_filter(clear, key, generation, scaling, filter)
+        self.present_final_filter(clear, key, picture, generation, scaling, filter)
     }
 
     pub(crate) fn present_final_filter(
         &mut self,
         clear: [f32; 4],
         key: ColourKey,
+        picture: (u32, u32),
         generation: u64,
         scaling: Scaling,
         filter: PresentFilter,
@@ -392,7 +394,7 @@ impl Recorder {
         let Some((display_extent, orientation)) = self.present_display() else {
             judge_final_image(
                 clear,
-                (key.width, key.height),
+                picture,
                 (1, 1),
                 Orientation::Identity,
                 scaling,
@@ -413,7 +415,7 @@ impl Recorder {
         };
         let plan = judge_final_image(
             clear,
-            (key.width, key.height),
+            picture,
             display_extent,
             orientation,
             scaling,
@@ -428,9 +430,12 @@ impl Recorder {
         };
         self.check_present_frame()?;
         self.wait_presented()?;
+        let (view, image, resolve) = self.stage_present_final(key, picture, image, view)?;
         self.prepare_present_final(&plan, view)?;
         let outcome = self.present_cycle(|recorder, command, pass, framebuffer, extent, format| {
-            recorder.record_present_final(command, pass, framebuffer, extent, format, &plan, image)
+            recorder.record_present_final(
+                command, pass, framebuffer, extent, format, &plan, image, resolve,
+            )
         });
         self.finish_present_final(outcome.as_ref().ok().copied());
         outcome

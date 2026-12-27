@@ -228,12 +228,19 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    the same picture uploaded across fit, \
                    stretch, integer and a quarter turn, a stale \
                    generation refusing by name, and the CPU \
-                   identity surviving final presents",
-        owed: "a real surface cycle and phone proof, and the \
-               raw final grid's resolved picture beside its \
-               stored grid; headless lavapipe cannot exercise \
-               acquire and present against a surface, so the \
-               wired loop is unproven on a phone",
+                   identity surviving final presents; a tight \
+                   plain raw final presents in place too, its \
+                   stored grid averaging whole into the \
+                   resolved picture on the GPU at present, \
+                   pixel-exact against the proven chain's \
+                   resolved bytes on a diagonal edge whose \
+                   samples disagree",
+        owed: "a real surface cycle and phone proof; \
+               headless lavapipe cannot exercise acquire \
+               and present against a surface, so the wired \
+               loop is unproven on a phone, and the \
+               2-sample raw grid cannot dual-run where \
+               lavapipe carries no 2x framebuffer count",
     },
     SwapGate {
         name: "chain finish and deferral",
@@ -284,11 +291,14 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    plans queueing no copy and a forced count held \
                    back by name, the wired Android loop landing \
                    them held and owed under the same fingerprint \
-                   guard; a raw final hands back its stored grid \
-                   bytes",
-        owed: "colour readback by the other surface kinds, \
-               materialisation where the CPU must read a \
-               surface, and the raw final resolved picture",
+                   guard; a tight plain raw final hands back \
+                   its final image and no bytes, its grid \
+                   resolving at present, and only an \
+                   unpresentable raw final keeps its stored \
+                   grid bytes",
+        owed: "colour readback by the other surface kinds \
+               and materialisation where the CPU must \
+               read a surface",
     },
     SwapGate {
         name: "graveyard, pools and drop",

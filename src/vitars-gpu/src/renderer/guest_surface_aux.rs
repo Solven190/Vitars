@@ -15,7 +15,7 @@ use ash::vk;
 
 use super::super::msaa::{
     MultisampleSpelling, contract_spelling, contract_wgsl, expand_spelling, expand_wgsl,
-    sample_flag_word,
+    resolve_wgsl, sample_flag_word,
 };
 use super::super::state::ColourKind;
 use super::{Recorder, RecorderError};
@@ -25,6 +25,7 @@ use super::{Recorder, RecorderError};
 pub(super) enum AuxKind {
     Seed,
     Expand,
+    Resolve,
 }
 
 /// One cached auxiliary render pass: a single colour
@@ -43,7 +44,7 @@ pub(super) struct AuxPipeline {
     kind: AuxKind,
     samples: u32,
     raw: bool,
-    set_layout: vk::DescriptorSetLayout,
+    pub(super) set_layout: vk::DescriptorSetLayout,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
 }
@@ -62,7 +63,7 @@ pub(super) struct AuxDraw {
 }
 
 impl Recorder {
-    fn aux_pass(&mut self, kind: AuxKind, samples: u32) -> Result<vk::RenderPass, RecorderError> {
+    pub(super) fn aux_pass(&mut self, kind: AuxKind, samples: u32) -> Result<vk::RenderPass, RecorderError> {
         if let Some(held) = self
             .guest_surfaces
             .aux_passes
@@ -101,7 +102,7 @@ impl Recorder {
         Ok(pass)
     }
 
-    fn aux_pipeline(
+    pub(super) fn aux_pipeline(
         &mut self,
         kind: AuxKind,
         samples: u32,
@@ -116,10 +117,11 @@ impl Recorder {
         let wgsl = match kind {
             AuxKind::Seed => contract_wgsl(samples, raw, ColourKind::Unorm8, false),
             AuxKind::Expand => expand_wgsl(samples),
+            AuxKind::Resolve => resolve_wgsl(samples),
         };
         let spelling = match kind {
             AuxKind::Seed => contract_spelling(samples, raw),
-            AuxKind::Expand => expand_spelling(),
+            AuxKind::Expand | AuxKind::Resolve => expand_spelling(),
         };
         let (set_layout, layout, pipeline) =
             self.build_aux_pipeline(&wgsl, spelling, pass, 0)?;
@@ -289,7 +291,7 @@ impl Recorder {
     ) -> Result<AuxDraw, RecorderError> {
         let pass_samples = match kind {
             AuxKind::Seed => samples,
-            AuxKind::Expand => 1,
+            AuxKind::Expand | AuxKind::Resolve => 1,
         };
         let pass = self.aux_pass(kind, pass_samples)?;
         let at = self.aux_pipeline(kind, samples, raw, pass)?;

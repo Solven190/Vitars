@@ -172,11 +172,19 @@ impl From<RecorderError> for GuestError {
 /// instead of sampling another picture. The caller
 /// waits the present fence before the next chain may
 /// overwrite it, which `execute_chain` itself does.
+/// A raw multisample final stands stored as its sample
+/// grid: `stored_width` and `stored_height` name that
+/// grid, `width` and `height` the resolved picture a
+/// presenter reads, and presenting resolves the grid
+/// into that picture on the GPU first. A plain final
+/// stores its picture whole, so the extents agree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestFinalImage {
     pub data_addr: u32,
     pub width: u32,
     pub height: u32,
+    pub stored_width: u32,
+    pub stored_height: u32,
     pub stride_px: u32,
     pub format: u32,
     pub gamma: bool,
@@ -187,8 +195,8 @@ impl GuestFinalImage {
     fn key(self) -> ColourKey {
         ColourKey {
             addr: self.data_addr,
-            width: self.width,
-            height: self.height,
+            width: self.stored_width,
+            height: self.stored_height,
             stride_px: self.stride_px,
             format: self.format,
             gamma: self.gamma,
@@ -200,17 +208,21 @@ impl GuestFinalImage {
 /// back: the guest colour address and extent it wrote,
 /// with tight-row bytes only where the CPU needs them -
 /// the latest pass at an address small enough for a
-/// writeback, and a raw final pass's stored grid - and
-/// empty where the picture stayed in its retained GPU
-/// image. A raw multisample target's bytes are its
-/// stored sample grid at the grid extent, never
-/// writeback bytes for that grid and never the resolved
-/// picture a presenter reads, so a raw final pass hands
-/// back no final image. A plain final pass hands back
-/// its final GPU image instead of bytes, as the proven
-/// chain does, and no readback stands behind it, unless
-/// a small writeback names the final target, where its
-/// bytes stand and no final image does. Its depth
+/// writeback, and a raw final pass's stored grid where
+/// it cannot present in place - and empty where the
+/// picture stayed in its retained GPU image. A raw
+/// multisample target's bytes are its stored sample
+/// grid at the grid extent, never writeback bytes for
+/// that grid and never the resolved picture a presenter
+/// reads; a raw final that presents in place hands
+/// back its final image instead, whose grid resolves
+/// on the GPU at present. A plain final pass hands
+/// back its final GPU image instead of bytes, as the
+/// proven chain does, and no readback stands behind
+/// it, unless a small writeback names the final
+/// target, where its bytes stand and no final image
+/// does; a raw target never writes back, so a small
+/// raw final still presents in place. Its depth
 /// writeback planes ride the pass that stored them,
 /// harvested at the chain finish where the copy queued
 /// in that pass's submission; empty where the pass
@@ -229,8 +241,8 @@ pub struct GuestChainTarget {
     pub depth_writeback: Vec<GuestDepthWriteback>,
     /// The final pass's retained GPU image, set only on
     /// the chain's last target where it presents in
-    /// place; `None` on every earlier pass and on a raw
-    /// final pass, whose grid is not a picture.
+    /// place, a raw final's grid resolving at present;
+    /// `None` on every earlier pass.
     pub final_image: Option<GuestFinalImage>,
 }
 
@@ -630,9 +642,13 @@ impl GuestRecorder {
         image: GuestFinalImage,
         scaling: super::present::Scaling,
     ) -> Result<super::present::PresentOutcome, GuestError> {
-        Ok(self
-            .recorder
-            .present_final(clear, image.key(), image.generation, scaling)?)
+        Ok(self.recorder.present_final(
+            clear,
+            image.key(),
+            (image.width, image.height),
+            image.generation,
+            scaling,
+        )?)
     }
 
     /// Present one guest final image in place into an
@@ -653,6 +669,7 @@ impl GuestRecorder {
         Ok(self.recorder.present_final_offscreen(
             clear,
             image.key(),
+            (image.width, image.height),
             image.generation,
             display_extent,
             orientation,
@@ -911,21 +928,39 @@ impl GuestRecorder {
             let texels = target.map_or(0, |target| {
                 u64::from(target.width).saturating_mul(u64::from(target.height))
             });
+            // A plain final presents its retained picture
+            // in place; a raw final presents its stored
+            // grid resolved on the GPU, so its stride
+            // names the grid width tight, as retention
+            // keys it. Any other final keeps its bytes.
+            let grid = target.map(|target| {
+                TargetGrid {
+                    width: target.width,
+                    height: target.height,
+                    guest_mode: target.multisample,
+                    downscale: target.msaa_downscale,
+                    raw64: target.format == 64,
+                    setting: self.msaa_setting(),
+                }
+                .stored_extent()
+            });
+            let raw_grid = target.is_some_and(|target| {
+                TargetGrid {
+                    width: target.width,
+                    height: target.height,
+                    guest_mode: target.multisample,
+                    downscale: target.msaa_downscale,
+                    raw64: target.format == 64,
+                    setting: self.msaa_setting(),
+                }
+                .raw()
+            });
             let presentable = at == final_drawn
                 && target.is_some_and(|target| {
                     target.data_addr != 0
                         && target.format == 0
                         && !target.gamma
-                        && target.stride_px == target.width
-                        && !TargetGrid {
-                            width: target.width,
-                            height: target.height,
-                            guest_mode: target.multisample,
-                            downscale: target.msaa_downscale,
-                            raw64: target.format == 64,
-                            setting: self.msaa_setting(),
-                        }
-                        .raw()
+                        && grid.is_some_and(|grid| target.stride_px == grid.0)
                 });
             // A small final a writeback could name - the
             // target whole, or the region its last draw
@@ -933,12 +968,14 @@ impl GuestRecorder {
             // hands back no final image, as the proven
             // chain does; a larger presentable final
             // drops the readback and presents in place.
+            // A raw target never writes back, so a small
+            // raw final presents in place all the same.
             let small_writeback = writeback_texels != 0
                 && (texels <= u64::from(writeback_texels)
                     || target.is_some_and(|target| {
                         painted_region_small(scenes, target.data_addr, writeback_texels)
                     }));
-            let presentable = presentable && !small_writeback;
+            let presentable = presentable && (raw_grid || !small_writeback);
             let named = !presentable
                 && (at == final_drawn
                     || (latest && !raw_msaa && small_writeback));
@@ -993,10 +1030,14 @@ impl GuestRecorder {
                         return Err(unsupported("drawn pass has no colour target"));
                     };
                     let final_image = if presentable {
+                        let (stored_width, stored_height) =
+                            grid.expect("a presentable final names its stored extent");
                         let image = GuestFinalImage {
                             data_addr: target.data_addr,
                             width: target.width,
                             height: target.height,
+                            stored_width,
+                            stored_height,
                             stride_px: target.stride_px,
                             format: target.format,
                             gamma: target.gamma,

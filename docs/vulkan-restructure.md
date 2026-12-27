@@ -2211,3 +2211,40 @@ the deferred retirements, guest speed on a workload
 and the phone, phone proof, then the one swap
 commit; wgpu deletion separate after that. Speed
 gain zero on a phone, download no.
+
+The raw final resolved picture landed next, behind
+the same knob. A tight plain raw final now hands
+back its final image naming both extents - the
+stored sample grid it stands under and the resolved
+picture a presenter reads - and no bytes, a raw
+target never writing back so a small raw final
+presents in place all the same; only a raw final
+whose format, gamma or stride the resolved present
+does not spell keeps its grid bytes and the Android
+loop software-renders that frame whole as before.
+Presenting resolves the grid on the GPU first: a
+fullscreen pass averages each sample block whole
+texel by texel into one retained resolved image at
+the picture extent, recreated only where that
+extent or the sample count changes after the
+present fence, and the quad samples it; the grid
+returns to its resting layout, so the next chain
+finds it as it stood. A linear blit was tried first
+and differed from the proven resolve by a texel
+value on a diagonal edge, so the average is spelled
+explicitly. Pixel-exact on lavapipe against the
+proven chain's resolved bytes on that edge, whose
+samples disagree; lavapipe carries no 2x
+framebuffer count, so the 2-sample raw grid cannot
+dual-run here. Full vitars-gpu suite 837 passed, 86
+ignored; Clippy for vitars-gpu and vitars-android
+--all-targets clean with -D warnings, the local
+Dynarmic pin waived by its reviewed-tree knob for
+the host check only. Swap gate: 0 pass, 6 partial,
+4 blocked. Remaining, named: graveyard and pools
+beyond the deferred retirements, the rest of the
+guest shape with the overlay, mixed and self-window
+sampled servings, the verdict families, guest speed
+on a workload and the phone, phone proof, then the
+one swap commit; wgpu deletion separate after
+that. Speed gain zero on a phone, download no.

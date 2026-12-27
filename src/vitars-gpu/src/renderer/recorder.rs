@@ -341,6 +341,7 @@ pub struct Recorder {
     present: Option<present_swapchain::PresentState>,
     present_quad: Option<present_quad::PresentQuad>,
     present_offscreen: Option<present_offscreen::PresentOffscreen>,
+    present_resolved: Option<present_final::PresentResolved>,
     /// The offscreen present's own command buffer and
     /// fence, apart from the guest pair: a predicted
     /// final image presents queued behind its deferred
@@ -840,6 +841,7 @@ impl Recorder {
             present: None,
             present_quad: None,
             present_offscreen: None,
+            present_resolved: None,
             present_command: None,
             guest_flight: false,
             scenes_executed: 0,
@@ -1652,6 +1654,7 @@ impl Drop for Recorder {
             }
             self.destroy_present();
             self.destroy_present_offscreen_state();
+            self.destroy_present_resolved();
             self.destroy_present_quad();
             self.destroy_guest_surfaces();
             for held in self.guest_passes.drain(..) {
