@@ -7,7 +7,8 @@
 use vitars_platform::gpu::GxmTexture;
 
 use super::overlay_cover::*;
-use super::target_encode::{encode_guest_rows, encode_guest_texels, encode_is_identity};
+use super::target_encode::{encode_guest_rows, encode_guest_texels};
+use crate::vulkan::scene_draw_shape::encode_is_identity;
 use super::target_sample_budget::{fill_scratch, zeroed};
 use crate::vulkan::scene_plan_shape::TargetSurface;
 

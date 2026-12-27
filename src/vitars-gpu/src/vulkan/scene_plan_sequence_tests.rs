@@ -8,45 +8,52 @@
 //! its spellings run the same sequence.
 
 use ash::vk;
-use vitars_platform::gpu::{RegionClip, RenderScene, RttTarget};
+use std::sync::Arc;
+
+use vitars_platform::gpu::{GxmDraw, GxmTexture, GxpRecompile, RegionClip, RenderScene, RttTarget};
 
 use super::Device;
 use super::VulkanError;
 use super::oracle_fixtures::{draw, knob_read_lock, open_device, scene};
 use super::refusal::IneligibleReason;
-use super::scene_gates::{PlanError, PlanResult, refuse};
+use super::scene_draw_host::{ClampedProbe, DrawPlanHost, PackedProbe};
+use super::scene_draw_loop::DrawnRects;
+use super::scene_draw_state::DrawStateCache;
+use super::scene_gates::{PlanError, PlanResult};
+use super::scene_plan::PlanSplit;
 use super::scene_plan::{ColourStart, PassIntent};
-use super::scene_plan_host::{DepthPlanResolution, SceneDrawPlanFacts, ScenePlanHost};
+use super::scene_plan_host::{DepthPlanResolution, ScenePlanHost};
 use super::scene_plan_scene::{PlannedScene, SceneAssembly};
 use super::scene_plan_sequence::plan_scene_sequence;
 use super::scene_plan_shape::{
     TargetSurface, colour_surface_overlaps, depth_only_target, draw_rasterises_in,
     scene_draws_anything, surface_bytes,
 };
-use super::scene_plan_spares::PlanSpares;
+use super::scene_plan_spares::{LayoutKey, PlanSpares};
 use super::scene_plan_state::{DrawStateScene, DrawStateSceneFacts};
-use super::scene_plan_surface::DepthKey;
-use super::scene_plan_texture::TextureDedup;
+use super::scene_plan_surface::{DepthKey, SampleBind};
+use super::scene_plan_texture::{SamplerKey, TextureDedup};
 use super::translate::ColourKind;
 
 /// A host that records the order sequencing calls it
 /// in and answers each step with the plainest whole
 /// success: no self window, no depth hand-off, a null
-/// render pass pipelines never plan against here, and
-/// draws that plan nothing. A refusal a test arms
-/// fires at the step named, so what sequencing does
-/// after it - restore, patch, return - is pinned.
+/// render pass pipelines never plan against here. The
+/// draw loop stands in the target tree now, so an
+/// empty scene reaches no draw host step at all and
+/// a draw the gate refuses reaches none either; the
+/// draw host methods below panic by name if either
+/// ever does, so what sequencing does around the
+/// loop - restore, patch, return - stays pinned.
 #[derive(Default)]
 struct RecordingHost {
     calls: Vec<&'static str>,
     spares: PlanSpares,
     mismatch: Option<DepthKey>,
-    refuse_draws: bool,
+    split: PlanSplit,
 }
 
 impl ScenePlanHost for RecordingHost {
-    type DrawStates = Vec<&'static str>;
-
     fn self_window_reader(
         &self,
         _scene: &RenderScene,
@@ -127,35 +134,139 @@ impl ScenePlanHost for RecordingHost {
         self.spares.return_dedup(dedup);
     }
 
-    fn take_draw_states(&mut self, _device_raw: u64, _epoch: u64) -> Vec<&'static str> {
+    fn take_draw_states(&mut self, _device_raw: u64, _epoch: u64) -> DrawStateCache {
         self.calls.push("take_draw_states");
-        vec!["held"]
+        DrawStateCache::default()
     }
 
-    fn restore_draw_states(&mut self, states: Vec<&'static str>) {
-        assert_eq!(states, ["held"]);
+    fn restore_draw_states(&mut self, _states: DrawStateCache) {
         self.calls.push("restore_draw_states");
-    }
-
-    fn plan_draws(
-        &mut self,
-        facts: SceneDrawPlanFacts<'_>,
-        _planned: &mut PlannedScene,
-        _dedup: &mut TextureDedup,
-        _draw_states: &mut Vec<&'static str>,
-    ) -> PlanResult<()> {
-        self.calls.push("plan_draws");
-        // The hash sequencing carries is the scene
-        // half's own, spelled once where it assembled.
-        assert_eq!(facts.state_scene_hash, facts.state_scene.index_hash());
-        if self.refuse_draws {
-            return refuse(IneligibleReason::Texture);
-        }
-        Ok(())
     }
 
     fn patch_clip(&mut self, _scene: &RenderScene, _planned: &mut PlannedScene) {
         self.calls.push("patch_clip");
+    }
+}
+
+impl DrawPlanHost for RecordingHost {
+    fn spares(&mut self) -> &mut PlanSpares {
+        &mut self.spares
+    }
+
+    fn plan_split(&mut self) -> &mut PlanSplit {
+        &mut self.split
+    }
+
+    fn note_draw_state_hit(&mut self, _pipeline: usize) {
+        panic!("draw host step reached: note_draw_state_hit");
+    }
+
+    fn note_draw_state_miss(&mut self) {
+        panic!("draw host step reached: note_draw_state_miss");
+    }
+
+    fn clip_pair_key(&mut self, _gxp: &GxpRecompile, _dual_source: bool) -> u64 {
+        panic!("draw host step reached: clip_pair_key");
+    }
+
+    fn pipeline(
+        &mut self,
+        _device: &Device,
+        _key: super::pipeline_key::PipelineKey,
+        _linked: &Arc<vitars_shader::LinkedProgram>,
+        _render_pass: vk::RenderPass,
+    ) -> PlanResult<usize> {
+        panic!("draw host step reached: pipeline");
+    }
+
+    fn sampler(
+        &mut self,
+        _device: &Device,
+        _key: SamplerKey,
+        _memo: &mut Vec<(SamplerKey, usize)>,
+    ) -> PlanResult<vk::Sampler> {
+        panic!("draw host step reached: sampler");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_texture(
+        &mut self,
+        _device: &Device,
+        _scene: &RenderScene,
+        _target: &RttTarget,
+        _texture: &GxmTexture,
+        _cube_sampler: bool,
+        _limits: &vk::PhysicalDeviceLimits,
+        _planned: &mut PlannedScene,
+        _dedup: &mut TextureDedup,
+        _direct: Option<&SampleBind>,
+        _drawn: &DrawnRects,
+        _reader: &GxmDraw,
+    ) -> PlanResult<usize> {
+        panic!("draw host step reached: plan_texture");
+    }
+
+    fn probe_packed(
+        &mut self,
+        _device: &Device,
+        _source: &Arc<[u8]>,
+        _stride: u32,
+        _tail_zero: usize,
+        _layout: LayoutKey,
+        _layout_hash: u64,
+    ) -> PackedProbe {
+        panic!("draw host step reached: probe_packed");
+    }
+
+    fn note_packed_sighting(
+        &mut self,
+        _source: &Arc<[u8]>,
+        _stride: u32,
+        _layout: &LayoutKey,
+        _layout_hash: u64,
+    ) -> bool {
+        panic!("draw host step reached: note_packed_sighting");
+    }
+
+    fn insert_packed(
+        &mut self,
+        _source: &Arc<[u8]>,
+        _stride: u32,
+        _layout: LayoutKey,
+        _layout_hash: u64,
+        _packed: Vec<u8>,
+    ) -> (Arc<[u8]>, LayoutKey) {
+        panic!("draw host step reached: insert_packed");
+    }
+
+    fn probe_clamped(
+        &mut self,
+        _device: &Device,
+        _source: &Arc<[u8]>,
+        _index_u32: bool,
+        _vertex_count: usize,
+    ) -> ClampedProbe {
+        panic!("draw host step reached: probe_clamped");
+    }
+
+    fn note_clamped_sighting(
+        &mut self,
+        _source: &Arc<[u8]>,
+        _index_u32: bool,
+        _vertex_count: usize,
+    ) -> bool {
+        panic!("draw host step reached: note_clamped_sighting");
+    }
+
+    fn insert_clamped(
+        &mut self,
+        _source: &Arc<[u8]>,
+        _index_u32: bool,
+        _vertex_count: usize,
+        _clamped: Vec<u8>,
+        _any_clamped: bool,
+    ) -> Arc<[u8]> {
+        panic!("draw host step reached: insert_clamped");
     }
 }
 
@@ -198,7 +309,6 @@ fn sequencing_drives_the_host_in_plan_order() {
             "assemble",
             "take_dedup",
             "take_draw_states",
-            "plan_draws",
             "restore_draw_states",
             "patch_clip",
             "return_dedup",
@@ -213,14 +323,17 @@ fn sequencing_drives_the_host_in_plan_order() {
 fn a_draw_refusal_restores_the_cache_and_plans_nothing_after() {
     let _knobs = knob_read_lock();
     let Some(device) = open_device() else { return };
-    let mut host = RecordingHost {
-        refuse_draws: true,
-        ..RecordingHost::default()
-    };
-    let refused = plan(&mut host, &device, &scene(vec![]));
+    // A draw whose primitive family has no spelling
+    // here refuses whole at the draw gate, inside
+    // the target-tree loop, before any draw host
+    // step runs.
+    let mut bad = draw([1.0; 4]);
+    bad.gxp.as_mut().expect("gxp").primitive = 0xffff_ffff;
+    let mut host = RecordingHost::default();
+    let refused = plan(&mut host, &device, &scene(vec![bad]));
     assert!(matches!(
         refused,
-        Err(PlanError::Ineligible(IneligibleReason::Texture))
+        Err(PlanError::Ineligible(IneligibleReason::Primitive))
     ));
     // The cache spelled before the refusal stands for
     // the next scene; the clip patch and the dedup
@@ -233,7 +346,6 @@ fn a_draw_refusal_restores_the_cache_and_plans_nothing_after() {
             "assemble",
             "take_dedup",
             "take_draw_states",
-            "plan_draws",
             "restore_draw_states",
         ]
     );

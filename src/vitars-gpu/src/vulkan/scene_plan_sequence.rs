@@ -6,8 +6,11 @@
 //! the host seam in `scene_plan_host`, so gate order,
 //! refusal names and counts, log spellings and bind
 //! order are unchanged.
-//! The sub-plans it calls and the sampled-surface
-//! cases stay in the old tree, named in the document.
+//! The draw and state sub-plans it calls stand in
+//! the target tree; the texture, depth, seed,
+//! convert and sample sub-plans and the
+//! sampled-surface cases stay in the old tree,
+//! named in the document.
 
 use ash::vk;
 use ash::vk::Handle as _;
@@ -16,13 +19,14 @@ use vitars_platform::gpu::{GxmDraw, RenderScene};
 use super::Device;
 use super::device_resources::check_target_extent;
 use super::refusal::{IneligibleReason, diagnostic_knob_set};
+use super::scene_draw_loop::{DrawLoopFacts, plan_scene_draws};
 use super::scene_gates::{
     AdoptColourGate, ColourRequired, DepthUnusedGate, DestInputGate, PlanResult, ScaleGate,
     ScaleGateFacts, SelfWindowGate, refuse, refuse_detail, refuse_err,
 };
 use super::scene_plan::{ColourStart, PassIntent, WindowFills};
 use super::scene_plan_depth::{depth_sampleable, scene_depth_format};
-use super::scene_plan_host::{SceneDrawPlanFacts, ScenePlanHost};
+use super::scene_plan_host::ScenePlanHost;
 use super::scene_plan_scene::{PlannedScene, SceneAssembly};
 use super::scene_plan_shape::{
     RawStored, depth_only_target, dest_input_enabled, dest_input_format, draw_rasterises_in,
@@ -563,10 +567,13 @@ pub(crate) fn plan_scene_sequence<H: ScenePlanHost>(
         device.handle().handle().as_raw(),
         vitars_shader::emission_epoch(),
     );
-    // The draw loop and its order live behind
-    // the host seam, beside the draw it plans.
-    let planned_result = host.plan_draws(
-        SceneDrawPlanFacts {
+    // The draw loop and the draw and state
+    // sub-plans behind it stand in the target
+    // tree; the state they drive crosses the
+    // draw host seam.
+    let planned_result = plan_scene_draws(
+        host,
+        DrawLoopFacts {
             device,
             scene,
             target,

@@ -8,24 +8,6 @@ use super::*;
 use crate::gxm::half_to_f32;
 use vitars_platform::gpu::{half_to_unorm2, half_to_unsigned_float, halves_to_se5};
 
-/// Whether encoding the readback into guest bytes changes
-/// nothing: the raw64 attachment holds the guest words
-/// themselves, and the four-byte formats at selector zero
-/// hold the readback's own channel order.
-pub(super) fn encode_is_identity(kind: ColourKind, format: u32) -> bool {
-    match kind {
-        ColourKind::Raw64 => true,
-        ColourKind::Unorm8 | ColourKind::Srgb8 => {
-            (format >> 20) & 3 == 0
-                && matches!(
-                    format & 0xF180_0000,
-                    0x0000_0000 | 0xD080_0000 | 0xE080_0000
-                )
-        }
-        ColourKind::Float16 => false,
-    }
-}
-
 /// Whether decoding a descriptor texel changes nothing:
 /// the byte-permutation formats, the half seam and the
 /// word seam, each at selector zero.

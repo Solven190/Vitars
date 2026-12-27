@@ -12,17 +12,9 @@
 use vitars_platform::gpu::{GxmTexture, TexelSeam};
 
 use super::ColourKind;
-use crate::vulkan::scene_plan_shape::{TargetSurface, surface_target};
 
 pub(super) fn selector(texture: &GxmTexture) -> u32 {
     (texture.swizzle >> 12) & 0x7
-}
-
-/// The attachment kind a surface spells, read through
-/// its target spelling so no consumer rebuilds the
-/// surface by hand only to ask its kind.
-pub(super) fn surface_kind(surface: &TargetSurface) -> ColourKind {
-    ColourKind::of(&surface_target(surface))
 }
 
 /// Guest bytes a pixel of a colour format, or `None` for a

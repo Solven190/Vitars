@@ -36,9 +36,6 @@ use std::sync::Weak;
 
 use super::*;
 
-/// Cap on retained repacked and clamped bytes together.
-pub(super) const VERTEX_CACHE_CAP: usize = 64 << 20;
-
 /// Sightings noted before the set clears wholesale: a
 /// dynamic title names a new allocation a frame, and the
 /// weak notes must not grow with its history.
@@ -60,31 +57,6 @@ struct RepackEntry {
     packed: Arc<[u8]>,
     gpu: Option<GpuBlob>,
     gpu_failed: bool,
-}
-
-/// A probe of the repack cache: a hit carries the held
-/// blob and its resident buffer where one stands, a miss
-/// hands the layout list back for the planner's own
-/// sighting, insert or direct arena write.
-pub(super) enum PackedProbe {
-    Hit {
-        packed: Arc<[u8]>,
-        buffer: Option<vk::Buffer>,
-        layout: LayoutKey,
-    },
-    Miss {
-        layout: LayoutKey,
-    },
-}
-
-/// A probe of the clamp cache, as [`PackedProbe`].
-pub(super) enum ClampedProbe {
-    Hit {
-        clamped: Arc<[u8]>,
-        any_clamped: bool,
-        buffer: Option<vk::Buffer>,
-    },
-    Miss,
 }
 
 struct ClampEntry {

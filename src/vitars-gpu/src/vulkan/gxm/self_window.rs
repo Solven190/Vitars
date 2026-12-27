@@ -73,22 +73,6 @@ pub(super) fn self_wins(written: bool, under: bool, scene_start: bool) -> bool {
 }
 
 /// A pixel rectangle: x, y, width, height.
-pub(super) type PixelRect = (f32, f32, f32, f32);
-
-/// A draw's viewport rectangle in a `width` x `height`
-/// target, the whole target where no viewport narrows it.
-pub(super) fn viewport_pixel_rect(draw: &GxmDraw, width: u32, height: u32) -> PixelRect {
-    // The recompiled payload's viewport is the one
-    // planning rasterises with; the draw's own is the
-    // fixed-function capture of the same state.
-    let (enable, viewport) = match &draw.gxp {
-        Some(gxp) => (gxp.viewport_enable, &gxp.viewport),
-        None => (draw.viewport_enable, &draw.viewport),
-    };
-    vitars_platform::gpu::viewport_rect(enable, viewport, width, height)
-        .unwrap_or((0.0, 0.0, width as f32, height as f32))
-}
-
 /// The reader's own writable rectangle: its viewport,
 /// narrowed by an OUTSIDE region clip. An INSIDE clip
 /// does not narrow it, matching the wgpu judgement this
@@ -113,24 +97,6 @@ pub(super) fn own_pixel_rect(draw: &GxmDraw, width: u32, height: u32) -> PixelRe
     )
 }
 
-/// Whether `rect` covers any of the window at
-/// (`x`, `y`) of `width` x `height` texels. Touching
-/// edges do not overlap.
-pub(super) fn rect_covers_window(
-    rect: PixelRect,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-) -> bool {
-    rect.2 > 0.0
-        && rect.3 > 0.0
-        && rect.0 < (x + width) as f32
-        && (x as f32) < rect.0 + rect.2
-        && rect.1 < (y + height) as f32
-        && (y as f32) < rect.1 + rect.3
-}
-
 /// The exact conversion spelling of `texture` as a
 /// window of `target`, where this pass may serve it
 /// from its own attachment: single-sample, a blending
@@ -152,71 +118,6 @@ pub(super) fn self_window_spec(
         return None;
     }
     convert_spec_window(texture, &TargetSurface::from(target))
-}
-
-/// What the earlier draws of one scene wrote, for the
-/// self-window judgement of each reader in turn: the
-/// viewport rectangles of the non-skipped draws planned
-/// or scanned so far.
-#[derive(Default)]
-pub(super) struct DrawnRects {
-    rects: Vec<PixelRect>,
-    /// The union of the rects with area, as
-    /// `(left, top, right, bottom)`: a window it does
-    /// not cover no single rect covers, so the scan
-    /// below is skipped whole. A window it covers is
-    /// judged by the scan exactly as before.
-    union: Option<(f32, f32, f32, f32)>,
-}
-
-impl DrawnRects {
-    /// Rects held, for the duplicate-count tests.
-    #[cfg(test)]
-    pub(super) fn held(&self) -> usize {
-        self.rects.len()
-    }
-
-    pub(super) fn push_draw(&mut self, draw: &GxmDraw, width: u32, height: u32) {
-        if draw_rasterises_in(draw, width, height) {
-            let rect = viewport_pixel_rect(draw, width, height);
-            // A rect with no area covers no window, and
-            // a pass's draws share one viewport for long
-            // runs, so a repeat of the rect just held
-            // answers nothing the held one does not:
-            // neither earns an entry the `wrote` scan
-            // below then walks a reader. A viewport the
-            // pass returns to after another is held
-            // again, as the scan's order always had it.
-            if rect.2 <= 0.0 || rect.3 <= 0.0 || self.rects.last() == Some(&rect) {
-                return;
-            }
-            let (right, bottom) = (rect.0 + rect.2, rect.1 + rect.3);
-            self.union = Some(match self.union {
-                Some((left, top, held_right, held_bottom)) => (
-                    left.min(rect.0),
-                    top.min(rect.1),
-                    held_right.max(right),
-                    held_bottom.max(bottom),
-                ),
-                None => (rect.0, rect.1, right, bottom),
-            });
-            self.rects.push(rect);
-        }
-    }
-
-    /// Whether any earlier draw's viewport covers part
-    /// of the window.
-    pub(super) fn wrote(&self, x: u32, y: u32, width: u32, height: u32) -> bool {
-        let Some((left, top, right, bottom)) = self.union else {
-            return false;
-        };
-        if !rect_covers_window((left, top, right - left, bottom - top), x, y, width, height) {
-            return false;
-        }
-        self.rects
-            .iter()
-            .any(|rect| rect_covers_window(*rect, x, y, width, height))
-    }
 }
 
 /// Judge one binding against its own target: the exact

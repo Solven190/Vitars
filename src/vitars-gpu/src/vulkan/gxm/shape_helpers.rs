@@ -1,46 +1,6 @@
-//! Small shape judgements the chain planning shares: a
-//! surface's guest extent and its overlap with a guest
-//! range, the sampler LOD clamp and one draw's viewport
-//! rectangle. The range overlap itself is the surface
-//! cache's, where retained retirement judges by it.
-
-use super::*;
-
-/// Effective sampler LOD clamp: Vulkan requires `minLod <= maxLod`, so
-/// a guest `lod_min` past the chain's last level clamps to it.
-pub(super) fn effective_lod_min(lod_min: u32, levels: u32) -> u32 {
-    lod_min.min(15).min(levels.saturating_sub(1))
-}
-
-/// The Vulkan viewport rectangle for one draw, or `None` only
-/// past every device's viewport bounds. The shapes spell as
-/// the shared fallback helper spells them: disabled, all-zero,
-/// non-finite and zero-scale viewports cover the whole target,
-/// and a negative xScale takes its magnitude, as the yScale
-/// already does here. Refusing those shapes instead only
-/// loses the frame to that same picture on the fallback.
-pub(super) fn planned_viewport(
-    gxp: &GxpRecompile,
-    width: u32,
-    height: u32,
-) -> Option<(f32, f32, f32, f32)> {
-    if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED
-        || gxp.viewport.iter().all(|value| *value == 0.0)
-        || !gxp.viewport.iter().all(|value| value.is_finite())
-        || gxp.viewport[1] == 0.0
-        || gxp.viewport[3] == 0.0
-    {
-        return Some((0.0, 0.0, width as f32, height as f32));
-    }
-    // A Vulkan viewport may extend past the framebuffer; the
-    // scissor clips it, so the guest rectangle is exact here
-    // where the wgpu helper must clamp it into the target.
-    // Only a rectangle past every device's viewport bounds
-    // (16384 at the Vulkan floor) refuses.
-    let (x, y) = (
-        gxp.viewport[0] - gxp.viewport[1].abs(),
-        gxp.viewport[2] - gxp.viewport[3].abs(),
-    );
-    let (w, h) = (2.0 * gxp.viewport[1].abs(), 2.0 * gxp.viewport[3].abs());
-    (x >= -16384.0 && y >= -16384.0 && w <= 16384.0 && h <= 16384.0).then_some((x, y, w, h))
-}
+//! Emptied shell: the viewport and LOD judgements live in
+//! `crate::vulkan::scene_draw_state_plan` (the restructure's sub-plan slice,
+//! `docs/vulkan-restructure.md`, gate 3), called by
+//! this tree through its imports. The file stays until
+//! the swap deletes the old tree, because push tooling
+//! cannot delete it in the same commit.

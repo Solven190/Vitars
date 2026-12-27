@@ -5,11 +5,10 @@
 use vitars_platform::gpu::{GxmTexture, TexelSeam};
 
 use super::ColourKind;
-use super::target_encode::{
-    decode_is_identity, encode_is_identity, raw_payload_is_identity,
-};
+use super::target_encode::{decode_is_identity, raw_payload_is_identity};
+use crate::vulkan::scene_draw_shape::{encode_is_identity, surface_kind};
 use super::target_spelling::{
-    descriptor_supported, guest_bytes_per_pixel, selector, surface_kind,
+    descriptor_supported, guest_bytes_per_pixel, selector,
 };
 use crate::vulkan::scene_plan_shape::{TargetSurface, surface_pitch_px};
 use crate::gxm::{float_guest_chain_present, mips_for_texture};

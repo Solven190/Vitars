@@ -4,26 +4,6 @@
 
 use super::*;
 
-/// The guest range a scene's depth store writes, when it
-/// stores at all: the same gates `depth_intent` spells, at the
-/// colour target's extent, which is the depth attachment's.
-pub(super) fn depth_store_range(scene: &RenderScene, zls_on: bool) -> Option<(u32, u64)> {
-    if !zls_on || scene.depth_addr == 0 || scene.draws.is_empty() || scene.zls_control & 0x4 == 0 {
-        return None;
-    }
-    let (extent, samples) = match scene.target.as_ref() {
-        Some(target) => ((target.width, target.height), scene_samples(target)),
-        None => (depth_only_extent(scene)?, 1),
-    };
-    Some((
-        scene.depth_addr,
-        (extent.0 as u64)
-            .saturating_mul(extent.1 as u64)
-            .saturating_mul(u64::from(samples))
-            .saturating_mul(4),
-    ))
-}
-
 /// One scene's depth writeback, planned whole: the guest
 /// planes it names and the stride their rows land at.
 /// `width`/`height` are the stored extent the planes hold:

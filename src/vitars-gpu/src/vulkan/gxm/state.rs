@@ -72,20 +72,6 @@ impl CachedAlphaFix {
     }
 }
 
-/// Dummy texture binds since process start: a counter
-/// nothing evicts, so a sampled diagnostic chain names
-/// how many silent-zero binds it paid even where the
-/// once-per-unit log line fell outside the excerpt.
-static DUMMY_BINDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(super) fn note_dummy_bind() -> u64 {
-    DUMMY_BINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
-}
-
-pub(super) fn dummy_binds_total() -> u64 {
-    DUMMY_BINDS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Box-resolve a 2x RGBA8 readback to the guest extent:
 /// each guest texel is the rounded mean of its four scaled
 /// texels, in linear space where the attachment held sRGB

@@ -59,6 +59,18 @@ pub(crate) mod scene_plan_scene;
 pub(crate) mod scene_plan_spares;
 pub(crate) mod scene_plan_surface;
 pub(crate) mod scene_plan_texture;
+pub(crate) mod scene_draw_gate;
+pub(crate) mod scene_draw_host;
+pub(crate) mod scene_draw_loop;
+pub(crate) mod scene_draw_plan;
+pub(crate) mod scene_draw_shape;
+pub(crate) mod scene_draw_state;
+pub(crate) mod scene_draw_state_plan;
+pub(crate) mod scene_draw_vertex_pack;
+pub(crate) mod scene_draw_vertices;
+pub(crate) mod scene_draw_window;
+#[cfg(test)]
+mod scene_draw_tests;
 pub(crate) mod scene_gates;
 #[cfg(test)]
 mod scene_gates_tests;

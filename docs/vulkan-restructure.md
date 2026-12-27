@@ -872,9 +872,64 @@ beside them the record sequencing inside each
 command half and planning the overlay, mixed,
 self-window and dest-input sampled-surface cases.
 Each host method leaves the seam as its owner
-moves, and the seam itself goes at the swap. Next:
-gate 5's speed measurement, the ignored benches
-and the per-frame cost ledger, and moving that
-remaining sub-plan, record-sequencing and
-sampled-surface work; the swap stays gated on
-both.
+moves, and the seam itself goes at the swap. The
+draw and state sub-plans landed next, the largest
+coherent group behind the seam, as recorded splits
+of `scene.rs` so each file stays inside its budget:
+`scene_draw_loop.rs` the draw loop, the drawn rects
+and the draw-state cache lookup; `scene_draw_plan.rs`
+one draw's plan whole, past the usual band and under
+the thousand-line cap, because splitting it
+mid-function would spell its refusal order across
+files; `scene_draw_vertices.rs` its vertex plan;
+`scene_draw_gate.rs` the draw gate, the store-window
+detail, the dummy-bind counter and the dummy texture;
+`scene_draw_state.rs` the draw-state key, cache and
+planned state; `scene_draw_state_plan.rs` one state's
+plan with the viewport and LOD judgements;
+`scene_draw_vertex_pack.rs` the packed row and its
+repack; `scene_draw_window.rs` the guest memory
+window plan; and `scene_draw_shape.rs` the elision,
+cull, depth-range, index-clamp, vertex-format and
+encode-identity judgements they read. The state they
+drive crosses the one draw host seam in
+`scene_draw_host.rs` - the vertex cache probes, the
+texture sub-plan, the sampler and pipeline caches,
+the spares and timing split, the clip pair key and
+the draw-state hit and miss counts - each called
+where planning always called it, so refusal
+precedence, names and counts, log spellings, cache
+contents and bind order are unchanged; the bodies
+are the old bodies with only the host steps renamed.
+The scene host seam shrank by the move: sequencing
+calls the target draw loop whole, so `plan_draws`
+and the draw-state associated type left
+`ScenePlanHost`, which now extends the draw host
+seam, and the cache crosses by its target type.
+Five new oracle tests pin the gate's three answers,
+the drawn rects' edge, the zero-bias mask and the
+depth-store and encode-identity judgements, with
+fail-before proof that widening the rect edge fails
+its pin; the sequencing oracle now refuses through
+a real draw at the moved gate, with every draw host
+step panicking by name if an empty or gate-refused
+scene ever reaches one. No family became
+dual-runnable: the sub-plans are still one spelling,
+now in the target modules, and the harness compares
+the same scenes through them. Recorded as staying
+in the old tree, behind the two seams: the texture,
+depth, seed, convert and sample sub-plans behind
+`plan_texture`, the self-window conversion spelling
+behind its judgement, the retained depth stores,
+the auxiliary expansion and render-pass caches, the
+plan spares, the vertex cache, the sampler cache
+and the clip verdict; and beside them the record
+sequencing inside each command half and planning
+the overlay, mixed, self-window and dest-input
+sampled-surface cases. Each host method leaves its
+seam as its owner moves, and the seams themselves
+go at the swap. Next: gate 5's speed measurement,
+the ignored benches and the per-frame cost ledger,
+and moving that remaining sub-plan,
+record-sequencing and sampled-surface work; the
+swap stays gated on both.

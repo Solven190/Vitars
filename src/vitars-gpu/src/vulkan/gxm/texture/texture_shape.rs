@@ -178,14 +178,6 @@ pub(in super::super) fn texture_filter_linear(texture: &GxmTexture, levels: u32)
         || (texture.mip_filter != 0 && levels > 1)
 }
 
-/// Whether `format` can be sampled with linear filtering
-/// on this device.
-pub(in super::super) fn linear_filter_supported(device: &Device, format: vk::Format) -> bool {
-    device
-        .format_features(format)
-        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
-}
-
 /// Whether a format's optimal-tiling features carry an
 /// uploaded sampled image, filtering linearly when asked.
 pub(in super::super) fn texture_format_usable(features: vk::FormatFeatureFlags, linear: bool) -> bool {
@@ -331,58 +323,3 @@ fn block_geometry(base_format: u32) -> Option<(u32, u32, u32)> {
     })
 }
 
-/// Plan the 1x1 zero texel an unbound sampler unit binds,
-/// six layers deep for a cube unit, deduplicated by shape
-/// within the scene.
-pub(in super::super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> PlanResult<usize> {
-    if let Some(index) = planned
-        .textures
-        .iter()
-        .position(|texture| {
-            texture.cube == cube
-                && texture.width == 1
-                && texture.height == 1
-                && texture.source_len == 4
-                && texture.source_id.is_none()
-                && texture.cache_key.is_none()
-                && texture.cached.is_none()
-                && texture.depth_sample.is_none()
-                && texture.colour_sample.is_none()
-        })
-    {
-        return Ok(index);
-    }
-    let layers = if cube { 6 } else { 1 };
-    let mut copies = Vec::with_capacity(layers as usize);
-    for layer in 0..layers {
-        let offset = planned.staging_push(&[0; 4], 4)?;
-        copies.push(PlannedCopy {
-            offset,
-            width: 1,
-            height: 1,
-            level: 0,
-            layer,
-        });
-    }
-    let index = planned.textures.len();
-    planned.textures.push(PlannedTexture {
-        width: 1,
-        height: 1,
-        levels: 1,
-        layers,
-        cube,
-        format: vk::Format::R8G8B8A8_UNORM,
-        source_len: 4,
-        source_id: None,
-        copies,
-        depth_sample: None,
-        colour_sample: None,
-        cache_key: None,
-        cached: None,
-        direct: false,
-        linear_proven: false,
-        upload_bytes: 0,
-        generate_mips: false,
-    });
-    Ok(index)
-}
