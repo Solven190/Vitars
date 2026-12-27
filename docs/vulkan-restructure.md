@@ -1319,4 +1319,47 @@ old-renderer or phone evidence. Pool capacity per slot is
 provisional until dual-run measures real scenes, and the
 one recorder in the foundation becomes one per frame slot
 when recording wires to the loop. None of it is wired into
-the Android loop yet, speed gain zero. Next: dual-run.
+the Android loop yet, speed gain zero.
+
+Dual-run harness foundation landed next, written fresh:
+`dual_run.rs` compares refusal name and count scene by
+scene (precedence differences, both sides refusing under
+different families, tallied apart from eligibility
+differences, one side drawing where the other refuses)
+and pixels exactly, with the first differing pixel named.
+Recording is not wired to guest scenes yet, so the first
+comparable shapes are the ones both sides can spell now:
+verdict shapes for fourteen refusal families plus two
+eligible shapes (the proven renderer judges the guest
+descriptor, the foundation judges the same shape's facts
+spelled by hand in the fixture, so names, counting and
+precedence are proven and fact extraction is not), twenty
+two-family precedence shapes, and clear/fullscreen/
+centred triangle pixel shapes recorded through the new
+scene lifecycle on lavapipe against the proven picture,
+byte for byte. Measured on lavapipe: 36 verdict shapes,
+25 agree, 0 eligibility differences, 11 precedence
+differences pinned by shape (ResourceLimit fires in the
+proven renderer before every family probed against it;
+BlendState before MemoryWindow, Attribute, Index and
+SamplerState, after Primitive and LinkFailed). That is a
+partial order over 21 families, so `eligibility` is not
+reordered on partial evidence; the differences stand
+reported until the pair matrix supports one correct
+reordering. The centred triangle also measured the
+orientation gap: guest Y-up positions flip into
+framebuffer rows in the proven picture, and the refounded
+spelling flips Y by hand until the orientation transform
+lands with recording wiring. `dual_run::REMAINING` names
+exactly what cannot be compared yet (fact extraction,
+detail-word spelling, guest shader/attribute/texture/
+state/MSAA/retained-surface recording, seven families
+without fixture spellings, the full precedence matrix,
+old-against-new speed). No raw logged-descriptor files
+live in the repository, so fixtures reuse the oracle
+scene spellings. The harness bench is synthetic (exact
+pixel scan and verdict recording on this host), not
+renderer speed evidence. None of it is wired into the
+Android loop yet, speed gain zero, download no. Next:
+wire recording to guest scenes, growing the dual-run
+shapes slice by slice.

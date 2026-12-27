@@ -44,7 +44,14 @@
 //! `scene` (prerender/render command pair lifecycle, proven
 //! against a real device in its test) and `draw` (per-draw
 //! binding judgement against bound state, pooled descriptor
-//! sets, zero per-draw allocation counted by the frame ring).
+//! sets, zero per-draw allocation counted by the frame ring),
+//! and `dual_run` (the gate-4 comparison harness: refusal
+//! name and count scene by scene, precedence differences
+//! reported by shape, exact pixel comparison; the first
+//! comparable shapes are verdict shapes for fourteen
+//! families and clear/triangle pixels, and `dual_run::REMAINING`
+//! names what cannot be compared until recording wires to
+//! guest scenes).
 //! None of it is wired into the Android frame loop yet: the
 //! shipped default is still the proven direct-Vulkan
 //! renderer, and this module changes nothing a phone can see
@@ -53,6 +60,7 @@
 pub mod core;
 pub mod device;
 pub mod draw;
+pub mod dual_run;
 pub mod eligibility;
 pub mod frame_ring;
 pub mod pipeline_key;
