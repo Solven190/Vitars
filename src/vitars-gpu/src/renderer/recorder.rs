@@ -33,9 +33,13 @@
 //!
 //! Shapes recorded today: clear (the pass load), solid
 //! triangles and textured quads, pixel-exact against the
-//! proven renderer on lavapipe in the test below. Guest
-//! shaders, attributes, depth and the rest of the judged
-//! state join as their recording wires; until then this
+//! proven renderer on lavapipe in the test below, and one
+//! eligible guest scene shape end to end through
+//! `guest_record`: guest SPIR-V, packed attributes,
+//! clamped indices, SA and clip blocks, one sampler pair
+//! and judged state, planned by `guest`. Depth, MSAA,
+//! retained surfaces and the rest of the judged state
+//! join as their recording wires; until then this
 //! recorder is reachable only behind
 //! `VITARS_RENDERER=refounded` ([`Recorder::open_selected`])
 //! and the proven direct-Vulkan renderer stays the default,
@@ -94,6 +98,10 @@ pub enum PlanRefusal {
     NonFinite,
     /// More textured draws than the descriptor pool holds.
     TooManyTextured,
+    /// A guest plan the colour-only pass cannot spell:
+    /// depth or stencil state, masked colour, or counts
+    /// that do not assemble whole triangles.
+    GuestShape,
 }
 
 /// Why the recorder could not open or execute.
@@ -288,6 +296,7 @@ pub struct Recorder {
     vertex_memory: vk::DeviceMemory,
     vertex_capacity: u64,
     scene: SceneRecorder,
+    guest_pipelines: Vec<guest_record::GuestPipeline>,
     scenes_executed: u64,
     draws_executed: u64,
 }
@@ -576,6 +585,7 @@ impl Recorder {
             vertex_memory: vk::DeviceMemory::null(),
             vertex_capacity: 0,
             scene: SceneRecorder::new(),
+            guest_pipelines: Vec::new(),
             scenes_executed: 0,
             draws_executed: 0,
         })
@@ -690,6 +700,11 @@ impl Recorder {
     /// The opening judgement this recorder executes under.
     pub fn decision(&self) -> DeviceDecision {
         self.decision
+    }
+
+    /// The judged device limit plans spell against.
+    pub fn max_image_dimension_2d(&self) -> u32 {
+        self.max_image_dimension_2d
     }
 
     pub fn scenes_executed(&self) -> u64 {
@@ -1355,6 +1370,13 @@ impl Drop for Recorder {
                 self.device.destroy_buffer(self.vertex_buffer, None);
                 self.device.free_memory(self.vertex_memory, None);
             }
+            for entry in self.guest_pipelines.drain(..) {
+                self.device.destroy_pipeline(entry.pipeline, None);
+                self.device.destroy_pipeline_layout(entry.layout, None);
+                for set_layout in entry.set_layouts {
+                    self.device.destroy_descriptor_set_layout(set_layout, None);
+                }
+            }
             self.device.destroy_sampler(self.sampler, None);
             self.device
                 .destroy_descriptor_pool(self.descriptor_pool, None);
@@ -1374,6 +1396,13 @@ impl Drop for Recorder {
         }
     }
 }
+
+#[path = "guest_record.rs"]
+mod guest_record;
+
+pub use guest_record::{
+    GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_DRAWS, judge_guest_plan,
+};
 
 #[cfg(test)]
 #[path = "recorder_test.rs"]

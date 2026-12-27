@@ -118,26 +118,31 @@
 //! pixels, and `dual_run::REMAINING` names what cannot be
 //! compared until recording wires to guest scenes), and
 //! `swap_gate` (the swap audit with each gate's counts:
-//! verdict and pixel dual-run partial on spelled shapes,
-//! guest submission partial on spelled shapes through
-//! `recorder`, present, chain finish, readback and
-//! writeback, graveyard, guest speed, phone proof and
-//! wgpu deletion blocked on wiring that does not exist
-//! yet; and the first guest wiring, a shadow judge
-//! behind `VITARS_RENDERER=refounded` that extracts and
-//! tallies every chain the proven renderer submits while
-//! it alone draws), and `recorder` (the first ash-owning
-//! file: device chosen by `device` judgement, prerender
-//! and render command pools, governed clear, solid
-//! triangle and textured quad plans recorded under the
-//! `scene` lifecycle, fence submission and exact readback,
-//! pixel-exact against the proven renderer on lavapipe,
-//! reachable only behind the knob).
+//! verdict and pixel dual-run partial, guest submission
+//! partial on one eligible shape, present, chain finish,
+//! readback and writeback, graveyard, guest speed, phone
+//! proof and wgpu deletion blocked on wiring that does
+//! not exist yet; and the first guest wiring, a shadow
+//! judge behind `VITARS_RENDERER=refounded` that extracts
+//! and tallies every chain the proven renderer submits
+//! while it alone draws), `recorder` (the first
+//! ash-owning file: device chosen by `device` judgement,
+//! prerender and render command pools, governed clear,
+//! solid triangle and textured quad plans recorded under
+//! the `scene` lifecycle, fence submission and exact
+//! readback, pixel-exact against the proven renderer on
+//! lavapipe, reachable only behind the knob), and
+//! `guest` (one eligible guest scene shape planned whole
+//! through the governed shader, vertex, texture, state,
+//! transform, clip and uniform plans and recorded end to
+//! end over the recorder under a frame slot, guest
+//! SPIR-V pipelines cached, whole-scene refusal by name
+//! outside the shape, pixel-exact on lavapipe).
 //! The shipped default is still the proven direct-Vulkan
 //! renderer, and this module changes nothing a phone can
 //! see: the knob wires shadow judgement on guest chains
-//! and gates the recorder, which no guest path calls yet,
-//! until the gates above say otherwise.
+//! and gates the guest recorder, which no Android path
+//! calls yet, until the gates above say otherwise.
 
 pub mod clip;
 pub mod core;
@@ -147,6 +152,7 @@ pub mod dual_run;
 pub mod eligibility;
 pub mod facts;
 pub mod frame_ring;
+pub mod guest;
 pub mod input;
 pub mod msaa;
 pub mod pipeline;

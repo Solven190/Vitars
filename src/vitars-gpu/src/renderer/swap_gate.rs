@@ -19,13 +19,18 @@
 //! path serving refused chains.
 //!
 //! Against that path this tree is judgement plus one
-//! device-owning recorder: `recorder` owns the ash device,
-//! queue and command pools and records governed clear,
-//! solid-triangle and textured-quad plans behind the knob,
-//! pixel-exact on spelled shapes, but no guest scene has
-//! recorded through it, so guest scene submission,
-//! present, chain finish, readback and writeback, and the
-//! graveyard have no refounded spelling to wire to. What
+//! device-owning recorder and one guest wiring over it:
+//! `recorder` owns the ash device, queue and command
+//! pools and records governed clear, solid-triangle and
+//! textured-quad plans behind the knob, and `guest` plans
+//! one eligible guest scene shape whole through the
+//! governed shader, vertex, texture, state, transform,
+//! clip and uniform plans and records it end to end under
+//! a frame slot, pixel-exact against the proven renderer
+//! on lavapipe. Present, chain finish, readback and
+//! writeback, and the graveyard still have no refounded
+//! spelling to wire to, and most guest shapes refuse by
+//! name at the shape boundary. What
 //! can wire honestly today is the verdict: behind the
 //! `VITARS_RENDERER=refounded` knob, [`ShadowJudge`]
 //! extracts and judges every guest chain the proven
@@ -93,23 +98,30 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    files (85 test functions) for transform, shader, \
                    vertex, texture, state, MSAA, retained, uniforms, \
                    pipeline, destination input and clip-w shapes",
-        owed: "0 guest scenes have recorded through this tree, so no \
-               guest picture has compared byte for byte",
+        owed: "one eligible guest scene shape compares byte for \
+               byte (clear, solid, textured, blended, multi-draw); \
+               depth, MSAA, retained and destination shapes have \
+               no guest picture compared yet",
     },
     SwapGate {
         name: "guest scene submission and recording",
         status: GateStatus::Partial,
         evidence: "recorder owns ash device, queue, prerender and \
                    render pools and the fence; governed clear, \
-                   solid-triangle and textured-quad plans record, \
-                   submit and read back pixel-exact against the \
-                   proven renderer on lavapipe, behind the knob; \
-                   0 guest scenes recorded",
-        owed: "guest wiring: frame slots, prerender uploads and \
-               pass and draw recording through the judged shader, \
-               vertex, texture, state, MSAA, retained, uniform, \
-               pipeline, input and clip plans over RenderScene \
-               chains, whole-scene refusal before anything records",
+                   solid-triangle and textured-quad plans record \
+                   pixel-exact, and guest records one eligible \
+                   RenderScene shape end to end behind the knob: \
+                   frame slot, judged shader, vertex, texture, \
+                   state, transform, clip and uniform plans, \
+                   guest SPIR-V pipelines cached, prerender \
+                   uploads, fence submission, exact readback, \
+                   whole-scene refusal before anything records",
+        owed: "the rest of the guest shape: depth and stencil \
+               attachments, MSAA, retained colour and depth, \
+               destination input, memory and store windows, \
+               vertex samplers, more attribute formats and \
+               sampler units, chains of scenes, and wiring \
+               into the Android frame loop",
     },
     SwapGate {
         name: "present",
@@ -162,9 +174,10 @@ pub const SWAP_GATES: &[SwapGate] = &[
     SwapGate {
         name: "speed old against new on guest scenes",
         status: GateStatus::Blocked,
-        evidence: "synthetic host benches only, each labelled as \
-                   pricing its own judgement; no guest scene records, \
-                   so there is no old-against-new frame cost to read",
+        evidence: "one eligible guest scene shape benches old \
+                   against new on lavapipe only (host software \
+                   Vulkan, reused instances); no guest workload, \
+                   chain or phone frame cost exists to read",
         owed: "the same guest workload through both renderers with \
                the per-frame cost ledger compared, then phone frame \
                times; host and lavapipe numbers never stand in",
@@ -459,8 +472,8 @@ mod tests {
     /// judgement over one spelled guest chain on this
     /// host. It prices the knob's diagnostic cost, not
     /// either renderer: the default run constructs no
-    /// shadow, and no guest scene records through this
-    /// tree, so there is no old-against-new speed here.
+    /// shadow beside the guest shape, so there is no
+    /// old-against-new guest speed here.
     #[test]
     #[ignore = "bench: run with --ignored"]
     fn bench_shadow_observe_synthetic() {

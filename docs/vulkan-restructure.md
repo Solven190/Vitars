@@ -1558,3 +1558,42 @@ graveyard and pools, guest speed measurement, phone
 proof, then the one swap commit deleting the old tree;
 wgpu deletion stays separate after that. Speed gain zero,
 download no.
+
+Recorder and guest recording landed next, written fresh:
+`renderer/recorder.rs` (the first ash-owning file: device
+chosen by the `device` judgement, prerender and render
+command pools, governed clear, solid-triangle and
+textured-quad plans under the `scene` lifecycle, fence
+submission, exact readback, pixel-exact against the proven
+renderer on lavapipe, behind the knob only), then
+`renderer/guest.rs` with `renderer/guest_record.rs` as the
+recorder's child (new files: guest planning is one
+responsibility beside the shadow judge, and guest recording
+stays inside the recorder's ownership). One eligible guest
+scene shape records end to end behind
+`VITARS_RENDERER=refounded`: a tight RGBA8 target, up to 64
+guest-shader triangle-list draws with no depth test or
+write, default stencil, judged blend and cull, two
+vec4-float attributes, no memory or store windows, no
+destination read, and at most one single-level RGBA8
+fragment sampler. Eligibility judges first, then the
+governed shader (link, binding shape, clip fixup, module
+cache), vertex (layout, geometry, clamped indices, ring),
+texture (descriptor, sampler, staging), state, transform,
+clip (measured sign and depth fit) and uniform (SA and clip
+block placement) plans judge the whole scene before a frame
+slot is taken; outside the shape the scene refuses whole by
+name and records nothing. Guest SPIR-V pipelines cache by
+words identity beside every baked state word. Clear, solid,
+textured, blended and multi-draw guest scenes compare byte
+for byte against the proven renderer on lavapipe, and the
+same shape benches old against new there only. Swap gate:
+0 pass, 3 partial, 7 blocked. Remaining, named: depth and
+stencil attachments, MSAA, retained colour and depth,
+destination input, memory and store windows, vertex
+samplers, more attribute formats and sampler units, scene
+chains, present, chain finish and deferral, readback and
+writeback, graveyard and pools, Android frame-loop wiring,
+guest speed on a workload and the phone, phone proof, then
+the one swap commit; wgpu deletion separate after that.
+Speed gain zero on a phone, download no.
