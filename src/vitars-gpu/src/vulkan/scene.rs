@@ -30,7 +30,7 @@ use ash::vk;
 
 use super::VulkanError;
 use super::device::Device;
-use super::draw::host_buffer;
+use super::device_resources::host_buffer;
 use super::frame::{
     UploadRing, allocate_primary_command, begin_command, create_command_pool, create_fence,
     reset_fence, submit_locked, wait_fence,

@@ -5,11 +5,10 @@
 //! module loads the system Vulkan loader, enumerates the physical devices,
 //! picks the one the direct renderer will use and opens its logical device
 //! with one graphics queue. It also creates the window surface
-//! and its swapchain (see `swapchain`) for Android and for Win32, Xlib,
+//! and its swapchain (see `screen`) for Android and for Win32, Xlib,
 //! Xcb and Wayland desktop windows, which presents a cleared frame
-//! or a textured GXM scene drawn into the acquired image against its
-//! depth attachment, and `draw` carries that textured scene from a
-//! vertex buffer.
+//! or a textured GXM scene drawn into the acquired image as a
+//! scaled, filtered quad, and `draw` records each guest draw.
 //! The Android frame loop wires it in by default
 //! (`VITARS_VULKAN_PRESENT=0` opts out):
 //! the direct path takes the window over before any wgpu surface exists
@@ -32,11 +31,12 @@ pub(crate) mod descriptors;
 #[cfg(test)]
 mod descriptors_tests;
 mod device;
+pub(crate) mod device_resources;
 pub(crate) mod driver_cache;
 mod device_formats;
 mod device_instance;
-mod draw;
-pub(crate) mod draw_sync;
+pub(crate) mod draw;
+mod draw_sync;
 pub(crate) mod frame;
 pub(crate) mod pipeline_cache;
 #[cfg(test)]
@@ -46,6 +46,21 @@ pub(crate) mod pipeline_spirv;
 mod gxm;
 pub(crate) mod refusal;
 pub(crate) mod scene;
+pub(crate) mod screen;
+#[cfg(test)]
+mod screen_filter_tests;
+mod screen_open;
+mod screen_present;
+#[cfg(test)]
+mod screen_present_tests;
+pub(crate) mod screen_quad;
+#[cfg(test)]
+pub(crate) mod screen_quad_tests;
+mod screen_record;
+mod screen_scene;
+mod screen_swapchain;
+#[cfg(test)]
+mod screen_tests;
 pub(crate) mod shader;
 pub(crate) mod surface_cache;
 pub(crate) mod texture_cache;
@@ -57,11 +72,11 @@ pub(crate) mod oracle_fixtures;
 mod swapchain;
 
 pub use device::{Device, DeviceCandidate, ProbeReport, choose_device, probe};
-pub use draw::SceneVertex;
+pub use screen_quad::SceneVertex;
 pub use gxm::{
     ChainSubmission, GxmChainOutcome, GxmChainTarget, GxmDepthWriteback, GxmFinalImage, GxmSceneOutcome, GxmSceneRenderer, IneligibleReason, PendingChain,
 };
-pub use swapchain::{PresentOutcome, PresentTransform, Presentation, Swapchain};
+pub use screen::{PresentOutcome, PresentTransform, Presentation, Swapchain};
 #[cfg(test)]
 pub(crate) use device::{open_device_or_skip, skip_without_device};
 

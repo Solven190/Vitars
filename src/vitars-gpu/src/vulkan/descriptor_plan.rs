@@ -33,7 +33,7 @@
 use ash::vk;
 
 use super::descriptors::{recycle, recycle_map, take_cleared, take_cleared_map};
-use super::draw_sync::DynamicOffsets;
+use super::draw::DynamicOffsets;
 
 /// One sampled image a planned draw binds in set 2:
 /// its binding, the planned texture index and the

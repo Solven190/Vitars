@@ -12,7 +12,7 @@ use ash::vk;
 use super::descriptor_plan::{
     Binding, DrawBinding, PAD_CAP, SetPlanSpares, TextureBind, plan_scene_sets, texture_set_hash,
 };
-use super::draw_sync::DynamicOffsets;
+use super::draw::DynamicOffsets;
 
 
 fn draw<'a>(

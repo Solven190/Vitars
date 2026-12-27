@@ -664,5 +664,42 @@ move with `screen.rs`; the three emptied
 descriptor files stay as shells until the swap
 deletes the old tree, because push tooling
 cannot delete them in the same commit.
-`screen.rs` is next, behind the existing seam
-with the old renderer still the default.
+`screen.rs` landed eleventh: present whole where it was one
+spelling - the swapchain and its terms (format, present mode,
+transform, extents, image count, alpha), the orientation
+transform with its flag spelling, axis swap and clip inverse, the
+presented pass and clear, acquire recovery and the present
+outcomes, the present quad with its filter shaders, push constant
+and seam scale, its layout, pool, sampler and cached pipeline,
+the retained present scene, and presenting a CPU picture or a
+final image through the one acquire, record, submit and present
+cycle. Recorded splits so each file stays inside its budget:
+opening a presentation in `screen_open.rs`, presenting a scene or
+final image in `screen_present.rs`, swapchain creation and its
+terms in `screen_swapchain.rs`, the quad and its pipeline in
+`screen_quad.rs`, the retained scene in `screen_scene.rs`, and
+recording it with the push spelling in `screen_record.rs`. The
+generic buffer and image helpers that shared the old `draw.rs`
+moved to `device_resources.rs`, a recorded split of `device.rs` by
+responsibility, so `draw_sync.rs` took the draw name whole in the
+same commit, as recorded when it landed under its staging name.
+The old renderer calls it through the `mod.rs` re-exports, so
+present outcomes, the swapchain log spelling, refusals by name,
+filter selection and scaling are unchanged, and the orientation
+transform is still inverted exactly once, by the caller spelling
+the quad vertices against the display extent; screen itself
+transforms nothing. Oracle tests pin every transform flag round-
+tripping with inherit refused, the transform fallback order,
+mirror extents, the three filter variants sharing one quad
+spelling, a zero-source push staying finite, and a degenerate or
+downscaled quad's seam scale, beside the swapchain, quad, filter
+and present tests moved whole and the shader tests returned to
+`shader.rs`. Recorded as staying where they were: spelling the quad
+vertices and inverting the orientation, which is the Android
+frame loop's; the present-filter knob and the shared filter
+shader bodies, which the wgpu present scaler also spells; the
+emptied `swapchain.rs` and `draw_sync.rs` stay as shells until the
+swap deletes the old tree, because push tooling cannot delete
+them in the same commit. Every target-tree file now stands beside
+the old renderer, which is still the default; the dual-run pixel
+and refusal comparison of gate 4 is next, before any swap.

@@ -1,0 +1,460 @@
+//! Device-level resource creation shared by every
+//! renderer family: memory choice, host buffers and
+//! images with their views. Recorded split of
+//! `device` by responsibility, landed with
+//! `screen.rs`: these generic helpers lived in the
+//! old `draw.rs` beside the present quad, and moving
+//! them here frees the draw name for the per-draw
+//! recording. Creation and failure cleanup spell
+//! exactly what they spelled before.
+
+use ash::vk;
+
+use super::VulkanError;
+use super::device::Device;
+
+/// Memory type the resource may use (`type_bits`) carrying every
+/// wanted property, or `None` when the device offers none. A
+/// host-visible allocation prefers a cached type, then a
+/// device-local one: the first coherent type a driver lists is
+/// commonly the uncached one, and every arena, staging and
+/// readback byte crosses the CPU through this choice. Coherence
+/// stays required where the caller asked for it, so no flush or
+/// invalidate appears either way.
+pub(crate) fn choose_memory_type(
+    type_bits: u32,
+    wanted: vk::MemoryPropertyFlags,
+    offered: &[vk::MemoryType],
+) -> Option<u32> {
+    let score = |flags: vk::MemoryPropertyFlags| {
+        if !wanted.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            return 0;
+        }
+        u32::from(flags.contains(vk::MemoryPropertyFlags::HOST_CACHED)) * 2
+            + u32::from(flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+    };
+    // Earliest type wins a tie, as first-match always did:
+    // a later equally scored type may sit on a smaller heap.
+    let mut best: Option<(u32, u32)> = None;
+    for (index, kind) in offered.iter().enumerate() {
+        if type_bits & (1u32 << index) == 0 || !kind.property_flags.contains(wanted) {
+            continue;
+        }
+        let scored = score(kind.property_flags);
+        if best.is_none_or(|(_, held)| scored > held) {
+            best = Some((index as u32, scored));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Allocate memory for one resource and bind it. `wanted` is required;
+/// there is no silent fallback to a memory kind the caller did not ask
+/// for, because a readback buffer that is not host-visible would read
+/// garbage instead of failing.
+fn allocate(
+    device: &Device,
+    requirements: vk::MemoryRequirements,
+    wanted: vk::MemoryPropertyFlags,
+) -> Result<vk::DeviceMemory, VulkanError> {
+    // SAFETY: the physical device came from this device's instance.
+    let offered = unsafe {
+        device
+            .instance
+            .instance
+            .get_physical_device_memory_properties(device.physical_device())
+    };
+    let types = &offered.memory_types[..offered.memory_type_count as usize];
+    let index = choose_memory_type(requirements.memory_type_bits, wanted, types)
+        .ok_or(VulkanError::NoMemoryType)?;
+    let info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(index);
+    // SAFETY: info outlives the call and the size is the requirement's own.
+    Ok(unsafe { device.handle().allocate_memory(&info, None) }?)
+}
+
+/// Create a host-visible buffer of `size` bytes: the uniform, vertex,
+/// staging and readback buffers are each written or read by the CPU
+/// exactly once per draw.
+pub(crate) fn host_buffer(
+    device: &Device,
+    size: u64,
+    usage: vk::BufferUsageFlags,
+) -> Result<(vk::Buffer, vk::DeviceMemory), VulkanError> {
+    let info = vk::BufferCreateInfo::default()
+        .size(size)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    // SAFETY: info outlives the call.
+    let buffer = unsafe { device.handle().create_buffer(&info, None) }?;
+    let bound = (|| {
+        // SAFETY: buffer was just created on this device.
+        let requirements = unsafe { device.handle().get_buffer_memory_requirements(buffer) };
+        let memory = allocate(
+            device,
+            requirements,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        // SAFETY: memory was allocated for this buffer's requirements.
+        unsafe { device.handle().bind_buffer_memory(buffer, memory, 0) }.map_err(|e| {
+            // SAFETY: the bind failed, so nothing uses the memory.
+            unsafe { device.handle().free_memory(memory, None) };
+            VulkanError::from(e)
+        })?;
+        Ok(memory)
+    })();
+    match bound {
+        Ok(memory) => Ok((buffer, memory)),
+        Err(error) => {
+            // SAFETY: the buffer was never bound or submitted.
+            unsafe { device.handle().destroy_buffer(buffer, None) };
+            Err(error)
+        }
+    }
+}
+
+/// Refuse a target extent the device cannot frame, before anything is
+/// created for it.
+pub(crate) fn check_target_extent(
+    device: &Device, width: u32, height: u32,
+) -> Result<(), VulkanError> {
+    if width == 0 || height == 0 {
+        return Err(VulkanError::InvalidExtent);
+    }
+    // SAFETY: the physical device came from this device's instance.
+    let limits = unsafe {
+        device
+            .instance
+            .instance
+            .get_physical_device_properties(device.physical_device())
+    }
+    .limits;
+    let max_width = limits
+        .max_image_dimension2_d
+        .min(limits.max_framebuffer_width)
+        .min(limits.max_viewport_dimensions[0]);
+    let max_height = limits
+        .max_image_dimension2_d
+        .min(limits.max_framebuffer_height)
+        .min(limits.max_viewport_dimensions[1]);
+    if width > max_width || height > max_height {
+        return Err(VulkanError::InvalidExtent);
+    }
+    Ok(())
+}
+
+/// Create one optimally tiled 2D image with its memory bound and a view
+/// over the whole of it, freeing whatever was made if a later step
+/// fails. Device-local memory is preferred; any kind the image accepts
+/// is the fallback, as on a unified-memory phone the distinction is
+/// nominal.
+pub(crate) fn create_image(
+    device: &Device,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    create_image_levels(device, width, height, 1, format, usage, aspect)
+}
+
+/// [`create_image`] with mutable format, so a second view may
+/// reinterpret the texels (an sRGB surface presented through
+/// a UNORM view, byte for byte).
+pub(crate) fn create_image_mutable(
+    device: &Device,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    create_image_full(
+        device,
+        width,
+        height,
+        1,
+        1,
+        false,
+        format,
+        usage,
+        aspect,
+        vk::SampleCountFlags::TYPE_1,
+        vk::ImageCreateFlags::MUTABLE_FORMAT,
+    )
+}
+
+/// [`create_image_layers`] over a mutable-format image: a
+/// cube conversion writes layer 0 through its UNORM view
+/// and samples the six layers through the gamma view.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_image_layers_mutable(
+    device: &Device,
+    width: u32,
+    height: u32,
+    levels: u32,
+    layers: u32,
+    cube: bool,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    if layers == 0 || (cube && (layers != 6 || width != height)) {
+        return Err(VulkanError::InvalidDraw(
+            "layered image needs layers, and a cube six square ones",
+        ));
+    }
+    create_image_full(
+        device,
+        width,
+        height,
+        levels,
+        layers,
+        cube,
+        format,
+        usage,
+        aspect,
+        vk::SampleCountFlags::TYPE_1,
+        vk::ImageCreateFlags::MUTABLE_FORMAT,
+    )
+}
+
+/// [`create_image`] at a multisample count: one level, as a
+/// multisampled attachment has no mip chain to sample.
+pub(crate) fn create_image_samples(
+    device: &Device,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+    samples: vk::SampleCountFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    create_image_full(
+        device, width, height, 1, 1, false, format, usage, aspect, samples,
+        vk::ImageCreateFlags::empty(),
+    )
+}
+
+/// [`create_image`] with a mip chain: the view covers every level, as a
+/// sampled guest texture's sampler expects.
+pub(crate) fn create_image_levels(
+    device: &Device,
+    width: u32,
+    height: u32,
+    levels: u32,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    create_image_full(
+        device,
+        width,
+        height,
+        levels,
+        1,
+        false,
+        format,
+        usage,
+        aspect,
+        vk::SampleCountFlags::TYPE_1,
+        vk::ImageCreateFlags::empty(),
+    )
+}
+
+/// [`create_image_levels`] over `layers` array layers, viewed
+/// as a cube map when `cube` - six square layers, as a cube
+/// view requires - and as an ordinary 2D image otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_image_layers(
+    device: &Device,
+    width: u32,
+    height: u32,
+    levels: u32,
+    layers: u32,
+    cube: bool,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    if layers == 0 || (cube && (layers != 6 || width != height)) {
+        return Err(VulkanError::InvalidDraw(
+            "layered image needs layers, and a cube six square ones",
+        ));
+    }
+    create_image_full(
+        device,
+        width,
+        height,
+        levels,
+        layers,
+        cube,
+        format,
+        usage,
+        aspect,
+        vk::SampleCountFlags::TYPE_1,
+        vk::ImageCreateFlags::empty(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_image_full(
+    device: &Device,
+    width: u32,
+    height: u32,
+    levels: u32,
+    layers: u32,
+    cube: bool,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+    samples: vk::SampleCountFlags,
+    flags: vk::ImageCreateFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    let d = device.handle();
+    let image_info = vk::ImageCreateInfo::default()
+        .flags(
+            flags
+                | if cube {
+            vk::ImageCreateFlags::CUBE_COMPATIBLE
+        } else {
+            vk::ImageCreateFlags::empty()
+                },
+        )
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })
+        .mip_levels(levels.max(1))
+        .array_layers(layers.max(1))
+        .samples(samples)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    // SAFETY: image_info outlives the call.
+    let image = unsafe { d.create_image(&image_info, None) }?;
+    let bound = (|| {
+        // SAFETY: image was just created on this device.
+        let requirements = unsafe { d.get_image_memory_requirements(image) };
+        let memory = allocate(device, requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .or_else(|_| allocate(device, requirements, vk::MemoryPropertyFlags::empty()))?;
+        // SAFETY: memory was allocated for this image's requirements.
+        unsafe { d.bind_image_memory(image, memory, 0) }.map_err(|e| {
+            // SAFETY: the bind failed, so nothing uses the memory.
+            unsafe { d.free_memory(memory, None) };
+            VulkanError::from(e)
+        })?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(if cube {
+                vk::ImageViewType::CUBE
+            } else {
+                vk::ImageViewType::TYPE_2D
+            })
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: levels.max(1),
+                base_array_layer: 0,
+                layer_count: layers.max(1),
+            });
+        // SAFETY: view_info outlives the call and names the bound image.
+        match unsafe { d.create_image_view(&view_info, None) } {
+            Ok(view) => Ok((memory, view)),
+            Err(error) => {
+                // SAFETY: the view failed, so nothing uses the memory.
+                unsafe { d.free_memory(memory, None) };
+                Err(VulkanError::from(error))
+            }
+        }
+    })();
+    match bound {
+        Ok((memory, view)) => Ok((image, memory, view)),
+        Err(error) => {
+            // SAFETY: the image was never submitted.
+            unsafe { d.destroy_image(image, None) };
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ash::vk;
+
+    use super::choose_memory_type;
+
+    #[test]
+    fn memory_type_must_be_usable_and_carry_every_wanted_property() {
+        let offered = [
+            vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                heap_index: 0,
+            },
+            vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE,
+                heap_index: 1,
+            },
+            vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT,
+                heap_index: 1,
+            },
+        ];
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        assert_eq!(choose_memory_type(0b111, host, &offered), Some(2));
+        // Type 2 not usable for this resource: no fallback to type 1,
+        // which lacks coherence.
+        assert_eq!(choose_memory_type(0b011, host, &offered), None);
+        assert_eq!(
+            choose_memory_type(0b111, vk::MemoryPropertyFlags::DEVICE_LOCAL, &offered),
+            Some(0)
+        );
+        // A cached coherent type listed after the uncached one
+        // wins for a host allocation; device-local breaks the
+        // tie between two cached types.
+        let offered = [
+            vk::MemoryType {
+                property_flags: host,
+                heap_index: 1,
+            },
+            vk::MemoryType {
+                property_flags: host | vk::MemoryPropertyFlags::HOST_CACHED,
+                heap_index: 1,
+            },
+            vk::MemoryType {
+                property_flags: host
+                    | vk::MemoryPropertyFlags::HOST_CACHED
+                    | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                heap_index: 0,
+            },
+        ];
+        assert_eq!(choose_memory_type(0b111, host, &offered), Some(2));
+        assert_eq!(choose_memory_type(0b011, host, &offered), Some(1));
+        // A tie keeps the earliest type, and a device-local
+        // ask scores nothing, so it too keeps first-match.
+        let tied = [
+            vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                heap_index: 0,
+            },
+            vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | vk::MemoryPropertyFlags::HOST_VISIBLE,
+                heap_index: 0,
+            },
+        ];
+        assert_eq!(
+            choose_memory_type(0b11, vk::MemoryPropertyFlags::DEVICE_LOCAL, &tied),
+            Some(0)
+        );
+    }
+
+}

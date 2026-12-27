@@ -85,13 +85,13 @@ use crate::gxm::{
     measure_clip, mip_chain_cap, mips_for_texture, read_attr_component,
 };
 
-use super::draw::{
+use super::device_resources::{
     check_target_extent, create_image, create_image_layers, create_image_layers_mutable,
     create_image_mutable, create_image_samples, host_buffer,
 };
-use super::draw_sync::{BindCounts, DrawRecord, DrawSync, DynamicOffsets, StencilRefs};
+use super::draw::{BindCounts, DrawRecord, DrawSync, DynamicOffsets, StencilRefs};
 #[cfg(test)]
-use super::draw_sync::{index_bind, vertex_bind};
+use super::draw::{index_bind, vertex_bind};
 use super::frame::{
     UploadRing, allocate_primary_command, begin_command, create_command_pool, create_fence,
     reset_command, reset_fence, submit_locked, wait_fence,

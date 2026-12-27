@@ -4,18 +4,18 @@
 //! conversions and the present quad alike. Sixth
 //! slice of the renderer restructure
 //! (`docs/vulkan-restructure.md`, gate 3), landed
-//! with the per-draw recording in `draw_sync`
-//! because the old `draw.rs` still carries the
-//! present quad under the target draw name; the old
-//! renderer calls everything here, so the words a
-//! driver compiles and the modules it creates are
-//! exactly what they were before the move.
+//! with the per-draw recording, then under the
+//! staging name `draw_sync` while the old `draw.rs`
+//! carried the present quad; the quad and its
+//! filter shaders moved to `screen_quad` with
+//! `screen.rs`. The old renderer calls everything
+//! here, so the words a driver compiles and the
+//! modules it creates are exactly what they were
+//! before the move.
 //!
 //! What stayed in the old tree: the clip fixup
 //! judgement, which names planned-draw types and
-//! moves when those do, and the present filter
-//! shaders, which are screen work and move with
-//! `screen.rs`.
+//! moves when those do.
 
 use ash::vk;
 
@@ -114,7 +114,10 @@ pub(crate) fn create_shader_module(
 
 #[cfg(test)]
 mod tests {
-    use super::{FORCE_LOOP_BOUNDING, spirv_lang_version, wgsl_to_spirv_entry};
+    use super::super::VulkanError;
+    use super::{
+        FORCE_LOOP_BOUNDING, spirv_lang_version, wgsl_to_spirv, wgsl_to_spirv_entry,
+    };
 
     #[test]
     fn the_spirv_rules_stay_spelled_once() {
@@ -150,6 +153,138 @@ mod tests {
             whole.len()
         );
     }
+    #[test]
+    fn dual_source_wgsl_carries_the_index_decoration() {
+        // The second blend source is SPIR-V `Index 1` on the
+        // location-0 output; without it the driver blends the
+        // wrong term however the pipeline is spelled.
+        let words = wgsl_to_spirv(
+            "enable dual_source_blending;\n\
+             struct Out { @location(0) @blend_src(0) g: vec4<f32>, \
+                          @location(0) @blend_src(1) f: vec4<f32> }\n\
+             @vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+             @fragment fn fs_main() -> Out { return Out(vec4<f32>(1.0), vec4<f32>(0.5)); }",
+        )
+        .expect("dual-source WGSL translates");
+        // OpDecorate (71), decoration Index (32), value 1.
+        assert!(
+            words.windows(4).any(|w| w[0] >> 16 == 4 && w[0] & 0xffff == 71 && w[2] == 32 && w[3] == 1),
+            "no Index 1 decoration in {words:x?}"
+        );
+    }
+
+    #[test]
+    fn f16_wgsl_carries_the_float16_capability() {
+        // The native narrowing arm is only usable if the
+        // module the driver gets declares Float16; without
+        // the capability the feature enablement is inert.
+        let words = wgsl_to_spirv(
+            "enable f16;\n\
+             @vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+             @fragment fn fs_main(@location(0) v: f32) -> @location(0) vec4<f32> { \
+                 return vec4<f32>(f32(f16(v))); }",
+        )
+        .expect("f16 WGSL translates");
+        // OpCapability (17), capability Float16 (9).
+        assert!(
+            words.windows(2).any(|w| w[0] >> 16 == 2 && w[0] & 0xffff == 17 && w[1] == 9),
+            "no Float16 capability in {words:x?}"
+        );
+    }
+
+    #[test]
+    fn spirv_version_word_follows_the_f16_enable() {
+        // Float16 types need SPIR-V 1.3; everything else
+        // stays at the 1.0 floor. The version is the
+        // header's second word, major over minor.
+        let plain = wgsl_to_spirv(
+            "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+             @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
+        )
+        .expect("plain WGSL translates");
+        assert_eq!(plain[1], 0x0001_0000, "SPIR-V 1.0 without f16");
+        let f16 = wgsl_to_spirv(
+            "enable f16;\n\
+             @vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+             @fragment fn fs_main(@location(0) v: f32) -> @location(0) vec4<f32> { \
+                 return vec4<f32>(f32(f16(v))); }",
+        )
+        .expect("f16 WGSL translates");
+        assert_eq!(f16[1], 0x0001_0300, "SPIR-V 1.3 with f16");
+    }
+
+    #[test]
+    fn a_translated_guest_module_carries_no_coordinate_adjustment() {
+        // The guest module is authored in Vulkan clip
+        // space and the clip fixup owns the y sense, so
+        // Naga's WebGPU coordinate adjustment stays off.
+        // It has no decoration or capability spelling: it
+        // lands as an OpFNegate (127) on the position the
+        // vertex stage returns. This pair negates nothing
+        // of its own, so any OpFNegate in its words is the
+        // adjustment, double-flipping the guest scene.
+        let words = wgsl_to_spirv(
+            "struct VsOut { @builtin(position) position: vec4<f32>, \
+                            @location(0) colour: vec4<f32> }\n\
+             @vertex fn vs_main(@location(0) position: vec4<f32>, \
+                                @location(1) colour: vec4<f32>) -> VsOut { \
+                 return VsOut(position, colour); }\n\
+             @fragment fn fs_main(@location(0) colour: vec4<f32>) -> @location(0) vec4<f32> { \
+                 return colour; }",
+        )
+        .expect("guest-shaped WGSL translates");
+        let mut ops = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            ops.push(words[at] & 0xffff);
+            at += ((words[at] >> 16).max(1)) as usize;
+        }
+        assert!(
+            !ops.contains(&127),
+            "a coordinate adjustment negates the guest position: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn a_guest_loop_carries_no_iteration_counter() {
+        // Naga's default loop bounding wraps the loop in
+        // a 64-bit counter checked every iteration: an
+        // OpIEqual (170) of the counter halves against
+        // zero, an OpAll (155) over them, and the
+        // decrement store. The guest loop below compares
+        // nothing for equality, so either opcode in its
+        // module is the counter. The loop itself must
+        // survive: OpLoopMerge (246) stays.
+        let words = wgsl_to_spirv(
+            "@group(0) @binding(0) var<uniform> n: u32;\n\
+             @vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+             @fragment fn fs_main(@location(0) v: f32) -> @location(0) vec4<f32> { \
+                 var acc = v; var k = 0u; \
+                 loop { if (k >= n) { break; } acc = acc * 1.0001 + v; k += 1u; } \
+                 return vec4<f32>(acc); }",
+        )
+        .expect("loop WGSL translates");
+        let mut ops = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            ops.push(words[at] & 0xffff);
+            at += ((words[at] >> 16).max(1)) as usize;
+        }
+        assert!(ops.contains(&246), "the loop itself is gone: {ops:?}");
+        assert!(
+            !ops.contains(&155) && !ops.contains(&170),
+            "a loop-bound counter rides every iteration: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn broken_wgsl_is_refused_with_its_reason() {
+        match wgsl_to_spirv("@fragment fn fs_main() -> @location(0) vec4<f32> { nope }") {
+            Err(VulkanError::Shader(why)) => assert!(!why.is_empty()),
+            other => panic!("expected the shader refused, got {other:?}"),
+        }
+    }
+
 }
 
 // Destination input-attachment rewrite
