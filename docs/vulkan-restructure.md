@@ -1199,3 +1199,54 @@ planning host traits with it, CI green after push,
 and phone proof at gate 7 before anything else is
 removed; wgpu deletion stays gate 8, separately,
 with fresh say-so.
+
+## Refoundation restart, 2026-12-27
+
+The gate 3 work above was reviewed by Ali and rejected as
+what it was: the old scene modules moved beside the old
+renderer, bodies unchanged, growing `vulkan/` to 351 files
+and about 62,000 lines. Moving is not refounding, and the
+dual-run harness comparing the same spelling through itself
+proved nothing about a new renderer. That approach stops.
+
+The refoundation restarts from zero in
+`src/vitars-gpu/src/renderer/`, under these rules:
+
+- No old renderer body is moved or copied into the new tree.
+  Behaviour is re-derived from GXM semantics, the refusal
+  contract above and the oracle tests. The old tree is a
+  specification and a fallback, not a source of parts.
+- Vita3K remains the reference for organisation, shape and
+  performance in everything: division by lifetime, caches
+  keyed by identity, eligibility judged once per scene, no
+  per-draw allocation, files of a few hundred lines. GPL
+  against MIT: nothing is copied.
+- Same progress or better is the bar. The 21 refusal
+  families, retained-surface semantics, MSAA grid behaviour
+  and SPIR-V rules above are preserved exactly, proven by
+  dual-run pixel and refusal comparison, not asserted.
+- Real tests at every step: lavapipe Vulkan tests with exact
+  pixels where drawing is involved, speed measured old
+  against new on the same workload, workspace Clippy at CI
+  scope, review more than once before pushing. A build that
+  fails CI is not pushed past; the failure is fixed first.
+- The old renderer stays default and wgpu stays fallback
+  until the gates pass. The swap is one big commit deleting
+  the old tree and its excess files; phone proof on the
+  Samsung A15 follows before anything else is removed.
+- Ready work that is not part of the refoundation is pushed
+  to another branch, not deleted.
+
+First foundation landed with this restart, all written
+fresh and none of it wired into the Android loop yet, so
+the shipped default is unchanged and speed gain is zero:
+`frame_ring.rs` (slots in flight, fence-gated rewind,
+per-slot allocation counting), `surface_index.rs` (retained
+surfaces ordered by guest address range, overlap and
+guest-write invalidation without whole-store walks, with a
+bench against the old walk), `pipeline_key.rs` (identity as
+a deterministic hash of truncated baked state, dynamic
+state excluded by construction) and `eligibility.rs`
+(whole-scene judgement once, in refusal-contract order,
+counted in one ledger). Next: device and caches on this
+foundation, then recording, then dual-run.

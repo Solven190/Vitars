@@ -73,6 +73,7 @@ pub mod cube_pipeline;
 pub mod gpu_state;
 pub mod gxm;
 pub mod present_scale;
+pub mod renderer;
 pub mod texenc;
 pub mod vulkan;
 
