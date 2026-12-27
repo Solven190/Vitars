@@ -70,9 +70,10 @@ pub const REMAINING: &[&str] = &[
     "textures, samplers and cube maps in guest draws (descriptor, format, \
      sampler, mip and staging dual-run exact and pixel-proven on spelled \
      shapes; guest draws do not record through them yet)",
-    "depth, stencil and blend state through the new recording (viewport, \
-     scissor, clip sense and orientation are judged in transform and \
-     pixel-proven on spelled shapes; guest draws do not record yet)",
+    "depth, stencil and blend state in guest draws (translation, \
+     two-sided stencil, destination and dual-source blend, depth \
+     clamp and load/store verdicts dual-run exact and pixel-proven \
+     on spelled shapes; guest draws do not record through them yet)",
     "MSAA targets and the MSAA grid through the new recording",
     "retained surfaces, chains and substitution through the new recording",
     "destination blend and guest-memory windows through the new recording",

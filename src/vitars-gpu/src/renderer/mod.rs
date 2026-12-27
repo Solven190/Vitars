@@ -62,7 +62,15 @@
 //! sampler spelling downgraded only by what cannot
 //! filter, mip and gamma verdicts reading the guest
 //! declaration, and upload staging pieces and copies
-//! judged whole against the ring),
+//! judged whole against the ring), `state` (depth,
+//! stencil and blend translation as tables, the cull,
+//! stencil-attachment and blend judgement order,
+//! two-sided stencil with dynamic references, dual-source
+//! and recovered destination blend winning over the guest
+//! equations, the single-channel alpha respelling, depth
+//! clamp spelled once with the shader arm, the canonical
+//! state creation reads, and the depth format, load and
+//! store verdicts with their attachment operations),
 //! and `dual_run` (the gate-4 comparison harness: refusal
 //! name and count scene by scene over extracted facts,
 //! precedence differences and extraction-undecided shapes
@@ -86,6 +94,7 @@ pub mod frame_ring;
 pub mod pipeline_key;
 pub mod scene;
 pub mod shader;
+pub mod state;
 pub mod surface_cache;
 pub mod surface_index;
 pub mod texture;
