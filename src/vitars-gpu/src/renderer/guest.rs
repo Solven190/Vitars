@@ -18,7 +18,11 @@
 //! where any draw needs one or a retained hand-off stands
 //! (no attachment where neither does), judged blend and
 //! cull, two vec4-float attributes, no memory or store
-//! windows, no destination read, and at most one fragment
+//! windows, a destination read served in place as the
+//! colour attachment's own input attachment where the
+//! `input` gate allows (single-sample; the dual-source
+//! and recovered-blend lowerings blend in the unit and
+//! read nothing), and at most one fragment
 //! sampler bound to a single-level RGBA8 texture. The
 //! colour picture is retained at its stored extent and a
 //! later scene composes onto it; a raw grid seeds and
@@ -56,20 +60,23 @@ use super::clip::{ClipFeed, FeedDraw};
 use super::eligibility::judge_final;
 use super::facts::{ExtractionContext, extract};
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
+use super::input::{InputGate, OPT_OUT_KNOB, enabled as input_enabled};
 use super::msaa::{
     SceneSampleFacts, Setting, TargetGrid, guest_spelling, judge_framebuffer, seed_refuses,
 };
-use super::retained::{ColourKey, DepthKey, DepthSource, TargetFacts, resolve_depth};
 use super::recorder::{
     GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_DRAWS, Recorder,
     RecorderError,
 };
+use super::retained::{ColourKey, DepthKey, DepthSource, TargetFacts, resolve_depth};
 use super::shader::{
     BindingShape, DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling, guest_bindings,
 };
 use super::state::{
-    ColourKind, DepthFormat, DepthIntentFacts, DrawStencil, GuestState, SceneState, StencilNeed,
-    choose_depth_format, depth_clear, depth_intent, draw_needs_depth, judge_state, stencil_needed,
+    ColourKind, DepthFormat, DepthIntentFacts, DestBlend, DestFactor, DestTerm, DestVerdict,
+    DrawStencil, GuestState, SceneState, StencilNeed, choose_depth_format, colour_write_mask,
+    depth_clear, depth_intent, draw_needs_depth, dual_source_asked, judge_destination, judge_state,
+    stencil_needed,
 };
 use super::texture::{
     Claims, Descriptor, MipKnobs, StagingRing, TextureLimits, judge_descriptor, judge_sampler,
@@ -110,6 +117,54 @@ fn unsupported(what: &'static str) -> GuestError {
     GuestError::Unsupported(what)
 }
 
+/// What one fragment blob spells about the destination,
+/// memoised per blob allocation: whether it reads the
+/// destination colour, and the dual-source plan's gates
+/// where it has one. Both answers decode the whole
+/// program, and planning asks them per draw, so a scene
+/// of one program repeated must not decode it per draw.
+/// The weak handle keeps a freed allocation from
+/// answering for its reuse, and the emission epoch
+/// stamps the arm the answers were decoded under.
+struct DestMemo {
+    blob: std::sync::Weak<[u8]>,
+    epoch: u64,
+    reads_dest: bool,
+    dual_gates: Option<Vec<(u32, u32, u8)>>,
+}
+
+/// The recovered destination blend the linker named, in
+/// the `state` judgement's spelling.
+fn dest_blend_of(linked: Option<vitars_shader::module::DestBlend>) -> Option<DestBlend> {
+    let factor = |factor: vitars_shader::module::BlendFactor| match factor {
+        vitars_shader::module::BlendFactor::Zero => DestFactor::Zero,
+        vitars_shader::module::BlendFactor::One => DestFactor::One,
+        vitars_shader::module::BlendFactor::Src => DestFactor::Src,
+        vitars_shader::module::BlendFactor::SrcAlpha => DestFactor::SrcAlpha,
+        vitars_shader::module::BlendFactor::OneMinusSrcAlpha => DestFactor::OneMinusSrcAlpha,
+    };
+    linked.map(|blend| DestBlend {
+        colour: DestTerm {
+            src: factor(blend.color.src),
+            dst: factor(blend.color.dst),
+        },
+        alpha: DestTerm {
+            src: factor(blend.alpha.src),
+            dst: factor(blend.alpha.dst),
+        },
+    })
+}
+
+/// Whether destination reads may stand in place at all:
+/// the opt-out knob, read once as the proven path reads
+/// it, restoring the split-and-copy serving whole on a
+/// device whose feedback loop misbehaves.
+fn dest_input_enabled() -> bool {
+    use std::sync::OnceLock;
+    static OFF: OnceLock<bool> = OnceLock::new();
+    input_enabled(*OFF.get_or_init(|| vitars_platform::knobs::flag(OPT_OUT_KNOB)))
+}
+
 /// The guest recorder: the device-owning recorder beside
 /// the frame slots and the governed plan state one scene
 /// plans against. Constructed only behind the knob.
@@ -121,6 +176,7 @@ pub struct GuestRecorder {
     staging: StagingRing,
     uniforms: UniformRing,
     clip: ClipFeed,
+    dest_memo: Vec<DestMemo>,
     scenes_recorded: u64,
     draws_recorded: u64,
     scenes_refused: u64,
@@ -154,6 +210,7 @@ impl GuestRecorder {
             staging: StagingRing::default(),
             uniforms: UniformRing::default(),
             clip: ClipFeed::default(),
+            dest_memo: Vec::new(),
             scenes_recorded: 0,
             draws_recorded: 0,
             scenes_refused: 0,
@@ -307,6 +364,63 @@ impl GuestRecorder {
         self.recorder.invalidate_guest_ranges(colour, &depth);
     }
 
+    /// One blob's destination answers, decoded once and
+    /// memoised; the memo clears whole at its cap rather
+    /// than growing with every program a run meets.
+    fn dest_memo(&mut self, fprog: &std::sync::Arc<[u8]>) -> usize {
+        let epoch = vitars_shader::emission_epoch();
+        if let Some(at) = self.dest_memo.iter().position(|entry| {
+            entry.epoch == epoch
+                && entry
+                    .blob
+                    .upgrade()
+                    .is_some_and(|held| std::sync::Arc::ptr_eq(&held, fprog))
+        }) {
+            return at;
+        }
+        if self.dest_memo.len() >= 64 {
+            self.dest_memo.clear();
+        }
+        self.dest_memo.push(DestMemo {
+            blob: std::sync::Arc::downgrade(fprog),
+            epoch,
+            reads_dest: vitars_shader::fragment_reads_dest_color(fprog),
+            dual_gates: vitars_shader::fragment_dual_source_plan(fprog).ok(),
+        });
+        self.dest_memo.len() - 1
+    }
+
+    fn reads_dest(&mut self, fprog: &std::sync::Arc<[u8]>) -> bool {
+        let at = self.dest_memo(fprog);
+        self.dest_memo[at].reads_dest
+    }
+
+    /// Whether this draw takes the dual-source lowering
+    /// for its destination read: the fragment blob has a
+    /// plan and every gate the plan names stands zero in
+    /// this draw's own data (its SA bank, or the memory
+    /// window the gate indexes). Asked per draw, because
+    /// the gates are per-draw data; a gate whose bytes
+    /// the capture does not carry is not zero, so the
+    /// lowering does not fire on a guess.
+    fn dual_asked(&mut self, gxp: &vitars_platform::gpu::GxpRecompile) -> bool {
+        let at = self.dest_memo(&gxp.fprog);
+        let Some(gates) = &self.dest_memo[at].dual_gates else {
+            return false;
+        };
+        gates.iter().all(|&(source, byte, len)| {
+            let range = byte as usize..(byte + u32::from(len)) as usize;
+            let bytes = if source == vitars_shader::DUAL_GATE_UNIFORM {
+                gxp.frag_sa.get(range)
+            } else {
+                gxp.frag_mem_windows
+                    .get(source as usize)
+                    .and_then(|(_, window)| window.get(range))
+            };
+            bytes.is_some_and(|bytes| bytes.iter().all(|value| *value == 0))
+        })
+    }
+
     /// Plan one scene whole: eligibility first, then each
     /// draw through its governed plans. Pure beside the
     /// module and clip caches and the ring placements,
@@ -378,6 +492,40 @@ impl GuestRecorder {
                 detail: format!("multisample detail {}", refusal.detail),
             }
         })?;
+        // Destination readers the dual-source lowering
+        // does not take read the colour attachment in
+        // place where the gate allows it, judged whole
+        // before any draw plans so every pipeline builds
+        // against the pass variant the scene draws in.
+        let (per_stage, per_set) = self.recorder.input_attachment_limits();
+        let device_dual = self.recorder.decision().features.dual_source_blend;
+        let gate = InputGate {
+            depth_only: false,
+            samples,
+            raw_colour: false,
+            per_stage_input_attachments: per_stage,
+            set_input_attachments: per_set,
+        };
+        // The reader scan stands last in the gate's seam
+        // order: it runs only where every fact before it
+        // still allows, exactly as `allows` judges it.
+        let mut dest_input = gate.allows(
+            dest_input_enabled,
+            || self.recorder.dest_input_format_offered(),
+            || true,
+        );
+        if dest_input {
+            dest_input = false;
+            for draw in &scene.draws {
+                if let Some(gxp) = draw.gxp.as_ref()
+                    && self.reads_dest(&gxp.fprog)
+                    && !(device_dual && self.dual_asked(gxp))
+                {
+                    dest_input = true;
+                    break;
+                }
+            }
+        }
         // The retained colour identity at its stored
         // extent: the raw sample grid where the target
         // stores samples, the raster picture otherwise.
@@ -589,12 +737,22 @@ impl GuestRecorder {
 
         // The clip verdict over the whole pass, measured
         // before any draw plans, as the feed judges it.
+        let duals: Vec<bool> = scene
+            .draws
+            .iter()
+            .map(|draw| {
+                draw.gxp
+                    .as_ref()
+                    .is_some_and(|gxp| device_dual && self.dual_asked(gxp))
+            })
+            .collect();
         let feed: Vec<FeedDraw<'_>> = scene
             .draws
             .iter()
-            .map(|draw| FeedDraw {
+            .zip(&duals)
+            .map(|(draw, dual_source)| FeedDraw {
                 gxp: draw.gxp.as_ref(),
-                dual_source: false,
+                dual_source: *dual_source,
             })
             .collect();
         let decision = self
@@ -608,8 +766,22 @@ impl GuestRecorder {
         };
         let mut draws = Vec::with_capacity(scene.draws.len());
         for draw in &scene.draws {
-            draws.push(self.plan_draw(draw, context, decision, depthless, depth_format)?);
+            draws.push(self.plan_draw(
+                draw,
+                context,
+                decision,
+                depthless,
+                depth_format,
+                samples,
+                dest_input,
+            )?);
         }
+        // The gate judged a reader standing; where the
+        // link lowered every reader to a blend in the
+        // unit, no draw reads in place and the pass
+        // stands ordinary rather than naming an input
+        // nothing binds.
+        let dest_input = dest_input && draws.iter().any(|draw| draw.needs_dest);
         Ok(GuestScenePlan {
             width: target.width,
             height: target.height,
@@ -619,6 +791,7 @@ impl GuestRecorder {
             raw,
             load_colour,
             retain_colour,
+            dest_input,
             depth: (!depthless).then_some(GuestDepthPlan {
                 format: depth_format,
                 clear_depth: depth_clear(scene.depth_clear),
@@ -639,6 +812,8 @@ impl GuestRecorder {
         decision: super::clip::Decision,
         depthless: bool,
         depth_format: DepthFormat,
+        samples: u32,
+        dest_input: bool,
     ) -> Result<GuestDrawPlan, GuestError> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return Err(unsupported("draw has no guest shader pair"));
@@ -668,8 +843,126 @@ impl GuestRecorder {
             return Err(unsupported("more than one fragment sampler is bound"));
         }
 
+        // Shader first, because the destination spelling
+        // the link names (a dual-source lowering, a
+        // recovered blend, or a read served in place)
+        // decides the state judgement below: only an
+        // equation the pipeline blends with can refuse
+        // for an unspellable factor. The lowering knobs
+        // push into the shader crate before linking, as
+        // the proven path pushes them.
+        let _ = crate::gpu_state::gxp_dest_blend_lowering();
+        let _ = crate::gpu_state::gxp_dest_enabled();
+        let device_dual = self.recorder.decision().features.dual_source_blend;
+        let asked = self.dual_asked(gxp);
+        let guest_attrs: Vec<(u32, u8, u8)> = gxp
+            .attributes
+            .iter()
+            .map(|attr| (u32::from(attr.reg_index), attr.gxm_format, attr.components))
+            .collect();
+        let linked = vitars_shader::link_programs_memo_arc(
+            &gxp.vprog,
+            &gxp.fprog,
+            vitars_shader::LinkOptions {
+                // A linear destination read blends from
+                // the second source in the unit, with no
+                // pass split or attachment read; a
+                // multisampled read names its sample.
+                dual_source: dual_source_asked(asked, device_dual, false),
+                dest_multisampled: samples > 1 && self.reads_dest(&gxp.fprog),
+                guest_attrs,
+                colour_output_masked_off: colour_write_mask(
+                    gxp.blend_state[0],
+                    gxp.fragment_program_enabled,
+                ) == 0,
+                ..Default::default()
+            },
+        )
+        .map_err(|why| GuestError::Refused {
+            reason: IneligibleReason::LinkFailed,
+            detail: format!("{why:?}"),
+        })?;
+        if !linked.vertex_bindings.samplers.is_empty()
+            || !linked.vertex_bindings.mem_windows.is_empty()
+        {
+            return Err(unsupported("vertex program declares samplers or windows"));
+        }
+        if linked.fragment_bindings.samplers.len() != gxp.textures.len() {
+            return Err(unsupported("declared samplers do not match bound textures"));
+        }
+        if let Some(sampler) = linked.fragment_bindings.samplers.first()
+            && (sampler.unit != 0 || sampler.cube || sampler.raw || sampler.coords != 2)
+        {
+            return Err(unsupported("sampler is not a plain 2D unit 0"));
+        }
+        // The destination verdicts by name, then this
+        // slice's boundary: a reader the gate denied
+        // (multisampled, the opt-out knob, a format or
+        // limit short of the in-place spelling) is
+        // served by a split-and-copy pass the proven
+        // renderer records and this shape does not yet,
+        // so it refuses whole named rather than reading
+        // a guessed surface.
+        let needs_dest = linked.reads_dest_color;
+        judge_destination(&DestVerdict {
+            depth_only: false,
+            reads_dest: needs_dest,
+            fragment_elided: false,
+            dual_source: linked.dual_source,
+            device_dual_source: device_dual,
+            samples,
+            device_sample_rate_shading: self.recorder.sample_rate_shading(),
+            dest_input,
+            colour_samples_and_transfers: self.recorder.colour_samples_and_transfers(),
+        })
+        .map_err(|refusal| GuestError::Refused {
+            reason: refusal.reason,
+            detail: format!("destination detail {}", refusal.detail),
+        })?;
+        if needs_dest && !dest_input {
+            return Err(unsupported(if samples > 1 {
+                "multisampled destination read copy is not recorded yet"
+            } else {
+                "destination read copy split is not recorded yet"
+            }));
+        }
+        let bindings = guest_bindings(&BindingShape {
+            vertex_sa_lanes: linked.vertex_bindings.sa_lane_count,
+            fragment_sa_lanes: linked.fragment_bindings.sa_lane_count,
+            mem_windows: [None, None],
+            fragment_samplers: linked.fragment_bindings.samplers.len(),
+            vertex_samplers: 0,
+            needs_dest,
+            dest_input,
+            max_uniform_dynamic: 0,
+            max_storage_dynamic: 0,
+        });
+        debug_assert_eq!(bindings.sets.len(), 4);
+        let device = ShaderDevice::from(self.recorder.decision().features);
+        let spelling = Spelling::judge(
+            device,
+            false,
+            DestInput::judge(needs_dest, dest_input, samples),
+        );
+        let words = self
+            .modules
+            .words(
+                ProgramIdentity {
+                    vertex_hash: linked.vertex_hash,
+                    fragment_hash: linked.fragment_hash,
+                },
+                &linked.wgsl,
+                spelling,
+                device,
+            )
+            .map_err(|why| GuestError::Refused {
+                reason: why.family(),
+                detail: why.detail(),
+            })?;
+
         // State: judged whole against the scene's
-        // attachments; the recorder spells exactly this.
+        // attachments and the destination spelling the
+        // link named; the recorder spells exactly this.
         let state = judge_state(
             &GuestState {
                 blend_state: gxp.blend_state,
@@ -688,8 +981,8 @@ impl GuestRecorder {
                 depth_format,
                 depth_only: false,
                 depthless,
-                dual_source: false,
-                dest_blend: None,
+                dual_source: linked.dual_source,
+                dest_blend: dest_blend_of(linked.dest_blend),
                 device_depth_clamp: self.recorder.decision().features.depth_clamp,
             },
         )
@@ -711,78 +1004,13 @@ impl GuestRecorder {
             },
         )
         .map_err(|_| unsupported("viewport does not spell"))?;
-        let pair_key = self.clip.pair_key(gxp, false);
+        let pair_key = self.clip.pair_key(gxp, device_dual && asked);
         let (clip, fit) = self.clip.feed(
             &decision,
             pair_key,
             draw.viewport_enable != SCE_GXM_VIEWPORT_DISABLED,
             transform.clip,
         );
-
-        // Shader: link, then the binding shape and the
-        // translated words through the module cache.
-        let guest_attrs: Vec<(u32, u8, u8)> = gxp
-            .attributes
-            .iter()
-            .map(|attr| (u32::from(attr.reg_index), attr.gxm_format, attr.components))
-            .collect();
-        let linked = vitars_shader::link_programs_memo_arc(
-            &gxp.vprog,
-            &gxp.fprog,
-            vitars_shader::LinkOptions {
-                guest_attrs,
-                ..Default::default()
-            },
-        )
-        .map_err(|why| GuestError::Refused {
-            reason: IneligibleReason::LinkFailed,
-            detail: format!("{why:?}"),
-        })?;
-        if linked.reads_dest_color || linked.dual_source || linked.dest_blend.is_some() {
-            return Err(unsupported("fragment reads or blends the destination"));
-        }
-        if !linked.vertex_bindings.samplers.is_empty()
-            || !linked.vertex_bindings.mem_windows.is_empty()
-        {
-            return Err(unsupported("vertex program declares samplers or windows"));
-        }
-        if linked.fragment_bindings.samplers.len() != gxp.textures.len() {
-            return Err(unsupported("declared samplers do not match bound textures"));
-        }
-        if let Some(sampler) = linked.fragment_bindings.samplers.first()
-            && (sampler.unit != 0 || sampler.cube || sampler.raw || sampler.coords != 2)
-        {
-            return Err(unsupported("sampler is not a plain 2D unit 0"));
-        }
-        let bindings = guest_bindings(&BindingShape {
-            vertex_sa_lanes: linked.vertex_bindings.sa_lane_count,
-            fragment_sa_lanes: linked.fragment_bindings.sa_lane_count,
-            mem_windows: [None, None],
-            fragment_samplers: linked.fragment_bindings.samplers.len(),
-            vertex_samplers: 0,
-            needs_dest: false,
-            dest_input: false,
-            max_uniform_dynamic: 0,
-            max_storage_dynamic: 0,
-        });
-        debug_assert_eq!(bindings.sets.len(), 4);
-        let device = ShaderDevice::from(self.recorder.decision().features);
-        let spelling = Spelling::judge(device, false, DestInput::None);
-        let words = self
-            .modules
-            .words(
-                ProgramIdentity {
-                    vertex_hash: linked.vertex_hash,
-                    fragment_hash: linked.fragment_hash,
-                },
-                &linked.wgsl,
-                spelling,
-                device,
-            )
-            .map_err(|why| GuestError::Refused {
-                reason: why.family(),
-                detail: why.detail(),
-            })?;
 
         // Vertex: layout, geometry, indices, ring placement.
         let linked_attrs: Vec<LinkedAttribute> = linked
@@ -1054,13 +1282,17 @@ impl GuestRecorder {
             viewport: transform.viewport,
             scissor: transform.scissor,
             state,
+            needs_dest,
         })
     }
 }
 
 #[cfg(test)]
-#[path = "guest_test.rs"]
-mod tests;
+#[path = "guest_dest_test.rs"]
+mod dest_tests;
 #[cfg(test)]
 #[path = "guest_retained_test.rs"]
 mod retained_tests;
+#[cfg(test)]
+#[path = "guest_test.rs"]
+mod tests;

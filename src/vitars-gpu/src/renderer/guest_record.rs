@@ -24,8 +24,11 @@
 //! `msaa` and `state` judgements rather than re-derived
 //! here; `guest_surface` owns the retained images and
 //! this file records the seed, expansion and copy work
-//! around the pass. Depth load or store to guest memory
-//! is not spelled yet.
+//! around the pass, the destination descriptor naming
+//! the colour view in the general layout and the
+//! by-region reader barrier before each reader draw.
+//! Depth load or store to guest memory is not spelled
+//! yet.
 //!
 //! Pipelines cache by the words' identity beside every
 //! state word creation bakes, so a repeated scene rebinds
@@ -40,11 +43,13 @@ use std::sync::Arc;
 
 use ash::vk;
 
+use super::super::input::{PassSpelling, reader_barrier};
 use super::super::msaa::sample_flag_word;
 use super::super::shader::{BindingShape, DescriptorKind, Stage, guest_bindings};
 use super::super::texture::AddressMode;
 use super::guest_pass::{
     GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_PIPELINES, judge_guest_plan,
+    judged_accesses, judged_layout, judged_stages,
 };
 use super::guest_surface::GuestAttachments;
 use super::{Recorder, RecorderError, colour_range};
@@ -80,6 +85,8 @@ struct GuestPipelineKey {
     bias_bits: [u32; 3],
     stencil_test: bool,
     stencil_faces: [[u32; 6]; 2],
+    needs_dest: bool,
+    dest_input: bool,
 }
 
 impl GuestPipelineKey {
@@ -127,6 +134,8 @@ impl GuestPipelineKey {
                 face(draw.state.stencil.front),
                 face(draw.state.stencil.back),
             ],
+            needs_dest: draw.needs_dest,
+            dest_input: plan.dest_input,
         }
     }
 }
@@ -204,8 +213,8 @@ impl Recorder {
             mem_windows: [None, None],
             fragment_samplers: usize::from(draw.texture.is_some()),
             vertex_samplers: 0,
-            needs_dest: false,
-            dest_input: false,
+            needs_dest: draw.needs_dest,
+            dest_input: plan.dest_input,
             max_uniform_dynamic: 0,
             max_storage_dynamic: 0,
         });
@@ -510,24 +519,31 @@ impl Recorder {
         let pass = attachments.pass;
 
         let draws = plan.draws.len() as u32;
+        let mut pool_sizes = vec![
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: (draws * 3).max(1),
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: draws.max(1),
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: draws.max(1),
+            },
+        ];
+        if plan.dest_input {
+            pool_sizes.push(vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::INPUT_ATTACHMENT,
+                descriptor_count: draws.max(1),
+            });
+        }
         let pool = unsafe {
             self.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets((draws * 4).max(1))
-                    .pool_sizes(&[
-                        vk::DescriptorPoolSize {
-                            ty: vk::DescriptorType::UNIFORM_BUFFER,
-                            descriptor_count: (draws * 3).max(1),
-                        },
-                        vk::DescriptorPoolSize {
-                            ty: vk::DescriptorType::SAMPLED_IMAGE,
-                            descriptor_count: draws.max(1),
-                        },
-                        vk::DescriptorPoolSize {
-                            ty: vk::DescriptorType::SAMPLER,
-                            descriptor_count: draws.max(1),
-                        },
-                    ]),
+                    .pool_sizes(&pool_sizes),
                 None,
             )
         };
@@ -543,7 +559,7 @@ impl Recorder {
         let mut objects: Vec<GuestObjects> = Vec::new();
         let mut built = Ok(());
         for draw in &plan.draws {
-            match self.guest_objects(pool, plan, pass, draw) {
+            match self.guest_objects(pool, plan, pass, attachments.colour_view, draw) {
                 Ok(built_draw) => objects.push(built_draw),
                 Err(why) => {
                     built = Err(why);
@@ -598,6 +614,7 @@ impl Recorder {
         pool: vk::DescriptorPool,
         plan: &GuestScenePlan,
         pass: vk::RenderPass,
+        colour_view: vk::ImageView,
         draw: &GuestDrawPlan,
     ) -> Result<GuestObjects, RecorderError> {
         let pipeline = self.guest_pipeline(plan, pass, draw)?;
@@ -640,6 +657,26 @@ impl Recorder {
         uniform(self, sets[0], &draw.vert_sa)?;
         uniform(self, sets[1], &draw.frag_sa)?;
         uniform(self, sets[3], &draw.clip_block)?;
+        if draw.needs_dest {
+            // The destination in place: the colour
+            // attachment's own view, in the general
+            // layout both references spell.
+            let image_info = [vk::DescriptorImageInfo::default()
+                .image_view(colour_view)
+                .image_layout(judged_layout(
+                    PassSpelling::judge(plan.dest_input).dest_descriptor_layout,
+                ))];
+            unsafe {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(sets[3])
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+                        .image_info(&image_info)],
+                    &[],
+                );
+            }
+        }
         // Geometry: packed vertices then indices in one host
         // buffer; the index offset is the vertex byte count,
         // four-aligned by the row stride judgement.
@@ -725,24 +762,26 @@ impl Recorder {
             .map(|depth| vk::ImageAspectFlags::from_raw(depth.format.aspect_word()))
             .unwrap_or(vk::ImageAspectFlags::DEPTH);
         let depth_regions = |aspect: vk::ImageAspectFlags| {
-            let mut regions = vec![vk::ImageCopy::default()
-                .src_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::DEPTH,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .dst_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::DEPTH,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                })];
+            let mut regions = vec![
+                vk::ImageCopy::default()
+                    .src_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::DEPTH,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .dst_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::DEPTH,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    }),
+            ];
             if aspect.contains(vk::ImageAspectFlags::STENCIL) {
                 regions.push(
                     vk::ImageCopy::default()
@@ -939,8 +978,7 @@ impl Recorder {
                                     depth_aspect,
                                 )
                                 .src_access_mask(
-                                    vk::AccessFlags::MEMORY_READ
-                                        | vk::AccessFlags::MEMORY_WRITE,
+                                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
                                 )
                                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
                                 barrier(
@@ -1052,6 +1090,30 @@ impl Recorder {
             }
             self.scene.begin_pass()?;
             for (draw, object) in plan.draws.iter().zip(objects) {
+                if let Some(barrier) = reader_barrier(draw.needs_dest, plan.dest_input) {
+                    // The colour earlier draws wrote, in
+                    // tile memory, ordered before this
+                    // fragment read under the pass's
+                    // self-dependency: no split, no copy.
+                    let memory = vk::MemoryBarrier::default()
+                        .src_access_mask(judged_accesses(barrier.src_accesses))
+                        .dst_access_mask(judged_accesses(barrier.dst_accesses));
+                    unsafe {
+                        self.device.cmd_pipeline_barrier(
+                            self.render,
+                            judged_stages(barrier.src_stages),
+                            judged_stages(barrier.dst_stages),
+                            if barrier.by_region {
+                                vk::DependencyFlags::BY_REGION
+                            } else {
+                                vk::DependencyFlags::empty()
+                            },
+                            &[memory],
+                            &[],
+                            &[],
+                        );
+                    }
+                }
                 let entry = &self.guest_pipelines[object.pipeline];
                 let geometry = object.geometry;
                 unsafe {

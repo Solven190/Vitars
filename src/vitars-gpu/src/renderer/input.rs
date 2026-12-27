@@ -54,9 +54,10 @@
 //! No Vulkan handles live here: layouts, stages and
 //! accesses are plain values the recording judgement
 //! spells into create infos, and the caller creates
-//! the module from the rewritten words. Guest draws do
-//! not record through it yet; the proven renderer stays
-//! the Android default until the swap gates pass.
+//! the module from the rewritten words. Guest draws
+//! record through it behind the knob; the proven
+//! renderer stays the Android default until the swap
+//! gates pass.
 
 use std::collections::{HashMap, HashSet};
 

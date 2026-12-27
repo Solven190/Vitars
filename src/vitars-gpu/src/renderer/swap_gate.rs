@@ -102,8 +102,12 @@ pub const SWAP_GATES: &[SwapGate] = &[
                byte (clear, solid, textured, blended, multi-draw, \
                depth, stencil, multisample resolve, retained \
                colour and raw-grid composition, depth and \
-               stencil hand-off); destination shapes have no \
-               guest picture compared yet",
+               stencil hand-off, destination read in place, \
+               dual-source and recovered modulate blend, \
+               two readers and a reader composing onto the \
+               retained picture); a multisampled reader \
+               refuses whole named where the proven copy \
+               draws",
     },
     SwapGate {
         name: "guest scene submission and recording",
@@ -132,9 +136,16 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    seeds and expands per sample, and depth \
                    FORCE_LOAD and FORCE_STORE hand off in \
                    place or by copy, split addresses included, \
-                   with refusal and overlap invalidation",
-        owed: "the rest of the guest shape: destination input, \
-               memory and store windows, vertex samplers, \
+                   with refusal and overlap invalidation; \
+                   destination reads stand in place as the \
+                   colour attachment's own input attachment \
+                   where the gate allows, dual-source and \
+                   recovered-blend lowerings blending in the \
+                   unit",
+        owed: "the rest of the guest shape: the destination \
+               copy split a denied gate or a multisampled \
+               reader takes, memory and store windows, \
+               vertex samplers, \
                more attribute formats and sampler units, \
                chains of scenes, and wiring into the \
                Android frame loop",

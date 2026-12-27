@@ -11,13 +11,18 @@
 //! them. Retained colour and depth surfaces and the raw
 //! multisample grid are spelled here as plan identities
 //! and attachment operations; `guest_surface` owns the
-//! retained images themselves. Depth load or store to
-//! guest memory is not spelled here.
+//! retained images themselves. A destination reader
+//! stands in place where the plan names it: the colour
+//! attachment is its own input attachment in the
+//! general layout under the self-dependency `input`
+//! judges. Depth load or store to guest memory is not
+//! spelled here.
 
 use std::sync::Arc;
 
 use ash::vk;
 
+use super::super::input::{Accesses, Layout, PassSpelling, Stages};
 use super::super::msaa::{colour_attachments, grid_scale, sample_flag_word};
 use super::super::retained::{ColourKey, DepthKey};
 use super::super::state::{
@@ -60,6 +65,13 @@ pub struct GuestDrawPlan {
     pub viewport: [f32; 4],
     pub scissor: [i32; 4],
     pub state: JudgedState,
+    /// The fragment reads the destination colour the
+    /// pass is writing, served in place as the colour
+    /// attachment's own input attachment where the
+    /// scene's `dest_input` stands. A dual-source or
+    /// recovered-blend lowering reads nothing here: the
+    /// blend unit serves it and this stands false.
+    pub needs_dest: bool,
 }
 
 /// The depth-stencil attachment one guest scene stands,
@@ -101,6 +113,13 @@ pub struct GuestScenePlan {
     pub raw: bool,
     pub load_colour: bool,
     pub retain_colour: bool,
+    /// Destination reads stand in place: the colour
+    /// attachment is its own input attachment in the
+    /// general layout, with the self-dependency and
+    /// reader barrier the `input` judgement spells.
+    /// Single-sample only; a reader the gate denies
+    /// refuses whole upstream rather than copying.
+    pub dest_input: bool,
     pub depth: Option<GuestDepthPlan>,
     pub draws: Vec<GuestDrawPlan>,
 }
@@ -172,7 +191,12 @@ pub fn judge_guest_plan(
         || plan.colour_key.height > max_image_dimension_2d
         || (plan.raw && plan.samples == 1)
         || (plan.load_colour && !plan.retain_colour)
-        || (plan.draws.is_empty() && (plan.load_colour || plan.retain_colour))
+        || (plan.dest_input
+            && (plan.samples != 1
+                || plan.raw
+                || !plan.retain_colour
+                || !plan.draws.iter().any(|draw| draw.needs_dest)))
+        || (plan.draws.is_empty() && (plan.load_colour || plan.retain_colour || plan.dest_input))
     {
         return Err(PlanRefusal::GuestShape);
     }
@@ -203,7 +227,7 @@ pub fn judge_guest_plan(
                 !state.depth.test_enable && !state.depth.write_enable && !state.stencil.test_enable
             }
         };
-        if !depth_spelled || state.blend.is_none() {
+        if !depth_spelled || state.blend.is_none() || (draw.needs_dest && !plan.dest_input) {
             return Err(PlanRefusal::GuestShape);
         }
         if draw.words.is_empty()
@@ -249,6 +273,7 @@ pub(super) struct GuestPass {
     pub(super) load_colour: bool,
     pub(super) load_depth: bool,
     pub(super) store_depth: bool,
+    pub(super) dest_input: bool,
     pub(super) pass: vk::RenderPass,
 }
 
@@ -258,6 +283,42 @@ fn load_op(op: LoadOp) -> vk::AttachmentLoadOp {
         LoadOp::Clear => vk::AttachmentLoadOp::CLEAR,
         LoadOp::DontCare => vk::AttachmentLoadOp::DONT_CARE,
     }
+}
+
+/// One judged layout as Vulkan spells it.
+pub(super) fn judged_layout(layout: Layout) -> vk::ImageLayout {
+    match layout {
+        Layout::ColourAttachmentOptimal => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        Layout::ShaderReadOnlyOptimal => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        Layout::General => vk::ImageLayout::GENERAL,
+    }
+}
+
+/// Judged stages as Vulkan spells them.
+pub(super) fn judged_stages(stages: Stages) -> vk::PipelineStageFlags {
+    let mut flags = vk::PipelineStageFlags::empty();
+    if stages.0 & Stages::FRAGMENT_SHADER.0 != 0 {
+        flags |= vk::PipelineStageFlags::FRAGMENT_SHADER;
+    }
+    if stages.0 & Stages::COLOUR_ATTACHMENT_OUTPUT.0 != 0 {
+        flags |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+    }
+    flags
+}
+
+/// Judged accesses as Vulkan spells them.
+pub(super) fn judged_accesses(accesses: Accesses) -> vk::AccessFlags {
+    let mut flags = vk::AccessFlags::empty();
+    if accesses.0 & Accesses::COLOUR_ATTACHMENT_READ.0 != 0 {
+        flags |= vk::AccessFlags::COLOR_ATTACHMENT_READ;
+    }
+    if accesses.0 & Accesses::COLOUR_ATTACHMENT_WRITE.0 != 0 {
+        flags |= vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+    }
+    if accesses.0 & Accesses::INPUT_ATTACHMENT_READ.0 != 0 {
+        flags |= vk::AccessFlags::INPUT_ATTACHMENT_READ;
+    }
+    flags
 }
 
 fn store_op(op: StoreOp) -> vk::AttachmentStoreOp {
@@ -334,6 +395,53 @@ impl Recorder {
                     .is_some_and(|mask| mask & (1 << samples) != 0))
     }
 
+    /// The device's input-attachment descriptor limits
+    /// (per stage, per set), as the `input` gate reads
+    /// them.
+    pub(crate) fn input_attachment_limits(&self) -> (u32, u32) {
+        self.input_attachment_limits
+    }
+
+    /// Whether the colour format carries input-attachment
+    /// usage beside every use the retained colour image
+    /// already has, asked whole: a format that cannot
+    /// carry them together keeps the reader off the
+    /// in-place path however well it carries each alone.
+    pub(crate) fn dest_input_format_offered(&self) -> bool {
+        unsafe {
+            self.instance.get_physical_device_image_format_properties(
+                self.physical,
+                super::FORMAT,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::INPUT_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageCreateFlags::empty(),
+            )
+        }
+        .is_ok()
+    }
+
+    /// Whether the colour format samples and transfers
+    /// both ways, as a destination copy would need; the
+    /// destination verdict refuses by name where it
+    /// cannot, before this slice's copy boundary.
+    pub(crate) fn colour_samples_and_transfers(&self) -> bool {
+        let features = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, super::FORMAT)
+        }
+        .optimal_tiling_features;
+        features.contains(
+            vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::TRANSFER_SRC
+                | vk::FormatFeatureFlags::TRANSFER_DST,
+        )
+    }
+
     /// Whether one depth format transfers both ways at
     /// `samples`, as a hand-off copy between retained and
     /// transient images needs.
@@ -344,15 +452,15 @@ impl Recorder {
                 .get_physical_device_format_properties(self.physical, vk_format)
         }
         .optimal_tiling_features;
-        features.contains(
-            vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST,
-        ) && (samples == 1
-            || self
-                .image_sample_counts(
-                    vk_format,
-                    vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
-                )
-                .is_some_and(|mask| mask & (1 << samples) != 0))
+        features
+            .contains(vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST)
+            && (samples == 1
+                || self
+                    .image_sample_counts(
+                        vk_format,
+                        vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+                    )
+                    .is_some_and(|mask| mask & (1 << samples) != 0))
     }
 
     fn image_sample_counts(&self, format: vk::Format, usage: vk::ImageUsageFlags) -> Option<u32> {
@@ -377,7 +485,10 @@ impl Recorder {
     /// its samples for the expansion instead, and depth
     /// loads only where a retained surface seeded it and
     /// stores only where a retained store follows.
-    pub(super) fn guest_pass(&mut self, plan: &GuestScenePlan) -> Result<vk::RenderPass, RecorderError> {
+    pub(super) fn guest_pass(
+        &mut self,
+        plan: &GuestScenePlan,
+    ) -> Result<vk::RenderPass, RecorderError> {
         let depth_format = plan.depth.map(|depth| depth.format);
         let load_depth = plan.depth.is_some_and(|depth| depth.load_served);
         let store_depth = plan.depth.is_some_and(|depth| depth.store.is_some());
@@ -388,6 +499,7 @@ impl Recorder {
                 && held.load_colour == plan.load_colour
                 && held.load_depth == load_depth
                 && held.store_depth == store_depth
+                && held.dest_input == plan.dest_input
         }) {
             return Ok(held.pass);
         }
@@ -455,10 +567,25 @@ impl Recorder {
                     .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
             );
         }
+        // The destination spelling whole from `input`:
+        // both references in the general layout where a
+        // reader stands in place, the colour reference
+        // alone otherwise. The attachment's initial and
+        // final layouts stay colour-attachment optimal
+        // either way, so the prerender transition and
+        // the readback barrier spell the same edges.
+        let spelling = PassSpelling::judge(plan.dest_input);
+        let layout = judged_layout;
         let colour_ref = [vk::AttachmentReference {
-            attachment: 0,
-            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            attachment: spelling.colour.attachment,
+            layout: layout(spelling.colour.layout),
         }];
+        let input_ref = spelling.input.map(|input| {
+            [vk::AttachmentReference {
+                attachment: input.attachment,
+                layout: layout(input.layout),
+            }]
+        });
         let depth_ref = vk::AttachmentReference {
             attachment: 1,
             layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -476,6 +603,29 @@ impl Recorder {
         if resolve.is_some() {
             subpass = subpass.resolve_attachments(&resolve_ref);
         }
+        if let Some(input_ref) = &input_ref {
+            subpass = subpass.input_attachments(input_ref);
+        }
+        let stages = judged_stages;
+        let accesses = judged_accesses;
+        let dependencies: Vec<vk::SubpassDependency> = spelling
+            .self_dependency
+            .map(|dependency| {
+                vk::SubpassDependency::default()
+                    .src_subpass(dependency.src_subpass)
+                    .dst_subpass(dependency.dst_subpass)
+                    .src_stage_mask(stages(dependency.src_stages))
+                    .dst_stage_mask(stages(dependency.dst_stages))
+                    .src_access_mask(accesses(dependency.src_accesses))
+                    .dst_access_mask(accesses(dependency.dst_accesses))
+                    .dependency_flags(if dependency.by_region {
+                        vk::DependencyFlags::BY_REGION
+                    } else {
+                        vk::DependencyFlags::empty()
+                    })
+            })
+            .into_iter()
+            .collect();
         // The seed, expansion and copy work around the
         // pass is ordered by explicit barriers in the
         // prerender and render halves; the pass itself
@@ -484,7 +634,8 @@ impl Recorder {
             self.device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
                     .attachments(&attachments)
-                    .subpasses(&[subpass]),
+                    .subpasses(&[subpass])
+                    .dependencies(&dependencies),
                 None,
             )
         }?;
@@ -495,6 +646,7 @@ impl Recorder {
             load_colour: plan.load_colour,
             load_depth,
             store_depth,
+            dest_input: plan.dest_input,
             pass,
         });
         Ok(pass)
@@ -574,5 +726,4 @@ impl Recorder {
             self.device.free_memory(image.1, None);
         }
     }
-
 }

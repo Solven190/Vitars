@@ -137,9 +137,12 @@
 //! transform, clip and uniform plans and recorded end to
 //! end over the recorder under a frame slot over colour,
 //! depth-stencil and multisample attachments, retained
-//! colour composing and depth handing off between scenes
-//! and the raw sample grid seeding and expanding per
-//! sample, guest SPIR-V pipelines cached, whole-scene
+//! colour composing and depth handing off between scenes,
+//! the raw sample grid seeding and expanding per
+//! sample, and destination reads in place as the colour
+//! attachment's own input attachment beside the
+//! dual-source and recovered-blend lowerings, guest
+//! SPIR-V pipelines cached, whole-scene
 //! refusal by name outside the shape, pixel-exact on
 //! lavapipe).
 //! The shipped default is still the proven direct-Vulkan

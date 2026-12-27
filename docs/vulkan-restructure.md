@@ -1672,3 +1672,47 @@ graveyard and pools, Android frame-loop wiring, guest
 speed on a workload and the phone, phone proof, then
 the one swap commit; wgpu deletion separate after
 that. Speed gain zero on a phone, download no.
+Destination input landed next, over the recorder, with
+`renderer/guest_dest_test.rs` beside the guest tests
+(new file: the destination shapes are one responsibility
+and neither guest test file grows past its budget): a
+fragment reading the destination colour stands in place
+as the colour attachment's own input attachment where
+the `input` gate allows whole (single-sample, the
+opt-out knob, the format carrying input usage beside
+every retained use, the per-stage and per-set limits,
+and a reader the dual-source lowering does not take,
+scanned last in seam order), both references in the
+general layout under the by-region self-dependency,
+the descriptor naming the colour view in that layout,
+and the reader barrier before each reader draw alone.
+The dual-source and recovered-blend lowerings blend in
+the unit and read nothing, at any sample count; the
+link names the spelling before state judges, so only
+an equation the pipeline blends with can refuse, and
+the destination verdicts refuse by name ahead of this
+slice's boundary. A reader the gate denies (a
+multisampled reader, the opt-out knob, a format or
+limit short of the in-place spelling) is served by
+the proven split-and-copy pass and refuses whole named
+here rather than reading a guessed surface; that copy
+split is the named remainder of this slice. The blob
+answers planning asks per draw (reads the destination,
+the dual-source gates) memoise per blob allocation
+under the emission epoch, so a repeated program is
+not decoded per draw. Pixel-exact on lavapipe for the
+read in place, dual source, recovered modulate, two
+readers in one scene, a reader with depth, a reader
+after a textured draw, both lowerings at 4x, and a
+reader composing onto the retained picture; the
+multisampled reader refuses whole named where the
+proven copy draws. Swap gate: 0 pass, 3 partial, 7
+blocked. Remaining, named: the destination copy split,
+memory and store windows, vertex samplers, more
+attribute formats and sampler units, scene chains,
+present, chain finish and deferral, readback and
+writeback to guest memory, graveyard and pools,
+Android frame-loop wiring, guest speed on a workload
+and the phone, phone proof, then the one swap commit;
+wgpu deletion separate after that. Speed gain zero on
+a phone, download no.

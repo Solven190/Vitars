@@ -88,7 +88,8 @@ pub const REMAINING: &[&str] = &[
      self-window, direct, destination-input case and materialisation \
      dual-run exact and pixel-proven on spelled shapes; guest draws do \
      not record through them yet)",
-    "destination blend and guest-memory windows through the new recording",
+    "the destination copy split (a denied input gate or a multisampled \
+     reader) and guest-memory windows through the new recording",
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
      families as verdict shapes (device, link, knob-cache and chain state a \
      single scene on lavapipe cannot spell)",

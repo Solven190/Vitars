@@ -67,6 +67,7 @@ pub(super) struct GuestAttachments {
     pub(super) pass: vk::RenderPass,
     pub(super) framebuffer: vk::Framebuffer,
     pub(super) colour_image: vk::Image,
+    pub(super) colour_view: vk::ImageView,
     pub(super) colour_layout: vk::ImageLayout,
     pub(super) resolve_image: Option<vk::Image>,
     pub(super) depth_image: Option<vk::Image>,
@@ -238,6 +239,18 @@ impl Recorder {
             return Ok(Some(at));
         }
         let (width, height) = plan.stored_extent();
+        // A later scene may read this picture in place
+        // as its own input attachment, so the image
+        // carries that usage (and the transfer-destination
+        // use the gate's format query names beside it)
+        // exactly where the device offers the whole set;
+        // where it does not, the gate denies the in-place
+        // read and the image keeps its old uses.
+        let input_usage = if self.dest_input_format_offered() {
+            vk::ImageUsageFlags::INPUT_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST
+        } else {
+            vk::ImageUsageFlags::empty()
+        };
         let image = self.guest_image(
             super::FORMAT,
             width,
@@ -245,7 +258,8 @@ impl Recorder {
             1,
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_SRC,
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | input_usage,
             vk::ImageAspectFlags::COLOR,
         )?;
         self.guest_surfaces.colour.push(RetainedColour {
@@ -508,6 +522,7 @@ impl Recorder {
                 pass,
                 framebuffer,
                 colour_image,
+                colour_view,
                 colour_layout,
                 resolve_image: resolve.map(|(image, _)| image),
                 depth_image,

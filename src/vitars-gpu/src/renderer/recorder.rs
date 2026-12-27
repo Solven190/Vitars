@@ -40,7 +40,9 @@
 //! and judged state over colour, depth-stencil and
 //! multisample-resolve attachments, planned by `guest`,
 //! with retained colour and depth surfaces and the raw
-//! multisample grid owned by `guest_surface`. The rest
+//! multisample grid owned by `guest_surface`, and
+//! destination reads in place as the colour
+//! attachment's own input attachment. The rest
 //! of the judged state joins as its recording wires;
 //! until then this
 //! recorder is reachable only behind
@@ -279,6 +281,7 @@ pub struct Recorder {
     instance: ash::Instance,
     physical: vk::PhysicalDevice,
     framebuffer_counts: (u32, u32, u32),
+    input_attachment_limits: (u32, u32),
     device: ash::Device,
     queue: vk::Queue,
     decision: DeviceDecision,
@@ -420,6 +423,10 @@ impl Recorder {
             count_mask(limits.framebuffer_depth_sample_counts),
             count_mask(limits.framebuffer_stencil_sample_counts),
         );
+        let input_attachment_limits = (
+            limits.max_per_stage_descriptor_input_attachments,
+            limits.max_descriptor_set_input_attachments,
+        );
         let max_image_dimension_2d = candidates[decision.candidate_index]
             .limits
             .max_image_dimension_2d;
@@ -452,6 +459,7 @@ impl Recorder {
             instance.clone(),
             physical,
             framebuffer_counts,
+            input_attachment_limits,
             device.clone(),
             queue,
             decision,
@@ -478,6 +486,7 @@ impl Recorder {
         instance: ash::Instance,
         physical: vk::PhysicalDevice,
         framebuffer_counts: (u32, u32, u32),
+        input_attachment_limits: (u32, u32),
         device: ash::Device,
         queue: vk::Queue,
         decision: DeviceDecision,
@@ -595,6 +604,7 @@ impl Recorder {
             instance,
             physical,
             framebuffer_counts,
+            input_attachment_limits,
             device,
             queue,
             decision,
