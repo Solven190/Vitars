@@ -216,25 +216,17 @@ impl GxmSceneRenderer {
             let total = offset.max(16);
             (buffer, buffer_memory) =
                 host_buffer(device, total, vk::BufferUsageFlags::TRANSFER_DST)?;
-            let pool_sizes = [vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(planes.len() as u32)];
-            let pool_info = vk::DescriptorPoolCreateInfo::default()
-                .pool_sizes(&pool_sizes)
-                .max_sets(planes.len() as u32);
-            // SAFETY: pool_info outlives the call.
-            pool = unsafe { d.create_descriptor_pool(&pool_info, None) }?;
+            pool = create_descriptor_pool(
+                &d,
+                [0, 0, planes.len() as u32, 0, 0, 0, 0],
+                planes.len() as u32,
+            )?;
             // Each plane's set is its conversion's: depth
             // binds at 0, stencil at 1, as the conversion
             // shader declares.
             for plane in &mut planes {
                 let layouts = [plane.set_layout];
-                let set_info = vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(pool)
-                    .set_layouts(&layouts);
-                // SAFETY: set_info outlives the call; the
-                // pool holds a set and descriptor a plane.
-                plane.set = unsafe { d.allocate_descriptor_sets(&set_info) }?[0];
+                plane.set = allocate_descriptor_sets(&d, pool, &layouts)?[0];
                 let image_info = [vk::DescriptorImageInfo::default()
                     .image_view(plane.source_view)
                     .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
@@ -243,9 +235,7 @@ impl GxmSceneRenderer {
                     .dst_binding(if plane.depth { 0 } else { 1 })
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&image_info)];
-                // SAFETY: writes and the infos they borrow
-                // outlive the call.
-                unsafe { d.update_descriptor_sets(&writes, &[]) };
+                update_descriptor_sets(&d, &writes);
             }
             let command_pool = create_command_pool(device, false)?;
             let result = (|| -> Result<Vec<u8>, VulkanError> {
@@ -479,9 +469,7 @@ impl GxmSceneRenderer {
                     d.destroy_image(plane.image, None);
                     d.free_memory(plane.memory, None);
                 }
-                if pool != vk::DescriptorPool::null() {
-                    d.destroy_descriptor_pool(pool, None);
-                }
+                destroy_descriptor_pool(&d, pool);
                 if buffer != vk::Buffer::null() {
                     d.destroy_buffer(buffer, None);
                     d.free_memory(buffer_memory, None);

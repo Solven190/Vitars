@@ -3,7 +3,10 @@
 //! `crate::vulkan::pipeline_key` (the restructure's
 //! ninth slice) and is re-exported by the parent
 //! module; the spares stay here with the planned-draw
-//! types they recycle, until those move.
+//! types they recycle, until those move. The spare
+//! list and map recycling they and the descriptor
+//! plan share lives in `crate::vulkan::descriptors`
+//! (the tenth slice), spelled once.
 
 use super::*;
 
@@ -70,49 +73,6 @@ pub(super) struct PlanSpares {
     /// after planning so their maps refill instead of
     /// reallocating a scene.
     pub(super) dedup: TextureDedup,
-}
-
-/// Clear `list` into `spare`, keeping the larger
-/// allocation: a small scene never shrinks the next
-/// large one's spare, and the spare always stands
-/// empty for the next refill.
-pub(super) fn recycle<T>(spare: &mut Vec<T>, mut list: Vec<T>) {
-    list.clear();
-    if list.capacity() >= spare.capacity() {
-        *spare = list;
-    }
-}
-
-/// Take `spare`'s list out cleared for refill,
-/// leaving the slot empty: the take half of the
-/// spare discipline [`recycle`] returns under, so
-/// a refill never spells take and clear apart.
-pub(super) fn take_cleared<T>(spare: &mut Vec<T>) -> Vec<T> {
-    let mut list = std::mem::take(spare);
-    list.clear();
-    list
-}
-
-/// Take `spare`'s map out cleared for refill, as
-/// [`take_cleared`] does for lists.
-pub(super) fn take_cleared_map<K, V, S: Default>(
-    spare: &mut HashMap<K, V, S>,
-) -> HashMap<K, V, S> {
-    let mut map = std::mem::take(spare);
-    map.clear();
-    map
-}
-
-/// Clear `map` into `spare`, keeping the larger
-/// allocation, as [`recycle`] does for lists.
-pub(super) fn recycle_map<K, V, S>(
-    spare: &mut HashMap<K, V, S>,
-    mut map: HashMap<K, V, S>,
-) {
-    map.clear();
-    if map.capacity() >= spare.capacity() {
-        *spare = map;
-    }
 }
 
 impl PlanSpares {

@@ -115,16 +115,13 @@ pub(super) struct SceneResources {
     /// destroyed with the scene.
     pub(super) convert_views: Vec<vk::ImageView>,
     pub(super) convert_framebuffers: Vec<vk::Framebuffer>,
-    pub(super) descriptor_pool: vk::DescriptorPool,
-    /// Descriptor sets allocated from `descriptor_pool`
-    /// for `held_layouts`, kept with the pooled set: a
-    /// later scene spelling the same layouts in the same
-    /// order binds these again instead of resetting the
-    /// pool and allocating its sets whole. Their contents
-    /// are rewritten whole before every bind, so nothing
-    /// a previous scene named is read through them.
-    pub(super) held_sets: Vec<vk::DescriptorSet>,
-    pub(super) held_layouts: Vec<vk::DescriptorSetLayout>,
+    /// The descriptor pool and the sets it holds for
+    /// reuse, in `crate::vulkan::descriptor_scene`
+    /// (the restructure's tenth slice): a later scene
+    /// spelling the same layouts in the same order
+    /// binds the held sets again instead of resetting
+    /// the pool and allocating its sets whole.
+    pub(super) descriptors: SceneDescriptorPool,
     /// The pooled shape and capacities, once created whole.
     pub(super) meta: Option<ScenePoolMeta>,
 }
@@ -159,9 +156,7 @@ impl SceneResources {
             converted_at: Vec::new(),
             convert_views: Vec::new(),
             convert_framebuffers: Vec::new(),
-            descriptor_pool: vk::DescriptorPool::null(),
-            held_sets: Vec::new(),
-            held_layouts: Vec::new(),
+            descriptors: SceneDescriptorPool::empty(),
             meta: None,
         }
     }
@@ -183,9 +178,7 @@ impl Drop for SceneResources {
         self.commands.destroy(&self.device);
         unsafe {
             let d = &self.device;
-            if self.descriptor_pool != vk::DescriptorPool::null() {
-                d.destroy_descriptor_pool(self.descriptor_pool, None);
-            }
+            self.descriptors.destroy(d);
             for framebuffer in &self.convert_framebuffers {
                 d.destroy_framebuffer(*framebuffer, None);
             }

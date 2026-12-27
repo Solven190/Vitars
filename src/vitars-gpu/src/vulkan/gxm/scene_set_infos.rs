@@ -469,7 +469,8 @@ impl GxmSceneRenderer {
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let (writes_len, writes_time) = write_scene_sets(
             d,
-            planned,
+            planned.dest_input,
+            |rep| planned.draws[rep].textures.as_slice(),
             set_plan,
             group_sets,
             texture_sets,

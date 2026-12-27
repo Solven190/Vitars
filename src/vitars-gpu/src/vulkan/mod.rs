@@ -24,6 +24,13 @@
 
 use ash::vk;
 
+mod descriptor_plan;
+#[cfg(test)]
+mod descriptor_plan_tests;
+pub(crate) mod descriptor_scene;
+pub(crate) mod descriptors;
+#[cfg(test)]
+mod descriptors_tests;
 mod device;
 pub(crate) mod driver_cache;
 mod device_formats;

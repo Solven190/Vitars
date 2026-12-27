@@ -5,16 +5,11 @@
 
 use super::*;
 
-/// One sampled image a planned draw binds in set 2:
-/// its binding, the planned texture index and the
-/// sampler. The sampler binding follows the image
-/// binding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PlannedTextureBind {
-    pub(super) binding: u32,
-    pub(super) texture: usize,
-    pub(super) sampler: vk::Sampler,
-}
+/// One sampled image a planned draw binds in set
+/// 2, defined in `crate::vulkan::descriptor_plan`
+/// (the restructure's tenth slice) and spelled
+/// here under its planned-draw name unchanged.
+pub(super) type PlannedTextureBind = TextureBind;
 
 /// One draw, planned whole before any Vulkan object for the scene
 /// exists: pipeline, arena offsets, descriptor contents, viewport,

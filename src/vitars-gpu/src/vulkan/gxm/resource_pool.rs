@@ -501,28 +501,7 @@ pub(super) fn create_scene_resources(
     // life; on failure the partial set drops and
     // destroys whatever was made and mapped.
     res.ring.create(device, needs.buffers)?;
-    let pool_sizes: Vec<vk::DescriptorPoolSize> = [
-        (vk::DescriptorType::UNIFORM_BUFFER, needs.descriptors[0]),
-        (vk::DescriptorType::STORAGE_BUFFER, needs.descriptors[1]),
-        (vk::DescriptorType::SAMPLED_IMAGE, needs.descriptors[2]),
-        (vk::DescriptorType::SAMPLER, needs.descriptors[3]),
-        (vk::DescriptorType::INPUT_ATTACHMENT, needs.descriptors[4]),
-        (vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, needs.descriptors[5]),
-        (vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, needs.descriptors[6]),
-    ]
-    .into_iter()
-    .filter(|(_, count)| *count > 0)
-    .map(|(ty, count)| {
-        vk::DescriptorPoolSize::default()
-            .ty(ty)
-            .descriptor_count(count)
-    })
-    .collect();
-    let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .pool_sizes(&pool_sizes)
-        .max_sets(needs.sets);
-    // SAFETY: pool_info and its sizes outlive the call.
-    res.descriptor_pool = unsafe { d.create_descriptor_pool(&pool_info, None) }?;
+    res.descriptors.create(&d, needs.descriptors, needs.sets)?;
     res.commands.open(device)?;
     Ok(res)
 }

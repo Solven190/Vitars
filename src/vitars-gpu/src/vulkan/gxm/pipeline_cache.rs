@@ -1,10 +1,14 @@
-//! The auxiliary pipelines' shared objects, staying in
-//! the old tree until `descriptors.rs`: their set
-//! layouts are descriptor work. The guest pipeline
-//! cache itself lives in `crate::vulkan::pipeline_cache`
-//! (the restructure's ninth slice) and is re-exported
-//! by the parent module, so every old call site spells
-//! it unchanged.
+//! The auxiliary pipelines' shared objects. Their
+//! set layouts are descriptor work and stand in
+//! the shared layout cache in
+//! `crate::vulkan::descriptors` (the restructure's
+//! tenth slice); their pipeline layouts, render
+//! passes and shader modules stay here with the
+//! families that name them. The guest pipeline
+//! cache itself lives in
+//! `crate::vulkan::pipeline_cache` (the ninth
+//! slice) and is re-exported by the parent module,
+//! so every old call site spells it unchanged.
 
 use super::*;
 
@@ -40,10 +44,7 @@ pub(super) enum AuxPass {
 /// cache at once.
 #[derive(Default)]
 pub(super) struct AuxShared {
-    set_layouts: Vec<(
-        Vec<(u32, vk::DescriptorType, vk::ShaderStageFlags)>,
-        vk::DescriptorSetLayout,
-    )>,
+    set_layouts: SetLayoutCache,
     pipeline_layouts: Vec<(
         (vk::DescriptorSetLayout, vk::ShaderStageFlags, u32),
         vk::PipelineLayout,
@@ -53,22 +54,14 @@ pub(super) struct AuxShared {
 }
 
 impl AuxShared {
-    /// The shared set layout for one binding shape.
+    /// The shared set layout for one binding shape,
+    /// through the descriptor layout cache.
     pub(super) fn set_layout(
         &mut self,
         device: &ash::Device,
         bindings: &[(u32, vk::DescriptorType, vk::ShaderStageFlags)],
     ) -> Result<vk::DescriptorSetLayout, VulkanError> {
-        if let Some((_, layout)) = self
-            .set_layouts
-            .iter()
-            .find(|(shape, _)| shape.as_slice() == bindings)
-        {
-            return Ok(*layout);
-        }
-        let layout = descriptor_layout(device, bindings)?;
-        self.set_layouts.push((bindings.to_vec(), layout));
-        Ok(layout)
+        self.set_layouts.set_layout(device, bindings)
     }
 
     /// The shared pipeline layout for one set layout and
@@ -232,10 +225,8 @@ impl AuxShared {
             for (_, module) in &self.modules {
                 device.destroy_shader_module(*module, None);
             }
-            for (_, layout) in &self.set_layouts {
-                device.destroy_descriptor_set_layout(*layout, None);
-            }
         }
+        self.set_layouts.destroy(device);
     }
 }
 

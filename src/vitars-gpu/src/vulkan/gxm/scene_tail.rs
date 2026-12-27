@@ -132,9 +132,7 @@ impl GxmSceneRenderer {
         // The scene's sets hold with its resources for
         // the next scene of the same spelling; an empty
         // spelling left the held sets standing above.
-        if !sets.is_empty() {
-            res.held_sets = sets;
-        }
+        res.descriptors.hold(sets);
         // Register the pass in the surface stores now, at
         // submission, in the order its finish used to: the
         // depth store stages where the next pass's load or

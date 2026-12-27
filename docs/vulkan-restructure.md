@@ -624,6 +624,45 @@ with `descriptors.rs`; the plan spares with the
 planned-draw types they recycle; the emptied
 driver-cache file stays as a shell until the swap
 deletes the old tree, because push tooling cannot
-delete it in the same commit. `descriptors.rs` is
-next, behind the existing seam with the old
-renderer still the default.
+delete it in the same commit. `descriptors.rs`
+landed tenth: the fixed set layouts whole - the
+four guest set roles with their dynamic
+judgement, and the shared layout cache by
+binding shape the guest pipeline cache and the
+auxiliary pipelines each held their own spelling
+of, now one - the pooled scene pool with its
+held sets, reuse, rewind on a different spelling
+after the fence, and empty spelling leaving the
+held sets standing, and the pool sizing,
+allocation, update and destroy spellings every
+caller shares. Recorded splits so each file
+stays inside its budget: grouping, pad and set
+planning in `descriptor_plan.rs`, with the
+texture binding a planned draw spells; the
+pooled pool, the set lists and the write batch
+in `descriptor_scene.rs`, the writes spelled
+whole in bind order and updated in one call.
+The spare list and map recycling the descriptor
+plan and the plan spares share is spelled once
+in `descriptors.rs`. The old renderer calls it
+through its re-exports and one layout-gathering
+wrapper, so layout roles, bind order, grouping,
+pad, set and write counts, fallback and refusal
+names are unchanged, and oracle tests pin the
+layout roles and plain fallback, layout sharing
+by shape, pool reuse, hold and rewind on a real
+device, the write order and count, and the set
+lists, beside the planning tests moved whole.
+Recorded as staying in the old tree: gathering
+a scene's layouts in bind order and building
+its descriptor infos, which name the planned
+scene and the auxiliary families; the auxiliary
+pipelines' pipeline layouts, render passes and
+shader modules, which are not descriptor work;
+the present quad's own layout and pool, which
+move with `screen.rs`; the three emptied
+descriptor files stay as shells until the swap
+deletes the old tree, because push tooling
+cannot delete them in the same commit.
+`screen.rs` is next, behind the existing seam
+with the old renderer still the default.

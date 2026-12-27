@@ -21,17 +21,22 @@
 //! pre-warming are later work measured against this
 //! shape, not claimed here.
 //!
-//! What stays in the old tree: the auxiliary pipelines'
-//! shared objects (`AuxShared`), whose set layouts are
-//! descriptor work and move with `descriptors.rs`
-//! next, and the plan spares a hit hands its key back
-//! to, with the planned-draw types they recycle.
+//! The set layouts pipelines bind through are
+//! descriptor work and live in `descriptors.rs`
+//! (the tenth slice): the fixed guest set roles and
+//! the shared layout cache this cache and the
+//! auxiliary pipelines stand on. What stays in the
+//! old tree: the auxiliary pipelines' pipeline
+//! layouts, render passes and shader modules, and
+//! the plan spares a hit hands its key back to,
+//! with the planned-draw types they recycle.
 
 use std::sync::Arc;
 
 use ash::vk;
 use vitars_platform::fasthash::FxHashMap;
 
+use super::descriptors::{SetBinding, SetLayoutCache, guest_set_bindings};
 use super::driver_cache::DriverCacheStore;
 use super::pipeline_key::PipelineKey;
 use super::pipeline_spirv::{CachedSpirv, DestInput};
@@ -115,28 +120,6 @@ pub(crate) fn eviction_count(len: usize, cap: usize) -> usize {
     if len >= cap { len - (cap - cap / 4) } else { 0 }
 }
 
-/// Descriptor layout for one set: uniform bindings and sampled-image /
-/// sampler pairs exactly as the linked module declares them. Empty
-/// groups still get an (empty) layout, so set numbers never shift.
-pub(crate) fn descriptor_layout(
-    device: &ash::Device,
-    bindings: &[(u32, vk::DescriptorType, vk::ShaderStageFlags)],
-) -> Result<vk::DescriptorSetLayout, VulkanError> {
-    let entries: Vec<vk::DescriptorSetLayoutBinding> = bindings
-        .iter()
-        .map(|(binding, ty, stages)| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(*binding)
-                .descriptor_type(*ty)
-                .descriptor_count(1)
-                .stage_flags(*stages)
-        })
-        .collect();
-    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&entries);
-    // SAFETY: info and its entries outlive the call.
-    Ok(unsafe { device.create_descriptor_set_layout(&info, None) }?)
-}
-
 pub(crate) struct CachedPipeline {
     pub(crate) key: PipelineKey,
     /// Cache tick of the last planning hit or creation:
@@ -199,20 +182,10 @@ pub(crate) struct PipelineCache {
     /// Fx-hashed: every pipe hit probes it once under
     /// the one integer the key already mixed.
     pub(crate) index: FxHashMap<u64, Vec<usize>>,
-    /// Descriptor set layouts by binding shape, shared
-    /// by every pipeline spelling that shape: the shape
-    /// alone decides the layout, so a state variant
-    /// remaking it paid a driver creation for a handle
-    /// its sibling already held, and pooled descriptor
-    /// sets could never reuse across variants. Shapes
-    /// are bounded by the binding spellings planning
-    /// makes, so the cache stands whole until drop;
-    /// pipeline eviction destroys no layout a held set
-    /// names.
-    set_layouts: Vec<(
-        Vec<(u32, vk::DescriptorType, vk::ShaderStageFlags)>,
-        vk::DescriptorSetLayout,
-    )>,
+    /// Descriptor set layouts by binding shape, the
+    /// shared cache in `descriptors.rs`: pipeline
+    /// eviction destroys no layout a held set names.
+    set_layouts: SetLayoutCache,
     /// Pipeline layouts by their four shared set
     /// layouts, shared likewise: descriptor sets bound
     /// through one stay bound across a pipeline change
@@ -254,7 +227,7 @@ impl PipelineCache {
         Self {
             pipelines: Vec::new(),
             index: FxHashMap::with_capacity_and_hasher(128, Default::default()),
-            set_layouts: Vec::new(),
+            set_layouts: SetLayoutCache::default(),
             pipeline_layouts: Vec::new(),
             spirv: Vec::new(),
             spirv_index: FxHashMap::default(),
@@ -347,9 +320,12 @@ impl PipelineCache {
             for (_, layout) in &self.pipeline_layouts {
                 device.destroy_pipeline_layout(*layout, None);
             }
-            for (_, layout) in &self.set_layouts {
-                device.destroy_descriptor_set_layout(*layout, None);
-            }
+        }
+        self.set_layouts.destroy(device);
+        // SAFETY: as above; the shared modules were
+        // created on this device and nothing uses
+        // them after the idle.
+        unsafe {
             for entry in &self.spirv {
                 entry.destroy_module(device);
             }
@@ -375,22 +351,13 @@ impl PipelineCache {
 
 impl PipelineCache {
     /// The shared set layout for one binding shape,
-    /// creating it on a miss.
+    /// through the descriptor layout cache.
     pub(crate) fn set_layout(
         &mut self,
         device: &ash::Device,
-        bindings: &[(u32, vk::DescriptorType, vk::ShaderStageFlags)],
+        bindings: &[SetBinding],
     ) -> Result<vk::DescriptorSetLayout, VulkanError> {
-        if let Some((_, layout)) = self
-            .set_layouts
-            .iter()
-            .find(|(shape, _)| shape.as_slice() == bindings)
-        {
-            return Ok(*layout);
-        }
-        let layout = descriptor_layout(device, bindings)?;
-        self.set_layouts.push((bindings.to_vec(), layout));
-        Ok(layout)
+        self.set_layouts.set_layout(device, bindings)
     }
 
     /// The shared pipeline layout for four set layouts,
@@ -483,89 +450,26 @@ impl PipelineCache {
         let driver_started = std::time::Instant::now();
         let shared =
             (|| -> PipelineResult<([vk::DescriptorSetLayout; 4], vk::PipelineLayout, bool)> {
-                // Dynamic buffer descriptors where the device
-                // carries the counts a set needs (two uniform, one
-                // storage): the shader declares the same blocks,
-                // only the layout type and bind offsets change.
+                // The four fixed set roles and the
+                // dynamic judgement, spelled once in
+                // `descriptors.rs`.
                 let limits = device.limits();
-                let dynamic = limits.max_descriptor_set_uniform_buffers_dynamic >= 2
-                    && limits.max_descriptor_set_storage_buffers_dynamic >= 1;
-                let uniform = if dynamic {
-                    vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
-                } else {
-                    vk::DescriptorType::UNIFORM_BUFFER
-                };
-                let vertex = vk::ShaderStageFlags::VERTEX;
-                let fragment = vk::ShaderStageFlags::FRAGMENT;
-                // Set 0/1: the stage's SA uniform at binding 0 when
-                // it has lanes, its memory window at binding 1 when
-                // its program loads guest memory, uniform or storage
-                // as the linked module declared it.
-                let stage_bindings = |lanes: u32, window: Option<bool>, stage| {
-                    let mut bindings = Vec::with_capacity(2);
-                    if lanes > 0 {
-                        bindings.push((0, uniform, stage));
-                    }
-                    if let Some(storage) = window {
-                        bindings.push((
-                            1,
-                            if storage {
-                                if dynamic {
-                                    vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
-                                } else {
-                                    vk::DescriptorType::STORAGE_BUFFER
-                                }
-                            } else {
-                                uniform
-                            },
-                            stage,
-                        ));
-                    }
-                    bindings
-                };
-                let mut sampler_bindings = Vec::with_capacity(
-                    (key.sampler_units.len() + key.vertex_sampler_units.len()) * 2,
+                let (bindings, dynamic) = guest_set_bindings(
+                    limits.max_descriptor_set_uniform_buffers_dynamic,
+                    limits.max_descriptor_set_storage_buffers_dynamic,
+                    key.vsa_lanes,
+                    key.fsa_lanes,
+                    key.mem_windows,
+                    key.sampler_units.len(),
+                    key.vertex_sampler_units.len(),
+                    key.needs_dest,
+                    key.dest_input,
                 );
-                for i in 0..key.sampler_units.len() as u32 {
-                    sampler_bindings.push((i * 2, vk::DescriptorType::SAMPLED_IMAGE, fragment));
-                    sampler_bindings.push((i * 2 + 1, vk::DescriptorType::SAMPLER, fragment));
-                }
-                let vertex_base = key.sampler_units.len() as u32 * 2;
-                for i in 0..key.vertex_sampler_units.len() as u32 {
-                    sampler_bindings.push((
-                        vertex_base + i * 2,
-                        vk::DescriptorType::SAMPLED_IMAGE,
-                        vertex,
-                    ));
-                    sampler_bindings.push((
-                        vertex_base + i * 2 + 1,
-                        vk::DescriptorType::SAMPLER,
-                        vertex,
-                    ));
-                }
-                let mut depth_bindings = vec![(0, uniform, vertex | fragment)];
-                if key.needs_dest {
-                    depth_bindings.push((
-                        1,
-                        if key.dest_input {
-                            vk::DescriptorType::INPUT_ATTACHMENT
-                        } else {
-                            vk::DescriptorType::SAMPLED_IMAGE
-                        },
-                        fragment,
-                    ));
-                }
                 let layouts = [
-                    self.set_layout(
-                        &d,
-                        &stage_bindings(key.vsa_lanes, key.mem_windows[0], vertex),
-                    )?,
-                    self.set_layout(
-                        &d,
-                        &stage_bindings(key.fsa_lanes, key.mem_windows[1], fragment),
-                    )?,
-                    self.set_layout(&d, &sampler_bindings)?,
-                    self.set_layout(&d, &depth_bindings)?,
+                    self.set_layout(&d, &bindings[0])?,
+                    self.set_layout(&d, &bindings[1])?,
+                    self.set_layout(&d, &bindings[2])?,
+                    self.set_layout(&d, &bindings[3])?,
                 ];
                 let layout = self.pipeline_layout(&d, layouts)?;
                 Ok((layouts, layout, dynamic))

@@ -98,8 +98,20 @@ use super::frame::{
 };
 use super::scene::{SceneCommands, SceneRing, submit_batch};
 use super::driver_cache::create_driver_cache;
+use super::descriptor_plan::{
+    Binding, DrawBinding, SceneSetPlan, SetPlanSpares, TextureBind, plan_scene_sets,
+};
+use super::descriptor_scene::{
+    SceneDescriptorPool, SceneSets, scene_set_lists, write_scene_sets,
+};
+use super::descriptors::{
+    SetLayoutCache, allocate_descriptor_sets, create_descriptor_pool,
+    destroy_descriptor_pool, recycle, recycle_map, take_cleared, update_descriptor_sets,
+};
+#[cfg(test)]
+use super::descriptors::take_cleared_map;
 use super::pipeline_cache::{
-    PIPELINE_CACHE_CAP, PipeStats, PipelineCache, PipelineError, descriptor_layout, eviction_count,
+    PIPELINE_CACHE_CAP, PipeStats, PipelineCache, PipelineError, eviction_count,
 };
 #[cfg(test)]
 use super::pipeline_cache::PIPELINE_CACHE_HARD_CAP;
@@ -455,9 +467,6 @@ use depth_ranges::*;
 use depth_writeback::*;
 #[cfg(test)]
 use depth_plan::sampled_counts_carry;
-use descriptor_grouping::*;
-use descriptor_pad::*;
-use descriptor_sets::*;
 use dest_input::*;
 use draw_gate::*;
 use draw_loop::*;
@@ -496,7 +505,6 @@ use scene_gates::{
 };
 use scene_resources::*;
 use scene_set_infos::*;
-use scene_sets::*;
 use scene_tail::*;
 use scratch_record::*;
 use seed_draw_record::*;
