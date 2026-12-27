@@ -11,7 +11,7 @@ use super::overlay_cover::{OverlayVerdict, overlay_shape};
 use super::overlay_rows::paint_guest_rows;
 use super::plane_geometry::{PlaneBytes, PlaneSegment};
 use crate::vulkan::scene_plan_plane::PlaneWriter;
-use super::target_spelling::TargetSurface;
+use crate::vulkan::scene_plan_shape::TargetSurface;
 
 /// The descriptor's image reconstructed from the mixed
 /// byte space under a judged `plan`: the colour overlay

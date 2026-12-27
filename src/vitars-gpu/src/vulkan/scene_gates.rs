@@ -26,10 +26,9 @@
 //! where the planner's chain reached them. The
 //! surface, sample-count and limit gates that refuse
 //! a scene by name stand in `scene_surface_gates`;
-//! planning a scene whole - sequencing its draws,
-//! textures, seed and stores into a planned scene -
-//! stays in the old tree with the planned types it
-//! names, until those types move.
+//! planning a scene whole stands in
+//! `scene_plan_sequence`, and the sub-plans it calls
+//! stay in the old tree until they move.
 
 use ash::vk;
 

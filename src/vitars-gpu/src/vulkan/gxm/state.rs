@@ -82,20 +82,6 @@ pub(super) fn note_dummy_bind() -> u64 {
     DUMMY_BINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
-/// Say once that a final pass kept the native extent under
-/// a raised internal resolution, so a run that looks
-/// unscaled names why instead of reading as a dead setting.
-pub(super) fn note_internal_resolution_native() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        tracing::info!(
-            target: "vitars::gxm",
-            "gxm vulkan: internal resolution 2x asked, final pass shape keeps native extent"
-        );
-    });
-}
-
 pub(super) fn dummy_binds_total() -> u64 {
     DUMMY_BINDS.load(std::sync::atomic::Ordering::Relaxed)
 }

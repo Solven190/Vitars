@@ -12,9 +12,10 @@
 //! in `scene_plan_surface`, the planned textures in
 //! `scene_plan_texture`, and the spares planning
 //! recycles in `scene_plan_spares`. Sequencing a scene
-//! whole - `plan_scene` and the sub-plans it calls -
-//! stays in the old tree with the renderer state it
-//! drives, until that sequencing moves.
+//! whole stands in `scene_plan_sequence`, driving the
+//! renderer state through the host seam in
+//! `scene_plan_host`; the sub-plans it calls stay in
+//! the old tree with that state until they move.
 
 use std::sync::Arc;
 

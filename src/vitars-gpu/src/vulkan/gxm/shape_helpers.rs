@@ -6,23 +6,6 @@
 
 use super::*;
 
-/// A surface's guest byte extent, saturating: guest
-/// dimensions are not yet extent-checked here.
-pub(super) fn surface_bytes(surface: &TargetSurface) -> u64 {
-    let bpp = crate::gpu_state::gxm_color_bytes_per_pixel(surface.format).unwrap_or(4) as u64;
-    (surface_pitch_px(surface) as u64)
-        .saturating_mul(surface.height as u64)
-        .saturating_mul(bpp)
-}
-
-/// Whether a guest range overlaps a colour surface's bytes:
-/// the one overlap judgement the retained store, the
-/// seed and substitution's touch, claim, window and
-/// clone stages share.
-pub(super) fn colour_surface_overlaps(addr: u32, range: u64, surface: &TargetSurface) -> bool {
-    ranges_overlap(addr, range, surface.addr, surface_bytes(surface))
-}
-
 /// Effective sampler LOD clamp: Vulkan requires `minLod <= maxLod`, so
 /// a guest `lod_min` past the chain's last level clamps to it.
 pub(super) fn effective_lod_min(lod_min: u32, levels: u32) -> u32 {

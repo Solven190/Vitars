@@ -9,7 +9,7 @@ use vitars_platform::gpu::GxmTexture;
 use super::overlay_cover::*;
 use super::target_encode::{encode_guest_rows, encode_guest_texels, encode_is_identity};
 use super::target_sample_budget::{fill_scratch, zeroed};
-use super::target_spelling::TargetSurface;
+use crate::vulkan::scene_plan_shape::TargetSurface;
 
 /// The descriptor's tight guest rows reconstructed from
 /// the overlay of the surfaces' readbacks, in pass order,

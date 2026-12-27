@@ -4,13 +4,14 @@
 use vitars_platform::gpu::RttTarget;
 
 use super::ColourKind;
-use super::msaa_raw::stored_extent;
+use crate::vulkan::scene_plan_shape::stored_extent;
 use super::overlay_cover::OverlayVerdict;
 use super::overlay_rows::overlay_guest_rows_judged;
 use super::target_descriptor::target_descriptor;
 use super::target_sample::overlay_sample_bytes_judged;
 use super::target_sample_budget::filled;
-use super::target_spelling::{TargetSurface, descriptor_is_wide, selector};
+use super::target_spelling::{descriptor_is_wide, selector};
+use crate::vulkan::scene_plan_shape::TargetSurface;
 use super::target_texel_decode::{decode_float_rows, decode_float_texel};
 use super::texture::texel_decode::decode_rgba8;
 

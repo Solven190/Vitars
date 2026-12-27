@@ -79,7 +79,6 @@ use crate::gpu_state::{self_window_sampling, self_window_scene_start};
 use crate::gxm::{
     ClipStats, DEPTH_FIT_RECIP_W, NegW, attr_fill, average_rgba8, build_mip_chain_into,
     draw_dual_source, float_mips_declared, fragment_has_dual_plan, fragment_reads_dest,
-    fragment_window_dependent,
     guest_chain_selected, guest_levels_rule, guest_mip_bytes, gxp_attr_interface_fold,
     gxp_guest_attr_spec, gxm_viewport_depth,
     measure_clip, mip_chain_cap, mips_for_texture, read_attr_component,
@@ -357,7 +356,7 @@ mod window_fill_record;
 pub use chain_pending::{ChainSubmission, PendingChain};
 pub use ineligible_reason::IneligibleReason;
 use crate::vulkan::refusal::{
-    RefusalCounts, diagnostic_knob_set, record_refusal, refusal_counts,
+    RefusalCounts, record_refusal, refusal_counts,
 };
 use crate::vulkan::surface_cache::ranges_overlap;
 #[cfg(test)]
@@ -398,14 +397,12 @@ use convert_support::*;
 use colour_convert::colour_convert_wgsl;
 #[cfg(test)]
 use guest_decode::guest_decode_wgsl;
-use depth_plan::{depth_sampleable, scene_depth_format};
 use depth_readback::*;
 use depth_store::*;
 use depth_ranges::*;
 use depth_writeback::*;
 #[cfg(test)]
-use depth_plan::sampled_counts_carry;
-use dest_input::*;
+use super::scene_plan_depth::sampled_counts_carry;
 use draw_gate::*;
 use draw_loop::*;
 use draw_record::*;
@@ -450,32 +447,42 @@ use super::scene_plan_plane::{
 use super::scene_plan_scene::{PlannedScene, SceneAssembly, StagingSource};
 use super::scene_plan_spares::{
     ArenaBytes, ArenaFamily, ClampKey, GuestAttr, LayoutKey, PackedAttr, PlanSpares, RepackKey,
-    WindowPlacement, arena_reserve, arena_reserve_estimate, arena_reserve_filled,
-    arena_window_bytes, layout_hash, window_block_hash,
+    WindowPlacement, arena_reserve, arena_reserve_filled,
+    layout_hash, window_block_hash,
 };
 use super::scene_plan_surface::{
     ByteCopy, ColourConvertSpec, ColourRef, ConvertBind, DepthKey, DepthPlane, DepthSampleSpec,
     DirectBind, DirectBinds, GuestDecodeSpec, GuestEncodeSpec, SampleBind,
     SelfWindowSource, alpha_fix_needed, alpha_not_stored, depth_bytes, depth_key_samples,
-    depth_load_adopts, fix_alpha_not_stored,
+    fix_alpha_not_stored,
 };
 #[cfg(test)]
 use super::scene_plan_surface::depth_key;
 use super::scene_plan_texture::{
     ColourSamplePlan, DepthDedupKey, DepthSamplePlan, DirectBindKey, DirectDedupKey, PlannedCopy,
     PlannedGuestDecode, PlannedPlanePatch, PlannedTexture, SamplerKey, SelfWindowDedupKey,
-    TextureDedup, convert_dedup_hash, direct_bind_index, sampler_key, scratch_fill_bytes,
+    TextureDedup, convert_dedup_hash, sampler_key, scratch_fill_bytes,
     scratch_spans_race,
 };
 use super::scene_gates::{
-    AdoptColourGate, ColourRequired, DepthUnusedGate, DestInputGate, PlanError, PlanResult,
-    ScaleGate, ScaleGateFacts, SelfWindowGate, refuse, refuse_detail, refuse_detail_keyed,
-    refuse_err,
+    PlanError, PlanResult, refuse, refuse_detail, refuse_detail_keyed, refuse_err,
 };
-use super::scene_surface_gates::{
-    DepthHandoffGate, DepthSampleStoreGate, MsaaFramebufferGate, RawExpand, RawExpandGate,
-    RawSeedGate, SampleCount, SampleCountGate, SceneLimitsGate,
+use super::scene_plan_depth::depth_sampleable;
+use super::scene_plan_shape::{
+    TargetSurface, colour_surface_overlaps, depth_only_extent, dest_input_format, draw_is_effective,
+    draw_rasterises, draw_rasterises_in, raster_extent, raw_msaa, scene_draws_anything,
+    scene_has_effective_draw, scene_samples, sample_scale_for_count, stored_extent, surface_bytes,
+    surface_pitch_px, surface_target, target_bytes, whole_index_count,
 };
+#[cfg(test)]
+use super::scene_plan_shape::{RawStored, depth_only_target, effective_index_count};
+use super::scene_plan_state::{DrawStateScene, mix_word};
+#[cfg(test)]
+use super::scene_plan_state::{
+    DrawStateSceneFacts, reset_scene_hash_spellings, scene_hash_spelling_count,
+};
+#[cfg(test)]
+use super::scene_plan_surface::depth_load_adopts;
 use scene_resources::*;
 use scene_set_infos::*;
 use scene_tail::*;

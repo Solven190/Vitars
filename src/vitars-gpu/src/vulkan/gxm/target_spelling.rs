@@ -9,10 +9,10 @@
 //! them, so the gates and the painting cannot drift
 //! onto different spellings.
 
-use vitars_platform::gpu::{GxmTexture, RttTarget, TexelSeam};
+use vitars_platform::gpu::{GxmTexture, TexelSeam};
 
 use super::ColourKind;
-use super::msaa_raw::stored_extent;
+use crate::vulkan::scene_plan_shape::{TargetSurface, surface_target};
 
 pub(super) fn selector(texture: &GxmTexture) -> u32 {
     (texture.swizzle >> 12) & 0x7
@@ -23,12 +23,6 @@ pub(super) fn selector(texture: &GxmTexture) -> u32 {
 /// surface by hand only to ask its kind.
 pub(super) fn surface_kind(surface: &TargetSurface) -> ColourKind {
     ColourKind::of(&surface_target(surface))
-}
-
-/// A surface's guest row pitch in pixels: its stride,
-/// or its width where the stride names less than a row.
-pub(super) fn surface_pitch_px(surface: &TargetSurface) -> u32 {
-    surface.stride_px.max(surface.width)
 }
 
 /// Guest bytes a pixel of a colour format, or `None` for a
@@ -116,50 +110,3 @@ pub(super) fn descriptor_is_wide(base_format: u32) -> bool {
     vitars_platform::gpu::wide_base_format(base_format)
 }
 
-/// One earlier colour surface in the guest byte space: its
-/// address, extent, pitch and format, in pass order with
-/// the surfaces around it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct TargetSurface {
-    pub(super) addr: u32,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) stride_px: u32,
-    pub(super) format: u32,
-    pub(super) gamma: bool,
-}
-
-impl From<&RttTarget> for TargetSurface {
-    fn from(target: &RttTarget) -> Self {
-        // The surface identity is the stored extent: a
-        // raw multisample target's guest surface is its
-        // sample grid, not its raster extent.
-        let (width, height) = stored_extent(target);
-        Self {
-            addr: target.data_addr,
-            width,
-            height,
-            stride_px: target.stride_px,
-            format: target.format,
-            gamma: target.gamma,
-        }
-    }
-}
-
-/// The target spelling a surface stands as whole. Its
-/// extent is already the stored extent, so the
-/// multisample mode is the single-sample spelling: a
-/// reader pricing or keying this target reads the
-/// surface itself, never a sample grid scaled again.
-pub(super) fn surface_target(surface: &TargetSurface) -> RttTarget {
-    RttTarget {
-        data_addr: surface.addr,
-        width: surface.width,
-        height: surface.height,
-        format: surface.format,
-        gamma: surface.gamma,
-        msaa_downscale: false,
-        multisample: 0,
-        stride_px: surface.stride_px,
-    }
-}

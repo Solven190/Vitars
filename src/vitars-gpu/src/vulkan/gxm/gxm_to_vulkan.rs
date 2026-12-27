@@ -8,15 +8,17 @@
 use super::*;
 
 pub(super) use crate::vulkan::translate::{
-    ColourKind, address_mode, alpha_single_write_mask, choose_gxm_depth_format, colour_write_mask,
-    cull_flags, depth_aspect, depth_test_needed, guest_blend_state_spellable, has_stencil,
-    packed_attr_bytes, packed_stride_of, primitive_has_faces, primitive_index_multiple,
+    ColourKind, address_mode, alpha_single_write_mask, colour_write_mask,
+    cull_flags, depth_aspect, guest_blend_state_spellable, has_stencil,
+    packed_attr_bytes, packed_stride_of, primitive_has_faces,
     primitive_topology, sampler_filter, sampler_mipmap_mode, sample_flags, stencil_is_default,
     target_sample_count,
 };
 
 #[cfg(test)]
-pub(super) use crate::vulkan::translate::{blend_component, compare_op, guest_blend_needed};
+pub(super) use crate::vulkan::translate::{
+    blend_component, choose_gxm_depth_format, compare_op, depth_test_needed, guest_blend_needed,
+};
 
 /// Whether a draw's fragment body can be elided whole:
 /// its colour cannot land (a depth-only pass, a zero

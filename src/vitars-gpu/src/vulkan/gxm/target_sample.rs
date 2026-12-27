@@ -46,7 +46,7 @@ use vitars_platform::gpu::GxmTexture;
 use super::guest_row_decode::decode_guest_rows;
 use super::overlay_cover::OverlayVerdict;
 use super::overlay_rows::overlay_guest_rows_judged;
-use super::target_spelling::*;
+use crate::vulkan::scene_plan_shape::TargetSurface;
 
 /// The descriptor's image reconstructed from the overlay of
 /// the surfaces' readbacks, in pass order: the guest rows

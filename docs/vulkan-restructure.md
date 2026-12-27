@@ -822,16 +822,59 @@ adoption, staging placement, sampler arms and
 placement and geometry key identity. No family
 became dual-runnable: the types are still one
 spelling, now in the target modules. Recorded as
-staying in the old tree: sequencing a scene whole
-- `plan_scene` and the sub-plans it calls (draw,
-state, depth, seed, convert, sample) driving the
-renderer state - the record sequencing inside each
-command half, and planning the overlay, mixed,
-self-window and dest-input sampled-surface cases,
-whose types now stand in the target modules and
-whose planning moves with the sequencing. Next:
+staying in the old tree then: sequencing a scene
+whole, the record sequencing inside each command
+half, and planning the sampled-surface cases.
+`plan_scene` sequencing landed next, as recorded
+splits of `scene.rs` so each file stays inside its
+budget: `scene_plan_sequence.rs` holds the
+sequencing whole - every gate in its order, every
+refusal at its precedence, the assembly, dedup,
+draw-state and clip steps at their points - driving
+the renderer state through the one host seam in
+`scene_plan_host.rs`, whose methods are exactly the
+steps whose owners still stand in the old tree, each
+called where sequencing always called it;
+`scene_plan_shape.rs` the shape judgements it reads
+(what rasterises, the depth-only synth target, the
+raw stored grid, one earlier surface in the guest
+byte space and its range, the destination-input and
+internal-resolution judgements), `scene_plan_depth.rs`
+the depth format and sampled-count judgements, and
+`scene_plan_state.rs` the scene-constant half of
+every draw-state key with its bucket hash. The old
+renderer is the host, in its emptied `scene_plan.rs`
+shell, and calls the rest through its imports, so
+gate order, refusal precedence, names and counts,
+log spellings, cache contents and bind order are
+unchanged; the sequencing body is the old body with
+only the host steps renamed. Eight new oracle tests
+pin what the dual-run harness cannot see, because
+both its spellings run the same sequence: the host
+call order whole, a draw refusal restoring the
+draw-state cache and running neither the clip patch
+nor the dedup return, the early refusals and the
+depth mismatch firing before any host step, and the
+shape and draw-state judgements beside them, with
+fail-before proof that swapping two host steps
+fails the order pin at the swapped pair. No family
+became dual-runnable: sequencing is still one
+spelling, now in the target modules, and the
+harness compares the same scenes through it.
+Recorded as staying in the old tree, behind the
+host seam: the sub-plans sequencing calls (draw,
+state, depth, seed, convert, sample), the
+self-window conversion spelling behind its
+judgement, the retained depth stores, the auxiliary
+expansion and render-pass caches, the plan spares,
+the draw-state cache and the clip verdict; and
+beside them the record sequencing inside each
+command half and planning the overlay, mixed,
+self-window and dest-input sampled-surface cases.
+Each host method leaves the seam as its owner
+moves, and the seam itself goes at the swap. Next:
 gate 5's speed measurement, the ignored benches
 and the per-frame cost ledger, and moving that
-remaining planning, record-sequencing and
+remaining sub-plan, record-sequencing and
 sampled-surface work; the swap stays gated on
 both.

@@ -47,6 +47,13 @@ mod gxm;
 pub(crate) mod refusal;
 pub(crate) mod scene;
 pub(crate) mod scene_plan;
+pub(crate) mod scene_plan_depth;
+pub(crate) mod scene_plan_host;
+pub(crate) mod scene_plan_sequence;
+#[cfg(test)]
+mod scene_plan_sequence_tests;
+pub(crate) mod scene_plan_shape;
+pub(crate) mod scene_plan_state;
 pub(crate) mod scene_plan_plane;
 pub(crate) mod scene_plan_scene;
 pub(crate) mod scene_plan_spares;

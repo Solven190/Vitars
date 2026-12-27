@@ -1,0 +1,601 @@
+//! Scene planning sequencing: `plan_scene` whole, the
+//! order one scene is judged and planned in before any
+//! Vulkan object for it exists. Recorded split of
+//! `scene.rs` (the restructure's plan_scene sequencing
+//! slice, gate 3); the old renderer calls it through
+//! the host seam in `scene_plan_host`, so gate order,
+//! refusal names and counts, log spellings and bind
+//! order are unchanged.
+//! The sub-plans it calls and the sampled-surface
+//! cases stay in the old tree, named in the document.
+
+use ash::vk;
+use ash::vk::Handle as _;
+use vitars_platform::gpu::{GxmDraw, RenderScene};
+
+use super::Device;
+use super::device_resources::check_target_extent;
+use super::refusal::{IneligibleReason, diagnostic_knob_set};
+use super::scene_gates::{
+    AdoptColourGate, ColourRequired, DepthUnusedGate, DestInputGate, PlanResult, ScaleGate,
+    ScaleGateFacts, SelfWindowGate, refuse, refuse_detail, refuse_err,
+};
+use super::scene_plan::{ColourStart, PassIntent, WindowFills};
+use super::scene_plan_depth::{depth_sampleable, scene_depth_format};
+use super::scene_plan_host::{SceneDrawPlanFacts, ScenePlanHost};
+use super::scene_plan_scene::{PlannedScene, SceneAssembly};
+use super::scene_plan_shape::{
+    RawStored, depth_only_target, dest_input_enabled, dest_input_format, draw_rasterises_in,
+    note_dest_input, note_internal_resolution_native, scene_draws_anything, target_bytes,
+};
+use super::scene_plan_spares::{arena_reserve_estimate, arena_window_bytes};
+use super::scene_plan_state::{DrawStateScene, DrawStateSceneFacts};
+use super::scene_plan_surface::{DirectBinds, SampleBind, depth_key_samples, depth_load_adopts};
+use super::scene_plan_texture::direct_bind_index;
+use super::scene_surface_gates::{
+    DepthHandoffGate, DepthSampleStoreGate, MsaaFramebufferGate, RawExpand, RawExpandGate,
+    RawSeedGate, SampleCount, SampleCountGate, SceneLimitsGate,
+};
+use super::translate::{ColourKind, depth_test_needed, sample_flags, target_sample_count};
+use crate::gxm::{draw_dual_source, fragment_reads_dest, fragment_window_dependent};
+
+/// Plan a whole scene, or refuse it whole. No scene resource is
+/// created here; pipelines and samplers may enter their caches,
+/// which is safe whether or not the scene then draws.
+pub(crate) fn plan_scene_sequence<H: ScenePlanHost>(
+    host: &mut H,
+    device: &Device,
+    scene: &RenderScene,
+    start: ColourStart,
+    pass_intent: PassIntent,
+    direct: &DirectBinds,
+    window_fills: &WindowFills,
+) -> PlanResult<PlannedScene> {
+    // The pipeline and sampler caches clear wholesale
+    // at a chain or scene begin, never mid-chain: the
+    // clear destroys objects in-flight submissions
+    // name, and planned draws name pipelines by index.
+    // A chain crossing the soft cap grows the caches
+    // until the next begin, bounded by the hard caps
+    // creation refuses past.
+    // A depth-only pass plans at its depth extent
+    // through an extent-only target: the dummy colour
+    // kind spells planning arithmetic alone, and the
+    // render pass created below carries no colour
+    // attachment for it.
+    // The synth target and its spelling live in
+    // scene_plan_shape, beside the extent it names.
+    let synth = depth_only_target(scene);
+    let depth_only = synth.is_some();
+    let target = match scene.target.as_ref() {
+        Some(target) => target,
+        None => match &synth {
+            Some(synth) => synth,
+            None => return refuse(IneligibleReason::NoTarget),
+        },
+    };
+    // The static limits this scene refuses past,
+    // judged at the points below so refusal
+    // precedence never moves. The gate's facts and
+    // their tests live in scene_surface_gates.
+    let scene_limits = SceneLimitsGate::standing();
+    if scene_limits.extent_refuses(target.width, target.height) {
+        return refuse(IneligibleReason::ResourceLimit);
+    }
+    if scene_limits.draw_count_refuses(scene.draws.len()) {
+        return refuse(IneligibleReason::ResourceLimit);
+    }
+    // A draw clipped away whole, or assembling no whole
+    // primitive, contributes nothing whatever its state;
+    // skipping it is exact. A scene
+    // whose draws all skip is exactly its clear, so the gates
+    // below do not refuse it.
+    // The fixed-function count is zero for every shader draw in
+    // the live builder, so the GXP count is the draw's own when
+    // a shader pair is present.
+    let skipped = |draw: &GxmDraw| !draw_rasterises_in(draw, target.width, target.height);
+    let draws_anything = scene_draws_anything(scene, target.width, target.height);
+    // The colour kind, derived once for every gate
+    // and attachment below that names it.
+    let colour = ColourKind::of(target);
+    // The attachments' sample count, or the refusal
+    // that decides it. The gate's assembly and its
+    // tests live in scene_surface_gates.
+    let sample_count_gate = SampleCountGate::assemble(draws_anything, depth_only, colour);
+    let samples = match sample_count_gate.verdict(diagnostic_knob_set, || {
+        target_sample_count(
+            target.multisample,
+            target.msaa_downscale,
+            vitars_platform::knobs::msaa_mode(),
+        )
+    }) {
+        SampleCount::Samples(samples) => samples,
+        SampleCount::RefuseDiagnostic => {
+            return refuse_detail(
+                IneligibleReason::DiagnosticKnob,
+                "diagnostic knob set".to_string(),
+            );
+        }
+        SampleCount::RefuseTargetMsaa => {
+            return refuse(IneligibleReason::TargetMsaa);
+        }
+    };
+    check_target_extent(device, target.width, target.height)
+        .map_err(|_| refuse_err(IneligibleReason::ResourceLimit))?;
+    // A raw multisample surface's stored grid is an
+    // image extent of its own: past the surface cap or
+    // the device's, the scene refuses by name.
+    // The raw stored facts and their tests live in
+    // scene_plan_shape, beside the stored extent
+    // they spell.
+    let stored = RawStored::assemble(target, draws_anything);
+    let raw = stored.raw;
+    let (stored_width, stored_height) = (stored.width, stored.height);
+    if scene_limits.stored_extent_refuses(stored_width, stored_height) {
+        return refuse_detail(
+            IneligibleReason::TargetMsaa,
+            format!("raw msaa stored extent {stored_width}x{stored_height} past surface cap"),
+        );
+    }
+    check_target_extent(device, stored_width, stored_height)
+        .map_err(|_| refuse_err(IneligibleReason::ResourceLimit))?;
+    let limits = device.limits();
+    if scene_limits.descriptor_sets_refuse(limits.max_bound_descriptor_sets) {
+        return refuse(IneligibleReason::ResourceLimit);
+    }
+    let (depth_format, stencil_needed) = scene_depth_format(
+        device,
+        scene,
+        target,
+        pass_intent.retain_depth_sample,
+        samples,
+    )
+    .ok_or_else(|| {
+        refuse_err(if samples > 1 {
+            IneligibleReason::TargetMsaa
+        } else {
+            IneligibleReason::ResourceLimit
+        })
+    })?;
+    // The colour attachment and its resolve, at the
+    // guest's count: the format's own sample counts and
+    // the framebuffer limits must both carry it. The
+    // gate's assembly and its tests live in scene_surface_gates.
+    let framebuffer_gate = MsaaFramebufferGate::assemble(samples, limits, depth_format);
+    if framebuffer_gate.refuses(|| {
+        device.image_sample_counts(colour.format(), vk::ImageUsageFlags::COLOR_ATTACHMENT)
+    }) {
+        return refuse(IneligibleReason::TargetMsaa);
+    }
+    // The colour target itself must attach and read back - and
+    // take the seeding copy when composing - and the sampled
+    // formats below must sample; checked per format where used,
+    // this one up front.
+    let colour_features = device.format_features(colour.format());
+    // A self window converts out of the attachment, so
+    // the attachment format must sample; the gate's
+    // facts and their tests live in scene_gates.
+    let self_window_possible = SelfWindowGate {
+        depth_only,
+        samples,
+    }
+    .allows(|| host.self_window_reader(scene, target, samples, colour));
+    let colour_required = ColourRequired {
+        raw_colour: colour == ColourKind::Raw64,
+        loads: start.loads(),
+        samples,
+        self_window: self_window_possible,
+    }
+    .flags();
+    // A raw pass retaining its surface expands the
+    // multisampled attachment per sample, or refuses
+    // by name where the format cannot sample it.
+    // The gate's facts and their tests live in
+    // scene_surface_gates.
+    let expand_gate = RawExpandGate {
+        raw,
+        retain_colour: pass_intent.retain_colour,
+        sampled_feature: colour_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+    };
+    let expand = match expand_gate.verdict(|| {
+        device
+            .image_sample_counts(colour.format(), vk::ImageUsageFlags::SAMPLED)
+            .is_some_and(|counts| counts.contains(sample_flags(samples)))
+    }) {
+        RawExpand::Skip => None,
+        RawExpand::Refuse => {
+            return refuse_detail(
+                IneligibleReason::TargetMsaa,
+                format!(
+                    "raw msaa samples {samples} colour format {:?} cannot sample per-sample",
+                    colour.format()
+                ),
+            );
+        }
+        RawExpand::Expand => Some(host.expand_pipeline(device, samples, colour)?),
+    };
+    // A raw composition seed needs sample-rate
+    // shading, or the load refuses by name; a raw
+    // clear needs no seed and still draws. The
+    // gate's facts and their tests live in
+    // scene_surface_gates.
+    let seed_gate = RawSeedGate {
+        raw,
+        loads: start.loads(),
+    };
+    if seed_gate.refuses(|| device.sample_rate_shading()) {
+        return refuse_detail(
+            IneligibleReason::TargetMsaa,
+            format!("raw msaa samples {samples} composition seed needs sample-rate shading"),
+        );
+    }
+    if !depth_only && !colour_features.contains(colour_required) {
+        return refuse(IneligibleReason::ResourceLimit);
+    }
+    // The depth hand-off this scene asks for,
+    // resolved whole by the host against its
+    // retained stores: the resolution
+    // carries the wgpu gates - an empty scene
+    // neither loads nor stores, while a scene whose
+    // draws all skip still loads and stores as named
+    // even though its colour is exactly its clear,
+    // a chain drawing the empty sampled depth-only
+    // shape and the all-skip depth-only shape where
+    // its store or a later sample stands, each
+    // exactly its clear - the load names the surface
+    // retained exact, and a load held at another
+    // count or format alone is the mismatch refused
+    // below. A store, or a load a retained surface
+    // can serve, copies through the depth format, so
+    // a device that cannot transfer that format
+    // refuses whole rather than dropping the
+    // surface; a load with nothing retained needs
+    // no copy and starts cleared.
+    let resolved = host.resolve_depth(scene, target.width, target.height, depth_format, samples);
+    let depth_load = resolved.load;
+    if let Some(key) = resolved.mismatch {
+        return refuse_detail(
+            IneligibleReason::TargetMsaa,
+            format!(
+                "depth load {:#x} {}x{} samples {samples} retained at another count or format",
+                key.addr, key.width, key.height
+            ),
+        );
+    }
+    // A surface a later pass samples is retained for
+    // the chain unless the guest store already
+    // retains it. The gate's facts and their tests
+    // live in scene_surface_gates.
+    let depth_sample_store = DepthSampleStoreGate {
+        retain_depth_sample: pass_intent.retain_depth_sample,
+        guest_store: resolved.store.is_some(),
+        depth_named: scene.depth_addr != 0,
+    }
+    .allows()
+    .then(|| {
+        depth_key_samples(
+            scene.depth_addr,
+            target.width,
+            target.height,
+            depth_format,
+            samples,
+        )
+    });
+    // A multisampled depth hand-off retains the
+    // per-sample image itself, keyed by count, and
+    // loads and stores by copies between same-count
+    // attachments. The retained image carries transfer
+    // and sampled usage at that count; a device whose
+    // format cannot refuses by name. The gate's facts
+    // and their tests live in scene_surface_gates.
+    let depth_handoff = DepthHandoffGate {
+        samples,
+        depth_store: resolved.store.is_some(),
+        depth_load: depth_load.is_some(),
+        depth_sample_store: depth_sample_store.is_some(),
+    };
+    if depth_handoff.refuses_msaa_transfer(|| {
+        device
+            .image_sample_counts(
+                depth_format,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .is_some_and(|counts| counts.contains(sample_flags(samples)))
+    }) {
+        return refuse_detail(
+            IneligibleReason::TargetMsaa,
+            format!(
+                "msaa depth hand-off samples {samples} format {depth_format:?} cannot transfer per-sample"
+            ),
+        );
+    }
+    // The attachment no reader touches spells
+    // depthless; the timing line counts its passes
+    // and pixels. The gate's facts and their tests
+    // live in scene_gates.
+    let depth_unused = DepthUnusedGate {
+        depth_only,
+        stencil_needed,
+        depth_load: resolved.load_asked.is_some(),
+        depth_store: resolved.store.is_some(),
+        depth_sample_store: depth_sample_store.is_some(),
+    }
+    .allows(|| {
+        scene
+            .draws
+            .iter()
+            .filter(|draw| !skipped(draw))
+            .any(|draw| {
+                !draw
+                    .gxp
+                    .as_ref()
+                    .is_some_and(|gxp| !depth_test_needed(gxp.depth_func, gxp.depth_write))
+            })
+    });
+    // The same hand-off at any count copies through
+    // the depth format, so a device that cannot
+    // transfer it refuses whole rather than dropping
+    // the surface.
+    let depth_features = device.format_features(depth_format);
+    if depth_handoff.refuses_transfer_features(depth_features) {
+        return refuse(IneligibleReason::DepthLoad);
+    }
+    // Destination readers the dual-source lowering
+    // does not take read the colour attachment as an
+    // input attachment where the gate allows it. The
+    // gate's facts and their tests live in scene_gates.
+    let dest_input = DestInputGate {
+        depth_only,
+        samples,
+        raw_colour: colour == ColourKind::Raw64,
+        per_stage_input_attachments: limits.max_per_stage_descriptor_input_attachments,
+        set_input_attachments: limits.max_descriptor_set_input_attachments,
+    }
+    .allows(
+        dest_input_enabled,
+        || dest_input_format(device, colour),
+        || {
+            scene.draws.iter().any(|draw| {
+                !skipped(draw)
+                    && draw.gxp.as_ref().is_some_and(|gxp| {
+                        fragment_reads_dest(&gxp.fprog)
+                            && !(device.dual_src_blend() && draw_dual_source(gxp))
+                    })
+            })
+        },
+    );
+    if dest_input {
+        note_dest_input();
+    }
+    // Internal resolution: the final pass at twice
+    // the guest extent where the gate proves the
+    // shape extent-free, native otherwise. The
+    // gate's assembly, derivations and tests live
+    // in scene_gates.
+    let scale_gate = ScaleGate::assemble(
+        ScaleGateFacts {
+            depth_only,
+            requested_scale: pass_intent.scale,
+            draws_anything,
+            samples,
+            raw,
+            colour,
+            self_window: self_window_possible,
+            depth_load: resolved.load_asked.is_some(),
+            depth_store: resolved.store.is_some(),
+            depth_sample_store: depth_sample_store.is_some(),
+            width: target.width,
+            height: target.height,
+            colour_features,
+            gpu_seed: matches!(start, ColourStart::LoadGpu(_)),
+            decode_seed: matches!(start, ColourStart::LoadSeed(_)),
+        },
+        |width, height| check_target_extent(device, width, height).is_ok(),
+    );
+    let scale = if scale_gate.allows(|| {
+        let dest_read = scene.draws.iter().any(|draw| {
+            !skipped(draw)
+                && draw
+                    .gxp
+                    .as_ref()
+                    .is_some_and(|gxp| fragment_reads_dest(&gxp.fprog))
+        });
+        let window_dependent = !dest_read
+            && scene.draws.iter().any(|draw| {
+                !skipped(draw)
+                    && draw
+                        .gxp
+                        .as_ref()
+                        .is_some_and(|gxp| fragment_window_dependent(&gxp.fprog))
+            });
+        (dest_read, window_dependent)
+    }) {
+        2
+    } else {
+        if pass_intent.scale > 1 {
+            note_internal_resolution_native();
+        }
+        1
+    };
+    // Pipelines plan against the clear pass; the other
+    // variants are compatible with it and created at
+    // execution.
+    let render_pass = host.render_pass_preserving(
+        device,
+        depth_format,
+        colour,
+        samples,
+        false,
+        false,
+        false,
+        false,
+        dest_input,
+        depth_only,
+        depth_unused,
+        true,
+    )?;
+    let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
+    // An in-place load renders into the retained image
+    // itself where the gate allows it. The gate's
+    // facts and their tests live in scene_gates.
+    let adopt_colour = AdoptColourGate {
+        depth_only,
+        requested: pass_intent.adopt_colour,
+        scale,
+        self_window: self_window_possible,
+        samples,
+        retain_colour: pass_intent.retain_colour,
+    }
+    .allows(|| {
+        matches!(&start, ColourStart::LoadGpu(colour)
+        if !direct.iter().any(|held| {
+            matches!(&held.bind, SampleBind::Direct(bound) if bound.image == colour.image)
+        }))
+    });
+    // Depth likewise where the load and the store name
+    // the same surface: the attachment is that image.
+    // The identity facts and their tests live in
+    // depth_store.
+    let adopt_depth = depth_load_adopts(depth_load.map(|(key, _, _)| key), resolved.store);
+
+    // The arena reserve estimate and its tests
+    // live in arena, beside the reservations it
+    // sizes.
+    let arena_reserve = arena_reserve_estimate(
+        scene
+            .draws
+            .iter()
+            .filter_map(|draw| draw.gxp.as_ref())
+            .map(|gxp| {
+                (
+                    gxp.vert_sa.len(),
+                    gxp.frag_sa.len(),
+                    arena_window_bytes(&gxp.mem_windows, &gxp.frag_mem_windows),
+                )
+            }),
+        uniform_align,
+    );
+    // The tail assembly and its derivations live
+    // in planned, beside the scene they spell.
+    let mut planned = host.assemble_planned(SceneAssembly {
+        depth_only,
+        depth_unused,
+        guest_width: target.width,
+        guest_height: target.height,
+        scale,
+        colour,
+        guest_format: target.format,
+        depth_format,
+        samples,
+        stored_width,
+        stored_height,
+        raw_msaa: raw,
+        expand,
+        dest_input,
+        start,
+        adopt_colour,
+        adopt_depth,
+        readback: pass_intent.readback,
+        retain_colour: pass_intent.retain_colour,
+        depth_load,
+        depth_store: resolved.store,
+        depth_sample_store,
+        stencil_addr: scene.stencil_addr,
+        depth_store_sampleable: depth_sampleable(device, depth_format, samples),
+        colour_addr: target.data_addr,
+        colour_bytes: target_bytes(target),
+        has_draws: !scene.draws.is_empty(),
+        depth_clear: scene.depth_clear,
+        stencil_clear: scene.stencil_clear,
+        arena_reserve,
+        draw_count: scene.draws.len(),
+    });
+    // Texture images deduplicated by content identity plus every
+    // property that changes the image; sampler state is separate.
+    let mut dedup = host.take_dedup();
+    let direct_index = direct_bind_index(direct);
+    // The Settings anisotropy cap, read once a scene
+    // instead of once a sampler: the knob cannot move
+    // under a scene being planned, and reading it takes
+    // the knob lock every time.
+    let anisotropy = device.sampler_anisotropy();
+    // The scene-constant half of every draw-state
+    // key, judged once: a repeated draw state in
+    // this scene then skips the link, layout and
+    // pipeline selection its first spelling ran.
+    // The assembly and its derivations live in
+    // scene_plan_state, beside the key they spell.
+    let state_scene = DrawStateScene::assemble(
+        DrawStateSceneFacts {
+            colour: planned.colour,
+            samples: planned.samples,
+            depth_only: planned.depth_only,
+            dest_input: planned.dest_input,
+            depth_format,
+            render_pass,
+            width: planned.width,
+            height: planned.height,
+            scale: planned.scale,
+            depth_min: scene.depth_min,
+            depth_scale: scene.depth_scale,
+            colour_features: device.format_features(planned.colour.format()),
+            dual_src_blend: device.dual_src_blend(),
+            depth_clamp: device.depth_clamp(),
+            shader_float16: device.shader_float16(),
+            sample_rate_shading: device.sample_rate_shading(),
+            limits,
+        },
+        || {
+            scene
+                .target
+                .as_ref()
+                .is_some_and(|target| crate::gpu_state::alpha_single_color_format(target.format))
+        },
+    );
+    // Held across scenes and frames: the states this
+    // scene repeats from the last frame answer whole
+    // instead of re-running the link, layout and
+    // pipeline selection a scene. A moved device or
+    // emission epoch drops the entries first.
+    let mut draw_state = host.take_draw_states(
+        device.handle().handle().as_raw(),
+        vitars_shader::emission_epoch(),
+    );
+    // The draw loop and its order live behind
+    // the host seam, beside the draw it plans.
+    let planned_result = host.plan_draws(
+        SceneDrawPlanFacts {
+            device,
+            scene,
+            target,
+            direct: &direct_index,
+            anisotropy,
+            depth_format,
+            render_pass,
+            uniform_align,
+            limits: &limits,
+            state_scene,
+            state_scene_hash: state_scene.index_hash(),
+            window_fills,
+        },
+        &mut planned,
+        &mut dedup,
+        &mut draw_state,
+    );
+    // The entries spelled before a refusal are whole
+    // successes and stand for the next scene either
+    // way; only the scene's plan is refused.
+    host.restore_draw_states(draw_state);
+    planned_result?;
+    // The clip verdict is measured only once the whole scene has
+    // planned, so a refused scene neither measures nor settles a
+    // verdict. Each draw's depth block was laid out with the
+    // uncorrected sign and reciprocal fit; the patch and its
+    // tests live in clip_verdict, beside the verdict it patches
+    // in, behind the host seam.
+    host.patch_clip(scene, &mut planned);
+    host.return_dedup(dedup);
+    Ok(planned)
+}

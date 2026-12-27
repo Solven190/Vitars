@@ -9,8 +9,9 @@ use super::target_encode::{
     decode_is_identity, encode_is_identity, raw_payload_is_identity,
 };
 use super::target_spelling::{
-    TargetSurface, descriptor_supported, guest_bytes_per_pixel, selector, surface_kind, surface_pitch_px,
+    descriptor_supported, guest_bytes_per_pixel, selector, surface_kind,
 };
+use crate::vulkan::scene_plan_shape::{TargetSurface, surface_pitch_px};
 use crate::gxm::{float_guest_chain_present, mips_for_texture};
 
 /// Whether `texture` names `surface` so exactly that the
