@@ -29,7 +29,13 @@
 //!   read back and before any per-scene object dies. One
 //!   scene in flight is this slice's honest shape; the
 //!   frame ring's pipelining wires when guest submission
-//!   does, and nothing here pretends otherwise.
+//!   does, and nothing here pretends otherwise;
+//! - where an Android surface opens behind the knob, the
+//!   same device and queue own it and its swapchain, so a
+//!   guest final image can later present without crossing
+//!   devices; the present quad, its retained picture and
+//!   the offscreen dual-run target are child modules by
+//!   lifetime, rewritten only after the present fence.
 //!
 //! Shapes recorded today: clear (the pass load), solid
 //! triangles and textured quads, pixel-exact against the
@@ -42,9 +48,11 @@
 //! with retained colour and depth surfaces and the raw
 //! multisample grid owned by `guest_surface`, and
 //! destination reads in place as the colour
-//! attachment's own input attachment. The rest
-//! of the judged state joins as its recording wires;
-//! until then this
+//! attachment's own input attachment, and the present
+//! quad and clear through a colour-only pass, offscreen
+//! for the dual-run and into a swapchain where a surface
+//! stands. The rest of the judged state joins as its
+//! recording wires; until then this
 //! recorder is reachable only behind
 //! `VITARS_RENDERER=refounded` ([`Recorder::open_selected`])
 //! and the proven direct-Vulkan renderer stays the default,
@@ -128,6 +136,11 @@ pub enum RecorderError {
     Vulkan(vk::Result),
     /// A shape shader did not translate.
     Shader(String),
+    /// Present judgement refused whole; nothing was
+    /// acquired or recorded.
+    PresentRefused(super::present::PresentRefusal),
+    /// Present cannot run as asked, named.
+    Present(&'static str),
 }
 
 impl From<vk::Result> for RecorderError {
@@ -238,6 +251,11 @@ fn spirv(wgsl: &str, stage: naga::ShaderStage, entry: &str) -> Result<Vec<u32>, 
     .map_err(|why| RecorderError::Shader(why.to_string()))?;
     let mut options = naga::back::spv::Options {
         lang_version: (1, 0),
+        // The SPIR-V rules stand here as in `shader`:
+        // no coordinate adjustment, and loop bounding
+        // never forced, which changes the words a
+        // filter loop compiles to.
+        force_loop_bounding: false,
         ..Default::default()
     };
     options
@@ -316,6 +334,9 @@ pub struct Recorder {
     vertex_capacity: u64,
     scene: SceneRecorder,
     guest_pipelines: Vec<guest_record::GuestPipeline>,
+    present: Option<present_swapchain::PresentState>,
+    present_quad: Option<present_quad::PresentQuad>,
+    present_offscreen: Option<present_offscreen::PresentOffscreen>,
     scenes_executed: u64,
     draws_executed: u64,
 }
@@ -348,13 +369,87 @@ impl Recorder {
                 None,
             )
         }?;
-        Self::open_on(entry, instance)
+        Self::open_on(entry, instance, None)
     }
 
-    fn open_on(entry: ash::Entry, instance: ash::Instance) -> Result<Self, RecorderError> {
+    /// Open presenting on an Android native window,
+    /// only when the knob selects the refounded
+    /// renderer. The window reference stays the
+    /// caller's: Vulkan keeps its own reference while
+    /// the surface lives, and the caller releases its
+    /// reference after this drops. One queue draws and
+    /// presents, chosen among the candidates that can
+    /// do both from one family with the swapchain
+    /// extension; a device that cannot is not opened
+    /// for present at all.
+    #[cfg(target_os = "android")]
+    pub fn open_android_selected(
+        value: Option<&str>,
+        window: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, RecorderError> {
+        if select_renderer(value) != RendererChoice::Refounded {
+            return Err(RecorderError::NotSelected);
+        }
+        if window.is_null() {
+            return Err(RecorderError::Present("native window pointer is null"));
+        }
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|_| RecorderError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        let extensions = [vk::KHR_SURFACE_NAME, vk::KHR_ANDROID_SURFACE_NAME];
+        let instance = unsafe {
+            entry.create_instance(
+                &vk::InstanceCreateInfo::default()
+                    .application_info(
+                        &vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_0),
+                    )
+                    .enabled_extension_names(&extensions.map(|name| name.as_ptr())),
+                None,
+            )
+        }?;
+        let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
+        let android_loader = ash::khr::android_surface::Instance::new(&entry, &instance);
+        let create_info = vk::AndroidSurfaceCreateInfoKHR::default()
+            .window(window.cast::<vk::ANativeWindow>());
+        // SAFETY: window is the caller's live
+        // ANativeWindow reference, and create_info
+        // outlives the call.
+        let surface = match unsafe { android_loader.create_android_surface(&create_info, None) } {
+            Ok(surface) => surface,
+            Err(why) => {
+                unsafe { instance.destroy_instance(None) };
+                return Err(why.into());
+            }
+        };
+        // The surface is destroyed inside on every
+        // error path, before the instance can drop.
+        let mut recorder = Self::open_on(
+            entry,
+            instance,
+            Some((surface_loader.clone(), surface)),
+        )?;
+        recorder.attach_present(surface_loader, surface, width, height)?;
+        Ok(recorder)
+    }
+
+    fn open_on(
+        entry: ash::Entry,
+        instance: ash::Instance,
+        surface: Option<(ash::khr::surface::Instance, vk::SurfaceKHR)>,
+    ) -> Result<Self, RecorderError> {
         // Read every candidate as plain values; judgement
         // lives in `device`, creation reads its decision.
-        let physicals = unsafe { instance.enumerate_physical_devices() }?;
+        let physicals = match unsafe { instance.enumerate_physical_devices() } {
+            Ok(physicals) => physicals,
+            Err(why) => {
+                if let Some((loader, surface)) = &surface {
+                    unsafe { loader.destroy_surface(*surface, None) };
+                }
+                unsafe { instance.destroy_instance(None) };
+                return Err(why.into());
+            }
+        };
         let mut candidates = Vec::new();
         for physical in &physicals {
             let properties = unsafe { instance.get_physical_device_properties(*physical) };
@@ -367,6 +462,58 @@ impl Recorder {
                 .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
                 .map(|heap| heap.size)
                 .sum();
+            // Present support is judged per family where
+            // a surface stands; headless, no family
+            // presents and selection is unchanged.
+            let mut queues: Vec<QueueFamily> = Vec::new();
+            for (index, family) in families.iter().enumerate() {
+                let present = match &surface {
+                    Some((loader, surface)) => match unsafe {
+                        loader.get_physical_device_surface_support(
+                            *physical,
+                            index as u32,
+                            *surface,
+                        )
+                    } {
+                        Ok(present) => present,
+                        Err(why) => {
+                            unsafe { loader.destroy_surface(*surface, None) };
+                            unsafe { instance.destroy_instance(None) };
+                            return Err(why.into());
+                        }
+                    },
+                    None => false,
+                };
+                queues.push(QueueFamily {
+                    graphics: family.queue_flags.contains(vk::QueueFlags::GRAPHICS),
+                    present,
+                    queue_count: family.queue_count,
+                });
+            }
+            if surface.is_some() {
+                // One queue draws and presents, and the
+                // swapchain extension is part of
+                // selection: a candidate without either
+                // cannot shadow one with both.
+                let shared = queues
+                    .iter()
+                    .any(|family| family.graphics && family.present && family.queue_count > 0);
+                let offered = unsafe {
+                    instance.enumerate_device_extension_properties(*physical)
+                }
+                .map(|offered| {
+                    offered.iter().any(|property| {
+                        property.extension_name_as_c_str().unwrap_or(c"")
+                            == vk::KHR_SWAPCHAIN_NAME
+                    })
+                })
+                .unwrap_or(false);
+                if !shared || !offered {
+                    for family in &mut queues {
+                        family.graphics = false;
+                    }
+                }
+            }
             candidates.push(Candidate {
                 kind: match properties.device_type {
                     vk::PhysicalDeviceType::DISCRETE_GPU => DeviceKind::Discrete,
@@ -379,16 +526,7 @@ impl Recorder {
                     vk::api_version_major(properties.api_version),
                     vk::api_version_minor(properties.api_version),
                 ),
-                queues: families
-                    .iter()
-                    .map(|family| QueueFamily {
-                        graphics: family.queue_flags.contains(vk::QueueFlags::GRAPHICS),
-                        // Headless opening: no surface exists
-                        // to judge present against yet.
-                        present: false,
-                        queue_count: family.queue_count,
-                    })
-                    .collect(),
+                queues,
                 features: FeatureBits {
                     dual_source_blend: features.dual_src_blend != 0,
                     // The float16 gate is a 1.2 feature
@@ -408,8 +546,15 @@ impl Recorder {
             });
         }
         let Some(decision) = select_device(&candidates) else {
+            if let Some((loader, surface)) = &surface {
+                unsafe { loader.destroy_surface(*surface, None) };
+            }
             unsafe { instance.destroy_instance(None) };
-            return Err(RecorderError::NoDevice);
+            return Err(if surface.is_some() {
+                RecorderError::Present("no device can draw and present from one queue")
+            } else {
+                RecorderError::NoDevice
+            });
         };
         let physical = physicals[decision.candidate_index];
         let limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
@@ -453,17 +598,32 @@ impl Recorder {
             .sampler_anisotropy(enabled.sampler_anisotropy > 1.0);
         let priorities = [1.0f32];
         let family = decision.queues.graphics_family as u32;
-        let device = unsafe {
+        let device_extensions: Vec<*const std::ffi::c_char> = if surface.is_some() {
+            vec![vk::KHR_SWAPCHAIN_NAME.as_ptr()]
+        } else {
+            Vec::new()
+        };
+        let device = match unsafe {
             instance.create_device(
                 physical,
                 &vk::DeviceCreateInfo::default()
                     .queue_create_infos(&[vk::DeviceQueueCreateInfo::default()
                         .queue_family_index(family)
                         .queue_priorities(&priorities)])
+                    .enabled_extension_names(&device_extensions)
                     .enabled_features(&features),
                 None,
             )
-        }?;
+        } {
+            Ok(device) => device,
+            Err(why) => {
+                if let Some((loader, surface)) = &surface {
+                    unsafe { loader.destroy_surface(*surface, None) };
+                }
+                unsafe { instance.destroy_instance(None) };
+                return Err(why.into());
+            }
+        };
         let queue = unsafe { device.get_device_queue(family, 0) };
 
         // From here a failure must not leak the device; the
@@ -488,6 +648,9 @@ impl Recorder {
                 // instance outlives it by one call.
                 unsafe {
                     device.destroy_device(None);
+                    if let Some((loader, surface)) = &surface {
+                        loader.destroy_surface(*surface, None);
+                    }
                     instance.destroy_instance(None);
                 }
                 Err(why)
@@ -660,6 +823,9 @@ impl Recorder {
             vertex_capacity: 0,
             scene: SceneRecorder::new(),
             guest_pipelines: Vec::new(),
+            present: None,
+            present_quad: None,
+            present_offscreen: None,
             scenes_executed: 0,
             draws_executed: 0,
         })
@@ -1452,6 +1618,9 @@ impl Drop for Recorder {
             if let Some(target) = self.target.take() {
                 self.destroy_target(target);
             }
+            self.destroy_present();
+            self.destroy_present_offscreen_state();
+            self.destroy_present_quad();
             self.destroy_guest_surfaces();
             for held in self.guest_passes.drain(..) {
                 self.device.destroy_render_pass(held.pass, None);
@@ -1495,6 +1664,12 @@ mod guest_record;
 mod guest_surface;
 #[path = "guest_surface_aux.rs"]
 mod guest_surface_aux;
+#[path = "present_offscreen.rs"]
+mod present_offscreen;
+#[path = "present_quad.rs"]
+mod present_quad;
+#[path = "present_swapchain.rs"]
+mod present_swapchain;
 
 pub use guest_pass::{
     GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan,
@@ -1504,3 +1679,6 @@ pub use guest_pass::{
 #[cfg(test)]
 #[path = "recorder_test.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "present_test.rs"]
+mod present_tests;

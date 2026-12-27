@@ -1956,3 +1956,71 @@ pools, Android frame-loop wiring, guest speed on a
 workload and the phone, phone proof, then the one swap
 commit; wgpu deletion separate after that. Speed gain
 zero on a phone, download no.
+
+Present landed next, with `renderer/present.rs` for the
+judgement, `renderer/present_quad.rs`,
+`renderer/present_offscreen.rs` and
+`renderer/present_swapchain.rs` as recorder child
+modules by lifetime, and `renderer/present_test.rs`
+beside them (new files: terms, quad, offscreen target,
+surface cycle and their shapes are separate
+responsibilities and no file grows past its budget).
+Swapchain terms judge whole as plain values: UNORM in
+the sRGB colour space before sRGB formats, FIFO under
+vsync and mailbox then immediate without it, the
+surface's current transform preferred so pre-rotation
+stands, scaling against the display extent never the
+stored image extent, the quad inverting the orientation
+exactly once, filter words carrying the seam scale's
+inverse, a retained picture uploading only where its
+identity changes and counting as held only where the
+cycle presented, and acquire and present verdicts
+folding into presented, suboptimal or out-of-date. The
+recorder opens an Android surface only behind the exact
+knob, on a device whose one queue both draws and
+presents with the swapchain extension, and owns the
+surface, swapchain, per-image finished semaphores and
+the present fence; resize recreates retiring the old
+swapchain, a failed recording or submission after
+acquire presents the acquired image undrawn to release
+it, and recovery failure marks the frame broken by
+name. The quad records through a colour-only pass with
+dynamic viewport and scissor, pipelines cached by
+target format and filter variant, the simple filters
+sharing one module and FXAA and FSR splicing the shared
+tap and body spelling; the offscreen pass carries its
+exit dependency so the copy out cannot race a heavy
+filter's writes. Pixel-exact on lavapipe against the
+proven colour-only present for 26 shapes (eight
+orientations under fit and sharp bilinear, five
+filters under fit, stretch and integer, a turned
+downscale under the simple filters), a BGRA target, a
+clear, malformed-picture refusal with counts unmoved,
+headless refusal by name, and retained identity
+uploading three times across four presents. The first
+dual-run compared against the proven scene fixture and
+FSR differed by whole texel values; the shader words
+proved identical and the cause was the oracle: that
+fixture carries a depth attachment the present pass
+never does, and its interpolation rounding moves FSR,
+so the comparison now records the proven present in
+its colour-only swapchain spelling. Removing the
+orientation inverse fails its judgement test before
+the fix stands. The bench prices a retained 960x544
+picture scaled to 1920x1200 under sharp bilinear old
+against new on lavapipe, twenty rounds with readback:
+refounded retained 460.8 ms, proven fixture 833.2 ms,
+the old number carrying scene and target recreation
+and upload the proven present cycle itself retains
+away, so it bounds host recording cost and says
+nothing about phone frame time. Swap gate: 0 pass, 4
+partial, 6 blocked; present is partial because no
+Android frame loop calls it, the guest final GPU image
+does not present in place yet, and headless lavapipe
+cannot exercise a real surface cycle. Remaining,
+named: Android frame-loop wiring with the guest final
+image, chain finish and deferral, readback and
+writeback to guest memory, graveyard and pools, guest
+speed on a workload and the phone, phone proof, then
+the one swap commit; wgpu deletion separate after
+that. Speed gain zero on a phone, download no.

@@ -13,8 +13,8 @@ use super::frame::{
     wait_fence,
 };
 use super::screen_quad::{
-    SceneVertex, TEXTURED_SIMPLE_WGSL, VERTEX_STRIDE, check_scene, pack_vertices,
-    pipeline_matches, textured_spirv, validate_scene,
+    SceneVertex, TEXTURED_SIMPLE_WGSL, VERTEX_STRIDE, check_scene, create_scene_pipeline,
+    pack_vertices, pipeline_matches, textured_spirv, validate_scene,
 };
 use super::screen_scene::{DrawResources, create_scene};
 use super::shader::wgsl_to_spirv;
@@ -326,6 +326,153 @@ pub(crate) fn draw_textured_scene_format(
     let pixels = submit_and_readback(device, &mut res, command, readback_size);
     if pixels.is_ok() {
         // The fence wait inside proved the submission finished.
+        scene.submitted = false;
+    }
+    pixels
+}
+
+/// The proven present quad offscreen in its swapchain
+/// spelling: colour-only pass, depthless cached
+/// pipeline, clear transparent black, read back exact.
+/// The scene fixture above carries a depth attachment
+/// the present pass never does, and a heavy filter's
+/// interpolation rounding can tell the two apart, so a
+/// present dual-run compares against this spelling.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_present_quad_format(
+    device: &Device,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    vertices: &[SceneVertex],
+    texture_width: u32,
+    texture_height: u32,
+    texture_rgba: &[u8],
+    filter: vitars_platform::knobs::PresentFilter,
+) -> Result<Vec<u8>, VulkanError> {
+    check_scene(
+        device,
+        vertices,
+        texture_width,
+        texture_height,
+        texture_rgba,
+    )?;
+    check_target_extent(device, width, height)?;
+    let d = device.handle();
+    let mut res = DrawResources::new(d);
+    (res.image, res.image_memory, res.image_view) = create_image(
+        device,
+        width,
+        height,
+        format,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let readback_size = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|texels| texels.checked_mul(4))
+        .ok_or(VulkanError::InvalidExtent)?;
+    (res.readback_buffer, res.readback_memory) =
+        host_buffer(device, readback_size, vk::BufferUsageFlags::TRANSFER_DST)?;
+    let attachments = [vk::AttachmentDescription::default()
+        .format(format)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)];
+    let colour_refs = [vk::AttachmentReference::default()
+        .attachment(0)
+        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+    let subpasses = [vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(&colour_refs)];
+    let dependencies = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+    ];
+    let pass_info = vk::RenderPassCreateInfo::default()
+        .attachments(&attachments)
+        .subpasses(&subpasses)
+        .dependencies(&dependencies);
+    // SAFETY: pass_info and everything it borrows outlive the call.
+    res.render_pass = unsafe { d.create_render_pass(&pass_info, None) }?;
+    let views = [res.image_view];
+    let framebuffer_info = vk::FramebufferCreateInfo::default()
+        .render_pass(res.render_pass)
+        .attachments(&views)
+        .width(width)
+        .height(height)
+        .layers(1);
+    // SAFETY: framebuffer_info outlives the call and names the live view.
+    res.framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
+    let extent = vk::Extent2D { width, height };
+    let cache = create_scene_pipeline(device, extent, res.render_pass, filter)?;
+    let mut scene = create_scene(
+        device,
+        extent,
+        res.render_pass,
+        vertices,
+        texture_width,
+        texture_height,
+        texture_rgba,
+        Some(&cache),
+        filter,
+    )?;
+    res.command_pool = create_command_pool(device, false)?;
+    let command = allocate_primary_command(d, res.command_pool)?;
+    begin_command(d, command, true)?;
+    scene.record(
+        device,
+        command,
+        res.render_pass,
+        res.framebuffer,
+        extent,
+        [0.0, 0.0, 0.0, 0.0],
+        true,
+        false,
+        (texture_width, texture_height),
+        filter,
+    );
+    // SAFETY: recording continues on the live command buffer; the
+    // target outlives the submission through res.
+    unsafe {
+        d.cmd_copy_image_to_buffer(
+            command,
+            res.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            res.readback_buffer,
+            &[vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })],
+        );
+        d.end_command_buffer(command)?;
+    }
+    scene.submitted = true;
+    let pixels = submit_and_readback(device, &mut res, command, readback_size);
+    if pixels.is_ok() {
         scene.submitted = false;
     }
     pixels

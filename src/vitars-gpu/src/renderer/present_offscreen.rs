@@ -1,0 +1,406 @@
+//! The offscreen present target, written from zero
+//! for the refounded renderer: the swapchain cycle's
+//! colour-only spelling recorded into a retained
+//! target and read back exact, so the quad and the
+//! clear dual-run against the proven present on
+//! lavapipe where no surface can open. The target is
+//! recreated only where its extent or format changes,
+//! after the present fence; the copy out rides the
+//! pass's exit dependency.
+
+use ash::vk;
+use vitars_platform::knobs::PresentFilter;
+
+use super::super::present::{
+    PresentPlan, PresentRefusal, Scaling, judge_clear, judge_picture,
+};
+use super::super::transform::Orientation;
+use super::{Recorder, RecorderError, colour_range};
+
+/// The offscreen present target the dual-run shapes
+/// record through: the swapchain pass's colour-only
+/// spelling with a transfer final layout, read back
+/// exact.
+pub(super) struct PresentOffscreen {
+    extent: (u32, u32),
+    format: vk::Format,
+    image: vk::Image,
+    image_memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    readback: vk::Buffer,
+    readback_memory: vk::DeviceMemory,
+}
+
+impl Recorder {
+    /// Present one CPU picture into an offscreen target
+    /// at the display extent and read it back exact:
+    /// the dual-run spelling of the swapchain cycle,
+    /// judged and recorded whole as a present is, with
+    /// the retained picture identity honoured across
+    /// calls. Behind the knob with the rest of the
+    /// recorder; nothing a phone can see changes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_offscreen(
+        &mut self,
+        clear: [f32; 4],
+        source: (u32, u32),
+        picture_rgba: &[u8],
+        picture: Option<u64>,
+        display_extent: (u32, u32),
+        orientation: Orientation,
+        scaling: Scaling,
+        filter: PresentFilter,
+    ) -> Result<Vec<u8>, RecorderError> {
+        self.present_offscreen_format(
+            clear,
+            source,
+            picture_rgba,
+            picture,
+            display_extent,
+            orientation,
+            scaling,
+            filter,
+            vk::Format::R8G8B8A8_UNORM,
+        )
+    }
+
+    /// As [`Recorder::present_offscreen`] into a target
+    /// of `format`, so the pipeline a BGRA swapchain
+    /// needs is proven on a host target before a
+    /// surface exists. Readback bytes stand in the
+    /// format's own channel order.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_offscreen_format(
+        &mut self,
+        clear: [f32; 4],
+        source: (u32, u32),
+        picture_rgba: &[u8],
+        picture: Option<u64>,
+        display_extent: (u32, u32),
+        orientation: Orientation,
+        scaling: Scaling,
+        filter: PresentFilter,
+        format: vk::Format,
+    ) -> Result<Vec<u8>, RecorderError> {
+        let plan = judge_picture(
+            clear,
+            source,
+            picture_rgba.len(),
+            display_extent,
+            orientation,
+            scaling,
+            filter,
+            self.max_image_dimension_2d,
+        )
+        .map_err(RecorderError::PresentRefused)?;
+        self.wait_presented()?;
+        let upload = self.prepare_present_quad(&plan, picture_rgba, picture)?;
+        self.ensure_present_offscreen(plan.image_extent, format)?;
+        let outcome = self.record_present_offscreen(&plan, upload, format);
+        self.finish_present_picture(picture, upload, outcome.as_ref().ok().map(|_| {
+            super::super::present::PresentOutcome::Presented
+        }));
+        outcome
+    }
+
+    /// Clear an offscreen target at the image extent
+    /// and read it back exact: the clear present's
+    /// dual-run spelling.
+    pub fn present_clear_offscreen(
+        &mut self,
+        clear: [f32; 4],
+        extent: (u32, u32),
+    ) -> Result<Vec<u8>, RecorderError> {
+        let clear = judge_clear(clear).map_err(RecorderError::PresentRefused)?;
+        if extent.0 == 0
+            || extent.1 == 0
+            || extent.0 > self.max_image_dimension_2d
+            || extent.1 > self.max_image_dimension_2d
+        {
+            return Err(RecorderError::PresentRefused(PresentRefusal::NoDisplay));
+        }
+        self.wait_presented()?;
+        self.ensure_present_offscreen(extent, vk::Format::R8G8B8A8_UNORM)?;
+        let target = self.present_offscreen.as_ref().expect("ensured");
+        let (pass, framebuffer) = (target.pass, target.framebuffer);
+        self.submit_present_offscreen(|recorder, command| {
+            recorder.record_present_clear(command, pass, framebuffer, extent, clear);
+            Ok(())
+        })
+    }
+
+    fn ensure_present_offscreen(
+        &mut self,
+        extent: (u32, u32),
+        format: vk::Format,
+    ) -> Result<(), RecorderError> {
+        if self
+            .present_offscreen
+            .as_ref()
+            .is_some_and(|target| target.extent == extent && target.format == format)
+        {
+            return Ok(());
+        }
+        // The replacement stands whole before the old
+        // target dies, and a failed build destroys its
+        // partial objects: the retained target and the
+        // ledger never disagree.
+        let built = (|| -> Result<PresentOffscreen, RecorderError> {
+            let image = unsafe {
+                self.device.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(vk::Extent3D {
+                            width: extent.0,
+                            height: extent.1,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(
+                            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                                | vk::ImageUsageFlags::TRANSFER_SRC,
+                        )
+                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    None,
+                )
+            }?;
+            let image_memory = match self.allocate(
+                unsafe { self.device.get_image_memory_requirements(image) },
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            ) {
+                Ok(memory) => memory,
+                Err(why) => {
+                    unsafe { self.device.destroy_image(image, None) };
+                    return Err(why);
+                }
+            };
+            if let Err(why) =
+                unsafe { self.device.bind_image_memory(image, image_memory, 0) }
+            {
+                unsafe {
+                    self.device.destroy_image(image, None);
+                    self.device.free_memory(image_memory, None);
+                }
+                return Err(why.into());
+            }
+            let view = match unsafe {
+                self.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(colour_range()),
+                    None,
+                )
+            } {
+                Ok(view) => view,
+                Err(why) => {
+                    unsafe {
+                        self.device.destroy_image(image, None);
+                        self.device.free_memory(image_memory, None);
+                    }
+                    return Err(why.into());
+                }
+            };
+            let pass = match self.present_pass(format, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            {
+                Ok(pass) => pass,
+                Err(why) => {
+                    unsafe {
+                        self.device.destroy_image_view(view, None);
+                        self.device.destroy_image(image, None);
+                        self.device.free_memory(image_memory, None);
+                    }
+                    return Err(why);
+                }
+            };
+            let framebuffer = match unsafe {
+                self.device.create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(pass)
+                        .attachments(&[view])
+                        .width(extent.0)
+                        .height(extent.1)
+                        .layers(1),
+                    None,
+                )
+            } {
+                Ok(framebuffer) => framebuffer,
+                Err(why) => {
+                    unsafe {
+                        self.device.destroy_render_pass(pass, None);
+                        self.device.destroy_image_view(view, None);
+                        self.device.destroy_image(image, None);
+                        self.device.free_memory(image_memory, None);
+                    }
+                    return Err(why.into());
+                }
+            };
+            let (readback, readback_memory) = match self.host_buffer(
+                u64::from(extent.0) * u64::from(extent.1) * 4,
+                vk::BufferUsageFlags::TRANSFER_DST,
+            ) {
+                Ok(readback) => readback,
+                Err(why) => {
+                    unsafe {
+                        self.device.destroy_framebuffer(framebuffer, None);
+                        self.device.destroy_render_pass(pass, None);
+                        self.device.destroy_image_view(view, None);
+                        self.device.destroy_image(image, None);
+                        self.device.free_memory(image_memory, None);
+                    }
+                    return Err(why);
+                }
+            };
+            Ok(PresentOffscreen {
+                extent,
+                format,
+                image,
+                image_memory,
+                view,
+                pass,
+                framebuffer,
+                readback,
+                readback_memory,
+            })
+        })()?;
+        if let Some(target) = self.present_offscreen.replace(built) {
+            self.destroy_present_offscreen(target);
+        }
+        Ok(())
+    }
+
+    fn record_present_offscreen(
+        &mut self,
+        plan: &PresentPlan,
+        upload: bool,
+        format: vk::Format,
+    ) -> Result<Vec<u8>, RecorderError> {
+        let target = self.present_offscreen.as_ref().expect("ensured");
+        let (pass, framebuffer, extent) = (target.pass, target.framebuffer, target.extent);
+        let plan = *plan;
+        self.submit_present_offscreen(|recorder, command| {
+            recorder.record_present_quad(
+                command,
+                pass,
+                framebuffer,
+                extent,
+                format,
+                &plan,
+                upload,
+            )
+        })
+    }
+
+    /// Record into the render command buffer, copy the
+    /// offscreen target out, submit behind the recorder
+    /// fence and read the bytes back exact.
+    fn submit_present_offscreen(
+        &mut self,
+        record: impl FnOnce(&mut Self, vk::CommandBuffer) -> Result<(), RecorderError>,
+    ) -> Result<Vec<u8>, RecorderError> {
+        let target = self.present_offscreen.as_ref().expect("ensured");
+        let (extent, image, readback, readback_memory) = (
+            target.extent,
+            target.image,
+            target.readback,
+            target.readback_memory,
+        );
+        let outcome = (|| -> Result<(), RecorderError> {
+            unsafe {
+                self.device
+                    .reset_command_buffer(self.render, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    self.render,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+            }
+            record(self, self.render)?;
+            unsafe {
+                self.device.cmd_copy_image_to_buffer(
+                    self.render,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    readback,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: extent.0,
+                            height: extent.1,
+                            depth: 1,
+                        })],
+                );
+                self.device.end_command_buffer(self.render)?;
+                self.device.reset_fences(&[self.fence])?;
+                self.device.queue_submit(
+                    self.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&[self.render])],
+                    self.fence,
+                )?;
+                self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            }
+            Ok(())
+        })();
+        if outcome.is_err() {
+            // Idle first: a submission may still stand
+            // where the wait itself failed, and neither
+            // the command buffer nor the fence may be
+            // reset under it.
+            unsafe {
+                let _ = self.device.device_wait_idle();
+            }
+        }
+        unsafe {
+            let _ = self
+                .device
+                .reset_command_buffer(self.render, vk::CommandBufferResetFlags::empty());
+            let _ = self.device.reset_fences(&[self.fence]);
+        }
+        outcome?;
+        let size = (extent.0 * extent.1 * 4) as usize;
+        let pixels = unsafe {
+            let mapped = self.device.map_memory(
+                readback_memory,
+                0,
+                size as u64,
+                vk::MemoryMapFlags::empty(),
+            )?;
+            let pixels = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
+            self.device.unmap_memory(readback_memory);
+            pixels
+        };
+        Ok(pixels)
+    }
+
+    fn destroy_present_offscreen(&self, target: PresentOffscreen) {
+        unsafe {
+            self.device.destroy_framebuffer(target.framebuffer, None);
+            self.device.destroy_render_pass(target.pass, None);
+            self.device.destroy_image_view(target.view, None);
+            self.device.destroy_image(target.image, None);
+            self.device.free_memory(target.image_memory, None);
+            self.device.destroy_buffer(target.readback, None);
+            self.device.free_memory(target.readback_memory, None);
+        }
+    }
+
+    /// Destroy the retained offscreen target where one
+    /// stands. The caller idled the device first.
+    pub(super) fn destroy_present_offscreen_state(&mut self) {
+        if let Some(target) = self.present_offscreen.take() {
+            self.destroy_present_offscreen(target);
+        }
+    }
+}

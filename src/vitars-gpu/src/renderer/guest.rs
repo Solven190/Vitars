@@ -77,10 +77,13 @@
 //! intermediate image clears transparent black and the
 //! final drawn pass to the chain clear, and a refused
 //! chain hands nothing back and invalidates every
-//! surface it named. One scene in flight: present,
-//! chain finish and deferral, readback and writeback to
-//! guest memory, and guest speed remain owed, and
-//! `swap_gate` says so. Nothing here is reachable without
+//! surface it named. One scene in flight: present stands
+//! behind the knob over the recorder (CPU picture and
+//! clear through its own surface and swapchain), while
+//! frame-loop wiring, the guest final GPU image, chain
+//! finish and deferral, readback and writeback to guest
+//! memory, and guest speed remain owed, and `swap_gate`
+//! says so. Nothing here is reachable without
 //! the knob, and nothing a phone can see changes.
 
 use vitars_platform::gpu::{DrawSpace, GxmDraw, RenderScene, SCE_GXM_VIEWPORT_DISABLED, TexelSeam};
@@ -374,10 +377,14 @@ impl GuestRecorder {
     /// and the plan caches' standing.
     pub fn summary(&self) -> String {
         let (colour_held, depth_held, surface_bytes) = self.recorder.guest_surfaces_held();
+        let (quad_presents, quad_uploads, quad_pipelines) = self.recorder.present_counts();
+        let (presented, suboptimal, out_of_date) = self.recorder.present_outcomes();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              modules={} module_hits={} pipelines={} frames_held={} \
-             retained_colour={} retained_depth={} retained_bytes={}",
+             retained_colour={} retained_depth={} retained_bytes={} \
+             present_quad={} present_uploads={} present_pipelines={} \
+             presented={} suboptimal={} out_of_date={}",
             self.scenes_recorded,
             self.draws_recorded,
             self.scenes_refused,
@@ -390,7 +397,77 @@ impl GuestRecorder {
             colour_held,
             depth_held,
             surface_bytes,
+            quad_presents,
+            quad_uploads,
+            quad_pipelines,
+            presented,
+            suboptimal,
+            out_of_date,
         )
+    }
+
+    /// Open presenting on an Android native window,
+    /// only behind the knob: the same device and queue
+    /// the guest scenes record on, so a final image
+    /// can present without crossing devices. Nothing
+    /// in the Android loop calls this yet; the proven
+    /// presentation stays the default.
+    #[cfg(target_os = "android")]
+    pub fn open_android_selected(
+        value: Option<&str>,
+        window: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GuestError> {
+        if select_renderer(value) != RendererChoice::Refounded {
+            return Err(GuestError::NotSelected);
+        }
+        Ok(Self::over(Recorder::open_android_selected(
+            value, window, width, height,
+        )?))
+    }
+
+    /// Present one CPU picture through the quad under
+    /// the scaling setting, or refuse whole by name
+    /// before anything is acquired.
+    pub fn present_picture(
+        &mut self,
+        clear: [f32; 4],
+        source: (u32, u32),
+        picture_rgba: &[u8],
+        picture: Option<u64>,
+        scaling: super::present::Scaling,
+    ) -> Result<super::present::PresentOutcome, GuestError> {
+        Ok(self
+            .recorder
+            .present_picture(clear, source, picture_rgba, picture, scaling)?)
+    }
+
+    /// Present one cleared frame.
+    pub fn present_clear(
+        &mut self,
+        clear: [f32; 4],
+    ) -> Result<super::present::PresentOutcome, GuestError> {
+        Ok(self.recorder.present_clear(clear)?)
+    }
+
+    /// Recreate the swapchain for a new surface size.
+    pub fn resize_present(&mut self, width: u32, height: u32) -> Result<bool, GuestError> {
+        Ok(self.recorder.resize_present(width, height)?)
+    }
+
+    /// Wait the last present's fence before evicting
+    /// or overwriting what it sampled.
+    pub fn wait_presented(&self) -> Result<(), GuestError> {
+        Ok(self.recorder.wait_presented()?)
+    }
+
+    /// The display extent and orientation presented
+    /// under, where a swapchain stands.
+    pub fn present_display(
+        &self,
+    ) -> Option<((u32, u32), super::transform::Orientation)> {
+        self.recorder.present_display()
     }
 
     /// Judge one guest scene whole, record it through the

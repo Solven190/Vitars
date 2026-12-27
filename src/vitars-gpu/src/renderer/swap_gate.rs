@@ -27,7 +27,10 @@
 //! governed shader, vertex, texture, state, transform,
 //! clip and uniform plans and records it end to end under
 //! a frame slot, pixel-exact against the proven renderer
-//! on lavapipe. Present, chain finish, readback and
+//! on lavapipe. Present judgement, quad recording and
+//! Android surface and swapchain ownership stand behind
+//! the knob, unwired to the frame loop and without the
+//! guest final GPU image; chain finish, readback and
 //! writeback, and the graveyard still have no refounded
 //! spelling to wire to, and most guest shapes refuse by
 //! name at the shape boundary. What
@@ -95,9 +98,12 @@ pub const SWAP_GATES: &[SwapGate] = &[
         name: "pixel dual-run on spelled shapes",
         status: GateStatus::Partial,
         evidence: "exact bytes on lavapipe across the dual-run test \
-                   files (85 test functions) for transform, shader, \
-                   vertex, texture, state, MSAA, retained, uniforms, \
-                   pipeline, destination input and clip-w shapes",
+                   files for transform, shader, vertex, texture, \
+                   state, MSAA, retained, uniforms, pipeline, \
+                   destination input, clip-w and present quad \
+                   shapes (26 present shapes: eight orientations, \
+                   five filters under fit, stretch and integer, \
+                   and a turned downscale)",
         owed: "one eligible guest scene shape compares byte for \
                byte (clear, solid, textured, blended, multi-draw, \
                depth, stencil, multisample resolve, retained \
@@ -194,16 +200,27 @@ pub const SWAP_GATES: &[SwapGate] = &[
     },
     SwapGate {
         name: "present",
-        status: GateStatus::Blocked,
-        evidence: "no swapchain, surface or quad in this tree; the \
-                   proven Presentation presents a final image, a CPU \
-                   scene or a clear, recreates on suboptimal and \
-                   out-of-date, and wait_presented fences the quad \
-                   sampling a retained image",
-        owed: "surface and swapchain ownership, the scaled filtered \
-               quad in all eight orientations, acquire and present \
-               outcomes with recreation, the present fence the next \
-               chain waits before evicting the sampled image",
+        status: GateStatus::Partial,
+        evidence: "present judgement spells swapchain terms, scaling, \
+                   orientation, filter words, retained picture \
+                   identity and acquire and present outcomes as \
+                   plain values; the recorder owns the Android \
+                   surface and swapchain on its own device and \
+                   queue, records the scaled filtered quad and \
+                   the clear through a colour-only pass, recreates \
+                   on resize, suboptimal and out-of-date, recovers \
+                   an acquired image undrawn where recording or \
+                   submission fails, and wait_presented fences the \
+                   last present; the quad is pixel-exact against \
+                   the proven colour-only present on lavapipe \
+                   across 26 shapes and a BGRA target, and a \
+                   retained picture uploads only where its \
+                   identity changes",
+        owed: "wiring into the Android frame loop, presenting the \
+               guest final GPU image in place without a CPU \
+               roundtrip, a real surface cycle and phone proof; \
+               headless lavapipe cannot exercise acquire and \
+               present against a surface",
     },
     SwapGate {
         name: "chain finish and deferral",
@@ -431,8 +448,8 @@ mod tests {
                 "wgpu deletion",
             ]
         );
-        // Two partial gates on spelled shapes, eight blocked
-        // on wiring or proof that does not exist yet, none
+        // Four partial gates, six blocked on wiring or
+        // proof that does not exist yet, none
         // passed: the checklist cannot read greener.
         let count = |status| {
             SWAP_GATES
@@ -441,8 +458,8 @@ mod tests {
                 .count()
         };
         assert_eq!(count(GateStatus::Pass), 0);
-        assert_eq!(count(GateStatus::Partial), 3);
-        assert_eq!(count(GateStatus::Blocked), 7);
+        assert_eq!(count(GateStatus::Partial), 4);
+        assert_eq!(count(GateStatus::Blocked), 6);
         for gate in SWAP_GATES {
             assert!(gate.evidence.len() > 40, "{}", gate.name);
             assert!(gate.owed.len() > 40, "{}", gate.name);
