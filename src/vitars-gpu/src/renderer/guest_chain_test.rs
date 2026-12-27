@@ -1029,3 +1029,148 @@ fn a_swizzled_texture_samples_the_retained_surface_routed() {
         );
     }
 }
+
+#[test]
+fn a_window_texture_samples_inside_the_retained_surface() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // The writer paints its left half red and its right
+    // half green. The reader names a 4x2 window four
+    // texels in and one row down that surface, at the
+    // surface's own row pitch, so only the green half
+    // stands behind it; the stale captured bytes are
+    // blue and must never paint.
+    let writer = at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000);
+    let mut sample = eligible(textured_draw(2, 0.125, 0.875));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0]
+                .tex;
+        tex.data_addr = 0x4000 + 8 * 4 + 4 * 4;
+        tex.width = 4;
+        tex.height = 2;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([0, 0, 255, 255].repeat(8));
+    }
+    let chain = vec![writer, at_addr(scene(vec![sample]), 0x8000)];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest.execute_chain(&chain, clear, 64).expect("window chain");
+    assert_same_targets(&ours, &proven, "window into retained");
+    assert!(
+        ours[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|texel| texel == [0, 255, 0, 255]),
+        "window reads the green half exact"
+    );
+
+    // A window crossing the surface's edge names bytes
+    // no single surface holds whole, and refuses named
+    // rather than sampling past it.
+    let mut crossing = eligible(textured_draw(2, 0.125, 0.875));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut crossing.gxp.as_mut().expect("gxp").textures)[0]
+                .tex;
+        tex.data_addr = 0x4000 + 6 * 4;
+        tex.width = 4;
+        tex.height = 2;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([0, 0, 255, 255].repeat(8));
+    }
+    let chain = vec![
+        at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+        at_addr(scene(vec![crossing]), 0x8000),
+    ];
+    assert!(
+        guest.execute_chain(&chain, clear, 64).is_err(),
+        "a window crossing the edge refuses whole"
+    );
+}
+
+/// Speed shape, run explicitly. Synthetic lavapipe
+/// workload: one six-pass chain - solid, blended
+/// compose, retained sample, multisample downscale,
+/// depth store and a final sample - through both
+/// renderers whole, so the per-chain host cost reads
+/// over more than one spelled shape. Host software
+/// Vulkan in a debug profile: it bounds recording
+/// cost and says nothing about phone frame time.
+#[test]
+#[ignore = "bench: run with --ignored"]
+fn bench_guest_workload_against_proven() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let sample_at = |addr: u32| {
+        let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; 8 * 4 * 4]);
+        sample
+    };
+    let mut msaa = at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0xc000);
+    msaa.target.as_mut().expect("target").multisample = 2;
+    msaa.target.as_mut().expect("target").msaa_downscale = true;
+    let mut depth = at_addr(scene(vec![draw([0.0, 0.0, 1.0, 1.0])]), 0x10000);
+    depth.depth_addr = 0x14000;
+    depth.zls_control = 0x4;
+    let chain = vec![
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+        at_addr(scene(vec![blended([0.0, 0.0, 1.0, 0.5])]), 0x4000),
+        at_addr(scene(vec![sample_at(0x4000)]), 0x8000),
+        msaa,
+        depth,
+        at_addr(scene(vec![sample_at(0xc000)]), 0x18000),
+    ];
+    let rounds = 100;
+    guest.execute_chain(&chain, clear, 16).expect("warmup");
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest.execute_chain(&chain, clear, 16).expect("bench guest");
+    }
+    let guest_elapsed = start.elapsed();
+    let start = std::time::Instant::now();
+    let mut record_total = std::time::Duration::ZERO;
+    for _ in 0..rounds {
+        let pending = guest.submit_chain(&chain, clear, 16).expect("bench submit");
+        record_total += pending.record_elapsed();
+        guest.finish_chain(pending, true).expect("bench finish");
+    }
+    let deferred_elapsed = start.elapsed();
+    let mut renderer = GxmSceneRenderer::new(&device);
+    drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    }
+    let proven_elapsed = start.elapsed();
+    eprintln!(
+        "guest workload x{rounds} (lavapipe only): refounded {:?} ({:?}/chain), \
+         deferred {:?} ({:?}/chain, record {:?}/chain), \
+         proven {:?} ({:?}/chain); {}",
+        guest_elapsed,
+        guest_elapsed / rounds,
+        deferred_elapsed,
+        deferred_elapsed / rounds,
+        record_total / rounds,
+        proven_elapsed,
+        proven_elapsed / rounds,
+        guest.summary()
+    );
+}

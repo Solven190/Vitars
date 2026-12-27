@@ -52,6 +52,12 @@ pub struct GuestTexturePlan {
     pub texels: Vec<u8>,
     pub sampler: SamplerState,
     pub source: Option<ColourKey>,
+    /// Where the texture stands inside its retained
+    /// source, in source texels, where it names a window
+    /// of that surface rather than the surface whole:
+    /// recording copies that rectangle into the texture's
+    /// own image before any draw samples it.
+    pub window: Option<(u32, u32)>,
     /// The four-lane channel selector a retained source
     /// samples through, zero for the plain spelling; an
     /// uploaded texture's texels already stand decoded
@@ -411,11 +417,24 @@ pub fn judge_guest_plan(
                 || (texture.source.is_none() && wanted != Some(texture.texels.len() as u64))
                 || (texture.source.is_some() && !texture.texels.is_empty())
                 || texture.source.is_some_and(|key| {
-                    key.width != texture.width
-                        || key.height != texture.height
-                        || key.stride_px != texture.width
-                        || key.format != 0
+                    key.format != 0
                         || key.gamma
+                        || match texture.window {
+                            // A window stands whole inside
+                            // its source's tight extent.
+                            Some((dx, dy)) => {
+                                dx.checked_add(texture.width)
+                                    .is_none_or(|end| end > key.width)
+                                    || dy
+                                        .checked_add(texture.height)
+                                        .is_none_or(|end| end > key.height)
+                            }
+                            None => {
+                                key.width != texture.width
+                                    || key.height != texture.height
+                                    || key.stride_px != texture.width
+                            }
+                        }
                 })
             {
                 return Err(PlanRefusal::TexelCount);

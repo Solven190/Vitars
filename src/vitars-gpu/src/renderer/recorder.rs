@@ -297,6 +297,17 @@ struct TextureObjects {
     set: vk::DescriptorSet,
 }
 
+/// One host-visible buffer a guest scene binds or stages
+/// through, pooled by exact size and usage past the
+/// fence that last named it: a steady scene allocates
+/// none, however many draws it carries.
+pub(super) struct HostBuffer {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub size: u64,
+    pub usage: vk::BufferUsageFlags,
+}
+
 /// The recorder: sole owner of the refounded renderer's
 /// Vulkan objects. See the module note for lifetimes.
 pub struct Recorder {
@@ -352,6 +363,11 @@ pub struct Recorder {
     /// owning the command pair and fence until its
     /// finish drains them.
     guest_flight: bool,
+    /// Retired guest host buffers awaiting a scene of
+    /// the same exact shape, capped by count and bytes.
+    host_pool: Vec<HostBuffer>,
+    host_pool_created: u64,
+    host_pool_reused: u64,
     scenes_executed: u64,
     draws_executed: u64,
 }
@@ -844,6 +860,9 @@ impl Recorder {
             present_resolved: None,
             present_command: None,
             guest_flight: false,
+            host_pool: Vec::new(),
+            host_pool_created: 0,
+            host_pool_reused: 0,
             scenes_executed: 0,
             draws_executed: 0,
         })
@@ -1041,6 +1060,59 @@ impl Recorder {
             return Err(why.into());
         }
         Ok((buffer, memory))
+    }
+
+    /// A host buffer of the exact shape, from the pool
+    /// where one stands retired and created otherwise.
+    /// The caller owns it until it releases it past the
+    /// fence that named it, or destroys it whole.
+    pub(super) fn take_host_buffer(
+        &mut self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<HostBuffer, RecorderError> {
+        if let Some(at) = self
+            .host_pool
+            .iter()
+            .position(|held| held.size == size && held.usage == usage)
+        {
+            self.host_pool_reused += 1;
+            return Ok(self.host_pool.swap_remove(at));
+        }
+        let (buffer, memory) = self.host_buffer(size, usage)?;
+        self.host_pool_created += 1;
+        Ok(HostBuffer {
+            buffer,
+            memory,
+            size,
+            usage,
+        })
+    }
+
+    /// Retire one host buffer into the pool, where the
+    /// caps carry it; past them it destroys at once.
+    /// Only past the fence that last named it: a pooled
+    /// buffer's next scene overwrites it whole.
+    pub(super) fn release_host_buffer(&mut self, held: HostBuffer) {
+        let bytes: u64 = self.host_pool.iter().map(|held| held.size).sum();
+        if self.host_pool.len() < 64 && bytes.saturating_add(held.size) <= 16 * 1024 * 1024 {
+            self.host_pool.push(held);
+        } else {
+            unsafe {
+                self.device.destroy_buffer(held.buffer, None);
+                self.device.free_memory(held.memory, None);
+            }
+        }
+    }
+
+    /// Pooled host buffers held, created and reused, for
+    /// the summary line.
+    pub(super) fn guest_host_pool_summary(&self) -> (usize, u64, u64) {
+        (
+            self.host_pool.len(),
+            self.host_pool_created,
+            self.host_pool_reused,
+        )
     }
 
     fn write_host(&self, memory: vk::DeviceMemory, bytes: &[u8]) -> Result<(), RecorderError> {
@@ -1657,6 +1729,10 @@ impl Drop for Recorder {
             self.destroy_present_resolved();
             self.destroy_present_quad();
             self.destroy_guest_surfaces();
+            for held in self.host_pool.drain(..) {
+                self.device.destroy_buffer(held.buffer, None);
+                self.device.free_memory(held.memory, None);
+            }
             for held in self.guest_passes.drain(..) {
                 self.device.destroy_render_pass(held.pass, None);
             }

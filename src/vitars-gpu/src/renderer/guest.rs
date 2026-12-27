@@ -42,7 +42,9 @@
 //! order and vertex after them whole, each fragment
 //! unit's LOD bias in its own clip-block lane, a texture
 //! naming an earlier retained colour surface exact
-//! sampling that surface's image in place and one
+//! sampling that surface's image in place, one naming a
+//! window inside a single such surface at its row pitch
+//! copying that rectangle out of it, and one
 //! meeting a retained surface inexactly, a retained
 //! depth plane or the scene's own target refusing whole
 //! named. The
@@ -552,11 +554,13 @@ impl GuestRecorder {
         let (quad_presents, quad_uploads, quad_pipelines) = self.recorder.present_counts();
         let (presented, suboptimal, out_of_date) = self.recorder.present_outcomes();
         let (pool_held, pool_created, pool_reused) = self.recorder.guest_pool_summary();
+        let (host_held, host_created, host_reused) = self.recorder.guest_host_pool_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              pending={} deferred={} finished_deferred={} deferred_readback={} \
              defer_refused={}/{} depth_writeback={} depth_held={} \
-             graveyard={} pool={} pool_created={} pool_reused={} finish_wait_ms={:.1} \
+             graveyard={} pool={} pool_created={} pool_reused={} \
+             host_pool={} host_created={} host_reused={} finish_wait_ms={:.1} \
              modules={} module_hits={} pipelines={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
@@ -578,6 +582,9 @@ impl GuestRecorder {
             pool_held,
             pool_created,
             pool_reused,
+            host_held,
+            host_created,
+            host_reused,
             self.finish_wait_total.as_secs_f64() * 1000.0,
             self.modules.len(),
             self.modules.hits(),
@@ -1937,9 +1944,6 @@ impl GuestRecorder {
         if tex.texel != TexelSeam::Rgba8 || tex.gamma || tex.levels != 1 || tex.faces != 1 {
             return Err(unsupported("texture is not single-level RGBA8"));
         }
-        if tex.row_bytes != tex.width * 4 {
-            return Err(unsupported("texture rows are not tight"));
-        }
         let descriptor = Descriptor {
             width: tex.width,
             height: tex.height,
@@ -1976,19 +1980,30 @@ impl GuestRecorder {
             return Err(unsupported("texture texels do not match its shape"));
         }
         // In a chain, a texture naming an earlier
-        // retained colour
-        // surface exact - address, extent, tight pitch,
-        // plain format - samples that surface's image,
-        // never the stale captured bytes behind it. One
-        // meeting a retained surface inexactly, or a
-        // retained depth plane, or this scene's own
+        // retained colour surface exact - address, extent,
+        // tight pitch, plain format - samples that
+        // surface's image, and one naming a window inside
+        // a single such surface at that surface's own row
+        // pitch copies the window out of it; either way
+        // the stale captured bytes behind it never paint.
+        // One meeting a retained surface any other way, or
+        // a retained depth plane, or this scene's own
         // target, reads pixels no upload spells and
         // refuses whole named rather than guessing: the
-        // overlay, plane conversion and self-window
-        // servings are later slices.
+        // overlay of several surfaces, plane conversion,
+        // mixed and self-window servings are later slices.
+        // The guest span a pitched window names runs past
+        // its tight texels, so the meeting judgement
+        // prices the span, not the tight byte count.
+        let span = if tex.height == 0 {
+            0
+        } else {
+            u64::from(tex.height - 1)
+                .saturating_mul(u64::from(tex.row_bytes))
+                .saturating_add(u64::from(tex.width) * 4)
+        };
         let meeting = if in_chain {
-            self.recorder
-                .guest_colour_meeting(tex.data_addr, shape.expected_bytes as u64)
+            self.recorder.guest_colour_meeting(tex.data_addr, span)
         } else {
             // A single scene uploads its captured bytes
             // whole, as the proven scene entry does;
@@ -2014,6 +2029,42 @@ impl GuestRecorder {
         if source == Some(own) {
             return Err(unsupported("texture samples the scene's own target"));
         }
+        // A window inside one retained surface: plain
+        // format both sides, the descriptor at the
+        // surface's row pitch, its rectangle whole inside
+        // the surface's tight extent. Several surfaces
+        // meeting the window is the overlay judgement,
+        // still owed, and refuses inexact below.
+        let window = if source.is_none() && meeting.len() == 1 {
+            let key = meeting[0];
+            match tex.data_addr.checked_sub(key.addr) {
+                Some(offset)
+                    if key != own
+                        && key.format == 0
+                        && !key.gamma
+                        && tex.base_format == 0x0c
+                        && tex.swizzle <= 3
+                        && offset % 4 == 0
+                        && key.stride_px != 0
+                        && tex.row_bytes == key.stride_px * 4 =>
+                {
+                    let at = offset / 4;
+                    let (dx, dy) = (at % key.stride_px, at / key.stride_px);
+                    (dx.checked_add(tex.width).is_some_and(|end| end <= key.width)
+                        && dy
+                            .checked_add(tex.height)
+                            .is_some_and(|end| end <= key.height))
+                    .then_some((key, (dx, dy)))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (source, window) = match window {
+            Some((key, at)) => (Some(key), Some(at)),
+            None => (source, None),
+        };
         if source.is_none() && !meeting.is_empty() {
             return Err(unsupported(
                 "texture meets a retained surface inexactly",
@@ -2023,9 +2074,12 @@ impl GuestRecorder {
             && source.is_none()
             && self
                 .recorder
-                .guest_range_meets_retained_depth(tex.data_addr, shape.expected_bytes as u64)
+                .guest_range_meets_retained_depth(tex.data_addr, span)
         {
             return Err(unsupported("texture samples a retained depth plane"));
+        }
+        if source.is_none() && tex.row_bytes != tex.width * 4 {
+            return Err(unsupported("texture rows are not tight"));
         }
         if source.is_none() {
             self.staging
@@ -2045,6 +2099,7 @@ impl GuestRecorder {
             },
             sampler: judge_sampler(&descriptor, shape.levels, true, 1),
             source,
+            window,
             swizzle: if source.is_some() { tex.swizzle } else { 0 },
         })
     }

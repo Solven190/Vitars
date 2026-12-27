@@ -12,11 +12,13 @@
 //! difference (one side draws, the other refuses) are
 //! different failures and are tallied apart.
 //!
-//! What is comparable today, stated plainly. Recording is
-//! not wired to guest scenes yet: no guest shader,
-//! attribute, texture or state records through the new
-//! lifecycle, so pixels compare only on the clear and
-//! triangle shapes the new lifecycle spells. Verdicts
+//! What is comparable today, stated plainly. Guest
+//! scenes record through the new lifecycle behind the
+//! knob - shader, attribute, texture, state, retained
+//! surfaces, chains, present and the deferred hold -
+//! and pixels compare target for target against the
+//! proven chain on the shapes that stand, named in
+//! `swap_gate`. Verdicts
 //! compare whole: a guest descriptor the proven renderer
 //! judges, against the facts [`super::facts::extract`]
 //! derives from the same descriptor, judged by
@@ -61,45 +63,24 @@ pub const REMAINING: &[&str] = &[
      linked attribute locations, device limits and features",
     "refusal detail-word spelling against the proven log (its outcome carries \
      only the family; extracted details are pinned by extraction tests alone)",
-    "guest draws recording through shader modules (translation, clip fixup, \
-     binding layout, module cache, pipeline creation, the destination \
-     input rewrite and the clip-w measurement feed dual-run on spelled \
-     shapes; guest draws do not record through them yet)",
-    "SA uniforms and dynamic offsets in guest draws (bank binding, dedup, \
-     ring placement, shared sets, tail pad and fallback dual-run exact and \
-     pixel-proven on spelled shapes; guest draws do not record through \
-     them yet)",
-    "vertex attributes and index buffers in guest draws (fetch, packing, \
-     clamp and ring placement dual-run exact and pixel-proven on spelled \
-     shapes; guest draws do not record through them yet)",
-    "textures, samplers and cube maps in guest draws (descriptor, format, \
-     sampler, mip and staging dual-run exact and pixel-proven on spelled \
-     shapes; guest draws do not record through them yet)",
-    "depth, stencil and blend state in guest draws (translation, \
-     two-sided stencil, destination and dual-source blend, depth \
-     clamp and load/store verdicts dual-run exact and pixel-proven \
-     on spelled shapes; guest draws do not record through them yet)",
-    "MSAA targets and the MSAA grid in guest draws (sample count, \
-     stored grid expand and contract, resolve and depth writeback \
-     dual-run exact and pixel-proven on spelled shapes; guest \
-     draws do not record through them yet)",
-    "retained surfaces, chains and substitution through the new recording \
-     (identity, start, depth resolution, chain verdicts, overlay, mixed, \
-     self-window, direct, destination-input case and materialisation \
-     dual-run exact and pixel-proven on spelled shapes; guest draws do \
-     not record through them yet)",
-    "the destination copy split (a denied input gate or a multisampled \
-     reader) and guest-memory windows through the new recording",
+    "guest shapes outside the recorded shape: cube, mip-chained, gamma and \
+     non-RGBA8 textures, another base format over a retained surface, the \
+     overlay of several surfaces, mixed plane injection and self-window \
+     sampled servings refuse whole named instead of dual-running",
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
-     families as verdict shapes (device, link, knob-cache and chain state a \
-     single scene on lavapipe cannot spell)",
+     families as single-scene verdict shapes (device, link, knob-cache and \
+     chain state a single scene on lavapipe cannot spell; the guest path \
+     judges several of them in chains instead)",
     "precedence pairs no single descriptor spells together (a draw without \
      a shader pair against per-draw families, depth-only against target \
      families, one vertex program against two of its spellings) and the \
      multi-site families no family order matches at every site",
     "multi-draw precedence (the proven renderer names the first refusing \
      draw in guest order, whole-scene facts the first family in list order)",
-    "speed old against new on guest scenes (no guest scene records yet)",
+    "a real guest workload's speed old against new and phone frame times \
+     (the synthetic six-pass workload benches on lavapipe only)",
+    "phone proof of the wired loop, the hold and the pools on a real \
+     title, and a real surface cycle headless lavapipe cannot exercise",
 ];
 
 /// The exact difference between two pictures: how many
@@ -623,10 +604,10 @@ mod tests {
     /// Speed shape, run explicitly. Synthetic: the exact
     /// pixel scan over one 960x544 picture and verdict
     /// recording over spelled facts, on this host only. It
-    /// prices the harness, not either renderer: no guest
-    /// scene records through the foundation yet, so there
-    /// is no old-against-new renderer speed to measure, and
-    /// this bench must not be read as one.
+    /// prices the harness, not either renderer: there
+    /// is no old-against-new renderer speed in it, and
+    /// this bench must not be read as one; the guest
+    /// workload bench prices the renderers.
     #[test]
     #[ignore = "bench: run with --ignored"]
     fn bench_harness_compare_and_record_synthetic() {

@@ -164,7 +164,7 @@ impl GuestPipelineKey {
 struct GuestObjects {
     pipeline: usize,
     sets: [vk::DescriptorSet; 4],
-    buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    buffers: Vec<super::HostBuffer>,
     /// The window block buffer each stage binds, where
     /// one stands: the destination a retained-surface
     /// fill copies into.
@@ -183,9 +183,13 @@ struct GuestTextureObjects {
         vk::Image,
         vk::DeviceMemory,
         vk::ImageView,
-        vk::Buffer,
-        vk::DeviceMemory,
+        Option<super::HostBuffer>,
     )>,
+    /// The retained image a window texture copies its
+    /// rectangle out of, with the rectangle's offset in
+    /// source texels; `None` where the texture uploads
+    /// or binds its source whole.
+    crop: Option<(vk::Image, u32, u32)>,
     /// A component-routed view over a retained source,
     /// this scene's alone; the surface's own view
     /// stands untouched beside it.
@@ -529,12 +533,40 @@ impl Recorder {
         }?)
     }
 
-    fn guest_texture(&self, plan: &GuestTexturePlan) -> Result<GuestTextureObjects, RecorderError> {
+    /// The component mapping one four-lane selector
+    /// routes a view through, `None` for the plain
+    /// spelling.
+    fn routed_components(swizzle: u32) -> Option<vk::ComponentMapping> {
+        use vk::ComponentSwizzle as Lane;
+        match swizzle {
+            1 => Some(vk::ComponentMapping {
+                r: Lane::B,
+                g: Lane::G,
+                b: Lane::R,
+                a: Lane::A,
+            }),
+            2 => Some(vk::ComponentMapping {
+                r: Lane::A,
+                g: Lane::B,
+                b: Lane::G,
+                a: Lane::R,
+            }),
+            3 => Some(vk::ComponentMapping {
+                r: Lane::G,
+                g: Lane::B,
+                b: Lane::A,
+                a: Lane::R,
+            }),
+            _ => None,
+        }
+    }
+
+    fn guest_texture(&mut self, plan: &GuestTexturePlan) -> Result<GuestTextureObjects, RecorderError> {
         // An exact retained source binds its own image:
         // no upload stands, and the captured texels are
         // stale. A source that no longer stands refuses
         // rather than sampling a guessed surface.
-        if let Some(key) = plan.source {
+        if let Some(key) = plan.source.filter(|_| plan.window.is_none()) {
             let (image, view, _) = self
                 .guest_sample_source(key)
                 .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
@@ -542,42 +574,22 @@ impl Recorder {
             // components whole, as the decode routes its
             // lanes: the surface texels stand, only the
             // sample's lanes move.
-            let (view, owned_view) = if plan.swizzle == 0 {
-                (view, None)
-            } else {
-                use vk::ComponentSwizzle as Lane;
-                let components = match plan.swizzle {
-                    1 => vk::ComponentMapping {
-                        r: Lane::B,
-                        g: Lane::G,
-                        b: Lane::R,
-                        a: Lane::A,
-                    },
-                    2 => vk::ComponentMapping {
-                        r: Lane::A,
-                        g: Lane::B,
-                        b: Lane::G,
-                        a: Lane::R,
-                    },
-                    _ => vk::ComponentMapping {
-                        r: Lane::G,
-                        g: Lane::B,
-                        b: Lane::A,
-                        a: Lane::R,
-                    },
-                };
-                let routed = unsafe {
-                    self.device.create_image_view(
-                        &vk::ImageViewCreateInfo::default()
-                            .image(image)
-                            .view_type(vk::ImageViewType::TYPE_2D)
-                            .format(super::FORMAT)
-                            .components(components)
-                            .subresource_range(colour_range()),
-                        None,
-                    )
-                }?;
-                (routed, Some(routed))
+            let (view, owned_view) = match Self::routed_components(plan.swizzle) {
+                None => (view, None),
+                Some(components) => {
+                    let routed = unsafe {
+                        self.device.create_image_view(
+                            &vk::ImageViewCreateInfo::default()
+                                .image(image)
+                                .view_type(vk::ImageViewType::TYPE_2D)
+                                .format(super::FORMAT)
+                                .components(components)
+                                .subresource_range(colour_range()),
+                            None,
+                        )
+                    }?;
+                    (routed, Some(routed))
+                }
             };
             let sampler = match self.guest_sampler(plan.sampler) {
                 Ok(sampler) => sampler,
@@ -590,14 +602,34 @@ impl Recorder {
             };
             return Ok(GuestTextureObjects {
                 owned: None,
+                crop: None,
                 owned_view,
                 view,
                 sampler,
             });
         }
-        let (staging, staging_memory) =
-            self.host_buffer(plan.texels.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        self.write_host(staging_memory, &plan.texels)?;
+        // A window texture owns its image the same way
+        // and copies its rectangle out of the retained
+        // source at record; only an upload stages texels.
+        let crop = match (plan.source, plan.window) {
+            (Some(key), Some((dx, dy))) => {
+                let (image, _, _) = self
+                    .guest_sample_source(key)
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                Some((image, dx, dy))
+            }
+            _ => None,
+        };
+        let staging = if crop.is_some() {
+            None
+        } else {
+            let staging = self.take_host_buffer(
+                plan.texels.len() as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?;
+            self.write_host(staging.memory, &plan.texels)?;
+            Some(staging)
+        };
         let image = unsafe {
             self.device.create_image(
                 &vk::ImageCreateInfo::default()
@@ -622,36 +654,37 @@ impl Recorder {
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
         unsafe { self.device.bind_image_memory(image, image_memory, 0) }?;
-        let view = unsafe {
-            self.device.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(super::FORMAT)
-                    .subresource_range(colour_range()),
-                None,
-            )
-        }?;
+        let mut view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(super::FORMAT)
+            .subresource_range(colour_range());
+        if let Some(components) = Self::routed_components(plan.swizzle) {
+            view_info = view_info.components(components);
+        }
+        let view = unsafe { self.device.create_image_view(&view_info, None) }?;
         Ok(GuestTextureObjects {
-            owned: Some((image, image_memory, view, staging, staging_memory)),
+            owned: Some((image, image_memory, view, staging)),
+            crop,
             owned_view: None,
             view,
             sampler: self.guest_sampler(plan.sampler)?,
         })
     }
 
-    fn destroy_guest_texture(&self, texture: GuestTextureObjects) {
+    fn destroy_guest_texture(&mut self, texture: GuestTextureObjects) {
         unsafe {
             self.device.destroy_sampler(texture.sampler, None);
             if let Some(view) = texture.owned_view {
                 self.device.destroy_image_view(view, None);
             }
-            if let Some((image, image_memory, view, staging, staging_memory)) = texture.owned {
+            if let Some((image, image_memory, view, staging)) = texture.owned {
                 self.device.destroy_image_view(view, None);
                 self.device.destroy_image(image, None);
                 self.device.free_memory(image_memory, None);
-                self.device.destroy_buffer(staging, None);
-                self.device.free_memory(staging_memory, None);
+                if let Some(staging) = staging {
+                    self.release_host_buffer(staging);
+                }
             }
         }
     }
@@ -877,16 +910,13 @@ impl Recorder {
         self.guest_flight
     }
 
-    fn destroy_guest_objects(&self, objects: Vec<GuestObjects>) {
+    fn destroy_guest_objects(&mut self, objects: Vec<GuestObjects>) {
         for object in objects {
             for texture in object.textures {
                 self.destroy_guest_texture(texture);
             }
-            for (buffer, memory) in object.buffers {
-                unsafe {
-                    self.device.destroy_buffer(buffer, None);
-                    self.device.free_memory(memory, None);
-                }
+            for held in object.buffers {
+                self.release_host_buffer(held);
             }
         }
     }
@@ -950,34 +980,33 @@ impl Recorder {
         .try_into()
         .expect("four sets");
         let mut buffers = Vec::new();
-        let mut uniform =
-            |recorder: &Self, set: vk::DescriptorSet, bytes: &[u8]| -> Result<(), RecorderError> {
-                if bytes.is_empty() {
-                    return Ok(());
-                }
-                let (buffer, memory) = recorder
-                    .host_buffer(bytes.len() as u64, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-                buffers.push((buffer, memory));
-                recorder.write_host(memory, bytes)?;
-                let info = [vk::DescriptorBufferInfo::default()
-                    .buffer(buffer)
-                    .offset(0)
-                    .range(bytes.len() as u64)];
-                unsafe {
-                    recorder.device.update_descriptor_sets(
-                        &[vk::WriteDescriptorSet::default()
-                            .dst_set(set)
-                            .dst_binding(0)
-                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                            .buffer_info(&info)],
-                        &[],
-                    );
-                }
-                Ok(())
-            };
-        uniform(self, sets[0], &draw.vert_sa)?;
-        uniform(self, sets[1], &draw.frag_sa)?;
-        uniform(self, sets[3], &draw.clip_block)?;
+        for (set, bytes) in [
+            (sets[0], draw.vert_sa.as_slice()),
+            (sets[1], draw.frag_sa.as_slice()),
+            (sets[3], draw.clip_block.as_slice()),
+        ] {
+            if bytes.is_empty() {
+                continue;
+            }
+            let held =
+                self.take_host_buffer(bytes.len() as u64, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+            self.write_host(held.memory, bytes)?;
+            let info = [vk::DescriptorBufferInfo::default()
+                .buffer(held.buffer)
+                .offset(0)
+                .range(bytes.len() as u64)];
+            buffers.push(held);
+            unsafe {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&info)],
+                    &[],
+                );
+            }
+        }
         // The memory window beside each SA bank, at
         // binding 1, in the kind the window judgement
         // spelled: uniform where the block fits the
@@ -1002,10 +1031,11 @@ impl Recorder {
             } else {
                 vk::BufferUsageFlags::UNIFORM_BUFFER
             } | vk::BufferUsageFlags::TRANSFER_DST;
-            let (buffer, memory) = self.host_buffer(block.bytes.len() as u64, usage)?;
-            buffers.push((buffer, memory));
+            let held = self.take_host_buffer(block.bytes.len() as u64, usage)?;
+            let buffer = held.buffer;
+            self.write_host(held.memory, &block.bytes)?;
+            buffers.push(held);
             window_buffers[stage] = Some(buffer);
-            self.write_host(memory, &block.bytes)?;
             let info = [vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(0)
@@ -1064,13 +1094,13 @@ impl Recorder {
         for index in &draw.indices {
             geometry.extend_from_slice(&index.to_le_bytes());
         }
-        let (buffer, memory) = self.host_buffer(
+        let held = self.take_host_buffer(
             geometry.len() as u64,
             vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER,
         )?;
-        self.write_host(memory, &geometry)?;
-        buffers.push((buffer, memory));
-        let geometry = buffer;
+        self.write_host(held.memory, &geometry)?;
+        let geometry = held.buffer;
+        buffers.push(held);
 
         // The sampler pairs in binding order, every
         // fragment pair first and every vertex pair after
@@ -1546,6 +1576,13 @@ impl Recorder {
             // layout, each once whole before any draw
             // samples it; commit records that layout, so a
             // later scene transitions from where it stands.
+            // A window source transitions in its copy
+            // below and stands shader-read after it, the
+            // same layout commit records; this list names
+            // the sources already standing there so a
+            // window over one transitions from it, not from
+            // the layout recording began in.
+            let mut shader_read: Vec<vk::Image> = Vec::new();
             {
                 let mut sources: Vec<(vk::Image, vk::ImageLayout)> = Vec::new();
                 for draw in &plan.draws {
@@ -1554,7 +1591,9 @@ impl Recorder {
                         .iter()
                         .chain(&draw.vertex_textures)
                     {
-                        if let Some(key) = texture.source {
+                        if let Some(key) =
+                            texture.source.filter(|_| texture.window.is_none())
+                        {
                             let (image, _, layout) = self
                                 .guest_sample_source(key)
                                 .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
@@ -1592,6 +1631,7 @@ impl Recorder {
                             &transitions,
                         );
                     }
+                    shader_read.extend(sources.iter().map(|&(image, _)| image));
                     self.scene.note_prerender_op()?;
                 }
             }
@@ -1603,9 +1643,115 @@ impl Recorder {
                         .chain(&draw.vertex_textures)
                         .zip(&object.textures)
                     {
-                        let Some((image, _, _, staging, _)) = texture.owned else {
+                        let Some((image, _, _, ref staging)) = texture.owned else {
                             continue;
                         };
+                        if let Some((source, dx, dy)) = texture.crop {
+                            // The window copies out of its
+                            // retained source whole before
+                            // any draw samples it, and the
+                            // source returns to the
+                            // shader-read layout commit
+                            // records for it.
+                            let key = texture_plan
+                                .source
+                                .expect("a crop names its source");
+                            let from = if shader_read.contains(&source) {
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                            } else {
+                                self.guest_sample_source(key)
+                                    .ok_or(RecorderError::Refused(
+                                        PlanRefusal::GuestShape,
+                                    ))?
+                                    .2
+                            };
+                            self.device.cmd_pipeline_barrier(
+                                self.prerender,
+                                vk::PipelineStageFlags::ALL_COMMANDS,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &[
+                                    colour_barrier(
+                                        source,
+                                        from,
+                                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                    )
+                                    .src_access_mask(
+                                        vk::AccessFlags::MEMORY_READ
+                                            | vk::AccessFlags::MEMORY_WRITE,
+                                    )
+                                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+                                    colour_barrier(
+                                        image,
+                                        vk::ImageLayout::UNDEFINED,
+                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    )
+                                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+                                ],
+                            );
+                            let layers = vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            };
+                            self.device.cmd_copy_image(
+                                self.prerender,
+                                source,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &[vk::ImageCopy::default()
+                                    .src_subresource(layers)
+                                    .src_offset(vk::Offset3D {
+                                        x: dx as i32,
+                                        y: dy as i32,
+                                        z: 0,
+                                    })
+                                    .dst_subresource(layers)
+                                    .extent(vk::Extent3D {
+                                        width: texture_plan.width,
+                                        height: texture_plan.height,
+                                        depth: 1,
+                                    })],
+                            );
+                            self.device.cmd_pipeline_barrier(
+                                self.prerender,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::VERTEX_SHADER
+                                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &[
+                                    colour_barrier(
+                                        image,
+                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    )
+                                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                                    colour_barrier(
+                                        source,
+                                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    )
+                                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                                ],
+                            );
+                            if !shader_read.contains(&source) {
+                                shader_read.push(source);
+                            }
+                            self.scene.note_prerender_op()?;
+                            continue;
+                        }
+                        let Some(staging) = staging else {
+                            continue;
+                        };
+                        let staging = staging.buffer;
                         self.device.cmd_pipeline_barrier(
                             self.prerender,
                             vk::PipelineStageFlags::TOP_OF_PIPE,

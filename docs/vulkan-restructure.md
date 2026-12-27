@@ -2299,3 +2299,77 @@ whole named: the rest of the overlay, mixed and
 self-window servings remain owed. Swap gate: 0
 pass, 7 partial, 3 blocked. Speed gain zero on a
 phone, download no.
+
+A guest workload bench landed next: one six-pass
+synthetic chain - solid, blended compose, retained
+sample, multisample downscale, depth store, final
+sample - through both renderers whole on lavapipe,
+debug profile, a hundred rounds. Refounded
+synchronous 3.27ms a chain, deferred 2.97ms, proven
+2.80ms: the new path is slower on this host shape,
+named plainly, and no phone frame cost reads from
+host software Vulkan. Swap gate: 0 pass, 8 partial,
+2 blocked; phone proof and wgpu deletion are the
+blocked pair. Speed gain zero on a phone, download
+no.
+
+A window into a retained surface landed next, behind
+the same knob. A texture naming a rectangle inside
+one earlier retained colour surface at that surface's
+own row pitch, plain format both sides, copies the
+rectangle out of the retained image into its own
+image in the prerender and samples that, the source
+returning to the shader-read layout commit records
+and the stale captured bytes never painting; the
+meeting judgement prices the pitched guest span, not
+the tight texel count. Several surfaces meeting the
+window, another base format over a retained surface,
+a retained depth plane and the scene's own target
+still refuse whole named: the rest of the overlay,
+mixed and self-window servings remain owed.
+Pixel-exact on lavapipe against the proven chain for
+a 4x2 window four texels in and one row down a
+red/green surface, which refused as untight rows
+before this slice while the proven chain drew it; a
+window crossing the surface's edge refuses whole.
+Swap gate: 0 pass, 8 partial, 2 blocked. Speed gain
+zero on a phone, download no.
+
+Guest host buffers pool by exact shape landed next,
+behind the same knob, from the workload ledger: the
+deferred record segment stood at 1.19ms a chain of a
+1.31ms deferred total on lavapipe release, the fence
+wait only about 0.1ms, and every draw created and
+destroyed its uniform, geometry, window and staging
+buffers whole - four host buffer allocations a draw
+the proven path's rings never pay. Those buffers now
+retire into one pool keyed by exact size and usage,
+capped by count and bytes, taken whole by a later
+scene and counted created against reused in the
+summary; recycling stands only past the fence that
+named the buffer, and drop destroys the pool after
+idling. The same six-pass workload, lavapipe
+release, a hundred rounds a run: refounded deferred
+1.10-1.13ms a chain with a 0.99-1.03ms record
+segment, proven 1.12-1.21ms in the same runs, host
+buffers 5 created and 4819 reused; synchronous
+1.24-1.45ms. Host software Vulkan only: no phone
+frame cost reads from it, and the per-pass submit
+and fence the proven batch avoids remain the named
+structural difference. Swap gate: 0 pass, 8 partial,
+2 blocked. Speed gain zero on a phone, download no.
+
+Organisation, stated plainly: renderer/ stands at 64
+files and about 61.3k lines including tests, zero
+empty; the old vulkan/ tree stands at 351 files and
+92.8k lines, 141 of them emptied shells the snapshot
+push route cannot delete, beside gxm/ at 33 files and
+28.8k lines. The stale honesty lists now name what
+actually remains - guest shapes outside the recorded
+shape, the five verdict families no single scene
+spells, precedence pairs, a real workload's speed and
+phone proof - instead of the wiring that has since
+landed, and the swap gate header states the wired
+loop as it stands. Pure organisation: speed gain
+zero, download no, and no old file deleted before
+the swap gates pass.

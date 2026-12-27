@@ -116,12 +116,11 @@
 //! comparison; the verdict matrix covers sixteen families
 //! alone and in every feasible pair, beside clear/triangle
 //! pixels, and `dual_run::REMAINING` names what cannot be
-//! compared until recording wires to guest scenes), and
+//! compared yet), and
 //! `swap_gate` (the swap audit with each gate's counts:
 //! verdict and pixel dual-run, guest submission, present,
-//! chain finish, readback and graveyard partial, guest
-//! speed, phone proof and wgpu deletion blocked on
-//! wiring or proof that does not exist yet; and the
+//! chain finish, readback, graveyard and guest speed
+//! partial, phone proof and wgpu deletion blocked; and the
 //! shadow judge, the dual-run verdict tally over
 //! extracted facts), `recorder` (the first
 //! ash-owning file: device chosen by `device` judgement,

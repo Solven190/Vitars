@@ -18,31 +18,28 @@
 //! default, wgpu the first fallback tier, the software
 //! path serving refused chains.
 //!
-//! Against that path this tree is judgement plus one
-//! device-owning recorder and one guest wiring over it:
-//! `recorder` owns the ash device, queue and command
-//! pools and records governed clear, solid-triangle and
-//! textured-quad plans behind the knob, and `guest` plans
-//! one eligible guest scene shape whole through the
-//! governed shader, vertex, texture, state, transform,
-//! clip and uniform plans and records it end to end under
-//! a frame slot, pixel-exact against the proven renderer
-//! on lavapipe. Present judgement, quad recording and
-//! Android surface and swapchain ownership stand behind
-//! the knob, unwired to the frame loop and without the
-//! guest final GPU image, and a deferrable chain held
-//! across the guest frame with its predicted image
-//! presenting queued behind it and its finish draining
-//! at the next head; readback and writeback planes and
-//! the graveyard pools still have no refounded
-//! spelling to wire to, and most guest shapes refuse by
-//! name at the shape boundary. What
-//! can wire honestly today is the verdict: behind the
-//! `VITARS_RENDERER=refounded` knob, [`ShadowJudge`]
-//! extracts and judges every guest chain the proven
-//! renderer submits and tallies agreement against its
-//! outcome, while the proven renderer alone draws. The
-//! default run constructs no shadow and changes nothing.
+//! Against that path this tree now wires the whole
+//! loop behind the knob: `guest` plans eligible guest
+//! scenes whole through the governed shader, vertex,
+//! texture, state, transform, clip and uniform plans
+//! and records chains end to end, holding a deferrable
+//! final pass across the guest frame with its predicted
+//! final image presenting queued behind it, harvesting
+//! colour and depth readback at the finish, pooling
+//! retired images and host buffers by exact shape, and
+//! presenting through its own surface and swapchain;
+//! the Android frame loop selects it only under
+//! `VITARS_RENDERER=refounded`, the proven renderer
+//! alone drawing by default. What remains is named
+//! per gate below: the rest of the guest shape, the
+//! verdict families no single scene spells, a real
+//! workload's speed, phone proof, and wgpu deletion
+//! separate after it. Beside the wired path,
+//! [`ShadowJudge`] still extracts and judges every
+//! guest chain the proven renderer submits under the
+//! knob and tallies agreement against its outcome,
+//! while the proven renderer alone draws; the default
+//! run constructs no shadow and changes nothing.
 //! [`SWAP_GATES`] pins each gate's standing with its
 //! counts, so the swap cannot read greener than it is:
 //! no gate below is passed whole, and [`swap_ready`]
@@ -201,9 +198,15 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    through a component-routed view, the \
                    routed values asserted explicit where \
                    the proven chain binds it plain and \
-                   returns the unrouted colour",
+                   returns the unrouted colour, and a \
+                   window inside one retained surface at \
+                   its row pitch copies that rectangle \
+                   out of it, pixel-exact against the \
+                   proven chain, a window crossing the \
+                   edge refusing whole",
         owed: "the rest of the guest shape, and the overlay \
-               beyond the channel selector, mixed and \
+               beyond the channel selector and the \
+               single-surface window, mixed and \
                self-window sampled servings; the \
                Android frame loop wires the shape that stands \
                behind the knob alone, holding a deferrable \
@@ -330,14 +333,24 @@ pub const SWAP_GATES: &[SwapGate] = &[
     },
     SwapGate {
         name: "speed old against new on guest scenes",
-        status: GateStatus::Blocked,
-        evidence: "one eligible guest scene shape benches old \
-                   against new on lavapipe only (host software \
-                   Vulkan, reused instances); no guest workload, \
-                   chain or phone frame cost exists to read",
-        owed: "the same guest workload through both renderers with \
-               the per-frame cost ledger compared, then phone frame \
-               times; host and lavapipe numbers never stand in",
+        status: GateStatus::Partial,
+        evidence: "a six-pass synthetic workload - solid, blended \
+                   compose, retained sample, multisample \
+                   downscale, depth store, final sample - \
+                   benches old against new on lavapipe only, \
+                   a hundred rounds: debug refounded \
+                   synchronous 3.27ms a chain, deferred \
+                   2.97ms, proven 2.80ms; release deferred \
+                   1.10-1.13ms with a 0.99-1.03ms record \
+                   segment against proven 1.12-1.21ms in the \
+                   same runs after guest host buffers pooled \
+                   by exact shape (5 created, 4819 reused), \
+                   the record segment down from 1.19ms; \
+                   host software Vulkan, no phone frame \
+                   cost read from it",
+        owed: "a real guest workload's per-frame cost ledger \
+               compared, then phone frame times; host and \
+               lavapipe numbers never stand in",
     },
     SwapGate {
         name: "phone proof",
@@ -521,7 +534,7 @@ mod tests {
                 "wgpu deletion",
             ]
         );
-        // Seven partial gates, three blocked on wiring or
+        // Eight partial gates, two blocked on wiring or
         // proof that does not exist yet, none
         // passed: the checklist cannot read greener.
         let count = |status| {
@@ -531,8 +544,8 @@ mod tests {
                 .count()
         };
         assert_eq!(count(GateStatus::Pass), 0);
-        assert_eq!(count(GateStatus::Partial), 7);
-        assert_eq!(count(GateStatus::Blocked), 3);
+        assert_eq!(count(GateStatus::Partial), 8);
+        assert_eq!(count(GateStatus::Blocked), 2);
         for gate in SWAP_GATES {
             assert!(gate.evidence.len() > 40, "{}", gate.name);
             assert!(gate.owed.len() > 40, "{}", gate.name);
