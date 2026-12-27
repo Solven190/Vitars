@@ -8,8 +8,8 @@
 use super::scene_convert_record::record_convert_push;
 use super::scene_plan_scene::PlannedScene;
 use super::scene_plan_texture::ColourSamplePlan;
-use super::scene_record_host::RecordHost;
 use super::scene_resources::SceneResources;
+use super::scene_state::GxmState;
 use ash::vk;
 
 /// Convert one self window out of the colour attachment,
@@ -20,7 +20,7 @@ use ash::vk;
 /// `record`'s safety contract.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn record_self_convert(
-    host: &impl RecordHost,
+    state: &GxmState,
     d: &ash::Device,
     command: vk::CommandBuffer,
     planned: &PlannedScene,
@@ -73,7 +73,7 @@ pub(crate) unsafe fn record_self_convert(
         vk::ImageLayout::UNDEFINED,
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     );
-    let convert = &host.colour_converts()[*convert];
+    let convert = &state.colour_converts[*convert];
     let pass_begin = vk::RenderPassBeginInfo::default()
         .render_pass(convert.render_pass)
         .framebuffer(framebuffer)

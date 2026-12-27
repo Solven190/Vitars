@@ -6,7 +6,7 @@
 //! `docs/vulkan-restructure.md`, gate 3).
 
 use super::scene_plan_scene::PlannedScene;
-use super::scene_record_host::RecordHost;
+use super::scene_state::GxmState;
 use ash::vk;
 
 /// Draw the composition seed inside the begun pass, so
@@ -17,7 +17,7 @@ use ash::vk;
 /// recording is on the live command buffer inside
 /// `record`'s safety contract.
 pub(crate) unsafe fn record_seed_draw(
-    host: &impl RecordHost,
+    state: &GxmState,
     d: &ash::Device,
     command: vk::CommandBuffer,
     planned: &PlannedScene,
@@ -30,7 +30,7 @@ pub(crate) unsafe fn record_seed_draw(
         // compose onto it and the resolve returns uncovered
         // texels exactly as retained.
         if let Some((index, set)) = seed_set {
-            let seed = &host.seed_pipelines()[index];
+            let seed = &state.seed_pipelines[index];
             d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, seed.pipeline);
             d.cmd_bind_descriptor_sets(
                 command,

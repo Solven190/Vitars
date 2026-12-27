@@ -13,11 +13,11 @@ use super::scene_plan_texture::ColourSamplePlan;
 use super::scene_record_barriers::record_colour_barrier;
 use super::scene_record_barriers::record_depth_barrier;
 use super::scene_record_barriers::record_memory_barrier;
-use super::scene_record_host::RecordHost;
 use super::scene_resources::SceneResources;
 use super::scene_resources::SceneTexture;
 use super::scene_scratch_record::record_scratch_copies;
 use super::scene_scratch_record::record_scratch_write_barrier;
+use super::scene_state::GxmState;
 use super::translate::depth_aspect;
 use ash::vk;
 
@@ -28,7 +28,7 @@ use ash::vk;
 /// inside `record`'s safety contract.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn record_conversions(
-    host: &impl RecordHost,
+    state: &GxmState,
     d: &ash::Device,
     command: vk::CommandBuffer,
     planned: &PlannedScene,
@@ -120,7 +120,7 @@ pub(crate) unsafe fn record_conversions(
                 })
                 .collect();
             record_scratch_copies(
-                host,
+                state,
                 d,
                 command,
                 res,
@@ -195,7 +195,7 @@ pub(crate) unsafe fn record_conversions(
                     }
                 }
                 for (group, set) in patch.iter().zip(patch_sets) {
-                    let held = &host.plane_patches()[group.pipeline];
+                    let held = &state.plane_patches[group.pipeline];
                     d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, held.pipeline);
                     d.cmd_bind_descriptor_sets(
                         command,
@@ -260,7 +260,7 @@ pub(crate) unsafe fn record_conversions(
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     *image,
                 );
-                let held = &host.guest_decodes()[decode.pipeline];
+                let held = &state.guest_decodes[decode.pipeline];
                 let pass_begin = vk::RenderPassBeginInfo::default()
                     .render_pass(held.render_pass)
                     .framebuffer(*framebuffer)
@@ -424,7 +424,7 @@ pub(crate) unsafe fn record_conversions(
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 *image,
             );
-            let convert = &host.colour_converts()[*convert];
+            let convert = &state.colour_converts[*convert];
             let pass_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(convert.render_pass)
                 .framebuffer(*framebuffer)
@@ -511,7 +511,7 @@ pub(crate) unsafe fn record_conversions(
             else {
                 continue;
             };
-            let convert = &host.depth_converts()[sample.convert];
+            let convert = &state.depth_converts[sample.convert];
             record_depth_barrier(
                 d,
                 command,

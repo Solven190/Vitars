@@ -8,9 +8,9 @@
 use super::scene_plan::ColourStart;
 use super::scene_plan_scene::PlannedScene;
 use super::scene_record_barriers::record_colour_barrier;
-use super::scene_record_host::RecordHost;
 use super::scene_resources::SceneResources;
 use super::scene_self_convert::record_self_convert;
+use super::scene_state::GxmState;
 use ash::vk;
 
 /// Convert every self window the reader sees as the pass
@@ -21,7 +21,7 @@ use ash::vk;
 /// safety contract.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn record_self_start(
-    host: &impl RecordHost,
+    state: &GxmState,
     d: &ash::Device,
     command: vk::CommandBuffer,
     planned: &PlannedScene,
@@ -90,7 +90,7 @@ pub(crate) unsafe fn record_self_start(
                 );
             }
             for &index in &planned.self_start {
-                record_self_convert(host, d, command, planned, res, convert_sets, index);
+                record_self_convert(state, d, command, planned, res, convert_sets, index);
             }
             record_colour_barrier(
                 d,

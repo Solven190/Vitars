@@ -9,20 +9,17 @@
 //! and one state's plan stand in the target tree
 //! (`scene_draw_loop`, `scene_draw_plan`,
 //! `scene_draw_vertices`, `scene_draw_gate`,
-//! `scene_draw_state`, `scene_draw_state_plan`).
-//! What they cannot own yet is the state behind a
-//! handful of steps, because that state still lives
-//! in the old tree: the vertex cache a geometry
-//! probe answers from, the sampler and pipeline
-//! caches, the
-//! plan spares and timing split, and the clip
-//! verdict's pair key. Each is one method here,
-//! called at exactly the point planning always
+//! `scene_draw_state`, `scene_draw_state_plan`), and
+//! so do the owners behind every step here - the
+//! vertex cache, the sampler and pipeline caches,
+//! the plan spares and timing split and the clip
+//! verdict (the ownership and chain slice). The seam
+//! stays only so the sequencing oracle can drive a
+//! recording host and pin the call order; each method
+//! is called at exactly the point planning always
 //! called it, so refusal precedence, cache contents
-//! and bind order are unchanged. As those owners
-//! move into the target tree, methods leave this
-//! trait one by one; at the swap the trait itself
-//! goes, and planning drives the renderer state
+//! and bind order are unchanged. At the swap the
+//! trait goes and planning drives the renderer state
 //! directly.
 
 use std::sync::Arc;

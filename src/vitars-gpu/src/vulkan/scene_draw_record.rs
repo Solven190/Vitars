@@ -12,9 +12,9 @@ use super::draw::DrawSync;
 use super::draw::DynamicOffsets;
 use super::scene_plan_scene::PlannedScene;
 use super::scene_record_barriers::record_colour_barrier;
-use super::scene_record_host::RecordHost;
 use super::scene_resources::SceneResources;
 use super::scene_self_convert::record_self_convert;
+use super::scene_state::GxmState;
 use ash::vk;
 
 /// Record every planned draw in order, counting the binds
@@ -23,7 +23,7 @@ use ash::vk;
 /// inside `record`'s safety contract.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn record_draws(
-    host: &impl RecordHost,
+    state: &GxmState,
     d: &ash::Device,
     command: vk::CommandBuffer,
     planned: &PlannedScene,
@@ -67,7 +67,7 @@ pub(crate) unsafe fn record_draws(
                     colour_attachment,
                 );
                 for &index in &draw.self_refills {
-                    record_self_convert(host, d, command, planned, res, convert_sets, index);
+                    record_self_convert(state, d, command, planned, res, convert_sets, index);
                 }
                 record_colour_barrier(
                     d,
@@ -242,7 +242,7 @@ pub(crate) unsafe fn record_draws(
                 d.cmd_begin_render_pass(command, &resume_begin, vk::SubpassContents::INLINE);
                 dest_copied = true;
             }
-            let cached = &host.guest_pipelines()[draw.pipeline];
+            let cached = &state.pipeline.pipelines[draw.pipeline];
             sync.record(
                 d,
                 command,

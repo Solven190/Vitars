@@ -1124,9 +1124,78 @@ records no regression claim in either direction
 and no speed claim at all. These are host
 numbers; they say nothing about Mali-G57 or
 phone frame times, and the swap's speed verdict
-still belongs to the phone at gate 7. Next:
-moving the remaining ownership and chain work
-named above; the swap stays gated on that, and
-on gates 2 to 5 green on the exact tree being
-committed, with this measurement re-run on that
-tree.
+still belongs to the phone at gate 7. The
+remaining ownership and the chain work landed
+next, the largest coherent group left, as recorded
+splits of `scene.rs` so each file stays inside its
+budget: the renderer and its outcomes and chain
+timing in `scene_renderer.rs`, the state it owns
+across scenes in `scene_state.rs`, the live state
+and graveyard in `scene_live_state.rs`, the vertex
+and sampler ownership in `scene_vertex_cache.rs`
+and `scene_seed_pipeline.rs`, the clip verdict in
+`scene_clip_verdict.rs`, the pass cache and shape
+in `scene_pass_cache.rs` and `scene_pass_shape.rs`,
+the pooled scene and converted resources and the
+retained images in `scene_resource_pool.rs`,
+`scene_converted_pool.rs` and
+`scene_retained_images.rs`, the descriptor set
+infos and sets in `scene_set_infos.rs` and
+`scene_sets.rs`, the auxiliary pipeline families'
+creation and cache ownership - colour conversion,
+guest decode and encode, depth expansion, seed and
+alpha fix, plane patch, the raw-MSAA expansion and
+the conversion counting - in
+`scene_colour_convert.rs`, `scene_guest_decode.rs`,
+`scene_guest_encode.rs`, `scene_depth_expand.rs`,
+`scene_seed_pipeline.rs`, `scene_seed_setup.rs`,
+`scene_mixed_patch.rs`, `scene_msaa_raw.rs` and
+`scene_conversion_count.rs`, readback and
+materialisation in `scene_readback.rs`,
+`scene_depth_readback.rs` and
+`scene_depth_handoff.rs`, the dry run and surface
+diagnostics in `scene_dry_run.rs`,
+`scene_surface_diag.rs` and
+`scene_surface_stats.rs`, the texture images and
+resident blob in `scene_texture_images.rs` and
+`scene_resident_blob.rs`, the guest pipeline entry
+in `scene_pipeline_entry.rs`, and the chain whole:
+entry, draw, start, commit, register, pending and
+deferral, retention, materialise, probe and timing
+in the `scene_chain_*` files, with scene submit,
+tail and finish in `scene_submit.rs`,
+`scene_tail.rs` and `scene_finish.rs`, and the
+plan entry with the host implementations in
+`scene_plan_entry.rs`. The seams shrank by the
+move: the record host trait is gone, recording
+reads the auxiliary caches from the renderer state
+directly and submit calls it whole, and the three
+planning host traits now stand between target-tree
+owners only, kept so the sequencing oracle can
+drive a recording host and pin the call order; they
+go at the swap. The bodies are the old bodies with
+only imports, visibility and formatting changed, so
+refusal precedence, names and counts, log
+spellings, cache contents, bind order, submit and
+finish order and destroy order are unchanged; three
+new oracle tests pin the deferral gate's precedence
+and cap edge, the plan-time rest saturating and
+conversion counting deduping one spelling, with
+fail-before proof that shifting the cap edge fails
+its pin, and the dual-run harness compares the same
+scenes through the moved chain, zero pixel and
+refusal differences on lavapipe. Recorded as
+staying in the old tree: the emptied shells push
+tooling cannot delete in the same commit, the oracle
+test tree and the import hub it spells through, and
+the test-only texel codec and state test files; no
+renderer behaviour stands there any more. Next: the
+swap itself, gated on gates 2 to 5 green on the
+exact tree being committed - the oracle suite and
+dual-run on lavapipe, workspace Clippy clean, and
+the gate 5 measurement re-run on that tree - then
+one big commit deleting the old tree and the three
+planning host traits with it, CI green after push,
+and phone proof at gate 7 before anything else is
+removed; wgpu deletion stays gate 8, separately,
+with fresh say-so.

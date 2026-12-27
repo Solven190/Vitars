@@ -29,8 +29,5 @@ mod texture_shape_gate;
 mod texture_stage;
 mod texture_upload_record;
 
-pub(super) use crate::vulkan::texture_cache::{
-    CachedTextureImage, TEXTURE_CACHE_CAP_BYTES, TextureCache, TextureMissReasons,
-};
 #[cfg(test)]
 pub(super) use crate::vulkan::texture_cache::{EVICTED_RING_CAP, TextureCacheKey};

@@ -5,24 +5,21 @@
 //!
 //! `plan_scene_sequence` in `scene_plan_sequence` owns
 //! the order a scene is judged and planned in: every
-//! gate, refusal and log spelling in that order. What
-//! it cannot own yet is the state behind a handful of
-//! steps, because that state still lives in the old
-//! tree: the retained depth stores a hand-off resolves
-//! against, the auxiliary expansion and render-pass
-//! caches, the plan spares and the clip verdict. The
-//! self-window judgement stands in the target tree
-//! (`scene_self_window`) and sequencing calls it
-//! whole. The draw and state
-//! sub-plans stand in the target tree and sequencing
-//! calls their loop whole; the state they drive is
-//! the `scene_draw_host` seam this trait extends.
-//! Each remaining step is one method
-//! here, called at exactly the point sequencing always
-//! called it, so refusal precedence, cache contents
-//! and bind order are unchanged. As those owners move
-//! into the target tree, methods leave this trait one
-//! by one; at the swap the trait itself goes, and
+//! gate, refusal and log spelling in that order. The
+//! owners behind every step here - the retained depth
+//! stores, the auxiliary expansion and render-pass
+//! caches, the plan spares and the clip verdict -
+//! stand in the target tree too (the ownership and
+//! chain slice); the seam stays only so the
+//! sequencing oracle can drive a recording host and
+//! pin the call order. The draw and state sub-plans
+//! stand in the target tree and sequencing calls
+//! their loop whole; the state they drive is the
+//! `scene_draw_host` seam this trait extends. Each
+//! step is one method here, called at exactly the
+//! point sequencing always called it, so refusal
+//! precedence, cache contents and bind order are
+//! unchanged. At the swap the trait goes and
 //! sequencing drives the renderer state directly.
 
 use ash::vk;

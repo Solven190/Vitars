@@ -6,7 +6,7 @@
 //! variant and the pushed mode cannot disagree.
 
 use super::VulkanError;
-use super::gxm::GxmFinalImage;
+use super::scene_renderer::GxmFinalImage;
 use super::screen::{PresentOutcome, Presentation};
 use super::screen_quad::{SceneVertex, check_scene, create_scene_pipeline};
 use super::screen_scene::create_scene;

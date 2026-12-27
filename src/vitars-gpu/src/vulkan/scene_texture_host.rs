@@ -8,22 +8,18 @@
 //! (`scene_texture_plan`, `scene_texture_hit`,
 //! `scene_direct_plan`, `scene_convert_plan`,
 //! `scene_depth_plan`, `scene_sample_plan`,
-//! `scene_seed_plan` and the judgements they read).
-//! What they cannot own yet is the state behind a
-//! handful of steps, because that state still lives
-//! in the old tree: the retained colour and depth
-//! stores, the auxiliary conversion pipeline caches
-//! and the convert support judged at creation. The
-//! self-window sampled-surface planning stands in
-//! the target tree (`scene_self_window_plan`) and
-//! texture planning calls it whole. Each is one
-//! method here, called at exactly the point planning
-//! always called it, so refusal precedence, cache
-//! contents and bind order are unchanged. As those
-//! owners move into the target tree, methods leave
-//! this trait one by one; at the swap the trait
-//! itself goes, and planning drives the renderer
-//! state directly.
+//! `scene_seed_plan` and the judgements they read),
+//! and so do the owners behind every step here - the
+//! retained colour and depth stores, the auxiliary
+//! conversion pipeline caches and the convert support
+//! judged at creation (the ownership and chain
+//! slice). The seam stays only so the sequencing
+//! oracle can drive a recording host and pin the call
+//! order; each method is called at exactly the point
+//! planning always called it, so refusal precedence,
+//! cache contents and bind order are unchanged. At
+//! the swap the trait goes and planning drives the
+//! renderer state directly.
 
 use std::cell::RefCell;
 

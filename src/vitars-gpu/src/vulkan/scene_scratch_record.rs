@@ -10,8 +10,8 @@ use super::scene_plan_texture::scratch_fill_bytes;
 use super::scene_plan_texture::scratch_spans_race;
 use super::scene_record_barriers::record_colour_barrier;
 use super::scene_record_barriers::record_memory_barrier;
-use super::scene_record_host::RecordHost;
 use super::scene_resources::SceneResources;
+use super::scene_state::GxmState;
 use ash::vk;
 
 /// Land every part in the scratch buffer in pass order,
@@ -20,7 +20,7 @@ use ash::vk;
 /// buffer inside `record`'s safety contract.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn record_scratch_copies(
-    host: &impl RecordHost,
+    state: &GxmState,
     d: &ash::Device,
     command: vk::CommandBuffer,
     res: &SceneResources,
@@ -113,7 +113,7 @@ pub(crate) unsafe fn record_scratch_copies(
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     copy.source.image,
                 );
-                let held = &host.guest_encodes()[*pipeline];
+                let held = &state.guest_encodes[*pipeline];
                 d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, held.pipeline);
                 d.cmd_bind_descriptor_sets(
                     command,

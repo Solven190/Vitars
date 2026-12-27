@@ -12,10 +12,10 @@ use super::scene_plan::SeedPlan;
 use super::scene_plan_scene::PlannedScene;
 use super::scene_record_barriers::record_colour_barrier;
 use super::scene_record_barriers::record_memory_barrier;
-use super::scene_record_host::RecordHost;
 use super::scene_resources::SceneResources;
 use super::scene_scratch_record::record_scratch_copies;
 use super::scene_scratch_record::record_scratch_write_barrier;
+use super::scene_state::GxmState;
 use ash::vk;
 
 /// Seed the pass from the planned start - adopted in
@@ -27,7 +27,7 @@ use ash::vk;
 /// contract.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn record_seed(
-    host: &impl RecordHost,
+    state: &GxmState,
     d: &ash::Device,
     command: vk::CommandBuffer,
     planned: &PlannedScene,
@@ -118,7 +118,8 @@ pub(crate) unsafe fn record_seed(
                         .zip(seed_encode_sets)
                         .map(|(copy, set)| match (copy.encode, set) {
                             (Some(spec), Some(set)) => Some((
-                                host.guest_encodes()
+                                state
+                                    .guest_encodes
                                     .iter()
                                     .position(|held| held.spec == spec)
                                     .expect("seed encode probed at chain start"),
@@ -128,7 +129,7 @@ pub(crate) unsafe fn record_seed(
                         })
                         .collect();
                     record_scratch_copies(
-                        host,
+                        state,
                         d,
                         command,
                         res,
@@ -142,7 +143,7 @@ pub(crate) unsafe fn record_seed(
                         vk::PipelineStageFlags::FRAGMENT_SHADER,
                         vk::AccessFlags::SHADER_READ,
                     );
-                    let held = &host.guest_decodes()[pipeline];
+                    let held = &state.guest_decodes[pipeline];
                     (held.render_pass, held.pipeline, held.layout)
                 }
                 SeedPlan::Convert { source, .. } => {
@@ -157,7 +158,7 @@ pub(crate) unsafe fn record_seed(
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         source.image,
                     );
-                    let held = &host.colour_converts()[pipeline];
+                    let held = &state.colour_converts[pipeline];
                     (held.render_pass, held.pipeline, held.layout)
                 }
             };

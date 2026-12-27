@@ -7,8 +7,8 @@
 
 use super::scene_plan_scene::PlannedScene;
 use super::scene_record_barriers::record_colour_barrier;
-use super::scene_record_host::RecordHost;
 use super::scene_resources::SceneResources;
+use super::scene_state::GxmState;
 use ash::vk;
 
 /// Expand the raw samples into the retained grid, each
@@ -19,7 +19,7 @@ use ash::vk;
 /// buffer inside `record`'s safety contract.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn record_expand(
-    host: &impl RecordHost,
+    state: &GxmState,
     d: &ash::Device,
     command: vk::CommandBuffer,
     planned: &PlannedScene,
@@ -66,7 +66,7 @@ pub(crate) unsafe fn record_expand(
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 retained,
             );
-            let expand = &host.expands()[index];
+            let expand = &state.expands[index];
             let pass_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(expand.render_pass)
                 .framebuffer(expand_framebuffer)

@@ -18,11 +18,11 @@ use super::scene_draw_record::record_draws;
 use super::scene_expand_record::record_expand;
 use super::scene_plan::ColourStart;
 use super::scene_plan_scene::PlannedScene;
-use super::scene_record_host::RecordHost;
 use super::scene_resources::SceneResources;
 use super::scene_seed_draw_record::record_seed_draw;
 use super::scene_seed_record::record_seed;
 use super::scene_self_start_record::record_self_start;
+use super::scene_state::GxmState;
 use super::scene_texture_upload_record::record_texture_uploads;
 use super::scene_window_fill_record::record_window_fills;
 use super::translate::ColourKind;
@@ -30,7 +30,7 @@ use ash::vk;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_scene(
-    host: &impl RecordHost,
+    state: &GxmState,
     device: &Device,
     planned: &PlannedScene,
     res: &SceneResources,
@@ -75,7 +75,7 @@ pub(crate) fn record_scene(
     unsafe {
         record_window_fills(d, command, planned, res);
         let mut scratch_used = record_conversions(
-            host,
+            state,
             d,
             command,
             planned,
@@ -85,7 +85,7 @@ pub(crate) fn record_scene(
             encode_sets,
         );
         scratch_used = record_seed(
-            host,
+            state,
             d,
             command,
             planned,
@@ -109,7 +109,7 @@ pub(crate) fn record_scene(
         record_alpha_fix(d, command, planned, alpha_fix);
 
         record_self_start(
-            host,
+            state,
             d,
             command,
             planned,
@@ -166,9 +166,9 @@ pub(crate) fn record_scene(
         // render half begins at the pass.
         res.commands.begin_render();
         d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
-        record_seed_draw(host, d, command, planned, seed_set);
+        record_seed_draw(state, d, command, planned, seed_set);
         binds = record_draws(
-            host,
+            state,
             d,
             command,
             planned,
@@ -185,7 +185,7 @@ pub(crate) fn record_scene(
 
         record_direct_returns(d, command, planned, res);
 
-        record_expand(host, d, command, planned, res, store_colour, expand_set);
+        record_expand(state, d, command, planned, res, store_colour, expand_set);
 
         record_colour_store(
             d,

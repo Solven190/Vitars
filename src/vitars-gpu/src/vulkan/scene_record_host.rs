@@ -1,34 +1,20 @@
-//! Scene recording host: the cached auxiliary
-//! pipelines recording binds, named as one seam.
+//! The cached auxiliary pipeline entries recording
+//! binds: seed, alpha-fix, expansion and guest encode.
 //! Recorded split of `scene.rs` (the restructure's
 //! record-sequencing slice, `docs/vulkan-restructure.md`,
 //! gate 3).
 //!
-//! The record sequencing inside both command halves
-//! stands in the target tree (`scene_record` and the
-//! record spellings it calls in order). What it cannot
-//! own yet is the caches behind the pipelines it
-//! binds, because their creation and ownership still
-//! live in the old tree: the guest pipelines, the
-//! colour and depth conversions, the guest decodes
-//! and encodes, the plane patches, the composition
-//! seeds and the per-sample expansions. Each cache is
-//! one method here, read at exactly the point
-//! recording always read it, so bind order, counts
-//! and the draw calls are unchanged. The entry types
-//! recording names stand here with the seam; their
-//! creation stays with the auxiliary families. As
-//! those owners move into the target tree, methods
-//! leave this trait one by one; at the swap the trait
-//! itself goes, and recording drives the renderer
-//! state directly.
+//! The entry types stand here; their creation and
+//! cache ownership stand with the auxiliary families
+//! (`scene_seed_pipeline`, `scene_depth_expand`,
+//! `scene_guest_encode`), and recording reads the
+//! caches from the renderer state directly - the
+//! record host seam that once named them is gone
+//! (the ownership and chain slice).
 
 use ash::vk;
 
-use super::pipeline_cache::CachedPipeline;
 use super::scene_plan_surface::GuestEncodeSpec;
-use super::scene_plane_patch::CachedPlanePatch;
-use super::scene_sample_plan::{CachedColourConvert, CachedDepthConvert, CachedGuestDecode};
 use super::translate::ColourKind;
 
 /// One cached composition-seed pipeline, by sample count and
@@ -138,34 +124,4 @@ impl CachedGuestEncode {
             device.destroy_pipeline(self.pipeline, None);
         }
     }
-}
-
-/// The cached pipelines scene recording binds. Every
-/// method is read at the one point recording always
-/// reached it; recording creates nothing.
-pub(crate) trait RecordHost {
-    /// The guest pipelines, by the index a planned
-    /// draw names.
-    fn guest_pipelines(&self) -> &[CachedPipeline];
-
-    /// The cached colour conversion pipelines.
-    fn colour_converts(&self) -> &[CachedColourConvert];
-
-    /// The cached depth conversion pipelines.
-    fn depth_converts(&self) -> &[CachedDepthConvert];
-
-    /// The cached guest decode pipelines.
-    fn guest_decodes(&self) -> &[CachedGuestDecode];
-
-    /// The cached guest encode pipelines.
-    fn guest_encodes(&self) -> &[CachedGuestEncode];
-
-    /// The cached plane patch pipelines.
-    fn plane_patches(&self) -> &[CachedPlanePatch];
-
-    /// The cached composition-seed pipelines.
-    fn seed_pipelines(&self) -> &[CachedSeed];
-
-    /// The cached per-sample expansion pipelines.
-    fn expands(&self) -> &[CachedExpand];
 }
