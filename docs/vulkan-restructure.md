@@ -701,5 +701,58 @@ shader bodies, which the wgpu present scaler also spells; the
 emptied `swapchain.rs` and `draw_sync.rs` stay as shells until the
 swap deletes the old tree, because push tooling cannot delete
 them in the same commit. Every target-tree file now stands beside
-the old renderer, which is still the default; the dual-run pixel
-and refusal comparison of gate 4 is next, before any swap.
+the old renderer, which is still the default.
+
+Gate 4's dual-run harness landed next, with its coverage
+stated exactly because the honest shape matters: there is
+still one renderer, the target-tree modules called through
+the old tree's re-exports, so no scene can yet run through
+an old renderer and a new renderer, and comparing a path
+against itself would prove nothing. What the harness
+(`gxm/tests/dual_run_tests.rs`) compares, pixel for pixel
+and refusal for refusal with the refusal counts tallied
+scene by scene in the contract's own slots, is every
+genuinely independent spelling of the same guest work the
+tree carries: 25 drawn oracle scenes (solid, blend, cull,
+stencil, viewport, region clip, SA uniforms, texture
+address modes and border, cube, gamma, float and raw64
+targets, MSAA 2x, depth order, colour mask, the three
+destination-read spellings, guest-memory windows in both
+stages, a vertex sampler, generated mips, a line list)
+each cold against warm on one renderer, so cache hits
+answer where misses answered, and single-scene entry
+against one-pass chain on a fresh renderer, so chain
+judgement, substitution, retained registration and commit
+answer where the direct plan answered; 12 refused scenes
+single against chain plus NoTarget and DestinationBlend
+cold against warm (a chain skips or reclassifies those
+passes before planning) and an empty scene cold against
+warm, naming 14 of the 21 refusal families; and 4
+multi-pass chains against their single-scene spelling
+(sampling an earlier target against uploading its bytes,
+composing onto a retained target and over a backdrop
+against in-pass draws, a depth hand-off against in-pass
+depth). 69 comparisons, zero pixel byte differences, zero
+refusal differences, refusal counts identical slot by
+slot on lavapipe, with fail-before proof that the harness
+catches an injected pixel, length and refusal difference
+and a real red-against-green scene difference at its exact
+byte count. Not covered, named plainly: the DepthLoad,
+StoreWindow, ClipFixup, Texture, StencilState,
+DiagnosticKnob and ChainShape families have no scene in
+the harness (device-dependent, process-cached, chain-only
+or not yet spelled as an oracle fixture), and planning
+and judging a scene, the record sequencing inside each
+command half, and the overlay, mixed, self-window and
+dest-input sampled-surface cases still have exactly one
+spelling, in the old tree, so they cannot be dual-run
+until those responsibilities move into the target modules
+or the swap deletes their old spelling. Gate 4 is
+therefore evidence and harness, not yet the old-against-
+new comparison its gate text describes; that comparison
+becomes possible only when a second spelling exists, and
+the harness scene list is what it will be held to. Next:
+gate 5's speed measurement, the ignored benches and the
+per-frame cost ledger, and moving the remaining
+single-spelling responsibilities named above; the swap
+stays gated on both.

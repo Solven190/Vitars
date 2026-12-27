@@ -255,6 +255,7 @@ mod chain_tests;
 mod depth_only_tests;
 mod depth_tests;
 mod draw_state_tests;
+mod dual_run_tests;
 mod driver_cache_tests;
 mod gamma_stencil_pin_tests;
 mod host_draw_tests;
