@@ -186,6 +186,10 @@ struct GuestTextureObjects {
         vk::Buffer,
         vk::DeviceMemory,
     )>,
+    /// A component-routed view over a retained source,
+    /// this scene's alone; the surface's own view
+    /// stands untouched beside it.
+    owned_view: Option<vk::ImageView>,
     view: vk::ImageView,
     sampler: vk::Sampler,
 }
@@ -531,13 +535,64 @@ impl Recorder {
         // stale. A source that no longer stands refuses
         // rather than sampling a guessed surface.
         if let Some(key) = plan.source {
-            let (_, view, _) = self
+            let (image, view, _) = self
                 .guest_sample_source(key)
                 .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+            // The four-lane selector routes the view's
+            // components whole, as the decode routes its
+            // lanes: the surface texels stand, only the
+            // sample's lanes move.
+            let (view, owned_view) = if plan.swizzle == 0 {
+                (view, None)
+            } else {
+                use vk::ComponentSwizzle as Lane;
+                let components = match plan.swizzle {
+                    1 => vk::ComponentMapping {
+                        r: Lane::B,
+                        g: Lane::G,
+                        b: Lane::R,
+                        a: Lane::A,
+                    },
+                    2 => vk::ComponentMapping {
+                        r: Lane::A,
+                        g: Lane::B,
+                        b: Lane::G,
+                        a: Lane::R,
+                    },
+                    _ => vk::ComponentMapping {
+                        r: Lane::G,
+                        g: Lane::B,
+                        b: Lane::A,
+                        a: Lane::R,
+                    },
+                };
+                let routed = unsafe {
+                    self.device.create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(image)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(super::FORMAT)
+                            .components(components)
+                            .subresource_range(colour_range()),
+                        None,
+                    )
+                }?;
+                (routed, Some(routed))
+            };
+            let sampler = match self.guest_sampler(plan.sampler) {
+                Ok(sampler) => sampler,
+                Err(why) => {
+                    if let Some(view) = owned_view {
+                        unsafe { self.device.destroy_image_view(view, None) };
+                    }
+                    return Err(why);
+                }
+            };
             return Ok(GuestTextureObjects {
                 owned: None,
+                owned_view,
                 view,
-                sampler: self.guest_sampler(plan.sampler)?,
+                sampler,
             });
         }
         let (staging, staging_memory) =
@@ -579,6 +634,7 @@ impl Recorder {
         }?;
         Ok(GuestTextureObjects {
             owned: Some((image, image_memory, view, staging, staging_memory)),
+            owned_view: None,
             view,
             sampler: self.guest_sampler(plan.sampler)?,
         })
@@ -587,6 +643,9 @@ impl Recorder {
     fn destroy_guest_texture(&self, texture: GuestTextureObjects) {
         unsafe {
             self.device.destroy_sampler(texture.sampler, None);
+            if let Some(view) = texture.owned_view {
+                self.device.destroy_image_view(view, None);
+            }
             if let Some((image, image_memory, view, staging, staging_memory)) = texture.owned {
                 self.device.destroy_image_view(view, None);
                 self.device.destroy_image(image, None);

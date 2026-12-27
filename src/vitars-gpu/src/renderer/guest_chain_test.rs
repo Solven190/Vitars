@@ -978,3 +978,54 @@ fn transient_images_recycle_through_the_pool_by_shape() {
     assert!(!summary.contains("pool_reused=0"), "{summary}");
     eprintln!("{summary}");
 }
+
+#[test]
+fn a_swizzled_texture_samples_the_retained_surface_routed() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // Each four-lane selector over an exact retained
+    // surface: the sample's lanes route whole as the
+    // guest decode routes them, and the stale captured
+    // bytes never paint. The proven chain binds the
+    // surface plain here and returns the unrouted
+    // colour, so the routed values stand asserted
+    // explicit instead of against its bytes.
+    for (swizzle, routed) in [
+        (1, [191, 128, 64, 255]),
+        (2, [255, 191, 128, 64]),
+        (3, [128, 191, 255, 64]),
+    ] {
+        let writer = at_addr(
+            scene(vec![eligible(draw([0.25, 0.5, 0.75, 1.0]))]),
+            0x4000,
+        );
+        let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+        {
+            let tex =
+                &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0]
+                    .tex;
+            tex.data_addr = 0x4000;
+            tex.width = 8;
+            tex.height = 4;
+            tex.row_bytes = 32;
+            tex.base_format = 0x0c;
+            tex.swizzle = swizzle;
+            tex.guest_bytes_unwritten = true;
+            tex.rgba = Texels::ready([0, 255, 0, 255].repeat(32));
+        }
+        let chain = vec![writer, at_addr(scene(vec![sample]), 0x8000)];
+        let _proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest.execute_chain(&chain, clear, 64).expect("swizzle chain");
+        assert!(
+            ours[1]
+                .rgba
+                .chunks_exact(4)
+                .all(|texel| texel == routed),
+            "swizzle {swizzle} routed exact"
+        );
+    }
+}

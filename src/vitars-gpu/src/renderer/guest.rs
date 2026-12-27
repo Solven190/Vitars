@@ -2002,12 +2002,14 @@ impl GuestRecorder {
                 && key.stride_px == tex.width
                 && key.format == 0
                 && !key.gamma
-                // The plain RGBA8 spelling alone binds the
-                // retained view whole; another base format
-                // or a swizzle reads the surface converted,
-                // which is the overlay serving still owed.
+                // The plain RGBA8 spelling binds the
+                // retained view whole, its four-lane
+                // selector routing the view's components;
+                // another base format reads the surface
+                // converted, which is the overlay serving
+                // still owed.
                 && tex.base_format == 0x0c
-                && tex.swizzle == 0
+                && tex.swizzle <= 3
         });
         if source == Some(own) {
             return Err(unsupported("texture samples the scene's own target"));
@@ -2043,6 +2045,7 @@ impl GuestRecorder {
             },
             sampler: judge_sampler(&descriptor, shape.levels, true, 1),
             source,
+            swizzle: if source.is_some() { tex.swizzle } else { 0 },
         })
     }
 

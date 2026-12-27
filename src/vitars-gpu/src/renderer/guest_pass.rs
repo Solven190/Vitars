@@ -52,6 +52,11 @@ pub struct GuestTexturePlan {
     pub texels: Vec<u8>,
     pub sampler: SamplerState,
     pub source: Option<ColourKey>,
+    /// The four-lane channel selector a retained source
+    /// samples through, zero for the plain spelling; an
+    /// uploaded texture's texels already stand decoded
+    /// through it, so it spells nothing there.
+    pub swizzle: u32,
 }
 
 /// One attribute as the packed row spells it: its

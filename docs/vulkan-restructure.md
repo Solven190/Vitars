@@ -2280,3 +2280,22 @@ guest speed on a workload and the phone, phone
 proof, then the one swap commit; wgpu deletion
 separate after that. Speed gain zero on a phone,
 download no.
+
+The channel-selector overlay landed next, behind
+the same knob. An exact retained source under a
+four-lane selector now samples through a
+component-routed view of its own image, created for
+the scene and destroyed with it, the surface's own
+view standing untouched; the stale captured bytes
+still never paint. The routed values stand asserted
+explicit on lavapipe for every selector, because
+the proven chain binds that surface plain and
+returns the unrouted colour - a difference named
+here rather than matched, the guest decode routing
+its lanes whole. Another base format over a
+retained surface, a window into one, a retained
+depth plane and the scene's own target still refuse
+whole named: the rest of the overlay, mixed and
+self-window servings remain owed. Swap gate: 0
+pass, 7 partial, 3 blocked. Speed gain zero on a
+phone, download no.

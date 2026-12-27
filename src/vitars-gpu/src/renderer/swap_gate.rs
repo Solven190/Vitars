@@ -196,9 +196,15 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    and invalidating every surface it \
                    named, pixel-exact against the proven \
                    chain on lavapipe, passes fencing one \
-                   at a time",
-        owed: "the rest of the guest shape, and the overlay, \
-               mixed and self-window sampled servings; the \
+                   at a time; an exact retained source under \
+                   a four-lane channel selector samples \
+                   through a component-routed view, the \
+                   routed values asserted explicit where \
+                   the proven chain binds it plain and \
+                   returns the unrouted colour",
+        owed: "the rest of the guest shape, and the overlay \
+               beyond the channel selector, mixed and \
+               self-window sampled servings; the \
                Android frame loop wires the shape that stands \
                behind the knob alone, holding a deferrable \
                chain across the guest frame",
