@@ -1,0 +1,327 @@
+//! The planned shape of one texture binding and the format judgements it reads. Recorded split of `texture_cache.rs` (the restructure's texture sub-plan slice, `docs/vulkan-restructure.md`, gate 3).
+
+use crate::gxm::float_mips_declared;
+use crate::gxm::mip_chain_cap;
+use crate::gxm::mips_for_texture;
+use ash::vk;
+use vitars_platform::gpu::GxmTexture;
+use vitars_platform::gpu::TexelSeam;
+
+/// The upload shape of one bound texture: the Vulkan format
+/// its texel seam spells, the layers and levels its image
+/// takes, and the decoded byte count that shape expects.
+pub(crate) struct TextureShape {
+    pub(crate) format: vk::Format,
+    /// Image array layers: six for a cube, one otherwise.
+    pub(crate) layers: u32,
+    /// Faces the decoded source actually carries: one for a
+    /// flat texture replicated onto a cube sampler's faces.
+    pub(crate) faces: u32,
+    pub(crate) cube: bool,
+    pub(crate) levels: u32,
+    pub(crate) bytes_per_texel: usize,
+    pub(crate) expected_bytes: usize,
+    /// The decoded RG32F lanes respell as half float on
+    /// upload: `format` is then R16G16_SFLOAT and staging
+    /// carries four bytes a texel, while `bytes_per_texel`
+    /// and `expected_bytes` still name the decoded source.
+    /// Set by the planner, which alone knows the device;
+    /// `texture_shape` leaves it false.
+    pub(crate) half_convert: bool,
+}
+
+/// Judge one bound texture's shape against the sampler that
+/// reads it. A cube sampler takes the six square faces the
+/// guest captured, stacked in the decoded source in face
+/// order, with the generated mip chain the guest's declared
+/// levels allow built per face, as on the wgpu path: the
+/// guest's own chain is not decoded, so each face's level 0
+/// is box-filtered down instead. A flat square texture
+/// bound to a cube unit - the dummy a title binds when the
+/// effect that unit feeds is switched off - is replicated
+/// into all six faces, as on the wgpu path, rather than
+/// refusing the scene whole. A 2D sampler takes one face.
+/// The float seams upload in their exact formats at eight
+/// bytes a texel, save an RG32F binding the planner
+/// respells as half float where linear filtering needs it
+/// (see `rg32_upload_format`), and a float texture the
+/// guest declared levels for carries that chain as a
+/// candidate the planner keeps only where the device
+/// generates it on the GPU; gamma selects the sRGB
+/// spelling for RGBA8 alone, as on the wgpu path. Anything
+/// else - a face count or extent the sampler cannot name,
+/// an extent past the device's image limits - is `None`,
+/// and the scene refuses
+/// whole rather than binding a view of the wrong dimension.
+pub(crate) fn texture_shape(
+    texture: &GxmTexture,
+    cube_sampler: bool,
+    limits: &vk::PhysicalDeviceLimits,
+) -> Option<TextureShape> {
+    // A cube texture on a 2D unit binds face 0, the image
+    // the guest address names, instead of refusing whole.
+    let cube = match (cube_sampler, texture.faces) {
+        (true, 6 | 1) => true,
+        (false, 1 | 6) => false,
+        _ => return None,
+    };
+    if texture.width == 0 || texture.height == 0 {
+        return None;
+    }
+    if cube {
+        if texture.width != texture.height
+            || texture.width > limits.max_image_dimension_cube
+            || limits.max_image_array_layers < 6
+        {
+            return None;
+        }
+    } else if texture.width > limits.max_image_dimension2_d
+        || texture.height > limits.max_image_dimension2_d
+    {
+        return None;
+    }
+    let format = match texture.texel {
+        TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
+        TexelSeam::Rgba8 if texture.gamma => vk::Format::R8G8B8A8_SRGB,
+        TexelSeam::Rgba8 => vk::Format::R8G8B8A8_UNORM,
+    };
+    let bytes_per_texel = texture.texel.bytes_per_texel();
+    let expected_bytes = (texture.width as usize)
+        .checked_mul(texture.height as usize)?
+        .checked_mul(bytes_per_texel)?
+        .checked_mul(texture.faces as usize)?;
+    // RGBA8 takes the predicate the wgpu uploader and its
+    // budget share; a float seam takes its declared chain
+    // as a candidate, cube faces included, which the
+    // planner alone can keep or drop to one level, since
+    // only it knows whether the device blits the format.
+    let levels = if mips_for_texture(texture) || float_mips_declared(texture) {
+        // The chain stops at the guest's declared levels;
+        // the sampler's max LOD and the lod-min clamp both
+        // read this count, so they inherit the stop.
+        (32 - texture.width.max(texture.height).max(1).leading_zeros()).min(mip_chain_cap(texture))
+    } else {
+        1
+    };
+    Some(TextureShape {
+        format,
+        layers: if cube { 6 } else { 1 },
+        faces: texture.faces,
+        cube,
+        levels,
+        bytes_per_texel,
+        expected_bytes,
+        half_convert: false,
+    })
+}
+
+/// Whether a format's optimal-tiling features carry a
+/// mip chain generated on the GPU: every level blits
+/// linearly down from the one below, so the format must
+/// be a blit source and destination and filter linearly.
+pub(crate) fn mip_generation_supported(features: vk::FormatFeatureFlags) -> bool {
+    features.contains(
+        vk::FormatFeatureFlags::BLIT_SRC
+            | vk::FormatFeatureFlags::BLIT_DST
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    )
+}
+
+/// The upload spelling of an RG32F texture, and whether
+/// its lanes convert to half float on the way: the exact
+/// R32G32_SFLOAT wherever the guest points or the device
+/// filters it linearly, and R16G16_SFLOAT only where a
+/// linear ask meets a device that cannot filter the
+/// 32-bit lanes but can sample, receive and filter the
+/// half lanes. Where neither filters, the exact spelling
+/// stands and the sampler downgrades to nearest, as
+/// before. The trade is precision for the interpolation
+/// the guest asked for: half lanes round to about three
+/// decimal digits and saturate past their range, where
+/// nearest sampling of exact lanes would step visibly
+/// across every texel boundary instead. Mirrors the
+/// depth conversion's candidate judgement.
+pub(crate) fn rg32_upload_format(
+    linear_ask: bool,
+    features: impl Fn(vk::Format) -> vk::FormatFeatureFlags,
+) -> (vk::Format, bool) {
+    if linear_ask
+        && !features(vk::Format::R32G32_SFLOAT)
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+        && texture_format_usable(features(vk::Format::R16G16_SFLOAT), true)
+    {
+        (vk::Format::R16G16_SFLOAT, true)
+    } else {
+        (vk::Format::R32G32_SFLOAT, false)
+    }
+}
+
+/// Convert decoded RG32F lanes into half-float staging
+/// bytes, lane for lane: `dst` is half `src`'s length.
+pub(crate) fn rg32_to_half_into(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len() * 2, src.len());
+    for (dst, src) in dst.chunks_exact_mut(2).zip(src.chunks_exact(4)) {
+        let lane = f32::from_le_bytes(src.try_into().expect("four bytes"));
+        dst.copy_from_slice(&crate::gxm::f32_to_half(lane).to_le_bytes());
+    }
+}
+
+/// Whether the guest filter asks for linear sampling at
+/// `levels`: magnification and minification always can,
+/// mip filtering only across a chain the sampler may
+/// actually reach. The device side is judged per format
+/// by `linear_filter_supported`, so a float surface the
+/// guest filters linearly samples linearly where the
+/// device carries it (the downscale post passes), and
+/// falls back to nearest, never a refusal, where not.
+pub(crate) fn texture_filter_linear(texture: &GxmTexture, levels: u32) -> bool {
+    texture.min_filter_linear
+        || texture.mag_filter_linear
+        || (texture.mip_filter != 0 && levels > 1)
+}
+
+/// Whether a format's optimal-tiling features carry an
+/// uploaded sampled image, filtering linearly when asked.
+pub(crate) fn texture_format_usable(features: vk::FormatFeatureFlags, linear: bool) -> bool {
+    let mut required = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
+    if linear {
+        required |= vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    }
+    features.contains(required)
+}
+
+/// Whether a format's features carry a shader-converted
+/// sampled image: the conversion writes it as an
+/// attachment, so no transfer destination is owed, and a
+/// float descriptor's half image is judged on sampling
+/// alone. A byte conversion keeps the uploaded spelling's
+/// whole requirement.
+pub(crate) fn converted_format_usable(
+    features: vk::FormatFeatureFlags,
+    linear: bool,
+    float: bool,
+) -> bool {
+    if !float {
+        return texture_format_usable(features, linear);
+    }
+    let mut required = vk::FormatFeatureFlags::SAMPLED_IMAGE;
+    if linear {
+        required |= vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    }
+    features.contains(required)
+}
+
+/// Whether a format's image properties carry one texture
+/// shape's extent, layers and levels.
+pub(crate) fn texture_format_fits(
+    properties: &vk::ImageFormatProperties,
+    texture: &GxmTexture,
+    shape: &TextureShape,
+) -> bool {
+    texture.width <= properties.max_extent.width
+        && texture.height <= properties.max_extent.height
+        && shape.layers <= properties.max_array_layers
+        && shape.levels <= properties.max_mip_levels
+}
+
+/// The guest byte range a texture's faces occupy, saturating,
+/// judged for overlap against surfaces the GPU wrote: a range
+/// understated would sample stale guest bytes, and one
+/// overstated refuses a texture that merely sits near a
+/// surface. The block geometry is the builder's own: a
+/// PVRTC/BC texture's row pitch is per block-row, so pricing
+/// it per texel row - or at the decoded RGBA8 seam - claimed
+/// four to eight times the guest bytes it occupies and
+/// refused by false overlap. A level is priced at its
+/// Morton-padded block grid only when its layout can be the
+/// swizzled one: a raw payload naming swizzled levels, a
+/// cube face, an unknown pitch, or a pitch at least the
+/// padded stride. A pitch under the padded stride cannot
+/// spell a swizzled surface - the builder's stride for one
+/// is the padded row itself - so that texture is linear and
+/// priced at its pitched rows; pricing it Morton claimed
+/// the neighbouring allocation beside a 720-wide G-buffer
+/// surface and refused the chain whole.
+pub(crate) fn texture_guest_bytes(texture: &GxmTexture) -> u64 {
+    let Some((block_w, block_h, block_bytes)) = block_geometry(texture.base_format) else {
+        let row = (texture.row_bytes as u64)
+            .max(texture.width as u64 * texture.texel.bytes_per_texel() as u64);
+        return row
+            .saturating_mul(texture.height.max(1) as u64)
+            .saturating_mul(texture.faces.max(1) as u64);
+    };
+    let linear = texture.faces <= 1
+        && match &texture.raw {
+            Some(raw) => raw.src_levels.iter().all(|level| !level.swizzled),
+            None => {
+                texture.row_bytes != 0
+                    && (texture.row_bytes as u64)
+                        < (texture.width as u64)
+                            .div_ceil(block_w as u64)
+                            .next_power_of_two()
+                            .saturating_mul(block_bytes as u64)
+            }
+        };
+    let mut face = 0u64;
+    for level in 0..texture.levels.clamp(1, 16) {
+        let w = (texture.width >> level).max(1) as u64;
+        let h = (texture.height >> level).max(1) as u64;
+        let blocks_x = w.div_ceil(block_w as u64);
+        let blocks_y = h.div_ceil(block_h as u64);
+        let morton = blocks_x
+            .next_power_of_two()
+            .saturating_mul(blocks_y.next_power_of_two())
+            .saturating_mul(block_bytes as u64);
+        // The pitched form: level 0's own pitch when the builder
+        // named one (a strided window's pitch is wider than its
+        // tight rows), tight block rows below it.
+        let pitched = if level == 0 && texture.row_bytes != 0 {
+            // A pitch under the tight row understates the
+            // range; the tight row is the floor.
+            let tight = if block_w == 1 {
+                w.div_ceil(8) * 8 * block_bytes as u64
+            } else {
+                blocks_x * block_bytes as u64
+            };
+            (texture.row_bytes as u64).max(tight)
+        } else if block_w == 1 {
+            w.div_ceil(8) * 8 * block_bytes as u64
+        } else {
+            blocks_x * block_bytes as u64
+        }
+        .saturating_mul(blocks_y);
+        // YUV420's chroma planes follow the luma plane.
+        let planes = if matches!(texture.base_format, 0x90 | 0x91) {
+            pitched / 2
+        } else {
+            0
+        };
+        let level_bytes = if linear { pitched } else { morton.max(pitched) };
+        face = face.saturating_add(level_bytes.saturating_add(planes));
+    }
+    face.saturating_mul(texture.faces.max(1) as u64)
+}
+
+/// `(block width, block height, bytes per block)` for one guest
+/// base format: the builder's `block_layout` geometry, mirrored
+/// because that table lives in the core crate this one cannot
+/// name. `None` for a format it cannot size either.
+fn block_geometry(base_format: u32) -> Option<(u32, u32, u32)> {
+    Some(match base_format {
+        0x00 | 0x01 | 0x95 => (1, 1, 1),
+        0x94 => (2, 1, 1),
+        0x02..=0x0b => (1, 1, 2),
+        0x98 | 0x99 => (1, 1, 3),
+        0x9a => (1, 1, 4),
+        0x0c..=0x1a => (1, 1, 4),
+        0x1b..=0x1f => (1, 1, 8),
+        0x80 | 0x82 => (8, 4, 8),
+        0x81 | 0x83 => (4, 4, 8),
+        0x84 | 0x85 | 0x88 | 0x89 => (4, 4, 8),
+        0x86 | 0x87 | 0x8a | 0x8b => (4, 4, 16),
+        0x90 | 0x91 => (1, 1, 1),
+        0x92 => (1, 1, 2),
+        _ => return None,
+    })
+}

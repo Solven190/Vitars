@@ -188,9 +188,19 @@ pub(super) fn colour_decode_float_wgsl(spec: ColourConvertSpec) -> String {
         0x99 => {
             let lane = |g: &str| format!("max(f32(bitcast<i32>({g} << 24u) >> 24u) / 127.0, -1.0)");
             if ts == 1 {
-                format!("vec4<f32>({}, {}, {}, 1.0)", lane("g2"), lane("g1"), lane("g0"))
+                format!(
+                    "vec4<f32>({}, {}, {}, 1.0)",
+                    lane("g2"),
+                    lane("g1"),
+                    lane("g0")
+                )
             } else {
-                format!("vec4<f32>({}, {}, {}, 1.0)", lane("g0"), lane("g1"), lane("g2"))
+                format!(
+                    "vec4<f32>({}, {}, {}, 1.0)",
+                    lane("g0"),
+                    lane("g1"),
+                    lane("g2")
+                )
             }
         }
         // U2F10F10F10 under a 2-bit unorm alpha.
@@ -404,7 +414,6 @@ pub(super) fn colour_decode_wgsl(spec: ColourConvertSpec) -> String {
     }
 }
 
-
 /// The raw half texel a NaN-capable descriptor seeds
 /// its float attachment with, as the CPU seed spells
 /// it: F16 and F16F16 carry their halves' bits whole,
@@ -514,22 +523,6 @@ pub(super) fn guest_decode_wgsl(spec: GuestDecodeSpec) -> String {
             format!("vec4<f32>({}) / 255.0", colour_decode_wgsl(convert))
         },
     )
-}
-
-/// The image format a guest decode writes: half texels
-/// where the descriptor's lanes are float, the byte
-/// image otherwise - the reconstruction's own upload
-/// spelling, gamma through its sRGB view - and the
-/// integer spelling of the half texels where a
-/// NaN-capable float seed writes their bits whole.
-pub(super) fn guest_decode_format(spec: GuestDecodeSpec) -> vk::Format {
-    if spec.raw_texels {
-        vk::Format::R16G16B16A16_UINT
-    } else if spec.float_output() {
-        vk::Format::R16G16B16A16_SFLOAT
-    } else {
-        vk::Format::R8G8B8A8_UNORM
-    }
 }
 
 impl GxmSceneRenderer {

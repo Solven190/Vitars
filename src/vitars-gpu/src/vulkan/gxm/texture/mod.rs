@@ -29,16 +29,9 @@ mod texture_shape_gate;
 mod texture_stage;
 mod texture_upload_record;
 
-pub(super) use texel_codec::*;
-pub(super) use texel_encode::*;
-pub(super) use texture_format_gate::*;
-pub(super) use texture_mip_plan::*;
 pub(super) use crate::vulkan::texture_cache::{
-    CachedTextureImage, TEXTURE_CACHE_CAP_BYTES, TextureCache, TextureCacheKey,
-    TextureMissReasons,
+    CachedTextureImage, TEXTURE_CACHE_CAP_BYTES, TextureCache, TextureMissReasons,
 };
 #[cfg(test)]
-pub(super) use crate::vulkan::texture_cache::EVICTED_RING_CAP;
-pub(super) use texture_shape::*;
-pub(super) use texture_stage::*;
+pub(super) use crate::vulkan::texture_cache::{EVICTED_RING_CAP, TextureCacheKey};
 pub(super) use texture_upload_record::*;

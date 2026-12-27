@@ -24,17 +24,6 @@ use super::guest_decode::{colour_decode_float_wgsl, colour_decode_wgsl};
 use super::guest_encode::colour_encode_wgsl;
 use super::*;
 
-/// The image format a conversion for `spec` writes and
-/// the sampler reads: half texels where the descriptor
-/// is float, the byte image otherwise.
-pub(super) fn convert_format(spec: ColourConvertSpec) -> vk::Format {
-    if descriptor_is_wide(spec.descriptor_base) || spec.float_output {
-        vk::Format::R16G16B16A16_SFLOAT
-    } else {
-        vk::Format::R8G8B8A8_UNORM
-    }
-}
-
 /// The lane helpers both conversion shaders spell:
 /// quantising, packing and decoding a guest lane
 /// exactly as the CPU tables spell it. The byte
@@ -56,35 +45,55 @@ pub(super) fn convert_format(spec: ColourConvertSpec) -> vk::Format {
 /// One lane helper a spelling may call, by the name
 /// its call sites spell.
 const CONVERT_HELPER_TABLE: &[(&str, &str)] = &[
-    ("clamped", r#"    fn clamped(v: f32) -> f32 {
+    (
+        "clamped",
+        r#"    fn clamped(v: f32) -> f32 {
     return min(select(0.0, v, v > 0.0), 1.0);
     }
-"#),
-    ("clamp_byte", r#"    fn clamp_byte(v: f32) -> u32 {
+"#,
+    ),
+    (
+        "clamp_byte",
+        r#"    fn clamp_byte(v: f32) -> u32 {
     let x = clamped(v) * 255.0;
     let f = floor(x);
     return u32(f) + select(0u, 1u, x - f >= 0.5);
     }
-"#),
-    ("quantise", r#"    fn quantise(c: u32, max: u32) -> u32 {
+"#,
+    ),
+    (
+        "quantise",
+        r#"    fn quantise(c: u32, max: u32) -> u32 {
     return (c * max + 127u) / 255u;
     }
-"#),
-    ("signed5", r#"    fn signed5(c: u32) -> u32 {
+"#,
+    ),
+    (
+        "signed5",
+        r#"    fn signed5(c: u32) -> u32 {
     let x = (f32(c) / 255.0 * 2.0 - 1.0) * 15.0;
     let s = i32(sign(x) * floor(abs(x) + 0.5));
     return u32(clamp(s, -15, 15)) & 0x1fu;
     }
-"#),
-    ("half_bits", r#"    fn half_bits(v: f32) -> u32 {
+"#,
+    ),
+    (
+        "half_bits",
+        r#"    fn half_bits(v: f32) -> u32 {
     return pack2x16float(vec2<f32>(v, 0.0)) & 0xffffu;
     }
-"#),
-    ("half_value", r#"    fn half_value(bits: u32) -> f32 {
+"#,
+    ),
+    (
+        "half_value",
+        r#"    fn half_value(bits: u32) -> f32 {
     return unpack2x16float(bits).x;
     }
-"#),
-    ("packed_word", r#"    fn packed_word(v: f32, mant: u32) -> u32 {
+"#,
+    ),
+    (
+        "packed_word",
+        r#"    fn packed_word(v: f32, mant: u32) -> u32 {
     if (!(v > 0.0)) { return 0u; }
     let max_finite = (30u << mant) | ((1u << mant) - 1u);
     let bits = bitcast<u32>(v);
@@ -104,12 +113,18 @@ const CONVERT_HELPER_TABLE: &[(&str, &str)] = &[
     }
     return min((full + (1u << (shift - 1u))) >> shift, max_finite);
     }
-"#),
-    ("pow2_scale", r#"    fn pow2_scale(biased: u32) -> f32 {
+"#,
+    ),
+    (
+        "pow2_scale",
+        r#"    fn pow2_scale(biased: u32) -> f32 {
     return bitcast<f32>(biased << 23u);
     }
-"#),
-    ("ten_bit_value", r#"    fn ten_bit_value(bits: u32) -> f32 {
+"#,
+    ),
+    (
+        "ten_bit_value",
+        r#"    fn ten_bit_value(bits: u32) -> f32 {
     let exp = bits >> 5u;
     let mant = bits & 0x1fu;
     if (exp == 0u) {
@@ -117,12 +132,18 @@ const CONVERT_HELPER_TABLE: &[(&str, &str)] = &[
     }
     return (1.0 + f32(mant) * 0.03125) * pow2_scale(exp + 112u);
     }
-"#),
-    ("ten_bit_byte", r#"    fn ten_bit_byte(bits: u32) -> u32 {
+"#,
+    ),
+    (
+        "ten_bit_byte",
+        r#"    fn ten_bit_byte(bits: u32) -> u32 {
     return clamp_byte(ten_bit_value(bits));
     }
-"#),
-    ("f11_value", r#"    fn f11_value(bits: u32, mant: u32) -> f32 {
+"#,
+    ),
+    (
+        "f11_value",
+        r#"    fn f11_value(bits: u32, mant: u32) -> f32 {
     let exp = bits >> mant;
     let frac = f32(bits & ((1u << mant) - 1u)) * pow2_scale(127u - mant);
     if (exp == 0u) {
@@ -130,16 +151,25 @@ const CONVERT_HELPER_TABLE: &[(&str, &str)] = &[
     }
     return (1.0 + frac) * pow2_scale(exp + 112u);
     }
-"#),
-    ("f11_byte", r#"    fn f11_byte(bits: u32, mant: u32) -> u32 {
+"#,
+    ),
+    (
+        "f11_byte",
+        r#"    fn f11_byte(bits: u32, mant: u32) -> u32 {
     return clamp_byte(f11_value(bits, mant));
     }
-"#),
-    ("se5_value", r#"    fn se5_value(m: u32, exp: u32) -> f32 {
+"#,
+    ),
+    (
+        "se5_value",
+        r#"    fn se5_value(m: u32, exp: u32) -> f32 {
     return f32(m) * pow2_scale(exp + 103u);
     }
-"#),
-    ("se5_word", r#"    fn se5_word(a0: f32, a1: f32, a2: f32) -> u32 {
+"#,
+    ),
+    (
+        "se5_word",
+        r#"    fn se5_word(a0: f32, a1: f32, a2: f32) -> u32 {
     let x0 = max(a0, 0.0);
     let x1 = max(a1, 0.0);
     let x2 = max(a2, 0.0);
@@ -165,22 +195,34 @@ const CONVERT_HELPER_TABLE: &[(&str, &str)] = &[
     }
     return (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;
     }
-"#),
-    ("se5_byte", r#"    fn se5_byte(m: u32, exp: u32) -> u32 {
+"#,
+    ),
+    (
+        "se5_byte",
+        r#"    fn se5_byte(m: u32, exp: u32) -> u32 {
     return clamp_byte(se5_value(m, exp));
     }
-"#),
-    ("unorm16_byte", r#"    fn unorm16_byte(raw: u32) -> u32 {
+"#,
+    ),
+    (
+        "unorm16_byte",
+        r#"    fn unorm16_byte(raw: u32) -> u32 {
     return (raw * 255u + 32767u) / 65535u;
     }
-"#),
-    ("snorm16_byte", r#"    fn snorm16_byte(raw: u32) -> u32 {
+"#,
+    ),
+    (
+        "snorm16_byte",
+        r#"    fn snorm16_byte(raw: u32) -> u32 {
     let v = bitcast<i32>(raw << 16u) >> 16u;
     if (v <= 0) { return 0u; }
     return (u32(v) * 255u + 16383u) / 32767u;
     }
-"#),
-    ("s5_byte", r#"    fn s5_byte(v: u32) -> u32 {
+"#,
+    ),
+    (
+        "s5_byte",
+        r#"    fn s5_byte(v: u32) -> u32 {
     const S5_BYTE: array<u32, 32> = array<u32, 32>(
     128u, 136u, 145u, 153u, 162u, 170u, 179u, 187u,
     196u, 204u, 213u, 221u, 230u, 238u, 247u, 255u,
@@ -188,12 +230,16 @@ const CONVERT_HELPER_TABLE: &[(&str, &str)] = &[
     59u, 68u, 77u, 85u, 94u, 102u, 111u, 119u);
     return S5_BYTE[v & 31u];
     }
-"#),
-    ("s8_byte", r#"    fn s8_byte(b: u32) -> u32 {
+"#,
+    ),
+    (
+        "s8_byte",
+        r#"    fn s8_byte(b: u32) -> u32 {
     let s = bitcast<i32>(b << 24u) >> 24u;
     return clamp_byte(f32(s) / 127.0);
     }
-"#),
+"#,
+    ),
 ];
 
 /// The lane helpers `body` calls, their own callees
@@ -501,18 +547,10 @@ pub(super) fn build_convert_pipeline(
     let d = device.handle().clone();
     let (set_layout, module, layout, render_pass) = {
         let mut aux = aux.borrow_mut();
-        let set_layout =
-            aux.set_layout(
-                &d,
-                &[(0, binding, vk::ShaderStageFlags::FRAGMENT)],
-            )?;
+        let set_layout = aux.set_layout(&d, &[(0, binding, vk::ShaderStageFlags::FRAGMENT)])?;
         let module = aux.module(&d, wgsl)?;
-        let layout = aux.pipeline_layout(
-            &d,
-            set_layout,
-            vk::ShaderStageFlags::FRAGMENT,
-            push_bytes,
-        )?;
+        let layout =
+            aux.pipeline_layout(&d, set_layout, vk::ShaderStageFlags::FRAGMENT, push_bytes)?;
         let render_pass = aux.render_pass(&d, format, AuxPass::Convert)?;
         (set_layout, module, layout, render_pass)
     };

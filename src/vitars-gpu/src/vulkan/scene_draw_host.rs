@@ -13,9 +13,8 @@
 //! What they cannot own yet is the state behind a
 //! handful of steps, because that state still lives
 //! in the old tree: the vertex cache a geometry
-//! probe answers from, the texture sub-plan with
-//! the depth, seed, convert and sample sub-plans
-//! behind it, the sampler and pipeline caches, the
+//! probe answers from, the sampler and pipeline
+//! caches, the
 //! plan spares and timing split, and the clip
 //! verdict's pair key. Each is one method here,
 //! called at exactly the point planning always
@@ -118,10 +117,9 @@ pub(crate) trait DrawPlanHost {
         memo: &mut Vec<(SamplerKey, usize)>,
     ) -> PlanResult<vk::Sampler>;
 
-    /// Plan one texture binding: the texture
-    /// sub-plan, with the depth, seed, convert and
-    /// sample sub-plans behind it, still in the old
-    /// tree.
+    /// Plan one texture binding through the texture
+    /// sub-plan in the target tree, driving the
+    /// renderer state behind its own host seam.
     #[allow(clippy::too_many_arguments)]
     fn plan_texture(
         &mut self,

@@ -928,8 +928,78 @@ sequencing inside each command half and planning
 the overlay, mixed, self-window and dest-input
 sampled-surface cases. Each host method leaves its
 seam as its owner moves, and the seams themselves
-go at the swap. Next: gate 5's speed measurement,
-the ignored benches and the per-frame cost ledger,
-and moving that remaining sub-plan,
-record-sequencing and sampled-surface work; the
-swap stays gated on both.
+go at the swap. The texture, depth, seed, convert
+and sample sub-plans landed next, the largest
+coherent group behind the draw seam, as recorded
+splits of `scene.rs`, `texture_cache.rs`,
+`surface_cache.rs`, `translate.rs`, `refusal.rs`
+and `descriptors.rs` so each file stays inside its
+budget, the seed and depth-store files past the
+usual band and under the thousand-line cap because
+splitting their judgements mid-function would spell
+their refusal order across files:
+`scene_texture_plan.rs` one binding's plan whole
+with its shape, format and mip gates;
+`scene_texture_hit.rs` the dedup hit, retained-cache
+hit and miss; `scene_direct_plan.rs` the direct
+retained binding; `scene_convert_plan.rs` the
+converted binding with its selector normalisation,
+`scene_convert_chain.rs` its chain levels and the
+linear proof, `scene_convert_bind.rs`,
+`scene_byte_view_plan.rs` and
+`scene_convert_support.rs` the bind, byte-view and
+readiness judgements they read;
+`scene_depth_plan.rs` the depth and stencil plane
+sample with its conversion pipeline and shader,
+`scene_depth_store.rs` the retained depth intent,
+load, staging, commit and guest encode, and
+`scene_sample_plan.rs` the cached conversion
+pipelines with the depth sample shape and lookup;
+`scene_seed_plan.rs` the overlap seed judgement,
+`scene_overlay_cover.rs` and `scene_overlay_seed.rs`
+the overlay covers verdict and seed bytes, and
+`scene_mixed_overlay.rs` the mixed plan; and the
+spellings they read - `scene_texture_shape.rs`,
+`scene_texture_stage.rs`, `scene_texel_spelling.rs`,
+`scene_target_spelling.rs`, `scene_target_encode.rs`,
+`scene_target_texel_decode.rs`,
+`scene_retained_colour.rs`,
+`scene_retained_targets.rs`, `scene_shape_detail.rs`,
+`scene_plane_patch.rs` and `scene_aux.rs`, the
+auxiliary pipelines' shared objects. The state they
+drive crosses the one texture host seam in
+`scene_texture_host.rs` - the self-window spelling,
+the retained colour and depth stores, the texture
+cache and its counters, the depth conversion cache,
+the auxiliary objects and driver cache, the convert
+support and the colour, decode, encode and patch
+pipeline caches - each called where planning always
+called it, so refusal precedence, names and counts,
+log spellings, cache contents and bind order are
+unchanged; the bodies are the old bodies with only
+the host steps renamed, and the emptied old files
+stay as shells until the swap deletes the old tree,
+because push tooling cannot delete them in the same
+commit. Four new oracle tests pin the seed need's
+three answers with the composed-over writer, the
+selector normalisation, the descriptor byte pricing
+and the overlay verdict's exact and gap answers,
+with fail-before proof that shifting the exempt
+reformat's address fails its pin. No family became
+dual-runnable: the sub-plans are still one spelling,
+now in the target modules, and the harness compares
+the same scenes through them. Recorded as staying
+in the old tree, behind the three seams: the
+self-window, overlay, mixed and dest-input
+sampled-surface planning and records, the auxiliary
+conversion pipeline families and their caches, the
+retained stores' ownership, the vertex and sampler
+caches, the plan spares, the clip verdict, the
+expansion and render-pass caches; and beside them
+the record sequencing inside each command half.
+Each host method leaves its seam as its owner
+moves, and the seams themselves go at the swap.
+Next: gate 5's speed measurement, the ignored
+benches and the per-frame cost ledger, and moving
+that remaining record-sequencing and
+sampled-surface work; the swap stays gated on both.

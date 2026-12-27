@@ -9,18 +9,21 @@
 //! reached it. The draw and state sub-plans stand in
 //! the target tree and drive the state behind the
 //! draw host seam below; the texture, depth, seed,
-//! convert and sample sub-plans behind `plan_texture`,
-//! the sampled-surface spelling behind the self-window
-//! judgement, the retained depth stores, the
-//! auxiliary caches, the spares and the clip verdict
-//! stay here until they move; the document names
-//! them as the remainder.
+//! convert and sample sub-plans stand in the target
+//! tree and drive the state behind the texture host
+//! seam below - the sampled-surface spelling behind
+//! the self-window judgement, the retained colour
+//! and depth stores, the auxiliary conversion caches
+//! and the convert support - and the spares and the
+//! clip verdict stay here until they move; the
+//! document names them as the remainder.
 
 use super::*;
 
 use crate::vulkan::scene_draw_host::{ClampedProbe, DrawPlanHost, PackedProbe};
 use crate::vulkan::scene_plan_host::{DepthPlanResolution, ScenePlanHost};
 use crate::vulkan::scene_plan_sequence::plan_scene_sequence;
+use crate::vulkan::scene_texture_host::TexturePlanHost;
 
 impl GxmSceneRenderer {
     /// Plan a whole scene, or refuse it whole. No scene
@@ -235,7 +238,7 @@ impl DrawPlanHost for GxmSceneRenderer {
         drawn: &DrawnRects,
         reader: &GxmDraw,
     ) -> PlanResult<usize> {
-        GxmSceneRenderer::plan_texture(
+        crate::vulkan::scene_texture_plan::plan_texture(
             self,
             device,
             scene,
@@ -324,5 +327,127 @@ impl DrawPlanHost for GxmSceneRenderer {
         self.state
             .vertices
             .insert_clamped(source, index_u32, vertex_count, clamped, any_clamped)
+    }
+}
+
+impl TexturePlanHost for GxmSceneRenderer {
+    #[allow(clippy::too_many_arguments)]
+    fn plan_texture_self_window(
+        &mut self,
+        device: &Device,
+        target: &RttTarget,
+        texture: &GxmTexture,
+        cube_sampler: bool,
+        limits: &vk::PhysicalDeviceLimits,
+        planned: &mut PlannedScene,
+        dedup: &mut TextureDedup,
+        direct: Option<&SampleBind>,
+        drawn: &DrawnRects,
+        reader: &GxmDraw,
+        keep_earlier: &mut bool,
+    ) -> PlanResult<Option<usize>> {
+        GxmSceneRenderer::plan_texture_self_window(
+            self,
+            device,
+            target,
+            texture,
+            cube_sampler,
+            limits,
+            planned,
+            dedup,
+            direct,
+            drawn,
+            reader,
+            keep_earlier,
+        )
+    }
+
+    fn retained_overlaps(&self, addr: u32, bytes: u64) -> bool {
+        self.state
+            .retained
+            .entries
+            .keys()
+            .any(|key| colour_surface_overlaps(addr, bytes, key))
+    }
+
+    fn textures(
+        &mut self,
+    ) -> &mut crate::vulkan::texture_cache::TextureCache<
+        crate::vulkan::texture_cache::CachedTextureImage,
+    > {
+        &mut self.state.textures
+    }
+
+    fn note_texture_hit(&mut self) {
+        self.state.texture_hits += 1;
+    }
+
+    fn note_texture_miss(&mut self) {
+        self.state.texture_misses += 1;
+    }
+
+    fn note_texture_upload(&mut self, bytes: u64) {
+        self.state.texture_upload_bytes += bytes;
+    }
+
+    fn convert_support(&self) -> ConvertSupport {
+        self.convert_support
+    }
+
+    fn depth_sample_lookup(
+        &self,
+        texture: &GxmTexture,
+        plane: DepthPlane,
+    ) -> Option<(DepthSampleSource, DepthKey, vk::Image)> {
+        depth_sample_lookup(
+            &self.state.sampled_depth,
+            &self.state.pending_depth,
+            &self.state.depth,
+            texture.data_addr,
+            texture.width,
+            texture.height,
+            plane,
+        )
+        .map(|(source, key, image)| (source, key, image.image))
+    }
+
+    fn touch_depth(&mut self, source: DepthSampleSource, key: &DepthKey) {
+        match source {
+            DepthSampleSource::Sampled => self.state.sampled_depth.touch(key),
+            DepthSampleSource::Pending => self.state.pending_depth.touch(key),
+            DepthSampleSource::Committed => self.state.depth.touch(key),
+        }
+    }
+
+    fn depth_converts(&mut self) -> &mut Vec<CachedDepthConvert> {
+        &mut self.state.depth_converts
+    }
+
+    fn aux(&mut self) -> &std::cell::RefCell<AuxShared> {
+        &self.state.aux
+    }
+
+    fn driver_cache(&self) -> vk::PipelineCache {
+        self.state.pipeline.driver
+    }
+
+    fn note_pipeline_created(&mut self) {
+        self.state.pipelines_created += 1;
+    }
+
+    fn colour_convert(&mut self, device: &Device, spec: ColourConvertSpec) -> PlanResult<usize> {
+        GxmSceneRenderer::colour_convert(self, device, spec)
+    }
+
+    fn guest_decode(&mut self, device: &Device, spec: GuestDecodeSpec) -> PlanResult<usize> {
+        GxmSceneRenderer::guest_decode(self, device, spec)
+    }
+
+    fn guest_encode(&mut self, device: &Device, spec: GuestEncodeSpec) -> PlanResult<usize> {
+        GxmSceneRenderer::guest_encode(self, device, spec)
+    }
+
+    fn plane_patch(&mut self, device: &Device, spec: PlanePatchSpec) -> PlanResult<usize> {
+        GxmSceneRenderer::plane_patch(self, device, spec)
     }
 }

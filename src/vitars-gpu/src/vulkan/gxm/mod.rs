@@ -66,7 +66,7 @@
 //! blend the linker recovered as pipeline state blends
 //! through the ROP instead.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ash::vk;
@@ -77,52 +77,46 @@ use vitars_platform::gpu::{
 
 use crate::gpu_state::{self_window_sampling, self_window_scene_start};
 use crate::gxm::{
-    ClipStats, DEPTH_FIT_RECIP_W, NegW, average_rgba8, build_mip_chain_into, draw_dual_source,
-    float_mips_declared, guest_chain_selected, guest_levels_rule, guest_mip_bytes, measure_clip,
-    mip_chain_cap, mips_for_texture,
+    ClipStats, DEPTH_FIT_RECIP_W, NegW, average_rgba8, draw_dual_source, measure_clip,
 };
 
+use super::descriptor_plan::{DrawBinding, SceneSetPlan, SetPlanSpares, plan_scene_sets};
+use super::descriptor_scene::{SceneDescriptorPool, SceneSets, scene_set_lists, write_scene_sets};
+use super::descriptors::{
+    allocate_descriptor_sets, create_descriptor_pool, destroy_descriptor_pool, recycle,
+    take_cleared, update_descriptor_sets,
+};
+#[cfg(test)]
+use super::descriptors::{recycle_map, take_cleared_map};
 use super::device_resources::{
     check_target_extent, create_image, create_image_layers, create_image_layers_mutable,
     create_image_mutable, create_image_samples, host_buffer,
 };
-use super::draw::{BindCounts, DrawRecord, DrawSync, DynamicOffsets};
 #[cfg(test)]
 use super::draw::StencilRefs;
+use super::draw::{BindCounts, DrawRecord, DrawSync, DynamicOffsets};
 #[cfg(test)]
 use super::draw::{index_bind, vertex_bind};
-use super::frame::{
-    allocate_primary_command, begin_command, create_command_pool, create_fence,
-    reset_command, reset_fence, submit_locked, wait_fence,
-};
-use super::scene::{SceneCommands, SceneRing, submit_batch};
 use super::driver_cache::create_driver_cache;
-use super::descriptor_plan::{DrawBinding, SceneSetPlan, SetPlanSpares, plan_scene_sets};
-use super::descriptor_scene::{
-    SceneDescriptorPool, SceneSets, scene_set_lists, write_scene_sets,
-};
-use super::descriptors::{
-    SetLayoutCache, allocate_descriptor_sets, create_descriptor_pool,
-    destroy_descriptor_pool, recycle, take_cleared, update_descriptor_sets,
-};
-#[cfg(test)]
-use super::descriptors::{recycle_map, take_cleared_map};
-use super::pipeline_cache::{
-    PIPELINE_CACHE_CAP, PipeStats, PipelineCache, eviction_count,
+use super::frame::{
+    allocate_primary_command, begin_command, create_command_pool, create_fence, reset_command,
+    reset_fence, submit_locked, wait_fence,
 };
 #[cfg(test)]
 use super::pipeline_cache::PIPELINE_CACHE_HARD_CAP;
+use super::pipeline_cache::{PIPELINE_CACHE_CAP, PipeStats, PipelineCache, eviction_count};
 use super::pipeline_key::PipelineKey;
 #[cfg(test)]
 use super::pipeline_key::VertexLayoutAttr;
 #[cfg(test)]
 use super::pipeline_spirv::DestInput;
-use super::shader::{create_shader_module, wgsl_to_spirv};
+use super::scene::{SceneCommands, SceneRing, submit_batch};
 #[cfg(test)]
 use super::shader::dest_input_spirv;
+use super::shader::{create_shader_module, wgsl_to_spirv};
+use super::{Device, VulkanError};
 #[cfg(test)]
 use crate::gxm::{ZFix, inject_clip_fixup};
-use super::{Device, VulkanError};
 
 /// One chain target: its guest colour address and extent, with
 /// attachment bytes in tight rows only where the CPU needs
@@ -229,10 +223,9 @@ mod chain_entry;
 mod chain_materialise;
 mod chain_pending;
 mod chain_probe;
-mod chain_retention;
 mod chain_register;
+mod chain_retention;
 mod chain_shape;
-mod shape_helpers;
 mod chain_start;
 mod chain_substitute;
 mod chain_timing;
@@ -242,47 +235,47 @@ mod colour_store_record;
 mod conversion_count;
 mod convert_bind;
 mod convert_chain;
-mod converted_pool;
 mod convert_plan;
 mod convert_record;
 mod convert_support;
+mod converted_pool;
 mod depth_convert;
 mod depth_expand;
 mod depth_handoff;
 mod depth_image;
 mod depth_load_record;
 mod depth_plan;
+mod depth_ranges;
 mod depth_readback;
 mod depth_sample;
 mod depth_store;
-mod depth_ranges;
-mod depth_writeback;
 mod depth_store_record;
+mod depth_writeback;
 mod descriptor_grouping;
 mod descriptor_pad;
 mod descriptor_sets;
 mod dest_input;
 mod direct_plan;
-mod direct_sample;
 mod direct_return_record;
-mod driver_cache;
+mod direct_sample;
 mod draw_gate;
 mod draw_loop;
 mod draw_plan;
+mod draw_record;
+mod draw_state;
 mod draw_state_lookup;
 mod draw_vertices;
-mod draw_record;
+mod driver_cache;
 mod dry_run;
 mod earlier_pass;
-mod draw_state;
 mod expand_record;
 mod guest_decode;
-mod ineligible_reason;
 mod guest_encode;
 mod guest_row_decode;
-mod index_clamp;
 mod gxm_state;
 mod gxm_to_vulkan;
+mod index_clamp;
+mod ineligible_reason;
 mod linear_proof;
 mod live_state;
 mod mem_window;
@@ -301,9 +294,9 @@ mod pipeline_key;
 mod plane_geometry;
 mod planned;
 mod readback;
+mod record_barriers;
 mod refusal_note;
 mod resident_blob;
-mod record_barriers;
 mod resource_pool;
 mod retained_colour;
 mod retained_images;
@@ -324,11 +317,12 @@ mod seed_pipeline;
 mod seed_plan;
 mod seed_record;
 mod seed_setup;
-mod self_start_record;
-mod shape_detail;
 mod self_convert;
+mod self_start_record;
 mod self_window;
 mod self_window_plan;
+mod shape_detail;
+mod shape_helpers;
 mod state;
 mod state_plan;
 mod substitute_clone;
@@ -340,8 +334,8 @@ mod substitute_touch;
 mod substitute_windows;
 mod surface_diag;
 mod surface_stats;
-mod target_encode;
 mod target_descriptor;
+mod target_encode;
 mod target_sample;
 mod target_sample_budget;
 mod target_spelling;
@@ -353,139 +347,190 @@ mod vertex_keys;
 mod vertex_pack;
 mod window_fill_record;
 
-pub use chain_pending::{ChainSubmission, PendingChain};
-pub use ineligible_reason::IneligibleReason;
-use crate::vulkan::refusal::{
-    RefusalCounts, record_refusal, refusal_counts,
+use super::scene_aux::{AuxPass, AuxShared};
+#[cfg(test)]
+use super::scene_byte_view_plan::{
+    ByteViewPart, byte_view_parts, byte_view_parts_judged, byte_view_parts_mixed,
+    guest_decode_parts, guest_decode_parts_judged, guest_decode_parts_mixed, guest_decode_spec,
 };
-use crate::vulkan::surface_cache::ranges_overlap;
+use super::scene_convert_bind::{convert_bind, mixed_byte_bind, own_surface_sample_refused};
 #[cfg(test)]
-use pass_cache::pass_attachments;
-use alpha_fix_record::*;
-use chain_deferral::*;
-use chain_materialise::*;
-use chain_pending::*;
-use chain_probe::*;
-use chain_retention::*;
-use chain_shape::*;
-use colour_store_record::*;
-use conversion_count::*;
-use convert_bind::*;
-use converted_pool::*;
-use depth_convert::*;
-use depth_image::*;
-use depth_load_record::*;
-use depth_sample::*;
-use depth_store_record::*;
-use direct_return_record::*;
-use direct_sample::*;
-use mixed_sample::*;
-use expand_record::*;
-use pass_shape::*;
-use chain_substitute::*;
-use chain_timing::*;
-use clip_verdict::*;
-use colour_convert::{colour_convert_pipeline, convert_format, record_convert_push};
-use guest_decode::{guest_decode_format, guest_decode_pipeline};
-use byte_view_plan::*;
-use convert_chain::*;
-use convert_plan::*;
-use convert_record::*;
-use convert_support::*;
+use super::scene_convert_chain::convert_chain_levels;
 #[cfg(test)]
-use colour_convert::colour_convert_wgsl;
-#[cfg(test)]
-use guest_decode::guest_decode_wgsl;
-use depth_readback::*;
-use depth_store::*;
-use depth_writeback::*;
-#[cfg(test)]
-use super::scene_plan_depth::sampled_counts_carry;
-use draw_record::*;
-use dry_run::*;
-use earlier_pass::*;
-use guest_encode::*;
-use gxm_state::*;
-use live_state::*;
-use mixed_clip::*;
-use mixed_overlay::*;
-use mixed_patch::*;
-use msaa_raw::*;
-use overlay_cover::*;
-use pipeline_cache::*;
-use plane_geometry::*;
-use readback::*;
-use refusal_note::*;
-use resident_blob::*;
-use record_barriers::*;
-use resource_pool::*;
-use retained_colour::*;
-use retained_targets::*;
-use sample_plan::*;
-use super::scene_plan::{
-    ColourStart, PassIntent, PlanSplit, RenderPasses, SeedPlan, SubmitSplit, WindowFill,
-    WindowFills,
+use super::scene_convert_plan::convert_spec;
+use super::scene_convert_plan::convert_spec_window;
+use super::scene_convert_support::{
+    ConvertSupport, convert_format, convert_support, guest_decode_format,
 };
+use super::scene_depth_plan::depth_convert;
 #[cfg(test)]
-use super::scene_plan::PlannedDraw;
+use super::scene_depth_plan::{depth_convert_routing, depth_convert_wgsl};
 #[cfg(test)]
-use super::scene_plan::{
-    depth_probe_count, note_sampler_probe,
-    reset_depth_probes, reset_sa_probes, reset_sampler_probes, reset_window_probes, sa_probe_count,
-    sampler_probe_count, window_probe_count,
+use super::scene_depth_store::depth_load;
+#[cfg(test)]
+use super::scene_depth_store::{
+    DEPTH_RETAINED_CAP, DepthIntent, DepthResolution, depth_guest_bytes, depth_intent,
+    mark_superseded, retained_depth_mismatch, stencil_guest_bytes,
 };
-use super::scene_plan_plane::{
-    PLANE_PATCH_MAX_BYTES, PlanePatchByte, PlanePatchGroup, PlanePatchSpec, PlaneSource,
-    PlaneWriter,
+use super::scene_depth_store::{
+    DepthStore, colour_written, commit_depth, depth_copy_texel_bytes, depth_writeback_superseded,
+    encode_guest_depth, mark_depth_store_superseded, record_colour, resolve_depth, stage_depth,
 };
-#[cfg(test)]
-use super::scene_plan_plane::PlaneLayout;
-use super::scene_plan_scene::{PlannedScene, SceneAssembly, StagingSource};
-use super::scene_plan_spares::{
-    ArenaBytes, ArenaFamily, ClampKey, LayoutKey, PlanSpares, RepackKey,
-};
-#[cfg(test)]
-use super::scene_plan_spares::{GuestAttr, arena_reserve, arena_reserve_filled, layout_hash};
-use super::scene_plan_surface::{
-    ByteCopy, ColourConvertSpec, ColourRef, ConvertBind, DepthKey, DepthPlane, DepthSampleSpec,
-    DirectBind, DirectBinds, GuestDecodeSpec, GuestEncodeSpec, SampleBind,
-    SelfWindowSource, alpha_fix_needed, alpha_not_stored, depth_bytes, depth_key_samples,
-    fix_alpha_not_stored,
-};
-#[cfg(test)]
-use super::scene_plan_surface::depth_key;
-use super::scene_plan_texture::{
-    ColourSamplePlan, DepthDedupKey, DepthSamplePlan, DirectDedupKey, PlannedCopy,
-    PlannedGuestDecode, PlannedPlanePatch, PlannedTexture, SamplerKey, SelfWindowDedupKey,
-    TextureDedup, convert_dedup_hash, scratch_fill_bytes, scratch_spans_race,
-};
-#[cfg(test)]
-use super::scene_plan_texture::sampler_key;
 use super::scene_draw_gate::{dummy_binds_total, linear_filter_supported, store_window_detail};
 use super::scene_draw_host::{ClampedProbe, PackedProbe, VERTEX_CACHE_CAP};
 use super::scene_draw_loop::{DrawnRects, PixelRect, rect_covers_window, viewport_pixel_rect};
-use super::scene_draw_shape::{
-    depth_copy_regions, depth_plane_ranges_or_sample, depth_store_range, depth_store_ranges,
-    effective_cull_mode, encode_is_identity, plane_writer, surface_kind,
-};
 #[cfg(test)]
 use super::scene_draw_shape::{clamp_indices_into, fragment_elided};
+use super::scene_draw_shape::{
+    depth_copy_regions, depth_plane_ranges_or_sample, effective_cull_mode, plane_writer,
+    surface_kind,
+};
+#[cfg(test)]
+use super::scene_draw_shape::{depth_store_range, depth_store_ranges};
 use super::scene_draw_state::DrawStateCache;
+#[cfg(test)]
+use super::scene_draw_state::DrawStateEntry;
 #[cfg(test)]
 use super::scene_draw_state::{DrawStateKey, PlannedDrawState};
 #[cfg(test)]
-use super::scene_draw_state::DrawStateEntry;
-use super::scene_draw_state_plan::planned_viewport;
-#[cfg(test)]
 use super::scene_draw_state_plan::effective_lod_min;
+use super::scene_draw_state_plan::planned_viewport;
 #[cfg(test)]
 use super::scene_draw_vertex_pack::{pack_vertex_layout, repack_vertices_into};
 use super::scene_draw_window::{fill_window_from_raw, window_fill_copies, window_overlaps};
 #[cfg(test)]
 use super::scene_draw_window::{pack_windows, plan_windows};
+use super::scene_gates::{PlanError, PlanResult, refuse, refuse_detail_keyed};
+use super::scene_mixed_overlay::{ByteWriter, MixedPlan, judge_mixed_plane};
+#[cfg(test)]
+use super::scene_mixed_overlay::{PlaneInjection, mixed_overlay_plan};
+use super::scene_overlay_cover::{OverlayVerdict, surface_tight_intersects_descriptor};
+#[cfg(test)]
+use super::scene_overlay_cover::{
+    covers_judged, descriptor_tight_intersects_range, exact_overlay_sample, reset_covers_judged,
+    reset_tight_rows_walked, tight_rows_walked,
+};
+use super::scene_overlay_seed::overlay_sample_bytes_judged;
+#[cfg(test)]
+use super::scene_overlay_seed::{
+    overlay_sample_bytes, overlay_seed_bytes, overlay_seed_bytes_judged, target_sample_bytes,
+};
+#[cfg(test)]
+use super::scene_plan::PlannedDraw;
+use super::scene_plan::{
+    ColourStart, PassIntent, PlanSplit, RenderPasses, SeedPlan, SubmitSplit, WindowFill,
+    WindowFills,
+};
+#[cfg(test)]
+use super::scene_plan::{
+    depth_probe_count, note_sampler_probe, reset_depth_probes, reset_sa_probes,
+    reset_sampler_probes, reset_window_probes, sa_probe_count, sampler_probe_count,
+    window_probe_count,
+};
+use super::scene_plan_depth::depth_sampleable;
+#[cfg(test)]
+use super::scene_plan_depth::sampled_counts_carry;
+#[cfg(test)]
+use super::scene_plan_plane::PlaneLayout;
+use super::scene_plan_plane::{PlanePatchGroup, PlanePatchSpec, PlaneSource, PlaneWriter};
+use super::scene_plan_scene::{PlannedScene, SceneAssembly, StagingSource};
+#[cfg(test)]
+use super::scene_plan_shape::{RawStored, depth_only_target, effective_index_count};
+use super::scene_plan_shape::{
+    TargetSurface, colour_surface_overlaps, depth_only_extent, dest_input_format,
+    draw_is_effective, draw_rasterises, draw_rasterises_in, raster_extent, raw_msaa,
+    sample_scale_for_count, scene_draws_anything, scene_has_effective_draw, scene_samples,
+    stored_extent, surface_bytes, surface_pitch_px, surface_target, target_bytes,
+};
+#[cfg(test)]
+use super::scene_plan_spares::ArenaFamily;
+use super::scene_plan_spares::{ArenaBytes, ClampKey, LayoutKey, PlanSpares, RepackKey};
+#[cfg(test)]
+use super::scene_plan_spares::{GuestAttr, arena_reserve, arena_reserve_filled, layout_hash};
+#[cfg(test)]
+use super::scene_plan_state::DrawStateScene;
+#[cfg(test)]
+use super::scene_plan_state::{reset_scene_hash_spellings, scene_hash_spelling_count};
+#[cfg(test)]
+use super::scene_plan_surface::depth_key;
+#[cfg(test)]
+use super::scene_plan_surface::depth_key_samples;
+#[cfg(test)]
+use super::scene_plan_surface::depth_load_adopts;
+use super::scene_plan_surface::{
+    ByteCopy, ColourConvertSpec, ColourRef, ConvertBind, DepthKey, DepthPlane, DepthSampleSpec,
+    DirectBind, DirectBinds, GuestDecodeSpec, GuestEncodeSpec, SampleBind, SelfWindowSource,
+    alpha_fix_needed, depth_bytes, fix_alpha_not_stored,
+};
+#[cfg(test)]
+use super::scene_plan_texture::PlannedGuestDecode;
+#[cfg(test)]
+use super::scene_plan_texture::sampler_key;
+use super::scene_plan_texture::{
+    ColourSamplePlan, PlannedPlanePatch, PlannedTexture, SamplerKey, SelfWindowDedupKey,
+    TextureDedup, scratch_fill_bytes, scratch_spans_race,
+};
+#[cfg(test)]
+use super::scene_plane_patch::plane_patch_groups;
+use super::scene_plane_patch::{CachedPlanePatch, plane_patch_pipeline};
+use super::scene_retained_colour::{
+    ColourImage, LiveColour, colour_recycler, recycle_colour, take_pooled_colour,
+};
+use super::scene_retained_targets::{
+    DepthWritebackPlan, RETAINED_CAP, RetainedKey, RetainedTargets, depth_writeback_plan,
+    retained_key,
+};
+#[cfg(test)]
+use super::scene_retained_targets::{RETAINED_TTL_FRAMES, depth_writeback_plan_mode};
+use super::scene_sample_plan::{
+    CachedColourConvert, CachedDepthConvert, CachedGuestDecode, DepthSampleSource,
+    depth_sample_lookup, depth_sample_shape, retain_depth_flags,
+};
+use super::scene_seed_plan::{
+    OverlapSeed, SeedJudgement, gpu_seed_judged, overlap_seed_judged, seed_claimer_detail,
+    standing_detail,
+};
+#[cfg(test)]
+use super::scene_seed_plan::{gpu_seed, overlap_seed};
+#[cfg(test)]
+use super::scene_shape_detail::mixed_plane_detail;
+use super::scene_shape_detail::{
+    note_mixed_depth_overlap, note_once, note_once_keyed, note_pass_refusal, surface_detail,
+    surface_shape_key, target_shape, target_shape_key, texture_shape_key,
+};
+#[cfg(test)]
+use super::scene_target_encode::encode_texel;
+#[cfg(test)]
+use super::scene_target_encode::{encode_guest_rows, encode_guest_texels};
+use super::scene_target_encode::{exact_target_refusal, raw_payload_is_identity};
+#[cfg(test)]
+use super::scene_target_spelling::{TARGET_SAMPLE_SLACK, fill_scratch};
+use super::scene_target_spelling::{
+    descriptor_bytes, descriptor_is_wide, guest_bytes_per_pixel, selector,
+};
+#[cfg(test)]
+use super::scene_target_spelling::{encode_supported, target_descriptor};
+#[cfg(test)]
+use super::scene_target_texel_decode::{
+    decode_float_rows, decode_float_texel, decode_snorm8_rows, decode_wide_descriptor_texel,
+    snorm8_half_table,
+};
+#[cfg(test)]
+use super::scene_texel_spelling::encode_se5;
+use super::scene_texel_spelling::ten_bit_nearest;
+#[cfg(test)]
+use super::scene_texture_shape::texture_shape;
+use super::scene_texture_shape::{
+    converted_format_usable, texture_filter_linear, texture_guest_bytes,
+};
+#[cfg(test)]
+use super::scene_texture_shape::{
+    mip_generation_supported, rg32_to_half_into, rg32_upload_format, texture_format_fits,
+    texture_format_usable,
+};
 use super::translate::{
     ColourKind, address_mode, cull_flags, depth_aspect, guest_blend_state_spellable, has_stencil,
-    primitive_has_faces, primitive_topology, sampler_filter, sampler_mipmap_mode, sample_flags,
+    primitive_has_faces, primitive_topology, sample_flags, sampler_filter, sampler_mipmap_mode,
     target_sample_count,
 };
 #[cfg(test)]
@@ -494,34 +539,64 @@ use super::translate::{alpha_single_write_mask, colour_write_mask};
 use super::translate::{
     blend_component, choose_gxm_depth_format, compare_op, depth_test_needed, guest_blend_needed,
 };
-use super::scene_gates::{
-    PlanError, PlanResult, refuse, refuse_detail, refuse_detail_keyed, refuse_err,
+use crate::vulkan::refusal::{RefusalCounts, record_refusal, refusal_counts};
+use crate::vulkan::refusal::{
+    note_refusal, note_refusal_keyed, note_texture_refusal, note_texture_refusal_keyed,
 };
-use super::scene_plan_depth::depth_sampleable;
-use super::scene_plan_shape::{
-    TargetSurface, colour_surface_overlaps, depth_only_extent, dest_input_format, draw_is_effective,
-    draw_rasterises, draw_rasterises_in, raster_extent, raw_msaa, scene_draws_anything,
-    scene_has_effective_draw, scene_samples, sample_scale_for_count, stored_extent, surface_bytes,
-    surface_pitch_px, surface_target, target_bytes,
-};
+use crate::vulkan::surface_cache::ranges_overlap;
+use alpha_fix_record::*;
+use chain_deferral::*;
+use chain_materialise::*;
+use chain_pending::*;
+pub use chain_pending::{ChainSubmission, PendingChain};
+use chain_probe::*;
+use chain_retention::*;
+use chain_shape::*;
+use chain_substitute::*;
+use chain_timing::*;
+use clip_verdict::*;
 #[cfg(test)]
-use super::scene_plan_shape::{RawStored, depth_only_target, effective_index_count};
+use colour_convert::colour_convert_wgsl;
+use colour_convert::{colour_convert_pipeline, record_convert_push};
+use colour_store_record::*;
+use conversion_count::*;
+use convert_record::*;
+use converted_pool::*;
+use depth_image::*;
+use depth_load_record::*;
+use depth_readback::*;
+use depth_store_record::*;
+use direct_return_record::*;
+use direct_sample::*;
+use draw_record::*;
+use dry_run::*;
+use earlier_pass::*;
+use expand_record::*;
+use guest_decode::guest_decode_pipeline;
 #[cfg(test)]
-use super::scene_plan_state::DrawStateScene;
+use guest_decode::guest_decode_wgsl;
+use guest_encode::*;
+use gxm_state::*;
+pub use ineligible_reason::IneligibleReason;
+use live_state::*;
+use mixed_sample::*;
+use msaa_raw::*;
 #[cfg(test)]
-use super::scene_plan_state::{reset_scene_hash_spellings, scene_hash_spelling_count};
-#[cfg(test)]
-use super::scene_plan_surface::depth_load_adopts;
+use pass_cache::pass_attachments;
+use pass_shape::*;
+use plane_geometry::*;
+use readback::*;
+use record_barriers::*;
+use resident_blob::*;
+use resource_pool::*;
 use scene_resources::*;
 use scene_set_infos::*;
 use scene_tail::*;
 use scratch_record::*;
 use seed_draw_record::*;
-use seed_plan::*;
 use seed_record::*;
-use self_start_record::*;
-use shape_detail::*;
 use self_convert::*;
+use self_start_record::*;
 use self_window::*;
 use state::*;
 use substitute_clone::*;
@@ -533,13 +608,6 @@ use substitute_touch::*;
 use substitute_windows::*;
 use surface_diag::*;
 use surface_stats::*;
-use target_encode::*;
-use overlay_seed::*;
-use target_descriptor::*;
-use target_sample::*;
-use target_sample_budget::*;
-use target_spelling::*;
-use target_texel_decode::*;
 use texture::*;
 use vertex_cache::*;
 use window_fill_record::*;

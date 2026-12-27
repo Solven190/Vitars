@@ -5,13 +5,11 @@
 use vitars_platform::gpu::{GxmTexture, TexelSeam};
 
 use super::ColourKind;
-use super::target_encode::{decode_is_identity, raw_payload_is_identity};
-use crate::vulkan::scene_draw_shape::{encode_is_identity, surface_kind};
-use super::target_spelling::{
-    descriptor_supported, guest_bytes_per_pixel, selector,
-};
-use crate::vulkan::scene_plan_shape::{TargetSurface, surface_pitch_px};
 use crate::gxm::{float_guest_chain_present, mips_for_texture};
+use crate::vulkan::scene_draw_shape::{encode_is_identity, surface_kind};
+use crate::vulkan::scene_plan_shape::{TargetSurface, surface_pitch_px};
+use crate::vulkan::scene_target_encode::{decode_is_identity, raw_payload_is_identity};
+use crate::vulkan::scene_target_spelling::{descriptor_supported, guest_bytes_per_pixel, selector};
 
 /// Whether `texture` names `surface` so exactly that the
 /// retained GPU image binds as the texture whole: same
@@ -92,4 +90,3 @@ pub(super) fn direct_sample(texture: &GxmTexture, surface: &TargetSurface) -> bo
                 == surface_pitch_px(surface) as u64 * bpp as u64
         })
 }
-

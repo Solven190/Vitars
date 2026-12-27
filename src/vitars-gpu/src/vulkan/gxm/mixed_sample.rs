@@ -5,13 +5,13 @@
 
 use vitars_platform::gpu::GxmTexture;
 
-use super::guest_row_decode::decode_guest_rows;
-use super::mixed_overlay::MixedPlan;
-use super::overlay_cover::{OverlayVerdict, overlay_shape};
-use super::overlay_rows::paint_guest_rows;
 use super::plane_geometry::{PlaneBytes, PlaneSegment};
+use crate::vulkan::scene_mixed_overlay::MixedPlan;
+use crate::vulkan::scene_overlay_cover::{OverlayVerdict, overlay_shape};
+use crate::vulkan::scene_overlay_seed::paint_guest_rows;
 use crate::vulkan::scene_plan_plane::PlaneWriter;
 use crate::vulkan::scene_plan_shape::TargetSurface;
+use crate::vulkan::scene_texel_spelling::decode_guest_rows;
 
 /// The descriptor's image reconstructed from the mixed
 /// byte space under a judged `plan`: the colour overlay
@@ -28,13 +28,7 @@ pub(super) fn mixed_overlay_sample_bytes(
     plan: &MixedPlan,
     planes: &[(PlaneWriter, PlaneBytes)],
 ) -> Option<Vec<u8>> {
-    mixed_overlay_sample_bytes_judged(
-        texture,
-        surfaces,
-        plan,
-        planes,
-        &OverlayVerdict::default(),
-    )
+    mixed_overlay_sample_bytes_judged(texture, surfaces, plan, planes, &OverlayVerdict::default())
 }
 
 /// [`mixed_overlay_sample_bytes`] painting under the

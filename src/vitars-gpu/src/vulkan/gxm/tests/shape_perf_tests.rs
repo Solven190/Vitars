@@ -776,7 +776,7 @@ fn bench_overlay_window_reconstruction() {
 /// structured guest words.
 #[test]
 fn overlay_float_rows_match_the_texel_spellings() {
-    use super::guest_row_decode::decode_guest_rows;
+    use crate::vulkan::scene_texel_spelling::decode_guest_rows;
     let lanes = [
         0x0000u16, 0x0001, 0x03ff, 0x0400, 0x3555, 0x3c00, 0x3c01, 0x4000, 0x7bff, 0x7c00,
         0x7e00, 0x8000, 0xbc00, 0xfc00, 0xfe00,
@@ -965,9 +965,9 @@ fn overlay_span_scratch_fills_unzeroed_across_spans() {
 /// byte survives the filled buffer.
 #[test]
 fn filled_decode_and_seed_rows_write_every_byte() {
-    use super::guest_row_decode::decode_guest_rows;
-    use super::overlay_seed::overlay_seed_bytes;
-    use super::texture::texel_decode::{decode_rgba8, decode_texel};
+    use crate::vulkan::scene_texel_spelling::decode_guest_rows;
+    use crate::vulkan::scene_overlay_seed::overlay_seed_bytes;
+    use crate::vulkan::scene_texel_spelling::{decode_rgba8, decode_texel};
     let (width, height) = (37u32, 3u32);
     let texels = width as usize * height as usize;
     let guest: Vec<u8> = (0..texels * 4)
@@ -1095,7 +1095,7 @@ fn filled_decode_and_seed_rows_write_every_byte() {
 #[test]
 #[ignore = "bench: run explicitly with --ignored"]
 fn bench_overlay_reconstruction_split() {
-    use super::guest_row_decode::decode_guest_rows;
+    use crate::vulkan::scene_texel_spelling::decode_guest_rows;
     let (tex, surface, readback) = overlay_window_shape(0, 0, 720, 408);
     let guest = encode_guest_rows(
         ColourKind::Float16,
@@ -3409,19 +3409,17 @@ fn aux_variants_share_layouts_passes_and_modules() {
         base_format: 0x15,
         selector: 0,
     };
-    let plain = renderer
-        .depth_convert(&device, depth, vk::Format::R8G8B8A8_UNORM, 1, false)
+    let plain = depth_convert(&mut renderer, &device, depth, vk::Format::R8G8B8A8_UNORM, 1, false)
         .expect("depth convert");
     assert_eq!(
-        renderer
-            .depth_convert(&device, depth, vk::Format::R8G8B8A8_UNORM, 1, true)
+        depth_convert(&mut renderer, &device, depth, vk::Format::R8G8B8A8_UNORM, 1, true)
             .expect("depth expand at one sample"),
         plain,
         "expand at one sample is the plain pipeline"
     );
     let modules = renderer.state.aux.borrow().module_count();
-    let wide = renderer
-        .depth_convert(
+    let wide = depth_convert(
+            &mut renderer,
             &device,
             depth,
             vk::Format::R16G16B16A16_SFLOAT,
@@ -3594,8 +3592,8 @@ fn bench_aux_pipeline_variants() {
                 .expect("patch variant");
         }
         for at in 0..8u32 {
-            renderer
-                .depth_convert(
+            depth_convert(
+                    &mut renderer,
                     &device,
                     DepthSampleSpec {
                         plane: if at % 2 == 0 {

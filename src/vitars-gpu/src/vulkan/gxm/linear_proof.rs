@@ -1,25 +1,7 @@
-//! The linear filtering proof a deduped planned texture
-//! carries, run once and recorded for the next repeat.
-
-use super::*;
-
-/// Whether a deduped planned texture may serve a binding
-/// filtering as `linear` asks: a nearest binding, or one
-/// whose linear proof already ran, needs no device query;
-/// a linear binding against an unproven entry runs that
-/// one check and records it for the next repeat.
-pub(super) fn linear_proof_holds(
-    device: &Device,
-    planned: &mut PlannedTexture,
-    format: vk::Format,
-    linear: bool,
-) -> bool {
-    if !linear || planned.linear_proven {
-        return true;
-    }
-    if !linear_filter_supported(device, format) {
-        return false;
-    }
-    planned.linear_proven = true;
-    true
-}
+//! Emptied shell: this work lives in
+//! `crate::vulkan::scene_convert_chain` (the restructure's texture,
+//! depth, seed, convert and sample sub-plan slice,
+//! `docs/vulkan-restructure.md`, gate 3), called by
+//! this tree through its imports. The file stays until
+//! the swap deletes the old tree, because push tooling
+//! cannot delete it in the same commit.

@@ -31,34 +31,32 @@ pub(crate) mod descriptors;
 #[cfg(test)]
 mod descriptors_tests;
 mod device;
-pub(crate) mod device_resources;
-pub(crate) mod driver_cache;
 mod device_formats;
 mod device_instance;
+pub(crate) mod device_resources;
 pub(crate) mod draw;
 mod draw_sync;
+pub(crate) mod driver_cache;
 pub(crate) mod frame;
+mod gxm;
+#[cfg(test)]
+pub(crate) mod oracle_fixtures;
 pub(crate) mod pipeline_cache;
 #[cfg(test)]
 mod pipeline_cache_tests;
 pub(crate) mod pipeline_key;
 pub(crate) mod pipeline_spirv;
-mod gxm;
 pub(crate) mod refusal;
 pub(crate) mod scene;
-pub(crate) mod scene_plan;
-pub(crate) mod scene_plan_depth;
-pub(crate) mod scene_plan_host;
-pub(crate) mod scene_plan_sequence;
-#[cfg(test)]
-mod scene_plan_sequence_tests;
-pub(crate) mod scene_plan_shape;
-pub(crate) mod scene_plan_state;
-pub(crate) mod scene_plan_plane;
-pub(crate) mod scene_plan_scene;
-pub(crate) mod scene_plan_spares;
-pub(crate) mod scene_plan_surface;
-pub(crate) mod scene_plan_texture;
+pub(crate) mod scene_aux;
+pub(crate) mod scene_byte_view_plan;
+pub(crate) mod scene_convert_bind;
+pub(crate) mod scene_convert_chain;
+pub(crate) mod scene_convert_plan;
+pub(crate) mod scene_convert_support;
+pub(crate) mod scene_depth_plan;
+pub(crate) mod scene_depth_store;
+pub(crate) mod scene_direct_plan;
 pub(crate) mod scene_draw_gate;
 pub(crate) mod scene_draw_host;
 pub(crate) mod scene_draw_loop;
@@ -66,17 +64,50 @@ pub(crate) mod scene_draw_plan;
 pub(crate) mod scene_draw_shape;
 pub(crate) mod scene_draw_state;
 pub(crate) mod scene_draw_state_plan;
+#[cfg(test)]
+mod scene_draw_tests;
 pub(crate) mod scene_draw_vertex_pack;
 pub(crate) mod scene_draw_vertices;
 pub(crate) mod scene_draw_window;
-#[cfg(test)]
-mod scene_draw_tests;
 pub(crate) mod scene_gates;
 #[cfg(test)]
 mod scene_gates_tests;
+pub(crate) mod scene_mixed_overlay;
+pub(crate) mod scene_overlay_cover;
+pub(crate) mod scene_overlay_seed;
+pub(crate) mod scene_plan;
+pub(crate) mod scene_plan_depth;
+pub(crate) mod scene_plan_host;
+pub(crate) mod scene_plan_plane;
+pub(crate) mod scene_plan_scene;
+pub(crate) mod scene_plan_sequence;
+#[cfg(test)]
+mod scene_plan_sequence_tests;
+pub(crate) mod scene_plan_shape;
+pub(crate) mod scene_plan_spares;
+pub(crate) mod scene_plan_state;
+pub(crate) mod scene_plan_surface;
+pub(crate) mod scene_plan_texture;
+pub(crate) mod scene_plane_patch;
+pub(crate) mod scene_retained_colour;
+pub(crate) mod scene_retained_targets;
+pub(crate) mod scene_sample_plan;
+pub(crate) mod scene_seed_plan;
+pub(crate) mod scene_shape_detail;
 pub(crate) mod scene_surface_gates;
 #[cfg(test)]
 mod scene_surface_gates_tests;
+pub(crate) mod scene_target_encode;
+pub(crate) mod scene_target_spelling;
+pub(crate) mod scene_target_texel_decode;
+pub(crate) mod scene_texel_spelling;
+pub(crate) mod scene_texture_hit;
+pub(crate) mod scene_texture_host;
+pub(crate) mod scene_texture_plan;
+pub(crate) mod scene_texture_shape;
+pub(crate) mod scene_texture_stage;
+#[cfg(test)]
+mod scene_texture_tests;
 pub(crate) mod screen;
 #[cfg(test)]
 mod screen_filter_tests;
@@ -94,22 +125,21 @@ mod screen_swapchain;
 mod screen_tests;
 pub(crate) mod shader;
 pub(crate) mod surface_cache;
+mod swapchain;
 pub(crate) mod texture_cache;
 #[cfg(test)]
 mod texture_cache_tests;
 pub(crate) mod translate;
-#[cfg(test)]
-pub(crate) mod oracle_fixtures;
-mod swapchain;
 
 pub use device::{Device, DeviceCandidate, ProbeReport, choose_device, probe};
-pub use screen_quad::SceneVertex;
-pub use gxm::{
-    ChainSubmission, GxmChainOutcome, GxmChainTarget, GxmDepthWriteback, GxmFinalImage, GxmSceneOutcome, GxmSceneRenderer, IneligibleReason, PendingChain,
-};
-pub use screen::{PresentOutcome, PresentTransform, Presentation, Swapchain};
 #[cfg(test)]
 pub(crate) use device::{open_device_or_skip, skip_without_device};
+pub use gxm::{
+    ChainSubmission, GxmChainOutcome, GxmChainTarget, GxmDepthWriteback, GxmFinalImage,
+    GxmSceneOutcome, GxmSceneRenderer, IneligibleReason, PendingChain,
+};
+pub use screen::{PresentOutcome, PresentTransform, Presentation, Swapchain};
+pub use screen_quad::SceneVertex;
 
 /// Why the direct Vulkan path could not open a usable device.
 #[derive(Debug)]
@@ -159,7 +189,10 @@ impl std::fmt::Display for VulkanError {
             }
             Self::SurfaceUnsized => write!(f, "Vulkan surface has no size yet"),
             Self::UnsupportedTransform => {
-                write!(f, "Vulkan surface offers no geometric presentation transform")
+                write!(
+                    f,
+                    "Vulkan surface offers no geometric presentation transform"
+                )
             }
             Self::Shader(why) => write!(f, "shader translation failed: {why}"),
             Self::NoMemoryType => write!(f, "no Vulkan memory type fits the resource"),
@@ -182,4 +215,3 @@ impl From<vk::Result> for VulkanError {
         }
     }
 }
-

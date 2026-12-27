@@ -194,39 +194,11 @@ pub(super) fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
                                     .mem_windows
                                     .iter()
                                     .chain(gxp.frag_mem_windows.iter())
-                                    .any(|window| {
-                                        window_overlaps(window, target.data_addr, bytes)
-                                    })
+                                    .any(|window| window_overlaps(window, target.data_addr, bytes))
                         })
             })
         })
         .collect()
-}
-
-/// The earlier surfaces an overlay judgement weighed, in
-/// pass order with their standing, for a refusal log: the
-/// latest claiming target alone no longer says why a
-/// descriptor the overlay cannot cover refused.
-pub(super) fn overlay_summary(scenes: &[RenderScene], live: &[bool]) -> String {
-    let surfaces: Vec<String> = scenes
-        .iter()
-        .zip(live)
-        .filter_map(|(scene, live)| {
-            scene.target.as_ref().map(|target| {
-                format!(
-                    "[{:#x} {}x{} stride {} format {:#x} gamma {} live {}]",
-                    target.data_addr,
-                    target.width,
-                    target.height,
-                    target.stride_px,
-                    target.format,
-                    target.gamma,
-                    live
-                )
-            })
-        })
-        .collect();
-    format!("[{}]", surfaces.join(" "))
 }
 
 /// Whether the chain's final pass presents from its
@@ -243,10 +215,7 @@ pub(super) fn final_presentable(
     readbacks: &mut [bool],
     depth_writeback_texels: u32,
 ) -> bool {
-    let final_kind = scenes[final_index]
-        .target
-        .as_ref()
-        .map(ColourKind::of);
+    let final_kind = scenes[final_index].target.as_ref().map(ColourKind::of);
     // A final a depth store superseded does not stand
     // at commit, so its picture must cross by readback.
     let presentable = retains[final_index]
@@ -268,16 +237,13 @@ pub(super) fn final_presentable(
                     })
         });
     if presentable {
-        let small_writeback = scenes[final_index]
-            .target
-            .as_ref()
-            .is_some_and(|target| {
-                !raw_msaa(target)
-                    && depth_writeback_texels != 0
-                    && ((target.width as u64).saturating_mul(target.height as u64)
-                        <= depth_writeback_texels as u64
-                        || painted_region_small(scenes, target, depth_writeback_texels))
-            });
+        let small_writeback = scenes[final_index].target.as_ref().is_some_and(|target| {
+            !raw_msaa(target)
+                && depth_writeback_texels != 0
+                && ((target.width as u64).saturating_mul(target.height as u64)
+                    <= depth_writeback_texels as u64
+                    || painted_region_small(scenes, target, depth_writeback_texels))
+        });
         if !small_writeback {
             readbacks[final_index] = false;
         }
@@ -294,10 +260,7 @@ impl GxmSceneRenderer {
     /// does a chain whose presented pass cannot present
     /// the drawn picture: either notes its refusal,
     /// invalidates the chain and answers `None`.
-    pub(super) fn drawn_passes(
-        &mut self,
-        named: &[RenderScene],
-    ) -> Option<Vec<ChainPass>> {
+    pub(super) fn drawn_passes(&mut self, named: &[RenderScene]) -> Option<Vec<ChainPass>> {
         // The depth-sample and colour-read judgements scan
         // every binding, so they run only where a pass
         // could flip under them: a skip or a refusal class
@@ -312,9 +275,7 @@ impl GxmSceneRenderer {
         let mut retain_named: Option<Vec<bool>> = None;
         if passes.iter().zip(named).any(|(pass, scene)| {
             *pass != ChainPass::Draw
-                && (!scene.draws.is_empty()
-                    || scene.depth_addr != 0
-                    || scene.stencil_addr != 0)
+                && (!scene.draws.is_empty() || scene.depth_addr != 0 || scene.stencil_addr != 0)
         }) {
             let retain = retain_depth_flags(named);
             let colour_read = colour_read_flags(named);
@@ -327,10 +288,7 @@ impl GxmSceneRenderer {
             }
             retain_named = Some(retain);
         }
-        let standing: Vec<bool> = passes
-            .iter()
-            .map(|pass| *pass == ChainPass::Draw)
-            .collect();
+        let standing: Vec<bool> = passes.iter().map(|pass| *pass == ChainPass::Draw).collect();
         if let Some((index, ChainPass::Refuse(class))) = passes
             .iter()
             .enumerate()
@@ -387,10 +345,7 @@ impl GxmSceneRenderer {
                 .target
                 .as_ref()
                 .is_none_or(|target| target.data_addr == 0);
-            if unnamed
-                && passes[index] != ChainPass::Draw
-                && scene_has_effective_draw(scene)
-            {
+            if unnamed && passes[index] != ChainPass::Draw && scene_has_effective_draw(scene) {
                 Some((index, "trailing-unnamed-effective-draw"))
             } else if scene.target.as_ref().is_some_and(|target| {
                 target.data_addr != 0

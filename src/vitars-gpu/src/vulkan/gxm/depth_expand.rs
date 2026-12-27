@@ -79,9 +79,9 @@ impl GxmSceneRenderer {
                 (vk::Format::R32G32B32A32_SFLOAT, 16),
             ])
         });
-        let stencil_out = plan.write_stencil.then(|| {
-            attachable(&[(vk::Format::R8_UNORM, 1), (vk::Format::R8G8B8A8_UNORM, 4)])
-        });
+        let stencil_out = plan
+            .write_stencil
+            .then(|| attachable(&[(vk::Format::R8_UNORM, 1), (vk::Format::R8G8B8A8_UNORM, 4)]));
         if depth_out == Some(None) || stencil_out == Some(None) {
             note_once(format!(
                 "depth writeback held back at {:#x}: no exact expansion \
@@ -126,8 +126,7 @@ impl GxmSceneRenderer {
                 let Some((format, texel_bytes)) = out else {
                     continue;
                 };
-                let convert = match self.depth_convert(device, spec, format, plan.samples, true)
-                {
+                let convert = match depth_convert(self, device, spec, format, plan.samples, true) {
                     Ok(convert) => convert,
                     Err(PlanError::Vulkan(error)) => return Err(error),
                     Err(PlanError::Ineligible(reason)) => {
@@ -152,8 +151,7 @@ impl GxmSceneRenderer {
                     plan.width,
                     plan.height,
                     format,
-                    vk::ImageUsageFlags::COLOR_ATTACHMENT
-                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
                     vk::ImageAspectFlags::COLOR,
                 )?;
                 // The framebuffer and source view join the
@@ -167,8 +165,7 @@ impl GxmSceneRenderer {
                     .height(plan.height)
                     .layers(1);
                 // SAFETY: framebuffer_info outlives the call.
-                let framebuffer = match unsafe { d.create_framebuffer(&framebuffer_info, None) }
-                {
+                let framebuffer = match unsafe { d.create_framebuffer(&framebuffer_info, None) } {
                     Ok(framebuffer) => framebuffer,
                     Err(error) => {
                         // SAFETY: nothing submitted names these.
@@ -316,11 +313,7 @@ impl GxmSceneRenderer {
                     // buffer; every handle named outlives the
                     // fence wait below.
                     unsafe {
-                        d.cmd_begin_render_pass(
-                            command,
-                            &pass_begin,
-                            vk::SubpassContents::INLINE,
-                        );
+                        d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
                         d.cmd_bind_pipeline(
                             command,
                             vk::PipelineBindPoint::GRAPHICS,
@@ -520,7 +513,11 @@ impl GxmSceneRenderer {
             width: plan.width,
             height: plan.height,
             stride_samples: plan.stride_samples,
-            depth_sample_bytes: if plan.guest_format == 0x0244_4000 { 2 } else { 4 },
+            depth_sample_bytes: if plan.guest_format == 0x0244_4000 {
+                2
+            } else {
+                4
+            },
             depth,
             stencil,
         }))

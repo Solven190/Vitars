@@ -28,8 +28,8 @@
 //! converted image the window binds is planned here
 //! too, deduped by spelling and source.
 
-use super::linear_proof::linear_proof_holds;
 use super::*;
+use crate::vulkan::scene_convert_chain::linear_proof_holds;
 
 /// What one self-window binding is served by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,12 +89,7 @@ pub(super) fn own_pixel_rect(draw: &GxmDraw, width: u32, height: u32) -> PixelRe
     let top = own.1.max(y as f32);
     let right = (own.0 + own.2).min((x + w) as f32);
     let bottom = (own.1 + own.3).min((y + h) as f32);
-    (
-        left,
-        top,
-        (right - left).max(0.0),
-        (bottom - top).max(0.0),
-    )
+    (left, top, (right - left).max(0.0), (bottom - top).max(0.0))
 }
 
 /// The exact conversion spelling of `texture` as a
@@ -350,8 +345,8 @@ impl GxmSceneRenderer {
         } else {
             vk::Format::R8G8B8A8_UNORM
         };
-        let linear = texture_filter_linear(texture, 1)
-            && linear_filter_supported(device, sample_format);
+        let linear =
+            texture_filter_linear(texture, 1) && linear_filter_supported(device, sample_format);
         let refused = |detail: String| {
             note_texture_refusal(detail);
             IneligibleReason::Texture
@@ -389,9 +384,7 @@ impl GxmSceneRenderer {
             }
             return Ok(index);
         }
-        if !self.convert_support.shader
-            || (float && !self.convert_support.float_shader)
-        {
+        if !self.convert_support.shader || (float && !self.convert_support.float_shader) {
             return Err(refused(format!(
                 "self-window conversion unsupported addr {:#x} {}x{}",
                 texture.data_addr, texture.width, texture.height

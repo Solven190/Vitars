@@ -1,151 +1,12 @@
-//! Guest texel encode and decode: one texel between its
-//! RGBA bytes and the guest format spelling at a selector.
-
-/// `c` quantised to `max`, rounded as the core writeback
-/// rounds its packed lanes.
-pub(in super::super) fn quantise(c: u8, max: u32) -> u32 {
-    (c as u32 * max + 127) / 255
-}
-
-/// `c` as a signed-normalised lane of maximum `max`: the
-/// attachment holds only the positive half, which is the
-/// half the decoder maps back onto the byte range.
-pub(in super::super) fn snorm(c: u8, max: i32) -> i16 {
-    ((c as i32 * max + 127) / 255) as i16
-}
-
-/// `c` as a signed 5-bit lane, the inverse of the
-/// decoder's [-1, 1] to byte mapping.
-pub(in super::super) fn signed5(c: u8) -> u32 {
-    let s = ((c as f32 / 255.0 * 2.0 - 1.0) * 15.0).round() as i32;
-    (s.clamp(-15, 15) as u32) & 0x1f
-}
-
-/// SE5M9M9M9 from rendered bytes: three 9-bit
-/// mantissas under the finest shared 5-bit exponent
-/// the largest channel fits, so the decode lands
-/// nearest the bytes. The candidate exponent is the
-/// largest byte's leading bit, eight past it,
-/// corrected by the one step the 511.5 mantissa bound
-/// allows, and each mantissa is its byte scaled by
-/// 2^(24-exp) over 255, rounded half up on the
-/// integers alone: the float search from exponent
-/// zero priced every texel of a byte surface's
-/// substitute encode at up to sixteen roundings a
-/// lane. The half spelling beside it is
-/// `vitars_platform::gpu::halves_to_se5`.
-pub(in super::super) fn encode_se5(rgb: [u8; 3], sel: u32) -> u32 {
-    // Mantissa lanes in memory order, low to high.
-    let lanes = if sel == 1 {
-        [rgb[2], rgb[1], rgb[0]]
-    } else {
-        rgb
-    };
-    let top = lanes[0].max(lanes[1]).max(lanes[2]);
-    if top == 0 {
-        return 0;
-    }
-    let mut exp = 31 - u32::from(top).leading_zeros() + 8;
-    // Only the largest byte can pass the bound, so it
-    // alone judges the correction.
-    if ((u64::from(top) << (24 - exp)) + 127) / 255 > 0x1ff {
-        exp += 1;
-    }
-    let m = lanes.map(|c| ((u64::from(c) << (24 - exp)) + 127) / 255);
-    (exp << 27) | ((m[2] as u32) << 18) | ((m[1] as u32) << 9) | m[0] as u32
-}
-
-/// For each byte, the 10-bit float word whose decode is
-/// nearest it; ties take the smaller word.
-pub(in super::super) fn ten_bit_nearest() -> &'static [u16; 256] {
-    static T: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let mut best = [0u16; 256];
-        let mut err = [i32::MAX; 256];
-        for word in 0u16..1024 {
-            let decoded =
-                vitars_platform::gpu::small_float_lane_to_byte(u32::from(word), 5) as i32;
-            for (c, (b, e)) in best.iter_mut().zip(err.iter_mut()).enumerate() {
-                let d = (decoded - c as i32).abs();
-                if d < *e {
-                    *e = d;
-                    *b = word;
-                }
-            }
-        }
-        best
-    })
-}
-
-pub(in super::super) fn unorm16_to_u8(raw: u16) -> u8 {
-    ((raw as u32 * 255 + 32767) / 65535) as u8
-}
-
-pub(in super::super) fn snorm16_to_u8(raw: u16) -> u8 {
-    (((raw as i16).max(0) as u32 * 255 + 16383) / 32767) as u8
-}
-
-/// Route one lane to RGBA per SWIZZLE1, naming its
-/// components high to low as the core decoder reads them.
-pub(in super::super) fn swizzle1(r: u8, sel: u32) -> [u8; 4] {
-    match sel {
-        0 => [r, 0, 0, 255],
-        1 => [r, 0, 0, 0],
-        2 => [r, 255, 255, 255],
-        3 => [r, r, r, r],
-        4 => [r, r, r, 0],
-        5 => [r, r, r, 255],
-        6 => [0, 0, 0, r],
-        _ => [255, 255, 255, r],
-    }
-}
-
-/// Route two lanes to RGBA per SWIZZLE2, high to low.
-pub(in super::super) fn swizzle2(r: u8, g: u8, sel: u32) -> [u8; 4] {
-    match sel {
-        1 => [r, g, 0, 0],
-        2 => [r, r, r, g],
-        3 => [g, g, g, r],
-        4 => [r, g, r, g],
-        5 => [g, r, 0, 0],
-        _ => [r, g, 0, 255],
-    }
-}
-
-/// Permute memory-order lanes into RGBA per SWIZZLE4.
-pub(in super::super) fn swizzle4(b0: u8, b1: u8, b2: u8, b3: u8, sel: u32) -> [u8; 4] {
-    match sel {
-        1 => [b2, b1, b0, b3],
-        2 => [b3, b2, b1, b0],
-        3 => [b1, b2, b3, b0],
-        _ => [b0, b1, b2, b3],
-    }
-}
-
-pub(in super::super) fn swizzle4_u16(l0: u16, l1: u16, l2: u16, l3: u16, sel: u32) -> [u16; 4] {
-    match sel {
-        1 => [l2, l1, l0, l3],
-        2 => [l3, l2, l1, l0],
-        3 => [l1, l2, l3, l0],
-        _ => [l0, l1, l2, l3],
-    }
-}
-
-/// Memory-order lanes whose SWIZZLE4 decode is `rgba`.
-pub(in super::super) fn inverse_swizzle4(rgba: [u8; 4], sel: u32) -> [u8; 4] {
-    let [r, g, b, a] = rgba;
-    match sel {
-        1 => [b, g, r, a],
-        2 => [a, b, g, r],
-        3 => [a, r, g, b],
-        _ => [r, g, b, a],
-    }
-}
+//! The texel codec's round-trip tests. The helpers
+//! live in `crate::vulkan::scene_texel_spelling` (the
+//! restructure's texture sub-plan slice,
+//! `docs/vulkan-restructure.md`, gate 3).
 
 #[cfg(test)]
 mod tests {
-    use super::super::texel_decode::*;
     use super::super::super::*;
+    use crate::vulkan::scene_texel_spelling::{decode_rgba8, decode_texel};
 
     /// Every colour format, encoded from its attachment and
     /// decoded through the texture form of the same format
@@ -670,7 +531,10 @@ mod tests {
                     times.push(started.elapsed().as_secs_f64() * 1000.0);
                 }
                 times.sort_by(f64::total_cmp);
-                eprintln!("bench se5 {width}x{height} {name}: median {:.3}ms", times[15]);
+                eprintln!(
+                    "bench se5 {width}x{height} {name}: median {:.3}ms",
+                    times[15]
+                );
             };
             bench(
                 "encode halves float",
@@ -703,7 +567,12 @@ mod tests {
             );
             bench(
                 "encode bytes bits",
-                Box::new(|| bytes.iter().map(|lanes| u64::from(encode_se5(*lanes, 0))).sum()),
+                Box::new(|| {
+                    bytes
+                        .iter()
+                        .map(|lanes| u64::from(encode_se5(*lanes, 0)))
+                        .sum()
+                }),
             );
             bench(
                 "decode half float",
@@ -871,7 +740,7 @@ mod tests {
     /// already spelled theirs on the bits.
     #[test]
     fn packed_float_byte_seam_and_encode_match_float_spelling() {
-        use super::super::texel_encode::encode_texel_bytes;
+        use crate::vulkan::scene_texel_spelling::encode_texel_bytes;
         let small = |bits: u32, mant: u32| -> f32 {
             let exp = bits >> mant;
             let frac = bits & ((1 << mant) - 1);
@@ -997,7 +866,7 @@ mod tests {
     #[test]
     #[ignore = "bench: run explicitly with --ignored"]
     fn bench_packed_float_byte_shapes() {
-        use super::super::texel_encode::encode_texel_bytes;
+        use crate::vulkan::scene_texel_spelling::encode_texel_bytes;
         for (width, height) in [(720usize, 408usize), (960, 544), (360, 204), (64, 64)] {
             let count = width * height;
             let words: Vec<u32> = (0..count)
@@ -1129,7 +998,9 @@ mod tests {
             let words: Vec<u32> = (0..count)
                 .map(|i| {
                     let x = (i as u32).wrapping_mul(2_654_435_761) >> 8;
-                    (x & 0x3ff) | ((x >> 3) & 0x3ff) << 10 | ((x >> 6) & 0x3ff) << 20
+                    (x & 0x3ff)
+                        | ((x >> 3) & 0x3ff) << 10
+                        | ((x >> 6) & 0x3ff) << 20
                         | (x & 3) << 30
                 })
                 .collect();
@@ -1161,12 +1032,13 @@ mod tests {
                                 let v = if exp == 0 {
                                     mant as f32 * f32::from_bits(108 << 23)
                                 } else {
-                                    (1.0 + mant as f32 / 32.0)
-                                        * f32::from_bits((exp + 112) << 23)
+                                    (1.0 + mant as f32 / 32.0) * f32::from_bits((exp + 112) << 23)
                                 };
                                 u64::from(vitars_platform::gpu::f32_to_half(v))
                             };
-                            ten(0) + ten(10) + ten(20)
+                            ten(0)
+                                + ten(10)
+                                + ten(20)
                                 + u64::from(vitars_platform::gpu::f32_to_half(
                                     ((word >> 30) & 0x3) as f32 / 3.0,
                                 ))
@@ -1207,8 +1079,7 @@ mod tests {
             for sel in [0, 1, 2, 3] {
                 for raw in 0..=u16::MAX {
                     let lanes = [raw, raw ^ 0xa5a5, !raw, raw.rotate_left(7)];
-                    let guest: Vec<u8> =
-                        lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+                    let guest: Vec<u8> = lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
                     assert_eq!(
                         decode_wide_descriptor_texel(base_format, sel, &guest[..size]),
                         want(base_format, sel, &guest[..size]),
@@ -1334,16 +1205,12 @@ mod tests {
                         float_guest
                             .chunks_exact(size)
                             .map(|texel| {
-                                vitars_platform::gpu::decode_wide_texel(
-                                    base_format,
-                                    0,
-                                    texel,
-                                )
-                                .unwrap_or([0.0; 4])
-                                .map(vitars_platform::gpu::f32_to_half)
-                                .iter()
-                                .map(|lane| u64::from(*lane))
-                                .sum::<u64>()
+                                vitars_platform::gpu::decode_wide_texel(base_format, 0, texel)
+                                    .unwrap_or([0.0; 4])
+                                    .map(vitars_platform::gpu::f32_to_half)
+                                    .iter()
+                                    .map(|lane| u64::from(*lane))
+                                    .sum::<u64>()
                             })
                             .sum()
                     }),
@@ -1429,8 +1296,7 @@ mod tests {
             for sel in [0, 1, 5] {
                 for raw in 0..=u16::MAX {
                     let lanes = [raw, raw ^ 0xa5a5];
-                    let guest: Vec<u8> =
-                        lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+                    let guest: Vec<u8> = lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
                     let byte = |lane: u16| {
                         clamp_byte(match base_format {
                             0x0f => lane as f32 / 65535.0,
@@ -1508,8 +1374,7 @@ mod tests {
             for sel in [0, 1, 5] {
                 for &raw in &values {
                     let lanes = [raw, raw ^ 0xa5a5_a5a5];
-                    let guest: Vec<u8> =
-                        lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+                    let guest: Vec<u8> = lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
                     let (r, g) = (lane32(base_format, lanes[0]), lane32(base_format, lanes[1]));
                     let want = match sel {
                         1 => [r, g, 0, 0],
@@ -1574,7 +1439,9 @@ mod tests {
                 }
             }
         }
-        for base_format in [0x0f, 0x10, 0x11, 0x12, 0x13, 0x17, 0x18, 0x15, 0x0e, 0x1e, 0x1f] {
+        for base_format in [
+            0x0f, 0x10, 0x11, 0x12, 0x13, 0x17, 0x18, 0x15, 0x0e, 0x1e, 0x1f,
+        ] {
             let size = descriptor_bytes(base_format).expect("sized");
             for sel in 0..=7 {
                 for len in 0..size {
@@ -1661,8 +1528,7 @@ mod tests {
         for sel in [0, 1, 2, 3] {
             for raw in 0..=u16::MAX {
                 let lanes = [raw, raw ^ 0xa5a5, raw.rotate_left(5), !raw];
-                let guest: Vec<u8> =
-                    lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+                let guest: Vec<u8> = lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
                 let b: Vec<u8> = lanes
                     .iter()
                     .map(|lane| clamp_byte(vitars_platform::gpu::half_to_f32(*lane)))
@@ -1719,8 +1585,7 @@ mod tests {
                         }
                     })
                     .collect();
-                let guest: Vec<u8> =
-                    words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                let guest: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
                 let bench = |name: &str, mut run: Box<dyn FnMut() -> u64>| {
                     for _ in 0..3 {
                         std::hint::black_box(run());
@@ -1741,8 +1606,7 @@ mod tests {
                 bench(
                     "decode f32",
                     Box::new(move || {
-                        let clamp_byte =
-                            |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u64;
+                        let clamp_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u64;
                         float_guest
                             .chunks_exact(size)
                             .map(|texel| {
@@ -1758,32 +1622,30 @@ mod tests {
                                     0x0f => {
                                         let lane = |i: usize| {
                                             clamp_byte(
-                                                u16::from_le_bytes([
-                                                    texel[i * 2],
-                                                    texel[i * 2 + 1],
-                                                ]) as f32
+                                                u16::from_le_bytes([texel[i * 2], texel[i * 2 + 1]])
+                                                    as f32
                                                     / 65535.0,
                                             )
                                         };
                                         lane(0) + lane(1) + 255
                                     }
-                                    0x17 => {
-                                        clamp_byte(word32(0) as f32 / u32::MAX as f32) + 255
-                                    }
+                                    0x17 => clamp_byte(word32(0) as f32 / u32::MAX as f32) + 255,
                                     0x15 => {
                                         let raw = word32(0);
-                                        ((raw & 0x00ff_ffff) as f32 / 16_777_215.0 * 255.0)
-                                            .round() as u64
+                                        ((raw & 0x00ff_ffff) as f32 / 16_777_215.0 * 255.0).round()
+                                            as u64
                                             + u64::from(raw >> 24)
                                             + 255
                                     }
                                     0x0e => {
                                         let w = word32(0);
                                         let ten = |sh: u32| {
-                                            (((w >> sh) & 0x3ff) as f32 / 1023.0 * 255.0)
-                                                .round() as u64
+                                            (((w >> sh) & 0x3ff) as f32 / 1023.0 * 255.0).round()
+                                                as u64
                                         };
-                                        ten(0) + ten(10) + ten(20)
+                                        ten(0)
+                                            + ten(10)
+                                            + ten(20)
                                             + ((w >> 30) as f32 / 3.0 * 255.0).round() as u64
                                     }
                                     0x1e => {
@@ -1797,18 +1659,17 @@ mod tests {
                                             + 255
                                     }
                                     0x06 => {
-                                        let w =
-                                            u16::from_le_bytes([texel[0], texel[1]]) as u32;
+                                        let w = u16::from_le_bytes([texel[0], texel[1]]) as u32;
                                         let s5 = |v: u32| {
                                             let s = if v & 0x10 != 0 {
                                                 v as i32 - 32
                                             } else {
                                                 v as i32
                                             };
-                                            (((s as f32 / 15.0).clamp(-1.0, 1.0) * 0.5
-                                                + 0.5)
+                                            (((s as f32 / 15.0).clamp(-1.0, 1.0) * 0.5 + 0.5)
                                                 * 255.0)
-                                                .round() as u64
+                                                .round()
+                                                as u64
                                         };
                                         s5((w >> 11) & 0x1f)
                                             + s5((w >> 6) & 0x1f)
@@ -1817,8 +1678,8 @@ mod tests {
                                     }
                                     0x08 => {
                                         let lane = |b: u8| {
-                                            (((b as i8) as f32 / 127.0).max(0.0) * 255.0)
-                                                .round() as u64
+                                            (((b as i8) as f32 / 127.0).max(0.0) * 255.0).round()
+                                                as u64
                                         };
                                         lane(texel[0]) + lane(texel[1]) + 255
                                     }
