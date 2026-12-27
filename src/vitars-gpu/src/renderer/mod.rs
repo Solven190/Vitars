@@ -39,8 +39,12 @@
 //! address range, overflow-bounded), `surface_cache` and
 //! `texture_cache` (identity proof, cap, ageing and miss
 //! accounting), `pipeline_key` (identity as a hash of the
-//! full baked state) and `eligibility` (whole-scene judgement
-//! once, facts carrying their log detail, late facts named).
+//! full baked state), `eligibility` (whole-scene judgement
+//! once, facts carrying their log detail, late facts named),
+//! `scene` (prerender/render command pair lifecycle, proven
+//! against a real device in its test) and `draw` (per-draw
+//! binding judgement against bound state, pooled descriptor
+//! sets, zero per-draw allocation counted by the frame ring).
 //! None of it is wired into the Android frame loop yet: the
 //! shipped default is still the proven direct-Vulkan
 //! renderer, and this module changes nothing a phone can see
@@ -48,9 +52,11 @@
 
 pub mod core;
 pub mod device;
+pub mod draw;
 pub mod eligibility;
 pub mod frame_ring;
 pub mod pipeline_key;
+pub mod scene;
 pub mod surface_cache;
 pub mod surface_index;
 pub mod texture_cache;
@@ -77,9 +83,10 @@ pub fn select_renderer(value: Option<&str>) -> RendererChoice {
 
 /// The foundation state one renderer instance owns: the
 /// ownership spine, the decided device, the frame ring, the
-/// surface and texture caches and the eligibility ledger.
-/// Recording joins it file by file; nothing outside this
-/// struct owns Vulkan objects in the finished renderer.
+/// surface and texture caches, the eligibility ledger and
+/// the recording state (scene lifecycle and per-draw binding
+/// judgement). Nothing outside this struct owns Vulkan
+/// objects in the finished renderer.
 #[derive(Debug, Default)]
 pub struct Foundation {
     pub core: core::Core,
@@ -88,6 +95,8 @@ pub struct Foundation {
     pub surfaces: surface_cache::SurfaceCache,
     pub textures: texture_cache::TextureCache,
     pub eligibility: eligibility::EligibilityLedger,
+    pub scene: scene::SceneRecorder,
+    pub draw: draw::DrawRecorder,
 }
 
 #[cfg(test)]
@@ -116,5 +125,11 @@ mod tests {
         assert!(foundation.surfaces.is_empty());
         assert!(foundation.textures.is_empty());
         assert_eq!(foundation.eligibility.judged(), 0);
+        assert_eq!(foundation.scene.phase(), scene::ScenePhase::Idle);
+        assert_eq!(foundation.draw.draws(), 0);
+        assert_eq!(
+            foundation.draw.pool().capacity(draw::SetRole::Draw),
+            draw::DRAW_SETS_PER_SLOT
+        );
     }
 }

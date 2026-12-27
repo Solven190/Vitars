@@ -157,6 +157,15 @@ impl FrameRing {
         self.owned_ref(id).map_or(0, |slot| slot.allocations)
     }
 
+    /// Whether `slot` is recording under this handle: the
+    /// only state draw recording may write into. A stale
+    /// handle, a submitted slot and a free slot all answer
+    /// false.
+    pub fn is_recording(&self, id: SlotId) -> bool {
+        self.owned_ref(id)
+            .is_some_and(|slot| slot.state == SlotState::Recording)
+    }
+
     /// Mark `slot` submitted and return the fence generation
     /// its completion will report. Submitting a slot that is
     /// not recording under this handle (stale, free, already

@@ -1295,5 +1295,28 @@ decisions, capability values read elsewhere), and
 `surface_cache.rs` and `texture_cache.rs` (identity proof
 verdicts, byte cap, ageing, record order and miss accounting
 over the index and descriptor keys), all written fresh, none
-wired into the Android loop, speed gain zero. Next:
-recording on this foundation, then dual-run.
+wired into the Android loop, speed gain zero.
+
+Recording landed next on that foundation, written fresh:
+`scene.rs` (the prerender/render command pair as a lifecycle
+state machine: prerender finishes before render opens,
+passes do not nest, draws record only inside an open pass
+in submission order, the pair submits prerender first, and
+abandon before submission leaves nothing half-submitted),
+proven against a real device in `scene_device_test.rs`
+(prerender transitions an offscreen image, render clears
+and draws one triangle through ash on lavapipe, exact
+pixel readback), and `draw.rs` (per-draw binding judgement
+against remembered bound state, so only changed binds
+record; descriptor sets only from the frame slot's pool,
+no individual free, exhaustion refuses by name, rewind
+whole after the fence with pre-rewind handles stale; zero
+per-draw allocation counted by the frame ring over a
+thousand draws). The recording bench is synthetic (re-keying
+from full baked state plus a fresh writes vector per draw
+against bound-state judgement, same host only), not
+old-renderer or phone evidence. Pool capacity per slot is
+provisional until dual-run measures real scenes, and the
+one recorder in the foundation becomes one per frame slot
+when recording wires to the loop. None of it is wired into
+the Android loop yet, speed gain zero. Next: dual-run.
