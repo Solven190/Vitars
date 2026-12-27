@@ -1408,3 +1408,51 @@ loop yet, speed gain zero, download no. Next: wire
 recording to guest scenes (orientation transform,
 shaders, attributes, textures, state, MSAA, retained
 surfaces), growing the dual-run shapes slice by slice.
+
+Orientation and viewport transform landed next, written
+fresh: `transform.rs` judges every geometric sense once
+as plain values (the guest viewport rectangle from offset
+and half-extent scale, positive height always, whole
+target for disabled, all-zero, non-finite and zero-scale
+registers, refusal only past the 16384 Vulkan floor; the
+region-clip scissor, both enabled modes keeping the
+inside of the inclusive rectangle, a foreign rectangle
+not honoured and flagged, a wrapped bound clamped; the
+clip correction, y negated once against the
+positive-height viewport and scaled by the yScale sense,
+window pixels mapped projectively where the viewport
+stands disabled, depth the guest's own zScale and
+zOffset applied projectively with the identity named
+assumed where it stands; and the eight presentation
+orientations with flag spelling, axis swap and clip
+inverse, `INHERIT` refusing to spell). Fact extraction
+now reads the viewport refusal rule from `transform`
+instead of spelling it a second time. Wiring: the scene
+lifecycle fixes the transform context (orientation,
+guest extent, scale) at begin and refuses a draw judged
+under another context by name; the draw judgement spells
+viewport and scissor into dynamic state from the judged
+transform alone and binds the clip factors as their own
+plan entry, so a changed sense rebinds exactly there.
+Dual-run pixel shapes on lavapipe, exact bytes against
+the proven renderer: mirrored positive-yScale viewport,
+negative-xScale viewport, region clip inside and
+outside, a foreign region clip, and window pixels, plus
+all eight orientations (flag, inverse and axis swap
+against the proven present transform, and an asymmetric
+rectangle drawn through the inverse orientation once
+into the image extent, portrait under the quarter turns,
+placed back byte-identical). The centred triangle now
+takes its flip from the judged transform; the hand flip
+and the `dual_run::REMAINING` orientation entry are
+gone. The transform bench is synthetic (judging once
+against re-deriving at three sites, same host, debug
+build, no gain claimed), not renderer speed evidence.
+Residuals, named: guest draws still do not record
+through the foundation (shaders, attributes, textures,
+depth/stencil/blend state, MSAA, retained surfaces), the
+clip-w sign correction and per-fragment depth clamp
+stand with the shader slice, and five verdict families
+still have no single-scene shape. None of it is wired
+into the Android loop yet, speed gain zero, download
+no. Next: shader recording wiring.

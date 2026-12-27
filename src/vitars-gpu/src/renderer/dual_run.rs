@@ -64,15 +64,15 @@ pub const REMAINING: &[&str] = &[
     "guest shader pipeline recording (link, clip fixup, SA uniforms)",
     "vertex attributes and index buffers through the new recording",
     "textures, samplers and cube maps through the new recording",
-    "depth, stencil, blend and viewport state through the new recording",
+    "depth, stencil and blend state through the new recording (viewport, \
+     scissor, clip sense and orientation are judged in transform and \
+     pixel-proven on spelled shapes; guest draws do not record yet)",
     "MSAA targets and the MSAA grid through the new recording",
     "retained surfaces, chains and substitution through the new recording",
     "destination blend and guest-memory windows through the new recording",
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
      families as verdict shapes (device, link, knob-cache and chain state a \
      single scene on lavapipe cannot spell)",
-    "the orientation and viewport transform (the centred-triangle shape \
-     spells the Y flip by hand)",
     "precedence pairs no single descriptor spells together (a draw without \
      a shader pair against per-draw families, depth-only against target \
      families, one vertex program against two of its spellings) and the \

@@ -57,7 +57,7 @@
 
 use vitars_platform::gpu::{
     DrawSpace, GxmDraw, GxpRecompile, MAX_SURFACE_EXTENT, RegionClip, RenderScene,
-    SCE_GXM_VIEWPORT_DISABLED, raw64_color_format,
+    raw64_color_format,
 };
 use vitars_platform::knobs::MsaaMode;
 
@@ -145,10 +145,7 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
         Some(target) => Some((target.width, target.height)),
         None => depth_only,
     };
-    let draws_anything = scene
-        .draws
-        .iter()
-        .any(|draw| draw_rasterises(draw, extent));
+    let draws_anything = scene.draws.iter().any(|draw| draw_rasterises(draw, extent));
 
     if scene.target.is_none() && depth_only.is_none() {
         out.facts.no_target = Some(0);
@@ -326,7 +323,9 @@ fn extract_draw(
     {
         out.undecided.mark(IneligibleReason::SamplerState);
     }
-    if let Some(detail) = viewport_refusal(gxp) {
+    if let Some(detail) =
+        super::transform::viewport_refusal_detail(gxp.viewport_enable, &gxp.viewport)
+    {
         set_first(&mut out.facts.viewport, detail);
     }
 }
@@ -490,39 +489,6 @@ fn extract_memory_window(gxp: &GxpRecompile, out: &mut ExtractedFacts) {
         }
         out.undecided.mark(IneligibleReason::MemoryWindow);
     }
-}
-
-/// The viewport refusal detail where the guest rectangle
-/// passes every device's bounds: disabled, all-zero,
-/// non-finite and zero-scale viewports cover the whole
-/// target, and only a rectangle past the Vulkan floor of
-/// 16384 refuses. The detail is the largest component
-/// magnitude, the value the log spells first.
-fn viewport_refusal(gxp: &GxpRecompile) -> Option<u64> {
-    let viewport = gxp.viewport;
-    if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED
-        || viewport.iter().all(|value| *value == 0.0)
-        || !viewport.iter().all(|value| value.is_finite())
-        || viewport[1] == 0.0
-        || viewport[3] == 0.0
-    {
-        return None;
-    }
-    let (x, y) = (
-        viewport[0] - viewport[1].abs(),
-        viewport[2] - viewport[3].abs(),
-    );
-    let (width, height) = (2.0 * viewport[1].abs(), 2.0 * viewport[3].abs());
-    if x >= -16384.0 && y >= -16384.0 && width <= 16384.0 && height <= 16384.0 {
-        return None;
-    }
-    Some(
-        viewport
-            .iter()
-            .map(|value| value.abs() as u64)
-            .max()
-            .unwrap_or(0),
-    )
 }
 
 /// The extent a depth-only pass rasterises at, where the

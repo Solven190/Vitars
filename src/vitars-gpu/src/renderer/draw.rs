@@ -21,6 +21,11 @@
 //!   contents reuse the bound set; an exhausted pool refuses
 //!   by name. The pool rewinds whole, only after its slot
 //!   fence, and pre-rewind handles are stale;
+//! - the viewport, scissor and clip correction arrive
+//!   judged whole from `transform`, spelled into the
+//!   dynamic state and the clip bind here and nowhere
+//!   else: a changed sense rebinds the clip factors, an
+//!   unchanged one records nothing;
 //! - recording allocates nothing per draw. The plan, the
 //!   pooled set and the counters are plain values, and the
 //!   frame ring's allocation counter is the witness: a test
@@ -32,6 +37,7 @@
 
 use super::frame_ring::{FrameRing, SlotId};
 use super::pipeline_key::{DynamicState, PipelineKey};
+use super::transform::{ClipTransform, DrawTransform};
 
 /// The fixed descriptor set roles, defined once. Layouts are
 /// created at device init; recording only takes pooled sets
@@ -164,6 +170,40 @@ pub struct DrawState {
     pub vertex: Option<(u64, u64)>,
     pub index: Option<(u64, u64, u32)>,
     pub dynamic: DynamicState,
+    /// The clip correction the vertex stage applies,
+    /// judged in `transform` with the viewport and
+    /// scissor `dynamic` spells.
+    pub clip: ClipTransform,
+}
+
+impl DrawState {
+    /// Spell one draw's recording state from its judged
+    /// transform: viewport and scissor into the dynamic
+    /// state, clip factors beside them, stencil reference
+    /// the one dynamic word the transform does not own.
+    /// This is the only spelling; recording never
+    /// re-derives a rectangle or a sense.
+    pub fn transformed(
+        pipeline: PipelineKey,
+        descriptors: u64,
+        vertex: Option<(u64, u64)>,
+        index: Option<(u64, u64, u32)>,
+        transform: &DrawTransform,
+        stencil_reference: u32,
+    ) -> Self {
+        Self {
+            pipeline,
+            descriptors,
+            vertex,
+            index,
+            dynamic: DynamicState {
+                viewport: transform.viewport,
+                scissor: transform.scissor,
+                stencil_reference,
+            },
+            clip: transform.clip,
+        }
+    }
 }
 
 /// What the command buffer already holds. `None` is invalid:
@@ -175,6 +215,7 @@ struct BoundState {
     vertex: Option<(u64, u64)>,
     index: Option<(u64, u64, u32)>,
     dynamic: Option<DynamicState>,
+    clip: Option<ClipTransform>,
 }
 
 /// The binds one draw must record: true exactly where the
@@ -189,6 +230,9 @@ pub struct BindPlan {
     pub viewport: bool,
     pub scissor: bool,
     pub stencil_reference: bool,
+    /// The clip factors changed: the caller rewrites the
+    /// correction the vertex stage reads.
+    pub clip: bool,
 }
 
 impl BindPlan {
@@ -202,6 +246,7 @@ impl BindPlan {
             + self.viewport as u32
             + self.scissor as u32
             + self.stencil_reference as u32
+            + self.clip as u32
     }
 }
 
@@ -220,6 +265,7 @@ fn judge(bound: &BoundState, desired: &DrawState) -> BindPlan {
         scissor: dynamic.is_none_or(|d| d.scissor != desired.dynamic.scissor),
         stencil_reference: dynamic
             .is_none_or(|d| d.stencil_reference != desired.dynamic.stencil_reference),
+        clip: bound.clip.is_none_or(|clip| !clip.same(desired.clip)),
     }
 }
 
@@ -320,6 +366,7 @@ impl DrawRecorder {
             vertex: desired.vertex,
             index: desired.index,
             dynamic: Some(desired.dynamic),
+            clip: Some(desired.clip),
         };
         self.draws += 1;
         self.binds_issued += plan.binds() as u64;
@@ -412,6 +459,13 @@ mod tests {
             vertex: Some((0x1000, 0)),
             index: Some((0x2000, 0, 1)),
             dynamic,
+            clip: ClipTransform {
+                y_sense: 1.0,
+                window: None,
+                depth_scale: 0.5,
+                depth_offset: 0.5,
+                depth_assumed: false,
+            },
         }
     }
 
@@ -424,7 +478,7 @@ mod tests {
         let first = recorder
             .record(&mut ring, slot, &state(7), 3)
             .expect("first");
-        assert_eq!(first.binds(), 7, "invalid bound state binds all");
+        assert_eq!(first.binds(), 8, "invalid bound state binds all");
         assert_eq!(recorder.sets_taken(), 1);
         assert_eq!(recorder.descriptor_writes(), 3);
 
@@ -435,7 +489,7 @@ mod tests {
         assert_eq!(recorder.sets_taken(), 1, "bound set reused, none taken");
         assert_eq!(recorder.descriptor_writes(), 3, "no writes without a set");
         assert_eq!(recorder.draws(), 2);
-        assert_eq!(recorder.binds_issued(), 7);
+        assert_eq!(recorder.binds_issued(), 8);
     }
 
     #[test]
@@ -515,7 +569,7 @@ mod tests {
         let plan = recorder
             .record(&mut ring, slot, &state(7), 1)
             .expect("new buffer");
-        assert_eq!(plan.binds(), 7, "state does not carry across buffers");
+        assert_eq!(plan.binds(), 8, "state does not carry across buffers");
         assert_eq!(recorder.pool().used(SetRole::Draw), 2);
 
         let mut pool = DescriptorPool::new(1, 1);
@@ -525,6 +579,63 @@ mod tests {
         assert!(!pool.is_current(set), "pre-rewind handle is stale");
         assert_eq!(pool.used(SetRole::Storage), 0);
         assert_eq!(pool.rewinds(), 1);
+    }
+
+    #[test]
+    fn a_changed_clip_sense_rebinds_the_clip_alone() {
+        use super::super::transform::{GuestGeometry, Orientation, SceneTransform, judge};
+        use vitars_platform::gpu::RegionClip;
+
+        let mut ring = FrameRing::new(1);
+        let slot = ring.acquire().expect("slot");
+        let mut recorder = DrawRecorder::new(DescriptorPool::new(8, 0));
+        recorder
+            .record(&mut ring, slot, &state(7), 1)
+            .expect("base");
+
+        // The mirrored spelling of the same rectangle:
+        // viewport and scissor stand, the clip sense flips.
+        let context = SceneTransform {
+            orientation: Orientation::Identity,
+            guest_extent: (960, 544),
+            scale: 1,
+        };
+        let guest = GuestGeometry {
+            viewport_enable: 0,
+            viewport: [480.0, 480.0, 272.0, 272.0, 0.5, 0.5],
+            region_clip: RegionClip {
+                mode: RegionClip::NONE,
+                rect: [0; 4],
+            },
+        };
+        let transform = judge(context, &guest).expect("mirrored");
+        let base = state(7);
+        let mirrored =
+            DrawState::transformed(base.pipeline, 7, base.vertex, base.index, &transform, 0);
+        assert_eq!(mirrored.dynamic.viewport, [0.0, 0.0, 960.0, 544.0]);
+        assert_eq!(mirrored.dynamic.scissor, [0, 0, 960, 544]);
+        assert_eq!(mirrored.clip.y_sense, -1.0);
+        let plan = recorder
+            .record(&mut ring, slot, &mirrored, 0)
+            .expect("mirrored");
+        assert_eq!(
+            plan,
+            BindPlan {
+                clip: true,
+                ..BindPlan::default()
+            }
+        );
+        // And back: the sense is judged, not latched.
+        let plan = recorder
+            .record(&mut ring, slot, &state(7), 0)
+            .expect("back");
+        assert_eq!(
+            plan,
+            BindPlan {
+                clip: true,
+                ..BindPlan::default()
+            }
+        );
     }
 
     #[test]

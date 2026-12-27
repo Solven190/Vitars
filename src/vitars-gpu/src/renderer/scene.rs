@@ -26,13 +26,22 @@
 //!   and its slot returns through the frame ring's abandon;
 //! - eligibility is judged whole before this file sees the
 //!   scene (`eligibility`): nothing here re-judges a refusal
-//!   family, and no partial scene is ever recorded.
+//!   family, and no partial scene is ever recorded;
+//! - the scene's transform context (orientation, guest
+//!   extent, scale, judged in `transform`) is fixed at
+//!   begin: a draw judged under another context refuses
+//!   by name instead of recording turned or scaled
+//!   against a target it was not judged for. Orientation
+//!   itself never rotates guest recording; it rides the
+//!   context so the present quad inverts it exactly once.
 //!
 //! The caller owns the actual command buffers and records
 //! into them as this state machine admits each step. A test
 //! below drives the machine alongside real ash recording on
 //! lavapipe (clear, triangle, exact pixel readback) so the
 //! lifecycle is proven against a device, not only on paper.
+
+use super::transform::{DrawTransform, SceneTransform};
 
 /// Which buffer of the pair a step belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +87,11 @@ pub enum SceneRefusal {
     NoPassOpen,
     /// The scene cannot end while a pass is open.
     PassStillOpen,
+    /// The draw was judged under another transform
+    /// context (orientation, guest extent or scale) than
+    /// the scene began with, or the scene began with no
+    /// context to judge it against.
+    TransformMismatch,
 }
 
 /// One scene's lifecycle: phase, open pass, and the counts a
@@ -86,6 +100,7 @@ pub enum SceneRefusal {
 #[derive(Debug, Default)]
 pub struct SceneRecorder {
     phase: ScenePhase,
+    context: Option<SceneTransform>,
     pass_open: bool,
     prerender_ops: u64,
     passes: u64,
@@ -102,6 +117,12 @@ impl SceneRecorder {
 
     pub fn phase(&self) -> ScenePhase {
         self.phase
+    }
+
+    /// The transform context the live scene began with,
+    /// where it began with one.
+    pub fn context(&self) -> Option<SceneTransform> {
+        self.context
     }
 
     pub fn prerender_ops(&self) -> u64 {
@@ -132,9 +153,21 @@ impl SceneRecorder {
     /// while a scene is recording or ended-but-unsubmitted,
     /// so a scene is never silently overwritten.
     pub fn begin(&mut self) -> Result<(), SceneRefusal> {
+        self.begin_in(None)
+    }
+
+    /// Begin an eligible scene under its transform
+    /// context: every transformed draw of the scene is
+    /// judged against this context whole.
+    pub fn begin_transformed(&mut self, context: SceneTransform) -> Result<(), SceneRefusal> {
+        self.begin_in(Some(context))
+    }
+
+    fn begin_in(&mut self, context: Option<SceneTransform>) -> Result<(), SceneRefusal> {
         match self.phase {
             ScenePhase::Idle | ScenePhase::Submitted | ScenePhase::Abandoned => {
                 self.phase = ScenePhase::Prerender;
+                self.context = context;
                 self.pass_open = false;
                 self.prerender_ops = 0;
                 self.passes = 0;
@@ -192,6 +225,22 @@ impl SceneRecorder {
         self.draws += 1;
         self.total_draws += 1;
         Ok(order)
+    }
+
+    /// Count one draw judged under `transform`, refusing
+    /// where its context is not the scene's: the viewport,
+    /// scissor and clip factors were judged for another
+    /// orientation, extent or scale, and recording them
+    /// here would apply that judgement to the wrong
+    /// target. A refused draw counts nothing.
+    pub fn note_transformed_draw(
+        &mut self,
+        transform: &DrawTransform,
+    ) -> Result<u64, SceneRefusal> {
+        if self.context != Some(transform.context) {
+            return Err(SceneRefusal::TransformMismatch);
+        }
+        self.note_draw()
     }
 
     pub fn end_pass(&mut self) -> Result<(), SceneRefusal> {
@@ -303,6 +352,56 @@ mod tests {
         scene.begin().expect("next scene");
         assert_eq!(scene.draws(), 0);
         assert_eq!(scene.total_draws(), 3);
+    }
+
+    #[test]
+    fn a_draw_judged_under_another_context_refuses_by_name() {
+        use super::super::transform::{GuestGeometry, Orientation, judge};
+        use vitars_platform::gpu::RegionClip;
+
+        let context = SceneTransform {
+            orientation: Orientation::Rotate90,
+            guest_extent: (8, 4),
+            scale: 1,
+        };
+        let guest = GuestGeometry {
+            viewport_enable: 0,
+            viewport: [4.0, 4.0, 2.0, -2.0, 0.5, 0.5],
+            region_clip: RegionClip {
+                mode: RegionClip::NONE,
+                rect: [0; 4],
+            },
+        };
+        let judged = judge(context, &guest).expect("judged");
+        let mut turned = context;
+        turned.orientation = Orientation::Identity;
+        let foreign = judge(turned, &guest).expect("foreign");
+
+        let mut scene = SceneRecorder::new();
+        scene.begin_transformed(context).expect("begin");
+        assert_eq!(scene.context(), Some(context));
+        scene.finish_prerender().expect("render");
+        scene.begin_pass().expect("pass");
+        assert_eq!(scene.note_transformed_draw(&judged), Ok(0));
+        assert_eq!(
+            scene.note_transformed_draw(&foreign),
+            Err(SceneRefusal::TransformMismatch)
+        );
+        assert_eq!(scene.draws(), 1, "refused draw counted nothing");
+        scene.end_pass().expect("close");
+        scene.end_scene().expect("end");
+        scene.mark_submitted().expect("submit");
+
+        // A scene begun with no context judges no
+        // transformed draw: absence is not identity.
+        scene.begin().expect("plain begin");
+        assert_eq!(scene.context(), None);
+        scene.finish_prerender().expect("render");
+        scene.begin_pass().expect("pass");
+        assert_eq!(
+            scene.note_transformed_draw(&judged),
+            Err(SceneRefusal::TransformMismatch)
+        );
     }
 
     #[test]

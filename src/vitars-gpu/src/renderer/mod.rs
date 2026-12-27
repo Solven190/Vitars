@@ -45,6 +45,10 @@
 //! against a real device in its test) and `draw` (per-draw
 //! binding judgement against bound state, pooled descriptor
 //! sets, zero per-draw allocation counted by the frame ring),
+//! `transform` (orientation and viewport judgement whole:
+//! guest viewport rectangle, region-clip scissor, clip
+//! correction and presentation orientation decided once,
+//! wired into the scene context and the draw bind plan),
 //! and `dual_run` (the gate-4 comparison harness: refusal
 //! name and count scene by scene over extracted facts,
 //! precedence differences and extraction-undecided shapes
@@ -70,6 +74,7 @@ pub mod scene;
 pub mod surface_cache;
 pub mod surface_index;
 pub mod texture_cache;
+pub mod transform;
 
 /// Which renderer a run selects. The proven direct-Vulkan
 /// renderer is the Android default until the swap gate; the
@@ -107,6 +112,9 @@ pub struct Foundation {
     pub eligibility: eligibility::EligibilityLedger,
     pub scene: scene::SceneRecorder,
     pub draw: draw::DrawRecorder,
+    /// The orientation the live presentation declares;
+    /// identity until a swapchain judges otherwise.
+    pub orientation: transform::Orientation,
 }
 
 #[cfg(test)]
@@ -137,6 +145,7 @@ mod tests {
         assert_eq!(foundation.eligibility.judged(), 0);
         assert_eq!(foundation.scene.phase(), scene::ScenePhase::Idle);
         assert_eq!(foundation.draw.draws(), 0);
+        assert_eq!(foundation.orientation, transform::Orientation::Identity);
         assert_eq!(
             foundation.draw.pool().capacity(draw::SetRole::Draw),
             draw::DRAW_SETS_PER_SLOT
