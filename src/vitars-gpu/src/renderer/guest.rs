@@ -87,9 +87,10 @@
 //! present by name. Depth readback and writeback
 //! planes queue in the pass that painted them and
 //! harvest at that finish, so owing one never refuses
-//! the hold. The raw final resolved picture, graveyard
-//! pools beyond the deferred retirements, and guest
-//! speed on a workload and the phone remain owed, and
+//! the hold. A raw final resolves at present, retired
+//! and transient images pool by exact shape past the
+//! finish fence, and guest speed on a workload and
+//! the phone remain owed, and
 //! `swap_gate` says so. Nothing here is reachable
 //! without the knob, and nothing a phone can see
 //! changes.
@@ -550,11 +551,12 @@ impl GuestRecorder {
         let (colour_held, depth_held, surface_bytes) = self.recorder.guest_surfaces_held();
         let (quad_presents, quad_uploads, quad_pipelines) = self.recorder.present_counts();
         let (presented, suboptimal, out_of_date) = self.recorder.present_outcomes();
+        let (pool_held, pool_created, pool_reused) = self.recorder.guest_pool_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              pending={} deferred={} finished_deferred={} deferred_readback={} \
              defer_refused={}/{} depth_writeback={} depth_held={} \
-             graveyard={} finish_wait_ms={:.1} \
+             graveyard={} pool={} pool_created={} pool_reused={} finish_wait_ms={:.1} \
              modules={} module_hits={} pipelines={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
@@ -573,6 +575,9 @@ impl GuestRecorder {
             self.depth_writebacks,
             self.depth_writeback_held,
             self.recorder.guest_graveyard_held(),
+            pool_held,
+            pool_created,
+            pool_reused,
             self.finish_wait_total.as_secs_f64() * 1000.0,
             self.modules.len(),
             self.modules.hits(),

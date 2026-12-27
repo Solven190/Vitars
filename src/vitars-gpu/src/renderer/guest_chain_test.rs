@@ -950,3 +950,31 @@ fn final_image_presents_in_place_and_refuses_stale() {
     );
     eprintln!("{}", guest.summary());
 }
+
+#[test]
+fn transient_images_recycle_through_the_pool_by_shape() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 1.0, 1.0];
+
+    // A multisample pass stands a transient attachment
+    // beside its retained picture; finishing the chain
+    // recycles it, and the next chain of the same shape
+    // takes it from the pool instead of creating one.
+    let mut shape = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000);
+    shape.target.as_mut().expect("target").multisample = 2;
+    shape.target.as_mut().expect("target").msaa_downscale = true;
+    let chain = vec![shape];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest.execute_chain(&chain, clear, 64).expect("first chain");
+    assert_same_targets(&ours, &proven, "pool first");
+    let summary = guest.summary();
+    assert!(summary.contains("pool_reused=0"), "{summary}");
+    let ours = guest.execute_chain(&chain, clear, 64).expect("second chain");
+    assert_same_targets(&ours, &proven, "pool second");
+    let summary = guest.summary();
+    assert!(!summary.contains("pool_reused=0"), "{summary}");
+    eprintln!("{summary}");
+}

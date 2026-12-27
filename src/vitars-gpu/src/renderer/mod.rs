@@ -119,7 +119,7 @@
 //! compared until recording wires to guest scenes), and
 //! `swap_gate` (the swap audit with each gate's counts:
 //! verdict and pixel dual-run, guest submission, present,
-//! chain finish and readback partial, graveyard, guest
+//! chain finish, readback and graveyard partial, guest
 //! speed, phone proof and wgpu deletion blocked on
 //! wiring or proof that does not exist yet; and the
 //! shadow judge, the dual-run verdict tally over

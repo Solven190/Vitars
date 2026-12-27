@@ -2248,3 +2248,35 @@ sampled servings, the verdict families, guest speed
 on a workload and the phone, phone proof, then the
 one swap commit; wgpu deletion separate after
 that. Speed gain zero on a phone, download no.
+
+Image pools by shape landed next, behind the same
+knob. Every guest image now carries its exact shape
+- format, extent, sample count, usage and aspect -
+and a retired or transient image recycles into one
+pool capped by count and priced bytes instead of
+destroying, taken whole by a later scene whose
+shape agrees in every field and counted created
+against reused in the summary line. Recycling
+stands only where nothing submitted names the image
+any more: a synchronous commit after its fence, a
+deferred commit's retirements through the graveyard
+at the finish fence, transient attachments at their
+finish, and a half-prepared scene that never
+submitted; the one-unfinished-chain exclusion keeps
+both recycling and pool takes out of a flying
+chain, and drop idles the device before destroying
+pool, graveyard, surfaces, presentation and device
+in that order. A pooled image's contents and layout
+are whatever its last scene left, so every caller
+spells its start whole - load, seed, clear or an
+undefined transition - exactly as for a created
+image. Pixel-exact on lavapipe against the proven
+chain across a multisample chain repeated into the
+pool and back out of it. Swap gate: 0 pass, 7
+partial, 3 blocked. Remaining, named: the rest of
+the guest shape with the overlay, mixed and
+self-window sampled servings, the verdict families,
+guest speed on a workload and the phone, phone
+proof, then the one swap commit; wgpu deletion
+separate after that. Speed gain zero on a phone,
+download no.

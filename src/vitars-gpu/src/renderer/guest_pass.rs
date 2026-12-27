@@ -37,6 +37,7 @@ use super::super::state::{
 };
 use super::super::texture::SamplerState;
 use super::super::vertex::{FetchFormat, FetchKind};
+use super::guest_surface::{GuestImage, ImageShape};
 use super::{PlanRefusal, Recorder, RecorderError};
 
 /// One bound texture as the texture plan judged it: the
@@ -936,15 +937,40 @@ impl Recorder {
         Ok(pass)
     }
 
+    /// One guest image of exactly this shape: a pooled
+    /// image where one stands, created whole where
+    /// none does. A pooled image's contents and layout
+    /// are whatever its last scene left, so every
+    /// caller spells its start whole - a load, a seed,
+    /// a clear or an undefined transition - exactly as
+    /// it does for a created image.
     pub(super) fn guest_image(
-        &self,
+        &mut self,
         format: vk::Format,
         width: u32,
         height: u32,
         samples: u32,
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
-    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), RecorderError> {
+    ) -> Result<GuestImage, RecorderError> {
+        let shape = ImageShape {
+            format,
+            width,
+            height,
+            samples,
+            usage,
+            aspect,
+        };
+        if let Some(at) = self
+            .guest_surfaces
+            .pool
+            .iter()
+            .position(|held| held.shape == shape)
+        {
+            self.guest_surfaces.pool_reused += 1;
+            return Ok(self.guest_surfaces.pool.swap_remove(at));
+        }
+        self.guest_surfaces.pool_created += 1;
         let image = unsafe {
             self.device.create_image(
                 &vk::ImageCreateInfo::default()
@@ -992,7 +1018,12 @@ impl Recorder {
                 )
             });
         match bound {
-            Ok(view) => Ok((image, memory, view)),
+            Ok(view) => Ok(GuestImage {
+                image,
+                memory,
+                view,
+                shape,
+            }),
             Err(why) => {
                 unsafe {
                     self.device.destroy_image(image, None);
@@ -1003,11 +1034,11 @@ impl Recorder {
         }
     }
 
-    pub(super) fn destroy_guest_image(&self, image: (vk::Image, vk::DeviceMemory, vk::ImageView)) {
+    pub(super) fn destroy_guest_image(&self, image: GuestImage) {
         unsafe {
-            self.device.destroy_image_view(image.2, None);
-            self.device.destroy_image(image.0, None);
-            self.device.free_memory(image.1, None);
+            self.device.destroy_image_view(image.view, None);
+            self.device.destroy_image(image.image, None);
+            self.device.free_memory(image.memory, None);
         }
     }
 }

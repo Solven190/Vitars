@@ -29,7 +29,7 @@ use super::super::msaa::{
 };
 use super::super::state::DepthFormat;
 use super::guest_pass::GuestScenePlan;
-use super::guest_surface::GuestAttachments;
+use super::guest_surface::{GuestAttachments, GuestImage};
 use super::guest_surface_aux::AuxDraw;
 use super::{Recorder, RecorderError};
 
@@ -192,7 +192,7 @@ impl Recorder {
         depth_image: vk::Image,
         attachment_sampleable: bool,
         pool: Option<vk::DescriptorPool>,
-        transient: &mut Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+        transient: &mut Vec<GuestImage>,
         framebuffers: &mut Vec<vk::Framebuffer>,
         extra_views: &mut Vec<vk::ImageView>,
     ) -> Result<Option<DepthReadback>, RecorderError> {
@@ -260,7 +260,7 @@ impl Recorder {
                 vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
                 vk::ImageAspectFlags::COLOR,
             )?;
-            let dest = (image.0, image.2);
+            let dest = (image.image, image.view);
             transient.push(image);
             let source_view = unsafe {
                 self.device.create_image_view(

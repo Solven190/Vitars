@@ -30,7 +30,45 @@ use super::guest_pass::GuestScenePlan;
 use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline};
 use super::{Recorder, RecorderError};
 
-type GuestImage = (vk::Image, vk::DeviceMemory, vk::ImageView);
+/// One guest image's exact shape: a pooled image is
+/// reused whole only where every field agrees, so a
+/// later scene never samples an image created for
+/// another format, extent, count or use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ImageShape {
+    pub(super) format: vk::Format,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) samples: u32,
+    pub(super) usage: vk::ImageUsageFlags,
+    pub(super) aspect: vk::ImageAspectFlags,
+}
+
+impl ImageShape {
+    /// Priced bytes at eight a texel, the widest guest
+    /// plane: the pool cap prices whole, never under.
+    fn bytes(self) -> u64 {
+        u64::from(self.width)
+            .saturating_mul(u64::from(self.height))
+            .saturating_mul(u64::from(self.samples.max(1)))
+            .saturating_mul(8)
+    }
+}
+
+/// One owned guest image with its view and shape.
+pub(super) struct GuestImage {
+    pub(super) image: vk::Image,
+    pub(super) memory: vk::DeviceMemory,
+    pub(super) view: vk::ImageView,
+    pub(super) shape: ImageShape,
+}
+
+/// Pooled images kept for reuse by shape, by count
+/// and by bytes: a steady chain reuses a handful, and
+/// a title rendering into ever-new large targets does
+/// not pin the pool's whole history.
+const IMAGE_POOL_CAP: usize = 12;
+const IMAGE_POOL_BYTES: u64 = 32 << 20;
 
 pub(super) struct RetainedColour {
     pub(super) key: ColourKey,
@@ -69,6 +107,12 @@ pub(super) struct GuestSurfaceStore {
     /// store at once, destroyed only at the finish
     /// fence.
     graveyard: Vec<GuestImage>,
+    /// Retired and transient images kept for reuse by
+    /// exact shape, recycled only where nothing
+    /// submitted names them any more.
+    pub(super) pool: Vec<GuestImage>,
+    pub(super) pool_created: u64,
+    pub(super) pool_reused: u64,
     /// A deferred commit is retiring: retirements go
     /// to the graveyard instead of destroying under
     /// the in-flight submission.
@@ -224,7 +268,7 @@ impl Recorder {
             .colour
             .iter()
             .find(|surface| surface.key == key)
-            .map(|surface| (surface.image.0, surface.layout))
+            .map(|surface| (surface.image.image, surface.layout))
     }
 
     /// The retained colour keys a guest range meets, in
@@ -258,7 +302,7 @@ impl Recorder {
             .colour
             .iter()
             .find(|surface| surface.key == key)
-            .map(|surface| (surface.image.0, surface.image.2, surface.layout))
+            .map(|surface| (surface.image.image, surface.image.view, surface.layout))
     }
 
     /// Retained counts and accounted bytes, for the
@@ -335,8 +379,39 @@ impl Recorder {
         if self.guest_surfaces.defer_retire {
             self.guest_surfaces.graveyard.push(image);
         } else {
-            self.destroy_guest_image(image);
+            self.recycle_guest_image(image);
         }
+    }
+
+    /// Return one image to the pool for a later scene
+    /// of the same shape, or destroy it past the cap.
+    /// The caller proved nothing submitted still names
+    /// it: a fence completed, the device idled, or it
+    /// never submitted.
+    pub(super) fn recycle_guest_image(&mut self, image: GuestImage) {
+        let held: u64 = self
+            .guest_surfaces
+            .pool
+            .iter()
+            .map(|held| held.shape.bytes())
+            .sum();
+        if self.guest_surfaces.pool.len() >= IMAGE_POOL_CAP
+            || held + image.shape.bytes() > IMAGE_POOL_BYTES
+        {
+            self.destroy_guest_image(image);
+        } else {
+            self.guest_surfaces.pool.push(image);
+        }
+    }
+
+    /// Pooled images held and the created and reused
+    /// counts, for the summary line.
+    pub(crate) fn guest_pool_summary(&self) -> (usize, u64, u64) {
+        (
+            self.guest_surfaces.pool.len(),
+            self.guest_surfaces.pool_created,
+            self.guest_surfaces.pool_reused,
+        )
     }
 
     /// Destroy every graveyard image: the finish
@@ -344,7 +419,7 @@ impl Recorder {
     /// them any more.
     pub(super) fn flush_guest_graveyard(&mut self) {
         for image in std::mem::take(&mut self.guest_surfaces.graveyard) {
-            self.destroy_guest_image(image);
+            self.recycle_guest_image(image);
         }
     }
 
@@ -527,22 +602,22 @@ impl Recorder {
                         | vk::ImageUsageFlags::TRANSFER_SRC,
                     vk::ImageAspectFlags::COLOR,
                 )?;
-                let named = (image.0, image.2, vk::ImageLayout::UNDEFINED);
+                let named = (image.image, image.view, vk::ImageLayout::UNDEFINED);
                 transient.push(image);
                 named
             } else {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
-                (surface.image.0, surface.image.2, surface.layout)
+                (surface.image.image, surface.image.view, surface.layout)
             };
             let resolve = if plan.samples > 1 && !plan.raw {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
-                Some((surface.image.0, surface.image.2))
+                Some((surface.image.image, surface.image.view))
             } else {
                 None
             };
             let picture = if plan.retain_colour {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
-                (surface.image.0, stored_width, stored_height)
+                (surface.image.image, stored_width, stored_height)
             } else {
                 (colour_image, plan.width, plan.height)
             };
@@ -559,8 +634,8 @@ impl Recorder {
                 Some(_) if adopt => {
                     let surface = &self.guest_surfaces.depth[depth_at.expect("retained depth")];
                     (
-                        Some(surface.image.0),
-                        Some(surface.image.2),
+                        Some(surface.image.image),
+                        Some(surface.image.view),
                         surface.layout,
                         surface.sampleable,
                     )
@@ -579,8 +654,8 @@ impl Recorder {
                         vk::ImageAspectFlags::from_raw(depth.format.aspect_word()),
                     )?;
                     let named = (
-                        Some(image.0),
-                        Some(image.2),
+                        Some(image.image),
+                        Some(image.view),
                         vk::ImageLayout::UNDEFINED,
                         !sampled.is_empty(),
                     );
@@ -597,14 +672,14 @@ impl Recorder {
                         .iter()
                         .find(|surface| surface.key == key)
                         .expect("served load retained");
-                    Some((surface.image.0, surface.layout))
+                    Some((surface.image.image, surface.layout))
                 }
                 _ => None,
             };
             let (depth_store_image, depth_store_layout) = match plan.depth {
                 Some(depth) if depth.store.is_some() && !adopt => {
                     let surface = &self.guest_surfaces.depth[depth_at.expect("retained depth")];
-                    (Some(surface.image.0), surface.layout)
+                    (Some(surface.image.image), surface.layout)
                 }
                 _ => (None, vk::ImageLayout::UNDEFINED),
             };
@@ -643,7 +718,7 @@ impl Recorder {
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                     vk::ImageAspectFlags::COLOR,
                 )?;
-                let named = (Some(image.0), Some(image.2));
+                let named = (Some(image.image), Some(image.view));
                 transient.push(image);
                 named
             } else {
@@ -681,7 +756,7 @@ impl Recorder {
                     AuxKind::Seed,
                     plan.samples,
                     plan.raw,
-                    surface.image.2,
+                    surface.image.view,
                     colour_view,
                     plan.width,
                     plan.height,
@@ -694,7 +769,7 @@ impl Recorder {
             }
             let seed_source = if plan.load_colour && plan.samples > 1 {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
-                Some((surface.image.0, surface.layout))
+                Some((surface.image.image, surface.layout))
             } else {
                 None
             };
@@ -706,7 +781,7 @@ impl Recorder {
                     plan.samples,
                     true,
                     colour_view,
-                    surface.image.2,
+                    surface.image.view,
                     stored_width,
                     stored_height,
                 )?)
@@ -787,7 +862,7 @@ impl Recorder {
                     }
                 }
                 for image in transient {
-                    self.destroy_guest_image(image);
+                    self.recycle_guest_image(image);
                 }
                 Err(why)
             }
@@ -798,7 +873,7 @@ impl Recorder {
     /// its fence: framebuffers, descriptor pool, transient
     /// images and the readback buffer. Retained images
     /// stand.
-    pub(super) fn destroy_guest_attachments(&self, attachments: GuestAttachments) {
+    pub(super) fn destroy_guest_attachments(&mut self, attachments: GuestAttachments) {
         if let Some(depth_readback) = attachments.depth_readback {
             self.destroy_depth_readback(depth_readback);
         }
@@ -818,7 +893,7 @@ impl Recorder {
             }
         }
         for image in attachments.transient {
-            self.destroy_guest_image(image);
+            self.recycle_guest_image(image);
         }
     }
 
@@ -1073,6 +1148,9 @@ impl Recorder {
     /// spelling, at recorder drop after the device idles.
     pub(super) fn destroy_guest_surfaces(&mut self) {
         self.flush_guest_graveyard();
+        for image in std::mem::take(&mut self.guest_surfaces.pool) {
+            self.destroy_guest_image(image);
+        }
         self.destroy_aux();
         self.destroy_depth_aux();
         let colour = std::mem::take(&mut self.guest_surfaces.colour);

@@ -302,14 +302,25 @@ pub const SWAP_GATES: &[SwapGate] = &[
     },
     SwapGate {
         name: "graveyard, pools and drop",
-        status: GateStatus::Blocked,
-        evidence: "retirement is judged as values only; the proven \
-                   renderer recycles colour, depth and converted \
-                   images by shape, flushes its graveyard at drain, \
-                   and drops after device_wait_idle before the device",
-        owed: "image pools by shape, fence-gated graveyard flush and \
-               recycling, cache eviction only where no chain flies, \
-               drop order against the presentation and device",
+        status: GateStatus::Partial,
+        evidence: "a deferred commit's retirements wait in the \
+                   graveyard for the finish fence and recycle \
+                   there; retired and transient images pool by \
+                   exact shape - format, extent, count, usage \
+                   and aspect - capped by count and priced \
+                   bytes, taken whole by a later scene of the \
+                   same shape and counted created against \
+                   reused in the summary, pixel-exact against \
+                   the proven chain across the reuse; nothing \
+                   recycles or takes from the pool while a \
+                   chain flies, the one-unfinished-chain \
+                   exclusion standing over both, and drop \
+                   idles the device before destroying pool, \
+                   graveyard, surfaces, presentation and \
+                   device in that order",
+        owed: "phone proof of the pool under a real title's \
+               shape churn, and the converted-image pool \
+               the rest of the guest shape may yet name",
     },
     SwapGate {
         name: "speed old against new on guest scenes",
@@ -504,7 +515,7 @@ mod tests {
                 "wgpu deletion",
             ]
         );
-        // Six partial gates, four blocked on wiring or
+        // Seven partial gates, three blocked on wiring or
         // proof that does not exist yet, none
         // passed: the checklist cannot read greener.
         let count = |status| {
@@ -514,8 +525,8 @@ mod tests {
                 .count()
         };
         assert_eq!(count(GateStatus::Pass), 0);
-        assert_eq!(count(GateStatus::Partial), 6);
-        assert_eq!(count(GateStatus::Blocked), 4);
+        assert_eq!(count(GateStatus::Partial), 7);
+        assert_eq!(count(GateStatus::Blocked), 3);
         for gate in SWAP_GATES {
             assert!(gate.evidence.len() > 40, "{}", gate.name);
             assert!(gate.owed.len() > 40, "{}", gate.name);
