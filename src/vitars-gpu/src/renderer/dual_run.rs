@@ -64,7 +64,9 @@ pub const REMAINING: &[&str] = &[
     "guest draws recording through shader modules (translation, clip fixup, \
      binding layout and module cache dual-run on spelled shapes; SA uniform \
      binding, pipeline creation and the destination input rewrite not wired)",
-    "vertex attributes and index buffers through the new recording",
+    "vertex attributes and index buffers in guest draws (fetch, packing, \
+     clamp and ring placement dual-run exact and pixel-proven on spelled \
+     shapes; guest draws do not record through them yet)",
     "textures, samplers and cube maps through the new recording",
     "depth, stencil and blend state through the new recording (viewport, \
      scissor, clip sense and orientation are judged in transform and \

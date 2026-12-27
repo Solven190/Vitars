@@ -554,7 +554,7 @@ fn clip_has_area(clip: &RegionClip, width: u32, height: u32) -> bool {
 /// `None` where the encoding is unknown. Strips, fans and
 /// triangle edges arrive expanded into the index list, so
 /// they spell their plain family's multiple.
-fn primitive_multiple(primitive: u32) -> Option<u32> {
+pub(super) fn primitive_multiple(primitive: u32) -> Option<u32> {
     Some(match primitive {
         0x0400_0000 | 0x1400_0000 => 2,
         0x0800_0000 => 1,
