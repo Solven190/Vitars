@@ -11,52 +11,6 @@ use super::*;
 
 use crate::vulkan::surface_cache::{SURFACE_CAP, SurfaceEntry, SurfaceStore};
 
-/// One retained depth-stencil surface's identity: guest depth
-/// address, raster extent, the Vulkan depth format it was
-/// stored in and its sample count. A load at another extent,
-/// format or count is another surface, not a reinterpretation
-/// of this one: per-sample depth has no exact spelling at a
-/// different count.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct DepthKey {
-    pub(super) addr: u32,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) format: i32,
-    pub(super) samples: u32,
-}
-
-#[cfg(test)]
-pub(super) fn depth_key(addr: u32, width: u32, height: u32, format: vk::Format) -> DepthKey {
-    depth_key_samples(addr, width, height, format, 1)
-}
-
-pub(super) fn depth_key_samples(
-    addr: u32,
-    width: u32,
-    height: u32,
-    format: vk::Format,
-    samples: u32,
-) -> DepthKey {
-    DepthKey {
-        addr,
-        width,
-        height,
-        format: format.as_raw(),
-        samples,
-    }
-}
-
-/// Estimated retained size of one depth-stencil surface, at the
-/// widest format this renderer chooses: the cap accounting only,
-/// never a guest layout claim.
-pub(super) fn depth_bytes(width: u32, height: u32, samples: u32) -> usize {
-    (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(samples.max(1) as usize)
-        .saturating_mul(8)
-}
-
 /// Retained depth-stencil cap: the surface cache's
 /// cap, as for colour, spelled for the depth
 /// callers that price a store against it.
@@ -396,19 +350,6 @@ pub(super) fn resolve_depth<'a, T>(
         load,
         mismatch,
     }
-}
-
-/// Whether a depth load renders in place: the load
-/// and the store name the same retained surface, so
-/// the attachment is that image and no entry copy is
-/// recorded. A load with no store, a store with no
-/// load, and two absent keys adopt nothing - the
-/// absent pair is no surface at all. A wrong fact
-/// here either copies a surface into itself or,
-/// worse, renders into a retained image a later load
-/// still names under another key.
-pub(super) fn depth_load_adopts(load: Option<DepthKey>, store: Option<DepthKey>) -> bool {
-    load.is_some() && load == store
 }
 
 /// Stage one pass's depth store, retiring every older surface

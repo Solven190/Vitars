@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use super::{ColourRef, TargetSurface, encode_is_identity, surface_kind, surface_pitch_px};
+use super::{
+    ColourRef, TargetSurface, WindowFillCopy, encode_is_identity, surface_kind, surface_pitch_px,
+};
 
 use vitars_shader::module::{
     MemWindow, mem_window_bind_bytes, mem_window_per_draw, mem_window_placements,
@@ -195,76 +197,6 @@ pub(super) fn pack_windows(
     })
 }
 
-/// One packed window block already placed in a scene
-/// arena: everything the packed bytes are a function of
-/// besides the arena itself. The captured allocations
-/// are held, so their identities cannot recycle while
-/// the scene plans; content is never compared.
-pub(super) struct WindowPlacement {
-    pub(super) spec: Vec<MemWindow>,
-    pub(super) captured: Vec<(u32, Arc<[u8]>)>,
-    pub(super) extents: Option<Vec<u32>>,
-    pub(super) align: usize,
-    pub(super) offset: u64,
-}
-
-impl WindowPlacement {
-    /// Whether a draw's window set packs to this block:
-    /// same spec, same captured allocations at the same
-    /// guest addresses, same per-draw extents and the
-    /// same placement alignment.
-    pub(super) fn matches(
-        &self,
-        spec: &[MemWindow],
-        captured: &[(u32, Arc<[u8]>)],
-        extents: Option<&[u32]>,
-        align: usize,
-    ) -> bool {
-        self.align == align
-            && self.spec == spec
-            && self.extents.as_deref() == extents
-            && self.captured.len() == captured.len()
-            && self
-                .captured
-                .iter()
-                .zip(captured)
-                .all(|(held, new)| held.0 == new.0 && Arc::ptr_eq(&held.1, &new.1))
-    }
-}
-
-/// A hash of exactly what window dedup compares, so a
-/// hit allocates nothing and a collision only compares.
-/// Fx-hashed, as the map it buckets is: the fields are
-/// plain integers spelled once a window binding, and
-/// the exact compare still decides a collision.
-pub(super) fn window_block_hash(
-    spec: &[MemWindow],
-    captured: &[(u32, Arc<[u8]>)],
-    extents: Option<&[u32]>,
-    align: usize,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = vitars_platform::fasthash::FxHasher::default();
-    align.hash(&mut hasher);
-    spec.len().hash(&mut hasher);
-    for window in spec {
-        (
-            window.buffer_index,
-            window.bytes,
-            window.base_sa,
-            window.base_offset,
-            window.per_draw,
-        )
-            .hash(&mut hasher);
-    }
-    captured.len().hash(&mut hasher);
-    for (addr, bytes) in captured {
-        (addr, bytes.as_ptr() as usize, bytes.len()).hash(&mut hasher);
-    }
-    extents.hash(&mut hasher);
-    hasher.finish()
-}
-
 /// Whether a window's captured range touches `[addr, addr+bytes)`.
 pub(super) fn window_overlaps(window: &(u32, Arc<[u8]>), addr: u32, bytes: u64) -> bool {
     super::ranges_overlap(window.0, window.1.len() as u64, addr, bytes)
@@ -328,37 +260,6 @@ pub(super) fn fill_window_from_raw(
     window.1 = bytes.into();
     true
 }
-
-/// One image-to-arena copy of a GPU window fill: whole
-/// texels of a standing surface's tight rows landing at
-/// `dst` bytes into the window, rows `row_pitch_px`
-/// texels apart in the window as the guest pitch spells
-/// them. `texel_bytes` is the guest and attachment texel
-/// width alike - the identity layout is the whole point.
-#[derive(Clone, Copy)]
-pub(super) struct WindowFillCopy {
-    pub(super) source: ColourRef,
-    pub(super) x: u32,
-    pub(super) y: u32,
-    pub(super) width: u32,
-    pub(super) rows: u32,
-    pub(super) dst: u64,
-    pub(super) row_pitch_px: u32,
-    pub(super) texel_bytes: u32,
-}
-
-/// A captured window an earlier surface fills on the GPU,
-/// keyed by the captured allocation itself: planning
-/// translates the copies into each packed block naming
-/// that allocation, so a deduped block fills once and a
-/// second spelling of the same window fills its own.
-pub(super) struct WindowFill {
-    pub(super) captured: Arc<[u8]>,
-    pub(super) addr: u32,
-    pub(super) copies: Vec<WindowFillCopy>,
-}
-
-pub(super) type WindowFills = Vec<WindowFill>;
 
 /// The copies filling the part of `window` one standing
 /// surface rendered, or `None` where no image copy spells

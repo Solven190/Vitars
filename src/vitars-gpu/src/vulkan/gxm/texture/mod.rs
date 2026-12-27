@@ -31,7 +31,6 @@ mod texture_upload_record;
 
 pub(super) use texel_codec::*;
 pub(super) use texel_encode::*;
-pub(super) use texture_dedup::{TextureDedup, convert_dedup_hash, direct_bind_index};
 pub(super) use texture_format_gate::*;
 pub(super) use texture_mip_plan::*;
 pub(super) use crate::vulkan::texture_cache::{

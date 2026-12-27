@@ -4,15 +4,6 @@
 
 use super::*;
 
-/// One direct bind's place: the draw, stage and unit
-/// it answers.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct DirectBindKey {
-    pub(super) draw: usize,
-    pub(super) vertex: bool,
-    pub(super) unit: u32,
-}
-
 /// The scene-constant facts the draw loop plans
 /// under: everything `plan_draw` reads that the
 /// scene judged once, before its first draw. The

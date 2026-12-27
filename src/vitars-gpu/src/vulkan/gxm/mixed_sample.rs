@@ -9,7 +9,8 @@ use super::guest_row_decode::decode_guest_rows;
 use super::mixed_overlay::MixedPlan;
 use super::overlay_cover::{OverlayVerdict, overlay_shape};
 use super::overlay_rows::paint_guest_rows;
-use super::plane_geometry::{PlaneBytes, PlaneSegment, PlaneWriter};
+use super::plane_geometry::{PlaneBytes, PlaneSegment};
+use crate::vulkan::scene_plan_plane::PlaneWriter;
 use super::target_spelling::TargetSurface;
 
 /// The descriptor's image reconstructed from the mixed

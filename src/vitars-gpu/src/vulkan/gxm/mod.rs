@@ -93,23 +93,23 @@ use super::draw::{BindCounts, DrawRecord, DrawSync, DynamicOffsets, StencilRefs}
 #[cfg(test)]
 use super::draw::{index_bind, vertex_bind};
 use super::frame::{
-    UploadRing, allocate_primary_command, begin_command, create_command_pool, create_fence,
+    allocate_primary_command, begin_command, create_command_pool, create_fence,
     reset_command, reset_fence, submit_locked, wait_fence,
 };
 use super::scene::{SceneCommands, SceneRing, submit_batch};
 use super::driver_cache::create_driver_cache;
 use super::descriptor_plan::{
-    Binding, DrawBinding, SceneSetPlan, SetPlanSpares, TextureBind, plan_scene_sets,
+    Binding, DrawBinding, SceneSetPlan, SetPlanSpares, plan_scene_sets,
 };
 use super::descriptor_scene::{
     SceneDescriptorPool, SceneSets, scene_set_lists, write_scene_sets,
 };
 use super::descriptors::{
     SetLayoutCache, allocate_descriptor_sets, create_descriptor_pool,
-    destroy_descriptor_pool, recycle, recycle_map, take_cleared, update_descriptor_sets,
+    destroy_descriptor_pool, recycle, take_cleared, update_descriptor_sets,
 };
 #[cfg(test)]
-use super::descriptors::take_cleared_map;
+use super::descriptors::{recycle_map, take_cleared_map};
 use super::pipeline_cache::{
     PIPELINE_CACHE_CAP, PipeStats, PipelineCache, eviction_count,
 };
@@ -363,7 +363,6 @@ use crate::vulkan::surface_cache::ranges_overlap;
 #[cfg(test)]
 use pass_cache::pass_attachments;
 use alpha_fix_record::*;
-use arena::*;
 use chain_deferral::*;
 use chain_materialise::*;
 use chain_pending::*;
@@ -424,9 +423,7 @@ use mixed_patch::*;
 use msaa_raw::*;
 use overlay_cover::*;
 use pipeline_cache::*;
-use pipeline_key::*;
 use plane_geometry::*;
-use planned::*;
 use readback::*;
 use refusal_note::*;
 use resident_blob::*;
@@ -436,7 +433,40 @@ use retained_colour::*;
 use retained_targets::*;
 use index_clamp::clamp_indices_into;
 use sample_plan::*;
-pub(super) use sample_plan::{anisotropy_cap, anisotropy_ceiling};
+use super::scene_plan::{
+    ColourStart, DepthBlockKey, PassIntent, PlanSplit, PlannedDraw, PlannedTextureBind,
+    PlannedWindowFill, RenderPasses, SeedPlan, SubmitSplit, WindowFill, WindowFillCopy, WindowFills,
+};
+#[cfg(test)]
+use super::scene_plan::{
+    depth_probe_count, note_depth_probe, note_sa_probe, note_sampler_probe, note_window_probe,
+    reset_depth_probes, reset_sa_probes, reset_sampler_probes, reset_window_probes, sa_probe_count,
+    sampler_probe_count, window_probe_count,
+};
+use super::scene_plan_plane::{
+    PLANE_PATCH_MAX_BYTES, PlaneLayout, PlanePatchByte, PlanePatchGroup, PlanePatchSpec,
+    PlaneSource, PlaneWriter,
+};
+use super::scene_plan_scene::{PlannedScene, SceneAssembly, StagingSource};
+use super::scene_plan_spares::{
+    ArenaBytes, ArenaFamily, ClampKey, GuestAttr, LayoutKey, PackedAttr, PlanSpares, RepackKey,
+    WindowPlacement, arena_reserve, arena_reserve_estimate, arena_reserve_filled,
+    arena_window_bytes, layout_hash, window_block_hash,
+};
+use super::scene_plan_surface::{
+    ByteCopy, ColourConvertSpec, ColourRef, ConvertBind, DepthKey, DepthPlane, DepthSampleSpec,
+    DirectBind, DirectBinds, GuestDecodeSpec, GuestEncodeSpec, SampleBind,
+    SelfWindowSource, alpha_fix_needed, alpha_not_stored, depth_bytes, depth_key_samples,
+    depth_load_adopts, fix_alpha_not_stored,
+};
+#[cfg(test)]
+use super::scene_plan_surface::depth_key;
+use super::scene_plan_texture::{
+    ColourSamplePlan, DepthDedupKey, DepthSamplePlan, DirectBindKey, DirectDedupKey, PlannedCopy,
+    PlannedGuestDecode, PlannedPlanePatch, PlannedTexture, SamplerKey, SelfWindowDedupKey,
+    TextureDedup, convert_dedup_hash, direct_bind_index, sampler_key, scratch_fill_bytes,
+    scratch_spans_race,
+};
 use super::scene_gates::{
     AdoptColourGate, ColourRequired, DepthUnusedGate, DestInputGate, PlanError, PlanResult,
     ScaleGate, ScaleGateFacts, SelfWindowGate, refuse, refuse_detail, refuse_detail_keyed,
@@ -477,7 +507,6 @@ use target_texel_decode::*;
 use texture::*;
 use vertex_cache::*;
 use vertex_format::*;
-use vertex_keys::*;
 use vertex_pack::*;
 use window_fill_record::*;
 

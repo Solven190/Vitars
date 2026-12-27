@@ -31,29 +31,6 @@
 use super::linear_proof::linear_proof_holds;
 use super::*;
 
-/// One self window's dedup identity: its extent and
-/// sample format, the conversion spec and gamma, and
-/// which attachment contents it converts.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct SelfWindowDedupKey {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) format: i32,
-    pub(super) spec: ColourConvertSpec,
-    pub(super) gamma: bool,
-    pub(super) source: SelfWindowSource,
-}
-
-/// Which attachment contents a self window converts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum SelfWindowSource {
-    /// As the pass found it, converted before the pass.
-    Start,
-    /// As the earlier draws left it, converted in a cut
-    /// before each reader.
-    Live,
-}
-
 /// What one self-window binding is served by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SelfDecision {

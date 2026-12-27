@@ -631,7 +631,7 @@ mod tests {
             0,
         );
         dedup.direct.insert(
-            super::super::direct_plan::DirectDedupKey {
+            crate::vulkan::scene_plan_texture::DirectDedupKey {
                 format: 1,
                 image: 2,
                 view: 3,
@@ -660,7 +660,7 @@ mod tests {
             3,
         );
         dedup.depth.insert(
-            super::super::depth_plan::DepthDedupKey {
+            crate::vulkan::scene_plan_texture::DepthDedupKey {
                 format: 0,
                 width: 4,
                 height: 4,

@@ -141,6 +141,6 @@ pub(super) fn overlay_seed_bytes_judged(
     if refused {
         return None;
     }
-    super::retained_colour::fix_alpha_not_stored(target.format, &mut out);
+    crate::vulkan::scene_plan_surface::fix_alpha_not_stored(target.format, &mut out);
     Some(out)
 }

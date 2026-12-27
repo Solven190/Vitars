@@ -23,7 +23,7 @@ use super::device_formats::{FEATURE_SLOT_EMPTY, FEATURE_SLOTS};
 use super::device_instance::{
     Enumerated, Instance, enumerate, open_instance, require_extensions,
 };
-use super::gxm::{anisotropy_cap, anisotropy_ceiling};
+use super::scene_plan_texture::{anisotropy_cap, anisotropy_ceiling};
 
 /// One physical device as the selection rule sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]

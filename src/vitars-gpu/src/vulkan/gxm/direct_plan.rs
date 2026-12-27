@@ -8,15 +8,6 @@ use super::*;
 
 use ash::vk::Handle as _;
 
-/// One direct retained bind's dedup identity: the
-/// sample format, image and view it binds.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct DirectDedupKey {
-    pub(super) format: i32,
-    pub(super) image: u64,
-    pub(super) view: u64,
-}
-
 impl GxmSceneRenderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_direct_texture(

@@ -43,32 +43,6 @@
 
 use super::*;
 
-/// One linked attribute as planning holds it: the guest
-/// binding at its base lane, the surplus fill and which
-/// lanes are observed, and what the link did with the
-/// guest layout - `int_fetch` and `guest_components`
-/// exactly as the linked module declares them.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct GuestAttr {
-    pub(super) guest: Option<GxpAttr>,
-    pub(super) fill: [f32; 4],
-    pub(super) observed: [bool; 4],
-    pub(super) int_fetch: Option<bool>,
-    pub(super) guest_components: Option<u32>,
-}
-
-/// One linked attribute as the packed vertex row spells
-/// it: its byte offset in the row, the format the
-/// pipeline fetches it with, and the guest bytes copied
-/// whole - `None` where the row carries the repacked
-/// `vec4<f32>` lane instead.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PackedAttr {
-    pub(super) offset: u32,
-    pub(super) format: vk::Format,
-    pub(super) raw: Option<u32>,
-}
-
 /// Spell one draw's packed row: each linked attribute
 /// native where the fetch is exact and this device
 /// fetches the format from a vertex buffer, the repacked

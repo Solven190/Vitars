@@ -1,45 +1,11 @@
-//! Sampling a retained depth-stencil plane: the spec a
-//! descriptor declares, which scenes retain for a later
-//! plane sample, and the store a sample finds it in.
+//! Sampling a retained depth-stencil plane: which
+//! scenes retain for a later plane sample, and the
+//! store a sample finds it in. The spec a descriptor
+//! declares lives in
+//! `crate::vulkan::scene_plan_surface` (the
+//! restructure's planned-types slice).
 
 use super::*;
-
-/// Which plane of a retained depth-stencil surface a texture
-/// binding names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum DepthPlane {
-    Depth,
-    Stencil,
-}
-
-/// A guest texture descriptor that names a depth or stencil
-/// plane exactly: the base format and swizzle selector the
-/// conversion must reproduce. The formats are the ones a depth
-/// surface is sampled through, as the CPU decode spells them:
-/// `F32`/`F32M` (0x12/0x13, one float lane routed by SWIZZLE1),
-/// `X8U24` (0x15, a stencil byte over a 24-bit depth,
-/// routed by SWIZZLE2) and `U16` (0x09, a 16-bit unorm lane
-/// routed by SWIZZLE1, the D16 surface's own spelling) for
-/// the depth plane, and `U8` (0x00, SWIZZLE1) for a separate
-/// stencil plane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct DepthSampleSpec {
-    pub(super) plane: DepthPlane,
-    pub(super) base_format: u32,
-    pub(super) selector: u32,
-}
-
-impl DepthSampleSpec {
-    /// Whether the conversion reads the stencil aspect.
-    pub(super) fn needs_stencil(self) -> bool {
-        self.plane == DepthPlane::Stencil || self.base_format == 0x15
-    }
-
-    /// Whether the conversion reads the depth aspect.
-    pub(super) fn needs_depth(self) -> bool {
-        self.plane == DepthPlane::Depth
-    }
-}
 
 /// The depth-sample spec a texture descriptor declares, or
 /// `None` when it is not the exact shape of a plane sample:

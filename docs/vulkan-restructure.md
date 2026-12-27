@@ -790,8 +790,48 @@ convert, sample) and the planned types they fill -
 the record sequencing inside each command half, and
 the overlay, mixed, self-window and dest-input
 sampled-surface cases, which move with the planned
-and sampled types they name. Next: gate 5's speed
-measurement, the ignored benches and the per-frame
-cost ledger, and moving that remaining planning,
-record-sequencing and sampled-surface work; the
-swap stays gated on both.
+and sampled types they name. The planned types
+landed next, as recorded splits of `scene.rs` so
+each file stays inside its budget: `scene_plan.rs`
+holds the planned draw, colour start and seed, pass
+intent, window fills, the render-pass set and the
+plan and submit timing splits; `scene_plan_scene.rs`
+the planned scene whole, its tail assembly, texture
+staging placements and arena reservations;
+`scene_plan_surface.rs` the surface spellings it
+names - a retained colour image by handle, the
+conversion, decode and encode specs, the binds an
+earlier surface answers, depth identity and plane
+spec, and the self-window source;
+`scene_plan_plane.rs` the plane writer and patch
+spelling a mixed descriptor crosses;
+`scene_plan_texture.rs` the planned textures,
+sampler state, colour and depth sample plans and
+the dedup indexes; and `scene_plan_spares.rs` the
+plan spares, arena accounting, geometry and window
+dedup keys and linked attribute spellings. The old
+renderer calls all of it through its imports and
+the five emptied old files stay as shells, so
+planning decisions, assembly derivations, staging
+and arena offsets, dedup identity, refusal names
+and counts, log spellings and bind order are
+unchanged, with the moved oracle tests beside eight
+new ones pinning the colour-start and seed arms,
+alpha and spec spellings, depth identity and
+adoption, staging placement, sampler arms and
+placement and geometry key identity. No family
+became dual-runnable: the types are still one
+spelling, now in the target modules. Recorded as
+staying in the old tree: sequencing a scene whole
+- `plan_scene` and the sub-plans it calls (draw,
+state, depth, seed, convert, sample) driving the
+renderer state - the record sequencing inside each
+command half, and planning the overlay, mixed,
+self-window and dest-input sampled-surface cases,
+whose types now stand in the target modules and
+whose planning moves with the sequencing. Next:
+gate 5's speed measurement, the ignored benches
+and the per-frame cost ledger, and moving that
+remaining planning, record-sequencing and
+sampled-surface work; the swap stays gated on
+both.

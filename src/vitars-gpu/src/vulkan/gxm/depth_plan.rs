@@ -5,20 +5,6 @@ use super::*;
 
 use ash::vk::Handle as _;
 
-/// One depth plane conversion's dedup identity: its
-/// format and extent, the sample spec, and the source
-/// image, its sample count and the expansion.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct DepthDedupKey {
-    pub(super) format: i32,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) spec: DepthSampleSpec,
-    pub(super) image: u64,
-    pub(super) source_samples: u32,
-    pub(super) expand: bool,
-}
-
 /// Whether a retained depth surface may carry sampled
 /// usage at `samples`: the format samples, and sampled
 /// usage itself carries the count. A format sampling

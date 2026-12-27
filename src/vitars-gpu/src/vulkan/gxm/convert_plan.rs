@@ -75,7 +75,7 @@ pub(super) fn normalised_descriptor_selector(base_format: u32, sel: u32) -> u32 
 pub(super) fn convert_spec(
     texture: &GxmTexture,
     surface: &TargetSurface,
-) -> Option<super::retained_colour::ColourConvertSpec> {
+) -> Option<crate::vulkan::scene_plan_surface::ColourConvertSpec> {
     convert_spec_inner(texture, surface, false)
 }
 
@@ -85,7 +85,7 @@ pub(super) fn convert_spec(
 pub(super) fn convert_spec_window(
     texture: &GxmTexture,
     surface: &TargetSurface,
-) -> Option<super::retained_colour::ColourConvertSpec> {
+) -> Option<crate::vulkan::scene_plan_surface::ColourConvertSpec> {
     convert_spec_inner(texture, surface, true)
 }
 
@@ -93,7 +93,7 @@ fn convert_spec_inner(
     texture: &GxmTexture,
     surface: &TargetSurface,
     window: bool,
-) -> Option<super::retained_colour::ColourConvertSpec> {
+) -> Option<crate::vulkan::scene_plan_surface::ColourConvertSpec> {
     let kind = surface_kind(surface);
     let base = surface.format & 0xF180_0000;
     if kind == ColourKind::Raw64
@@ -190,7 +190,7 @@ fn convert_spec_inner(
             ],
         )
     };
-    Some(super::retained_colour::ColourConvertSpec {
+    Some(crate::vulkan::scene_plan_surface::ColourConvertSpec {
         surface_base: base,
         colour_selector: normalised_colour_selector(base, (surface.format >> 20) & 3),
         descriptor_base: texture.base_format,
