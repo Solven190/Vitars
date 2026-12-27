@@ -30,8 +30,9 @@ use vitars_platform::knobs::PresentFilter;
 use super::super::present::{
     CompositeAlpha, OfferedFormat, PresentAnswer, PresentMode, PresentOutcome, PresentRefusal,
     Scaling, SurfaceCaps, SurfaceFormat, SwapchainTerms, fold_outcome, judge_clear,
-    judge_picture, judge_terms,
+    judge_final_image, judge_picture, judge_terms,
 };
+use super::super::retained::ColourKey;
 use super::super::transform::Orientation;
 use super::{Recorder, RecorderError, colour_range};
 
@@ -356,6 +357,80 @@ impl Recorder {
             recorder.record_present_quad(command, pass, framebuffer, extent, format, &plan, upload)
         });
         self.finish_present_picture(picture, upload, outcome.as_ref().ok().copied());
+        outcome
+    }
+
+    /// Present one guest final image in place through
+    /// the quad: the retained GPU image the chain left
+    /// standing, sampled where it stands with no CPU
+    /// roundtrip and no upload. A final image a later
+    /// scene wrote or sampled, or retention retired,
+    /// refuses whole by name before anything is
+    /// acquired. The filter Settings names is read
+    /// once, as a CPU picture present reads it.
+    pub fn present_final(
+        &mut self,
+        clear: [f32; 4],
+        key: ColourKey,
+        generation: u64,
+        scaling: Scaling,
+    ) -> Result<PresentOutcome, RecorderError> {
+        let filter = vitars_platform::knobs::present_filter();
+        self.present_final_filter(clear, key, generation, scaling, filter)
+    }
+
+    pub(crate) fn present_final_filter(
+        &mut self,
+        clear: [f32; 4],
+        key: ColourKey,
+        generation: u64,
+        scaling: Scaling,
+        filter: PresentFilter,
+    ) -> Result<PresentOutcome, RecorderError> {
+        let Some((display_extent, orientation)) = self.present_display() else {
+            judge_final_image(
+                clear,
+                (key.width, key.height),
+                (1, 1),
+                Orientation::Identity,
+                scaling,
+                filter,
+                self.max_image_dimension_2d,
+            )
+            .map_err(RecorderError::PresentRefused)?;
+            if self.guest_final_source(key, generation).is_none() {
+                return Err(RecorderError::PresentRefused(
+                    PresentRefusal::FinalImageGone,
+                ));
+            }
+            if self.present.is_none() {
+                return Err(RecorderError::Present("no presentation is open"));
+            }
+            self.note_present_outcome(PresentOutcome::OutOfDate);
+            return Ok(PresentOutcome::OutOfDate);
+        };
+        let plan = judge_final_image(
+            clear,
+            (key.width, key.height),
+            display_extent,
+            orientation,
+            scaling,
+            filter,
+            self.max_image_dimension_2d,
+        )
+        .map_err(RecorderError::PresentRefused)?;
+        let Some((image, view)) = self.guest_final_source(key, generation) else {
+            return Err(RecorderError::PresentRefused(
+                PresentRefusal::FinalImageGone,
+            ));
+        };
+        self.check_present_frame()?;
+        self.wait_presented()?;
+        self.prepare_present_final(&plan, view)?;
+        let outcome = self.present_cycle(|recorder, command, pass, framebuffer, extent, format| {
+            recorder.record_present_final(command, pass, framebuffer, extent, format, &plan, image)
+        });
+        self.finish_present_final(outcome.as_ref().ok().copied());
         outcome
     }
 

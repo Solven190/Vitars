@@ -1666,6 +1666,8 @@ mod guest_surface;
 mod guest_surface_aux;
 #[path = "present_offscreen.rs"]
 mod present_offscreen;
+#[path = "present_final.rs"]
+mod present_final;
 #[path = "present_quad.rs"]
 mod present_quad;
 #[path = "present_swapchain.rs"]

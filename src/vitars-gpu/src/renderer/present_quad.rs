@@ -176,7 +176,8 @@ pub(super) struct PresentQuad {
     held: Option<u64>,
     pipelines: Vec<QuadPipeline>,
     uploads: u64,
-    presents: u64,
+    pub(super) presents: u64,
+    pub(super) final_presents: u64,
 }
 
 impl Recorder {
@@ -214,19 +215,29 @@ impl Recorder {
         // uploads into the new texture whole.
         let held = self.present_quad.as_ref().expect("quad").held;
         let upload = picture_uploads(held, picture);
+        self.write_present_vertices(plan)?;
+        if upload {
+            self.ensure_present_staging(picture_rgba)?;
+        }
+        let view = self.present_quad.as_ref().expect("quad").texture_view;
+        self.bind_present_view(view);
+        Ok(upload)
+    }
+
+    pub(super) fn write_present_vertices(&mut self, plan: &PresentPlan) -> Result<(), RecorderError> {
         let mut vertices = Vec::with_capacity(plan.vertices.len() * QUAD_VERTEX_BYTES as usize);
         for vertex in &plan.vertices {
             for value in vertex.position.into_iter().chain(vertex.uv) {
                 vertices.extend_from_slice(&value.to_le_bytes());
             }
         }
-        self.ensure_present_vertices(&vertices)?;
-        if upload {
-            self.ensure_present_staging(picture_rgba)?;
-        }
+        self.ensure_present_vertices(&vertices)
+    }
+
+    pub(super) fn bind_present_view(&self, view: vk::ImageView) {
         let quad = self.present_quad.as_ref().expect("quad");
         let image_info = [vk::DescriptorImageInfo::default()
-            .image_view(quad.texture_view)
+            .image_view(view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let sampler_info = [vk::DescriptorImageInfo::default().sampler(quad.sampler)];
         // SAFETY: the writes outlive the call and the set
@@ -248,7 +259,6 @@ impl Recorder {
                 &[],
             );
         }
-        Ok(upload)
     }
 
     /// Settle the retained picture identity after a
@@ -281,7 +291,7 @@ impl Recorder {
         }
     }
 
-    fn create_present_quad(&self, source: (u32, u32)) -> Result<PresentQuad, RecorderError> {
+    pub(super) fn create_present_quad(&self, source: (u32, u32)) -> Result<PresentQuad, RecorderError> {
         let set_layout = unsafe {
             self.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
@@ -389,6 +399,7 @@ impl Recorder {
                 pipelines: Vec::new(),
                 uploads: 0,
                 presents: 0,
+                final_presents: 0,
             })
         })();
         if built.is_err() {

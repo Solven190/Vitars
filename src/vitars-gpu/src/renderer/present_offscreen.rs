@@ -12,8 +12,9 @@ use ash::vk;
 use vitars_platform::knobs::PresentFilter;
 
 use super::super::present::{
-    PresentPlan, PresentRefusal, Scaling, judge_clear, judge_picture,
+    PresentPlan, PresentRefusal, Scaling, judge_clear, judge_final_image, judge_picture,
 };
+use super::super::retained::ColourKey;
 use super::super::transform::Orientation;
 use super::{Recorder, RecorderError, colour_range};
 
@@ -100,6 +101,54 @@ impl Recorder {
         self.ensure_present_offscreen(plan.image_extent, format)?;
         let outcome = self.record_present_offscreen(&plan, upload, format);
         self.finish_present_picture(picture, upload, outcome.as_ref().ok().map(|_| {
+            super::super::present::PresentOutcome::Presented
+        }));
+        outcome
+    }
+
+    /// Present one guest final image in place into an
+    /// offscreen target at the display extent and read
+    /// it back exact: the dual-run spelling of the
+    /// swapchain final-image cycle, judged and
+    /// recorded whole as that present is. A final image
+    /// no longer standing at its generation refuses
+    /// whole by name and records nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_final_offscreen(
+        &mut self,
+        clear: [f32; 4],
+        key: ColourKey,
+        generation: u64,
+        display_extent: (u32, u32),
+        orientation: Orientation,
+        scaling: Scaling,
+        filter: PresentFilter,
+    ) -> Result<Vec<u8>, RecorderError> {
+        let plan = judge_final_image(
+            clear,
+            (key.width, key.height),
+            display_extent,
+            orientation,
+            scaling,
+            filter,
+            self.max_image_dimension_2d,
+        )
+        .map_err(RecorderError::PresentRefused)?;
+        let Some((image, view)) = self.guest_final_source(key, generation) else {
+            return Err(RecorderError::PresentRefused(
+                PresentRefusal::FinalImageGone,
+            ));
+        };
+        self.wait_presented()?;
+        self.prepare_present_final(&plan, view)?;
+        let format = vk::Format::R8G8B8A8_UNORM;
+        self.ensure_present_offscreen(plan.image_extent, format)?;
+        let target = self.present_offscreen.as_ref().expect("ensured");
+        let (pass, framebuffer, extent) = (target.pass, target.framebuffer, target.extent);
+        let outcome = self.submit_present_offscreen(|recorder, command| {
+            recorder.record_present_final(command, pass, framebuffer, extent, format, &plan, image)
+        });
+        self.finish_present_final(outcome.as_ref().ok().map(|_| {
             super::super::present::PresentOutcome::Presented
         }));
         outcome

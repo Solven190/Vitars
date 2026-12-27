@@ -204,6 +204,11 @@ pub enum PresentRefusal {
     PictureShape,
     /// The display extent names nowhere to present.
     NoDisplay,
+    /// The guest final image named for present no
+    /// longer stands at the generation it was handed
+    /// back at: a later scene wrote or sampled it, or
+    /// retention retired it.
+    FinalImageGone,
 }
 
 /// Judge the swapchain terms whole for a surface at
@@ -453,11 +458,67 @@ pub fn judge_picture(
     {
         return Err(PresentRefusal::PictureShape);
     }
+    Ok(judge_plan(
+        clear,
+        source,
+        display_extent,
+        orientation,
+        scaling,
+        filter,
+    ))
+}
+
+/// Judge one guest final image present whole against
+/// the display it lands on. The picture already stands
+/// in its retained GPU image, so no byte count spells
+/// it; the extent, clear and display judge exactly as
+/// a CPU picture's do, and the quad plan is the same.
+#[allow(clippy::too_many_arguments)]
+pub fn judge_final_image(
+    clear: [f32; 4],
+    source: (u32, u32),
+    display_extent: (u32, u32),
+    orientation: Orientation,
+    scaling: Scaling,
+    filter: PresentFilter,
+    max_image_dimension_2d: u32,
+) -> Result<PresentPlan, PresentRefusal> {
+    if !clear.iter().all(|channel| channel.is_finite()) {
+        return Err(PresentRefusal::NonFiniteClear);
+    }
+    if display_extent.0 == 0 || display_extent.1 == 0 {
+        return Err(PresentRefusal::NoDisplay);
+    }
+    if source.0 == 0
+        || source.1 == 0
+        || source.0 > max_image_dimension_2d
+        || source.1 > max_image_dimension_2d
+    {
+        return Err(PresentRefusal::PictureShape);
+    }
+    Ok(judge_plan(
+        clear,
+        source,
+        display_extent,
+        orientation,
+        scaling,
+        filter,
+    ))
+}
+
+fn judge_plan(
+    clear: [f32; 4],
+    source: (u32, u32),
+    display_extent: (u32, u32),
+    orientation: Orientation,
+    scaling: Scaling,
+    filter: PresentFilter,
+) -> PresentPlan {
     let rect = scale_rect(scaling, source, display_extent);
     let vertices = quad_vertices(rect, display_extent, orientation);
     let image_extent = orientation.image_extent(display_extent);
     let inv_scale = seam_inv_scale(&vertices, image_extent, source);
-    Ok(PresentPlan {
+    PresentPlan {
         clear,
         source,
         display_extent,
@@ -475,7 +536,7 @@ pub fn judge_picture(
             1.0 / source.0 as f32,
             1.0 / source.1 as f32,
         ],
-    })
+    }
 }
 
 /// Judge a clear present: finite colour or nothing.

@@ -639,9 +639,11 @@ pub const OVERRIDABLE: &[&str] = &[
     // a rectangle set for one render target stays in the GXM context and scissors the next
     // scene. Browser-reachable because the picture defect it fixes was reported from a phone.
     "VITARS_REGION_CLIP_SCENE",
-    // `refounded`: the refounded renderer's shadow judge tallies every submitted
-    // guest chain beside the proven direct-Vulkan outcome and draws nothing.
-    // Any other value, or unset, keeps the proven default alone.
+    // `refounded`: the refounded Vulkan renderer owns the Android window
+    // synchronously - eligible chains draw on it and present their final
+    // image in place, other frames present through its swapchain quad,
+    // wgpu its fallback. Any other value, or unset, keeps the proven
+    // direct-Vulkan default alone.
     "VITARS_RENDERER",
     // `0`: a resident heap below its budget always DOUBLES when full instead of compacting a
     // mostly-dead heap at its current size.

@@ -24,6 +24,7 @@ mod import;
 mod jni_bridge;
 mod logging;
 mod present_pipe;
+mod refounded_gfx;
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};

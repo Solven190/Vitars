@@ -1,6 +1,10 @@
 //! Android surface: the `ANativeWindow` plus the shared GXM renderer.
 //!
-//! Two backends can own the window, never both at once. The fallback is
+//! Backends own the window one at a time, never both at once. Behind
+//! `VITARS_RENDERER=refounded` alone the refounded Vulkan renderer
+//! (`refounded_gfx`) attempts it first and presents synchronously,
+//! wgpu its fallback on open or present failure. Otherwise the
+//! fallback is
 //! wgpu, mirroring the desktop window path: one surface, one device, the
 //! guest frame rendered once into the scaler stage at the guest's display
 //! size, then scaled onto the surface. By default the direct Vulkan
@@ -683,6 +687,11 @@ pub(crate) enum Gfx {
     // Only constructed where a window can be handed to Vulkan.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     Vulkan(Box<VulkanGfx>),
+    /// The refounded renderer, only behind
+    /// `VITARS_RENDERER=refounded`; synchronous, never
+    /// pipelined, wgpu its fallback.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Refounded(Box<crate::refounded_gfx::RefoundedGfx>),
 }
 
 impl Gfx {
@@ -707,6 +716,35 @@ impl Gfx {
     ) -> Result<Gfx, String> {
         let (width, height) = (width.max(1), height.max(1));
         let knob_on = vitars_platform::knobs::flag_or("VITARS_VULKAN_PRESENT", true);
+        // The refounded renderer attempts the window
+        // first and only behind its exact knob: success
+        // owns it synchronously, failure logs and wgpu
+        // builds on the same window, never the proven
+        // renderer silently instead. Without the knob
+        // nothing here runs and the proven default below
+        // is untouched.
+        if crate::refounded_gfx::refounded_selected(
+            knob_on,
+            vitars_platform::knobs::var("VITARS_RENDERER").ok().as_deref(),
+        ) {
+            match crate::refounded_gfx::RefoundedGfx::open(
+                window,
+                width,
+                height,
+                renderer.clone(),
+            ) {
+                Ok(gfx) => return Ok(Gfx::Refounded(Box::new(gfx))),
+                Err(why) => {
+                    tracing::warn!(
+                        target: "vitars::gxm",
+                        "refounded Vulkan renderer could not open ({why}); \
+                         falling back to wgpu on the same window"
+                    );
+                    return WgpuGfx::from_window(window, width, height, renderer)
+                        .map(|gfx| Gfx::Wgpu(Box::new(gfx)));
+                }
+            }
+        }
         // The attempt happens before any wgpu surface exists, so the
         // window never carries two swapchains; the choice below then
         // decides who owns it from the attempt's outcome alone.
@@ -814,6 +852,7 @@ impl Gfx {
         match self {
             Gfx::Wgpu(gfx) => gfx.take_pending_error(),
             Gfx::Vulkan(gfx) => gfx.pending_error.take(),
+            Gfx::Refounded(gfx) => gfx.pending_error.take(),
         }
     }
 
@@ -823,6 +862,7 @@ impl Gfx {
             // A failed Vulkan present falls back to wgpu in place; the
             // backend itself is never reported lost to the bridge.
             Gfx::Vulkan(_) => false,
+            Gfx::Refounded(_) => false,
         }
     }
 
@@ -830,6 +870,7 @@ impl Gfx {
         match self {
             Gfx::Wgpu(gfx) => gfx.set_scaling(scaling),
             Gfx::Vulkan(gfx) => gfx.scaling = scaling,
+            Gfx::Refounded(gfx) => gfx.scaling = scaling,
         }
     }
 
@@ -837,6 +878,7 @@ impl Gfx {
         match self {
             Gfx::Wgpu(gfx) => gfx.window(),
             Gfx::Vulkan(gfx) => gfx.window,
+            Gfx::Refounded(gfx) => gfx.window(),
         }
     }
 
@@ -844,6 +886,7 @@ impl Gfx {
         match self {
             Gfx::Wgpu(gfx) => gfx.adapter_name(),
             Gfx::Vulkan(gfx) => &gfx.adapter_name,
+            Gfx::Refounded(gfx) => gfx.adapter_name(),
         }
     }
 
@@ -851,6 +894,7 @@ impl Gfx {
         match self {
             Gfx::Wgpu(gfx) => gfx.resize(width, height),
             Gfx::Vulkan(gfx) => gfx.resize(width, height),
+            Gfx::Refounded(gfx) => gfx.resize(width, height),
         }
     }
 
@@ -858,6 +902,7 @@ impl Gfx {
         match self {
             Gfx::Wgpu(gfx) => gfx.release(),
             Gfx::Vulkan(gfx) => gfx.release(),
+            Gfx::Refounded(gfx) => gfx.release(),
         }
     }
 
@@ -890,6 +935,7 @@ impl Gfx {
     pub fn pipe_broken(&self) -> Option<String> {
         match self {
             Gfx::Vulkan(gfx) => gfx.broken.clone(),
+            Gfx::Refounded(gfx) => gfx.broken.clone(),
             Gfx::Wgpu(_) => None,
         }
     }
@@ -953,7 +999,9 @@ impl Gfx {
                 colour: plan_writebacks(scenes, read_guest),
                 depth: plan_depth_writebacks(scenes, read_guest),
             },
-            Gfx::Wgpu(_) => HeldWritebacks::default(),
+            // Synchronous backends hold no chain across
+            // presents, so nothing plans owed.
+            Gfx::Wgpu(_) | Gfx::Refounded(_) => HeldWritebacks::default(),
         }
     }
 
@@ -977,6 +1025,9 @@ impl Gfx {
         match self {
             Gfx::Vulkan(gfx) => gfx.present_pipelined(scenes, display, plans),
             Gfx::Wgpu(_) => Err("pipelined present on the wgpu backend".to_string()),
+            Gfx::Refounded(_) => {
+                Err("pipelined present on the refounded backend".to_string())
+            }
         }
     }
 
@@ -997,6 +1048,16 @@ impl Gfx {
     ) -> bool {
         match self {
             Gfx::Vulkan(_) => self.fall_back(
+                why,
+                scenes,
+                presents,
+                display,
+                fresh,
+                cpu_frame,
+                read_guest,
+                write_guest,
+            ),
+            Gfx::Refounded(_) => self.fall_back_refounded(
                 why,
                 scenes,
                 presents,
@@ -1097,6 +1158,102 @@ impl Gfx {
                     &mut write_guest,
                 ),
             },
+            Gfx::Refounded(gfx) => match gfx.present(
+                scenes,
+                display,
+                fresh,
+                cpu_frame.as_ref(),
+                &mut read_guest,
+                &mut write_guest,
+            ) {
+                Ok(ok) => ok,
+                Err(why) => self.fall_back_refounded(
+                    why,
+                    scenes,
+                    presents,
+                    display,
+                    fresh,
+                    cpu_frame,
+                    &mut read_guest,
+                    &mut write_guest,
+                ),
+            },
+        }
+    }
+
+    /// Give the window back to wgpu after the refounded
+    /// renderer failed presenting: its swapchain drops
+    /// before any wgpu surface is created on the window,
+    /// then this frame presents through wgpu. Only a
+    /// wgpu build failure on top reports false, with the
+    /// error filed for the bridge.
+    #[allow(clippy::too_many_arguments)]
+    fn fall_back_refounded(
+        &mut self,
+        why: String,
+        scenes: &[Scene],
+        presents: &[u32],
+        display: (u32, u32),
+        fresh: bool,
+        cpu_frame: Option<DisplayFrame>,
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+        write_guest: &mut impl FnMut(u32, &[u8]),
+    ) -> bool {
+        let Gfx::Refounded(gfx) = self else {
+            unreachable!("fall_back_refounded is only called on the refounded backend");
+        };
+        tracing::warn!(
+            target: "vitars::gxm",
+            "refounded Vulkan present failed ({why}); falling back to wgpu on the same window"
+        );
+        let renderer = gfx.renderer.clone();
+        let (window, width, height, scaling) = gfx.hand_over_window();
+        match WgpuGfx::from_window(window, width, height, renderer) {
+            Ok(mut wgpu) => {
+                // Scenes completed early were never rendered
+                // by a wgpu target while the refounded
+                // renderer owned the window, so the wgpu
+                // present would filter them out; clear the
+                // mark on a clone, as the proven fallback
+                // does.
+                let uncompleted: Vec<Scene>;
+                let scenes = if scenes.iter().any(|scene| scene.completed_early) {
+                    uncompleted = scenes
+                        .iter()
+                        .cloned()
+                        .map(|mut scene| {
+                            scene.completed_early = false;
+                            scene
+                        })
+                        .collect();
+                    &uncompleted
+                } else {
+                    scenes
+                };
+                wgpu.last_cpu_frame = gfx.last_picture.take();
+                wgpu.set_scaling(scaling);
+                let ok = wgpu.present(
+                    scenes,
+                    presents,
+                    display,
+                    fresh,
+                    cpu_frame,
+                    read_guest,
+                    write_guest,
+                );
+                *self = Gfx::Wgpu(Box::new(wgpu));
+                ok
+            }
+            Err(message) => {
+                // from_window released the window reference
+                // on failure; hand_over_window already
+                // forgot it here, so release cannot release
+                // it twice.
+                gfx.pending_error = Some(format!(
+                    "refounded Vulkan present failed ({why}) and wgpu fallback failed: {message}"
+                ));
+                false
+            }
         }
     }
 
@@ -2519,7 +2676,7 @@ impl Drop for VulkanGfx {
 
 /// Which path one Vulkan present takes for its picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FramePath {
+pub(crate) enum FramePath {
     /// A CPU frame arrived: it is the latest picture and wins over
     /// scenes in the same take.
     Cpu,
@@ -2609,7 +2766,7 @@ fn retained_would_clear_black(
     path == FramePath::Retained && !has_image && !has_picture && panel_has_picture
 }
 
-fn frame_path(scenes: &[Scene], fresh: bool, cpu_arrived: bool) -> FramePath {
+pub(crate) fn frame_path(scenes: &[Scene], fresh: bool, cpu_arrived: bool) -> FramePath {
     if cpu_arrived {
         FramePath::Cpu
     } else if !fresh {
@@ -2634,7 +2791,7 @@ fn note_ineligible(logged: &mut HashSet<IneligibleReason>, reason: IneligibleRea
 /// so a malformed readback can never present as a picture. Alpha is
 /// forced opaque, as scanout presents it and as the software picture
 /// does.
-fn drawn_picture(extent: Option<(u32, u32)>, mut rgba: Vec<u8>) -> Option<DisplayFrame> {
+pub(crate) fn drawn_picture(extent: Option<(u32, u32)>, mut rgba: Vec<u8>) -> Option<DisplayFrame> {
     let (width, height) = extent?;
     if width == 0 || height == 0 {
         return None;
@@ -2667,7 +2824,7 @@ fn drawn_picture(extent: Option<(u32, u32)>, mut rgba: Vec<u8>) -> Option<Displa
 }
 
 /// The background clear as Vulkan floats, matching `CLEAR`.
-fn clear_colour() -> [f32; 4] {
+pub(crate) fn clear_colour() -> [f32; 4] {
     [
         CLEAR[0] as f32 / 255.0,
         CLEAR[1] as f32 / 255.0,
@@ -2678,7 +2835,7 @@ fn clear_colour() -> [f32; 4] {
 
 /// The addresses some draw of the frame samples, where the
 /// writeback knob's `skip=sampled` holds those targets back.
-fn sampled_addrs(scenes: &[Scene]) -> HashSet<u32> {
+pub(crate) fn sampled_addrs(scenes: &[Scene]) -> HashSet<u32> {
     if vitars_core::rtt_writeback::writeback_skips_sampled() {
         scenes
             .iter()
@@ -2695,26 +2852,28 @@ fn sampled_addrs(scenes: &[Scene]) -> HashSet<u32> {
 /// bytes, as `(guest address, width, height, bytes)`: the
 /// shape check both selections share, so a malformed
 /// readback is declined the same way held or synchronous.
-fn crop_writeback(
-    target: &GxmChainTarget,
+pub(crate) fn crop_writeback(
+    target_width: u32,
+    target_height: u32,
+    target_rgba: &[u8],
     (x, y, width, height, addr): (u32, u32, u32, u32, u32),
 ) -> Option<(u32, u32, u32, Vec<u8>)> {
-    if target.height == 0 || !target.rgba.len().is_multiple_of(target.height as usize) {
+    if target_height == 0 || !target_rgba.len().is_multiple_of(target_height as usize) {
         return None;
     }
-    let row = target.rgba.len() / target.height as usize;
-    let bpp = row / target.width.max(1) as usize;
+    let row = target_rgba.len() / target_height as usize;
+    let bpp = row / target_width.max(1) as usize;
     if !matches!(bpp, 4 | 8)
-        || row != target.width as usize * bpp
-        || x + width > target.width
-        || y + height > target.height
+        || row != target_width as usize * bpp
+        || x + width > target_width
+        || y + height > target_height
     {
         return None;
     }
     let mut rgba = Vec::with_capacity(width as usize * height as usize * bpp);
     for line in y..y + height {
         let at = line as usize * row + x as usize * bpp;
-        rgba.extend_from_slice(&target.rgba[at..at + width as usize * bpp]);
+        rgba.extend_from_slice(&target_rgba[at..at + width as usize * bpp]);
     }
     Some((addr, width, height, rgba))
 }
@@ -2760,7 +2919,7 @@ fn select_writebacks(
         else {
             continue;
         };
-        if let Some(writeback) = crop_writeback(target, region) {
+        if let Some(writeback) = crop_writeback(target.width, target.height, &target.rgba, region) {
             out.push(writeback);
         }
     }
@@ -2932,7 +3091,7 @@ fn held_writebacks(targets: &[GxmChainTarget], plans: &[HeldWriteback]) -> Vec<O
         }) else {
             continue;
         };
-        if let Some((addr, width, height, rgba)) = crop_writeback(target, plan.region) {
+        if let Some((addr, width, height, rgba)) = crop_writeback(target.width, target.height, &target.rgba, plan.region) {
             out.push((addr, width, height, rgba, plan.surface, plan.baseline));
         }
     }
@@ -3722,7 +3881,7 @@ fn choose_picture(
 /// composite instead of doubling an accumulating target. A corrupt
 /// display extent falls back to the panel rather than allocating from
 /// guest geometry. Alpha is forced opaque, as scanout presents it.
-fn render_gxm_frame(scenes: &[Scene], display: (u32, u32)) -> DisplayFrame {
+pub(crate) fn render_gxm_frame(scenes: &[Scene], display: (u32, u32)) -> DisplayFrame {
     let (width, height) = scene_frame_extent(display);
     let mut fb = vitars_core::software_rasterizer::render_frame_chain(scenes, width, height, CLEAR, 1);
     for px in fb.rgba.chunks_exact_mut(4) {

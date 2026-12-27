@@ -14,6 +14,11 @@ use crate::vulkan::oracle_fixtures::{
 };
 use crate::vulkan::{Device, GxmChainOutcome, GxmChainTarget, GxmSceneRenderer};
 use vitars_platform::gpu::{GxmDraw, Texels};
+use vitars_platform::knobs::PresentFilter;
+
+use super::super::present::{PresentRefusal, Scaling};
+use super::super::recorder::RecorderError;
+use super::super::transform::Orientation;
 
 fn eligible(mut draw: GxmDraw) -> GxmDraw {
     let gxp = draw.gxp.as_mut().expect("gxp");
@@ -47,11 +52,13 @@ fn proven_chain(
 }
 
 /// The refounded targets against the proven ones whole:
-/// every named field and byte, the final GPU image and
-/// depth writeback planes aside, which are later slices.
+/// every named field and byte, and the final GPU image
+/// standing at both ends; depth writeback planes aside,
+/// which are a later slice.
 fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], what: &str) {
     assert_eq!(ours.len(), proven.len(), "{what} target count");
-    for (ours, proven) in ours.iter().zip(proven) {
+    let count = ours.len();
+    for (at, (ours, proven)) in ours.iter().zip(proven).enumerate() {
         assert_eq!(ours.data_addr, proven.data_addr, "{what} addr");
         assert_eq!(
             (ours.width, ours.height, ours.stride_px),
@@ -63,22 +70,43 @@ fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], wha
             (proven.format, proven.gamma, proven.raw_msaa),
             "{what} kind"
         );
-        if proven.rgba.is_empty()
-            && let Some(image) = proven.final_image
-        {
-            // The proven chain presents its final GPU
-            // image and drops the readback; ours names
-            // the bytes until present lands. The picture
-            // itself compares where a later pass samples
-            // it or a writeback names it.
+        if at + 1 < count {
+            assert!(ours.final_image.is_none(), "{what} intermediate final image");
+        }
+        if ours.raw_msaa && at + 1 == count {
+            // A raw final grid: the proven chain
+            // resolves a picture to present, this slice
+            // hands back the stored grid bytes alone and
+            // no final image, so the byte counts name
+            // the two extents instead of matching.
+            assert!(ours.final_image.is_none(), "{what} raw final image");
             assert_eq!(
-                (image.width, image.height),
-                (ours.width, ours.height),
-                "{what} final image extent"
+                proven.rgba.len(),
+                (ours.width * ours.height * 4) as usize,
+                "{what} proven resolved picture"
             );
-            assert!(!ours.rgba.is_empty(), "{what} final bytes named");
-        } else {
-            assert_eq!(ours.rgba.as_slice(), &*proven.rgba, "{what} bytes");
+            assert!(
+                ours.rgba.len() > proven.rgba.len(),
+                "{what} stored grid bytes"
+            );
+            continue;
+        }
+        match proven.final_image {
+            Some(image) if proven.rgba.is_empty() => {
+                // Both chains present the final GPU image
+                // in place and drop its readback.
+                let ours_image = ours.final_image.expect("final image stands");
+                assert_eq!(
+                    (ours_image.width, ours_image.height),
+                    (image.width, image.height),
+                    "{what} final image extent"
+                );
+                assert!(ours.rgba.is_empty(), "{what} final bytes dropped");
+            }
+            Some(_) | None => {
+                assert!(ours.final_image.is_none(), "{what} no final image");
+                assert_eq!(ours.rgba.as_slice(), &*proven.rgba, "{what} bytes");
+            }
         }
     }
 }
@@ -90,6 +118,21 @@ fn drawn(outcome: GxmChainOutcome) -> Vec<GxmChainTarget> {
             panic!("proven chain refused: {}", reason.as_str())
         }
     }
+}
+
+/// The final image presented in place at its own
+/// extent, read back exact for the comparison.
+fn final_pixels(guest: &mut GuestRecorder, target: &GuestChainTarget) -> Vec<u8> {
+    guest
+        .present_final_offscreen(
+            [0.0, 0.0, 0.0, 1.0],
+            target.final_image.expect("final image stands"),
+            (target.width, target.height),
+            Orientation::Identity,
+            Scaling::Fit,
+            PresentFilter::Nearest,
+        )
+        .expect("final presents")
 }
 
 #[test]
@@ -111,7 +154,11 @@ fn chains_compose_sample_and_name_their_targets() {
     let ours = guest.execute_chain(&chain, clear, 64).expect("compose");
     assert_same_targets(&ours, &proven, "compose");
     assert!(ours[0].rgba.is_empty(), "intermediate bytes unnamed");
-    assert!(!ours[1].rgba.is_empty(), "final bytes named");
+    // The final target is small enough for a writeback
+    // at this cap, so its bytes stand and no final
+    // image does, as the proven chain hands back.
+    assert!(!ours[1].rgba.is_empty(), "small final bytes named");
+    assert!(ours[1].final_image.is_none(), "small final image dropped");
 
     // Sample an earlier target exact: the texture names
     // the red surface at its address and extent, and its
@@ -132,11 +179,14 @@ fn chains_compose_sample_and_name_their_targets() {
         at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
         at_addr(scene(vec![sample]), 0x8000),
     ];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
-    let ours = guest.execute_chain(&chain, clear, 64).expect("sample");
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+    let ours = guest.execute_chain(&chain, clear, 0).expect("sample");
     assert_same_targets(&ours, &proven, "sample earlier");
+    let presented = final_pixels(&mut guest, &ours[1]);
     assert!(
-        ours[1].rgba.chunks_exact(4).all(|texel| texel == [255, 0, 0, 255]),
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [255, 0, 0, 255]),
         "retained red paints, not stale green"
     );
 
@@ -322,11 +372,14 @@ fn depth_hands_off_inside_a_chain() {
     load.depth_addr = 0x4000;
     load.zls_control = 0x2;
     let chain = vec![store, load];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
-    let ours = guest.execute_chain(&chain, clear, 64).expect("depth chain");
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+    let ours = guest.execute_chain(&chain, clear, 0).expect("depth chain");
     assert_same_targets(&ours, &proven, "depth hand-off");
+    let presented = final_pixels(&mut guest, &ours[1]);
     assert!(
-        ours[1].rgba.chunks_exact(4).all(|texel| texel == [0, 0, 0, 255]),
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [0, 0, 0, 255]),
         "far draw occluded by the stored depth"
     );
 }
@@ -408,10 +461,33 @@ fn bench_guest_chain_against_proven() {
     guest.execute_chain(&chain, [0.0; 4], 16).expect("warmup");
     let rounds = 100;
     let start = std::time::Instant::now();
+    let mut targets = Vec::new();
     for _ in 0..rounds {
-        guest.execute_chain(&chain, [0.0; 4], 16).expect("bench guest");
+        targets = guest
+            .execute_chain(&chain, [0.0; 4], 16)
+            .expect("bench guest");
     }
     let guest_elapsed = start.elapsed();
+    // The final image presented in place, offscreen
+    // with its readback: the swapchain cycle records
+    // the same quad without that readback, so this is
+    // an upper bound on the present's host cost, never
+    // a phone frame time.
+    let image = targets[1].final_image.expect("final image stands");
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest
+            .present_final_offscreen(
+                [0.0; 4],
+                image,
+                (16, 8),
+                Orientation::Identity,
+                Scaling::Fit,
+                PresentFilter::SharpBilinear,
+            )
+            .expect("bench present final");
+    }
+    let present_elapsed = start.elapsed();
     let mut renderer = GxmSceneRenderer::new(&device);
     renderer
         .draw_chain(&device, &chain, [0.0; 4], 16)
@@ -425,11 +501,163 @@ fn bench_guest_chain_against_proven() {
     let proven_elapsed = start.elapsed();
     eprintln!(
         "guest chain x{rounds} (lavapipe only): refounded {:?} ({:?}/chain), \
+         present-final-offscreen {:?} ({:?}/present), \
          proven {:?} ({:?}/chain); {}",
         guest_elapsed,
         guest_elapsed / rounds,
+        present_elapsed,
+        present_elapsed / rounds,
         proven_elapsed,
         proven_elapsed / rounds,
         guest.summary()
     );
+}
+
+#[test]
+fn final_image_presents_in_place_and_refuses_stale() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // Left red, right green: an asymmetric picture, so a
+    // wrong view, orientation, uv or scaling shows.
+    let chain = vec![at_addr(
+        scene(vec![eligible(textured_draw(2, 0.25, 0.75))]),
+        0x1000,
+    )];
+    // The same scene read back whole is the CPU picture
+    // the in-place present must match shape for shape.
+    let cpu = guest
+        .execute_scene(&chain[0], clear)
+        .expect("cpu picture");
+    assert_eq!(cpu.len(), 8 * 4 * 4, "stored picture extent");
+    let targets = guest.execute_chain(&chain, clear, 0).expect("chain");
+    let image = targets[0].final_image.expect("final image stands");
+    assert!(targets[0].rgba.is_empty(), "no final readback");
+    for (display, orientation, scaling, filter) in [
+        (
+            (16, 8),
+            Orientation::Identity,
+            Scaling::Fit,
+            PresentFilter::SharpBilinear,
+        ),
+        (
+            (13, 7),
+            Orientation::Identity,
+            Scaling::Stretch,
+            PresentFilter::Nearest,
+        ),
+        (
+            (8, 16),
+            Orientation::Rotate90,
+            Scaling::Fit,
+            PresentFilter::Bilinear,
+        ),
+        (
+            (24, 16),
+            Orientation::Identity,
+            Scaling::Integer,
+            PresentFilter::Fxaa,
+        ),
+    ] {
+        let in_place = guest
+            .present_final_offscreen(clear, image, display, orientation, scaling, filter)
+            .expect("final presents in place");
+        let uploaded = guest
+            .present_picture_offscreen(
+                clear,
+                (8, 4),
+                &cpu,
+                Some(7),
+                display,
+                orientation,
+                scaling,
+                filter,
+            )
+            .expect("cpu presents");
+        assert_eq!(in_place, uploaded, "{display:?} {orientation:?} {scaling:?}");
+    }
+    // The final presents never uploaded, and the CPU
+    // identity they sat between still stands: the same
+    // identity with other bytes presents the retained
+    // picture, not a re-upload.
+    let retained = guest
+        .present_picture_offscreen(
+            clear,
+            (8, 4),
+            &[0u8; 8 * 4 * 4],
+            Some(7),
+            (8, 4),
+            Orientation::Identity,
+            Scaling::Fit,
+            PresentFilter::Nearest,
+        )
+        .expect("retained cpu presents");
+    let direct = guest
+        .present_picture_offscreen(
+            clear,
+            (8, 4),
+            &cpu,
+            Some(8),
+            (8, 4),
+            Orientation::Identity,
+            Scaling::Fit,
+            PresentFilter::Nearest,
+        )
+        .expect("cpu presents");
+    assert_eq!(retained, direct, "cpu identity survived final presents");
+    assert!(
+        guest.summary().contains("present_final=4"),
+        "final presents counted: {}",
+        guest.summary()
+    );
+
+    // A later chain writing the same surface moves its
+    // generation: the stale identity refuses by name
+    // and counts nothing, the fresh one presents.
+    let chain = vec![at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x1000)];
+    let targets = guest.execute_chain(&chain, clear, 0).expect("rewrite");
+    let fresh = targets[0].final_image.expect("fresh final image");
+    assert_ne!(fresh.generation, image.generation, "generation moved");
+    assert!(matches!(
+        guest.present_final_offscreen(
+            clear,
+            image,
+            (8, 4),
+            Orientation::Identity,
+            Scaling::Fit,
+            PresentFilter::Nearest,
+        ),
+        Err(GuestError::Recorder(RecorderError::PresentRefused(
+            PresentRefusal::FinalImageGone
+        )))
+    ));
+    assert!(
+        guest.summary().contains("present_final=4"),
+        "stale present counted nothing: {}",
+        guest.summary()
+    );
+    let presented = final_pixels(&mut guest, &targets[0]);
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [0, 0, 255, 255]),
+        "fresh final image presents"
+    );
+
+    // A raw final grid hands back its grid bytes and no
+    // final image, target for target with the proven
+    // chain.
+    let mut raw = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000);
+    raw.target.as_mut().expect("target").multisample = 2;
+    raw.target.as_mut().expect("target").msaa_downscale = false;
+    raw.target.as_mut().expect("target").stride_px = 16;
+    let chain = vec![raw];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest.execute_chain(&chain, clear, 64).expect("raw chain");
+    assert_same_targets(&ours, &proven, "raw final");
+    assert!(ours[0].final_image.is_none(), "raw grid is not a picture");
+    assert!(!ours[0].rgba.is_empty(), "grid bytes named");
+    eprintln!("{}", guest.summary());
 }

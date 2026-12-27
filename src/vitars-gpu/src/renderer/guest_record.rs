@@ -575,15 +575,23 @@ impl Recorder {
         }
     }
 
-    /// Record one judged guest scene into the command pair,
-    /// submit it behind the fence and read the stored
-    /// picture back exact: the retained resolve, the raw
-    /// grid, or the clear an empty scene returns. A refused
+    /// Record one judged guest scene into the command pair
+    /// and submit it behind the fence. Where `readback`
+    /// stands, the stored picture reads back exact: the
+    /// retained resolve, the raw grid, or the clear an
+    /// empty scene returns. Where it does not, the
+    /// picture stays in its retained image alone and
+    /// empty bytes answer, so a final image presents in
+    /// place with no copy or map behind it. A refused
     /// plan records and submits nothing; a failed scene
     /// leaves no retained surface standing as its result.
-    pub fn execute_guest(&mut self, plan: &GuestScenePlan) -> Result<Vec<u8>, RecorderError> {
+    pub fn execute_guest(
+        &mut self,
+        plan: &GuestScenePlan,
+        readback: bool,
+    ) -> Result<Vec<u8>, RecorderError> {
         judge_guest_plan(plan, self.max_image_dimension_2d).map_err(RecorderError::Refused)?;
-        let attachments = self.prepare_guest_attachments(plan)?;
+        let attachments = self.prepare_guest_attachments(plan, readback)?;
         let pass = attachments.pass;
 
         let draws = plan.draws.len() as u32;
@@ -1828,9 +1836,11 @@ impl Recorder {
                         &depth_regions(depth_aspect),
                     );
                 }
-                // The stored picture read back whole: the
-                // retained resolve or grid, or an empty
-                // scene's clear.
+                // The stored picture rests in
+                // transfer-source layout either way: read
+                // back whole where its bytes were named,
+                // or presented in place from there where
+                // they were not.
                 self.device.cmd_pipeline_barrier(
                     self.render,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -1846,24 +1856,26 @@ impl Recorder {
                     .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
                 );
-                self.device.cmd_copy_image_to_buffer(
-                    self.render,
-                    attachments.picture_image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    attachments.readback,
-                    &[vk::BufferImageCopy::default()
-                        .image_subresource(vk::ImageSubresourceLayers {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            mip_level: 0,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        })
-                        .image_extent(vk::Extent3D {
-                            width: attachments.picture_width,
-                            height: attachments.picture_height,
-                            depth: 1,
-                        })],
-                );
+                if let Some((readback, _)) = attachments.readback {
+                    self.device.cmd_copy_image_to_buffer(
+                        self.render,
+                        attachments.picture_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        readback,
+                        &[vk::BufferImageCopy::default()
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: attachments.picture_width,
+                                height: attachments.picture_height,
+                                depth: 1,
+                            })],
+                    );
+                }
                 self.device.end_command_buffer(self.render)?;
             }
             self.scene.end_scene()?;
@@ -1884,16 +1896,19 @@ impl Recorder {
             let _ = self.scene.abandon();
             return Err(why);
         }
+        let Some((_, readback_memory)) = attachments.readback else {
+            return Ok(Vec::new());
+        };
         let size = (attachments.picture_width * attachments.picture_height * 4) as usize;
         let pixels = unsafe {
             let mapped = self.device.map_memory(
-                attachments.readback_memory,
+                readback_memory,
                 0,
                 size as u64,
                 vk::MemoryMapFlags::empty(),
             )?;
             let pixels = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
-            self.device.unmap_memory(attachments.readback_memory);
+            self.device.unmap_memory(readback_memory);
             pixels
         };
         Ok(pixels)

@@ -147,20 +147,56 @@ impl From<RecorderError> for GuestError {
     }
 }
 
+/// A drawn chain's final picture still on the GPU, by
+/// the retained identity it stands under and the
+/// generation its commit recorded. Presenting it
+/// samples that image in place; a later scene writing
+/// or sampling the surface, or retention retiring it,
+/// moves the generation or removes the surface, and
+/// presenting this identity then refuses by name
+/// instead of sampling another picture. The caller
+/// waits the present fence before the next chain may
+/// overwrite it, which `execute_chain` itself does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestFinalImage {
+    pub data_addr: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride_px: u32,
+    pub format: u32,
+    pub gamma: bool,
+    pub generation: u64,
+}
+
+impl GuestFinalImage {
+    fn key(self) -> ColourKey {
+        ColourKey {
+            addr: self.data_addr,
+            width: self.width,
+            height: self.height,
+            stride_px: self.stride_px,
+            format: self.format,
+            gamma: self.gamma,
+        }
+    }
+}
+
 /// One drawn chain pass's target, as the chain hands it
 /// back: the guest colour address and extent it wrote,
 /// with tight-row bytes only where the CPU needs them -
-/// the final drawn pass, and the latest pass at an
-/// address small enough for a writeback - and empty
-/// where the picture stayed in its retained GPU image.
-/// A raw multisample target's bytes are its stored
-/// sample grid at the grid extent, never writeback
-/// bytes for that grid; the resolved final picture a
-/// presenter reads is present work, still owed, beside
-/// the depth writeback planes and the final GPU image.
-/// Until present lands the final bytes stand named
-/// here where the proven chain drops that readback and
-/// hands back its final GPU image instead.
+/// the latest pass at an address small enough for a
+/// writeback, and a raw final pass's stored grid - and
+/// empty where the picture stayed in its retained GPU
+/// image. A raw multisample target's bytes are its
+/// stored sample grid at the grid extent, never
+/// writeback bytes for that grid and never the resolved
+/// picture a presenter reads, so a raw final pass hands
+/// back no final image. A plain final pass hands back
+/// its final GPU image instead of bytes, as the proven
+/// chain does, and no readback stands behind it, unless
+/// a small writeback names the final target, where its
+/// bytes stand and no final image does. The depth
+/// writeback planes remain a later slice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestChainTarget {
     pub data_addr: u32,
@@ -171,6 +207,11 @@ pub struct GuestChainTarget {
     pub gamma: bool,
     pub raw_msaa: bool,
     pub rgba: Vec<u8>,
+    /// The final pass's retained GPU image, set only on
+    /// the chain's last target where it presents in
+    /// place; `None` on every earlier pass and on a raw
+    /// final pass, whose grid is not a picture.
+    pub final_image: Option<GuestFinalImage>,
 }
 
 /// The guest ranges one scene's memory windows judge
@@ -383,7 +424,7 @@ impl GuestRecorder {
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              modules={} module_hits={} pipelines={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
-             present_quad={} present_uploads={} present_pipelines={} \
+             present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
             self.scenes_recorded,
             self.draws_recorded,
@@ -399,6 +440,7 @@ impl GuestRecorder {
             surface_bytes,
             quad_presents,
             quad_uploads,
+            self.recorder.present_final_count(),
             quad_pipelines,
             presented,
             suboptimal,
@@ -409,9 +451,10 @@ impl GuestRecorder {
     /// Open presenting on an Android native window,
     /// only behind the knob: the same device and queue
     /// the guest scenes record on, so a final image
-    /// can present without crossing devices. Nothing
-    /// in the Android loop calls this yet; the proven
-    /// presentation stays the default.
+    /// presents in place without crossing devices. The
+    /// Android frame loop calls this only where the
+    /// knob selects it; the proven presentation stays
+    /// the default.
     #[cfg(target_os = "android")]
     pub fn open_android_selected(
         value: Option<&str>,
@@ -441,6 +484,76 @@ impl GuestRecorder {
         Ok(self
             .recorder
             .present_picture(clear, source, picture_rgba, picture, scaling)?)
+    }
+
+    /// Present one guest final image in place through
+    /// the quad under the scaling setting: the retained
+    /// GPU image sampled where the chain left it, with
+    /// no CPU roundtrip and no upload, or refuse whole
+    /// by name where it no longer stands at its
+    /// generation, before anything is acquired.
+    pub fn present_final(
+        &mut self,
+        clear: [f32; 4],
+        image: GuestFinalImage,
+        scaling: super::present::Scaling,
+    ) -> Result<super::present::PresentOutcome, GuestError> {
+        Ok(self
+            .recorder
+            .present_final(clear, image.key(), image.generation, scaling)?)
+    }
+
+    /// Present one guest final image in place into an
+    /// offscreen target and read it back exact: the
+    /// dual-run spelling of the swapchain final-image
+    /// cycle, for tests on a host with no surface.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_final_offscreen(
+        &mut self,
+        clear: [f32; 4],
+        image: GuestFinalImage,
+        display_extent: (u32, u32),
+        orientation: super::transform::Orientation,
+        scaling: super::present::Scaling,
+        filter: vitars_platform::knobs::PresentFilter,
+    ) -> Result<Vec<u8>, GuestError> {
+        Ok(self.recorder.present_final_offscreen(
+            clear,
+            image.key(),
+            image.generation,
+            display_extent,
+            orientation,
+            scaling,
+            filter,
+        )?)
+    }
+
+    /// Present one CPU picture into an offscreen target
+    /// and read it back exact, for dual-run tests.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_picture_offscreen(
+        &mut self,
+        clear: [f32; 4],
+        source: (u32, u32),
+        picture_rgba: &[u8],
+        picture: Option<u64>,
+        display_extent: (u32, u32),
+        orientation: super::transform::Orientation,
+        scaling: super::present::Scaling,
+        filter: vitars_platform::knobs::PresentFilter,
+    ) -> Result<Vec<u8>, GuestError> {
+        Ok(self.recorder.present_offscreen(
+            clear,
+            source,
+            picture_rgba,
+            picture,
+            display_extent,
+            orientation,
+            scaling,
+            filter,
+        )?)
     }
 
     /// Present one cleared frame.
@@ -479,7 +592,22 @@ impl GuestRecorder {
         scene: &RenderScene,
         clear: [f32; 4],
     ) -> Result<Vec<u8>, GuestError> {
-        self.execute_scene_in(scene, clear, false)
+        self.execute_scene_in(scene, clear, false, true)
+    }
+
+    /// Invalidate every retained surface these scenes
+    /// name, because another writer draws the frame
+    /// instead: the fallback a caller takes where a
+    /// chain shape stands outside this slice before it
+    /// records, as a raw final grid does. The previous
+    /// present's fence waits first, so no image it
+    /// sampled dies under it.
+    pub fn invalidate_scenes(&mut self, scenes: &[RenderScene]) -> Result<(), GuestError> {
+        self.wait_presented()?;
+        for scene in scenes {
+            self.invalidate_scene(scene);
+        }
+        Ok(())
     }
 
     /// One whole guest chain in submission order, strict
@@ -499,8 +627,10 @@ impl GuestRecorder {
     /// already there, depth hands off between passes as
     /// its bits name, and a pass sampling an earlier
     /// target exact binds its retained image. One entry
-    /// returns a drawn pass, bytes named as
-    /// [`GuestChainTarget`] spells. Passes record and
+    /// returns a drawn pass, bytes and final image named
+    /// as [`GuestChainTarget`] spells: a plain final
+    /// pass reads nothing back and hands back its final
+    /// GPU image to present in place. Passes record and
     /// fence one at a time: holding a chain across a
     /// guest frame, its predicted final image and the
     /// finish drain are the chain-finish slice, still
@@ -512,6 +642,11 @@ impl GuestRecorder {
         clear: [f32; 4],
         writeback_texels: u32,
     ) -> Result<Vec<GuestChainTarget>, GuestError> {
+        // The previous present may still sample the
+        // final image this chain overwrites, samples or
+        // invalidates: its fence waits before any of
+        // that, as the proven loop waits before submit.
+        self.wait_presented()?;
         let drawn: Vec<bool> = scenes.iter().map(scene_draws).collect();
         let drawn_addrs: Vec<u32> = scenes
             .iter()
@@ -564,28 +699,89 @@ impl GuestRecorder {
             } else {
                 [0.0, 0.0, 0.0, 0.0]
             };
-            match self.execute_scene_in(scene, scene_clear, true) {
+            // Bytes are named before the pass records, so
+            // an unnamed picture and a final image that
+            // presents in place pay no readback at all.
+            let target = scene.target.as_ref();
+            let raw_msaa =
+                target.is_some_and(|target| target.multisample != 0 && !target.msaa_downscale);
+            let latest = target.is_some_and(|target| {
+                !scenes[at + 1..].iter().any(|later| {
+                    later
+                        .target
+                        .as_ref()
+                        .is_some_and(|later| later.data_addr == target.data_addr)
+                })
+            });
+            let texels = target.map_or(0, |target| {
+                u64::from(target.width).saturating_mul(u64::from(target.height))
+            });
+            let presentable = at == final_drawn
+                && target.is_some_and(|target| {
+                    target.data_addr != 0
+                        && target.format == 0
+                        && !target.gamma
+                        && target.stride_px == target.width
+                        && !TargetGrid {
+                            width: target.width,
+                            height: target.height,
+                            guest_mode: target.multisample,
+                            downscale: target.msaa_downscale,
+                            raw64: target.format == 64,
+                            setting: self.msaa_setting(),
+                        }
+                        .raw()
+                });
+            // A small final a writeback could name keeps
+            // its readback bytes and hands back no final
+            // image, as the proven chain does; a larger
+            // presentable final drops the readback and
+            // presents in place.
+            let small_writeback = writeback_texels != 0
+                && texels <= u64::from(writeback_texels);
+            let presentable = presentable && !small_writeback;
+            let named = !presentable
+                && (at == final_drawn
+                    || (latest && !raw_msaa && small_writeback));
+            match self.execute_scene_in(scene, scene_clear, true, named) {
                 Ok(pixels) => {
-                    let Some(target) = scene.target.as_ref() else {
+                    let Some(target) = target else {
                         for scene in scenes {
                             self.invalidate_scene(scene);
                         }
                         self.chains_refused += 1;
                         return Err(unsupported("drawn pass has no colour target"));
                     };
-                    let raw_msaa = target.multisample != 0 && !target.msaa_downscale;
-                    let latest = !scenes[at + 1..].iter().any(|later| {
-                        later
-                            .target
-                            .as_ref()
-                            .is_some_and(|later| later.data_addr == target.data_addr)
-                    });
-                    let texels = u64::from(target.width).saturating_mul(u64::from(target.height));
-                    let named = at == final_drawn
-                        || (latest
-                            && !raw_msaa
-                            && writeback_texels != 0
-                            && texels <= u64::from(writeback_texels));
+                    let final_image = if presentable {
+                        let image = GuestFinalImage {
+                            data_addr: target.data_addr,
+                            width: target.width,
+                            height: target.height,
+                            stride_px: target.stride_px,
+                            format: target.format,
+                            gamma: target.gamma,
+                            generation: 0,
+                        };
+                        match self.recorder.guest_final_generation(image.key()) {
+                            Some(generation) => Some(GuestFinalImage {
+                                generation,
+                                ..image
+                            }),
+                            None => {
+                                for scene in scenes {
+                                    self.invalidate_scene(scene);
+                                }
+                                self.chains_refused += 1;
+                                return Err(GuestError::Recorder(
+                                    RecorderError::PresentRefused(
+                                        super::present::PresentRefusal::FinalImageGone,
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     targets.push(GuestChainTarget {
                         data_addr: target.data_addr,
                         width: target.width,
@@ -594,7 +790,8 @@ impl GuestRecorder {
                         format: target.format,
                         gamma: target.gamma,
                         raw_msaa,
-                        rgba: if named { pixels } else { Vec::new() },
+                        rgba: pixels,
+                        final_image,
                     });
                 }
                 Err(why) => {
@@ -619,7 +816,14 @@ impl GuestRecorder {
         scene: &RenderScene,
         clear: [f32; 4],
         in_chain: bool,
+        readback: bool,
     ) -> Result<Vec<u8>, GuestError> {
+        // A refused plan invalidates its ranges and a
+        // recorded pass overwrites or samples retained
+        // images: the previous present's fence waits
+        // before either, so nothing it sampled dies or
+        // changes under it.
+        self.wait_presented()?;
         let plan = match self.plan_scene(scene, clear, in_chain) {
             Ok(plan) => plan,
             Err(why) => {
@@ -652,7 +856,7 @@ impl GuestRecorder {
         for _ in &plan.draws {
             self.frames.note_allocation(slot);
         }
-        let outcome = self.recorder.execute_guest(&plan);
+        let outcome = self.recorder.execute_guest(&plan, readback);
         match outcome {
             Ok(pixels) => {
                 // The recorder waited its fence, so the slot
@@ -769,6 +973,15 @@ impl GuestRecorder {
         })
     }
 
+    fn msaa_setting(&self) -> Setting {
+        match vitars_platform::knobs::msaa_mode() {
+            MsaaMode::Native => Setting::Native,
+            MsaaMode::Off => Setting::Off,
+            MsaaMode::Force2 => Setting::Force2,
+            MsaaMode::Force4 => Setting::Force4,
+        }
+    }
+
     /// Plan one scene whole: eligibility first, then each
     /// draw through its governed plans. Pure beside the
     /// module and clip caches and the ring placements,
@@ -817,12 +1030,7 @@ impl GuestRecorder {
         // The sample count whole, in the proven order:
         // extraction already judged the diagnostic knob,
         // so the count judgement reads the setting alone.
-        let setting = match msaa_mode {
-            MsaaMode::Native => Setting::Native,
-            MsaaMode::Off => Setting::Off,
-            MsaaMode::Force2 => Setting::Force2,
-            MsaaMode::Force4 => Setting::Force4,
-        };
+        let setting = self.msaa_setting();
         let samples = SceneSampleFacts {
             draws_anything: !scene.draws.is_empty(),
             depth_only: false,

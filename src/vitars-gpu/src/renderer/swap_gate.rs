@@ -194,9 +194,10 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    named, pixel-exact against the proven \
                    chain on lavapipe, passes fencing one \
                    at a time",
-        owed: "the rest of the guest shape, the overlay, \
-               mixed and self-window sampled servings, \
-               and wiring into the Android frame loop",
+        owed: "the rest of the guest shape, and the overlay, \
+               mixed and self-window sampled servings; the \
+               Android frame loop wires the shape that stands, \
+               synchronously and behind the knob alone",
     },
     SwapGate {
         name: "present",
@@ -215,12 +216,20 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    the proven colour-only present on lavapipe \
                    across 26 shapes and a BGRA target, and a \
                    retained picture uploads only where its \
-                   identity changes",
-        owed: "wiring into the Android frame loop, presenting the \
-               guest final GPU image in place without a CPU \
-               roundtrip, a real surface cycle and phone proof; \
-               headless lavapipe cannot exercise acquire and \
-               present against a surface",
+                   identity changes; the Android frame loop \
+                   wires it behind the exact knob alone, an \
+                   eligible chain's final GPU image presenting \
+                   in place at its recorded generation with no \
+                   CPU roundtrip or upload, pixel-exact against \
+                   the same picture uploaded across fit, \
+                   stretch, integer and a quarter turn, a stale \
+                   generation refusing by name, and the CPU \
+                   identity surviving final presents",
+        owed: "a real surface cycle and phone proof, and the \
+               raw final grid's resolved picture beside its \
+               stored grid; headless lavapipe cannot exercise \
+               acquire and present against a surface, so the \
+               wired loop is unproven on a phone",
     },
     SwapGate {
         name: "chain finish and deferral",
@@ -235,16 +244,21 @@ pub const SWAP_GATES: &[SwapGate] = &[
     },
     SwapGate {
         name: "readback and writeback",
-        status: GateStatus::Blocked,
-        evidence: "no readback pool or target type here; the proven \
-                   chain hands back per-target tight-row bytes, depth \
-                   writeback planes and a final GPU image, and the \
-                   frame loop lands held and owed writebacks only \
-                   where guest planes still match their fingerprints",
-        owed: "colour readback by surface kind, depth and stencil \
-               plane readback in guest encoding, the small-target \
-               and depth texel caps, materialisation where the CPU \
-               must read a surface, held and owed writeback landing",
+        status: GateStatus::Partial,
+        evidence: "bytes are named before a pass records: a \
+                   presentable final drops its readback and hands \
+                   back its GPU image, a small final and the \
+                   latest small target keep tight-row bytes, an \
+                   unnamed intermediate reads nothing back, and \
+                   the wired Android loop lands the small colour \
+                   writebacks synchronously under the proven \
+                   selection; a raw final hands back its stored \
+                   grid bytes",
+        owed: "depth and stencil plane readback in guest \
+               encoding, colour readback by the other surface \
+               kinds, materialisation where the CPU must read \
+               a surface, and held and owed writeback landing \
+               with its fingerprints",
     },
     SwapGate {
         name: "graveyard, pools and drop",
@@ -272,8 +286,9 @@ pub const SWAP_GATES: &[SwapGate] = &[
         name: "phone proof",
         status: GateStatus::Blocked,
         evidence: "nothing here is the Android default; the knob \
-                   wires shadow judgement only and the proven \
-                   renderer draws every frame",
+                   wires the frame loop synchronously and no \
+                   phone has run it, so no graphics or frame \
+                   time on the Samsung A15 stands behind it",
         owed: "a swap build on the Samsung A15 with correct graphics \
                and frame times at least as good as the pre-swap \
                build, judged from the phone log, before anything \
@@ -448,7 +463,7 @@ mod tests {
                 "wgpu deletion",
             ]
         );
-        // Four partial gates, six blocked on wiring or
+        // Five partial gates, five blocked on wiring or
         // proof that does not exist yet, none
         // passed: the checklist cannot read greener.
         let count = |status| {
@@ -458,8 +473,8 @@ mod tests {
                 .count()
         };
         assert_eq!(count(GateStatus::Pass), 0);
-        assert_eq!(count(GateStatus::Partial), 4);
-        assert_eq!(count(GateStatus::Blocked), 6);
+        assert_eq!(count(GateStatus::Partial), 5);
+        assert_eq!(count(GateStatus::Blocked), 5);
         for gate in SWAP_GATES {
             assert!(gate.evidence.len() > 40, "{}", gate.name);
             assert!(gate.owed.len() > 40, "{}", gate.name);

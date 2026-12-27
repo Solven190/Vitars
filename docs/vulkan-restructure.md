@@ -2024,3 +2024,68 @@ writeback to guest memory, graveyard and pools, guest
 speed on a workload and the phone, phone proof, then
 the one swap commit; wgpu deletion separate after
 that. Speed gain zero on a phone, download no.
+
+Android frame-loop wiring landed next, behind the exact
+`VITARS_RENDERER=refounded` knob alone, with
+`vitars-android/src/refounded_gfx.rs` owning the window
+synchronously (new file: the backend is one lifetime and
+`gfx.rs` does not grow a third backend body) and
+`renderer/present_final.rs` recording the final-image
+present beside the quad (new file: final-image identity,
+generation and layout transitions are one responsibility,
+and `present_quad.rs` and `guest_surface.rs` stay inside
+budget). The proven direct-Vulkan renderer stays the
+default and wgpu stays the fallback tier: the refounded
+backend attempts the window only where the knob value is
+exact and the Vulkan presentation setting is on, an open
+failure logs and builds wgpu on the same window, and a
+device failure presenting rebuilds wgpu and presents the
+same frame there. It never enters the proven present
+pipe. A fresh guest frame draws whole or not at all: an
+eligible chain's plain final image presents in place
+from its retained GPU image at the generation its commit
+recorded, with no CPU roundtrip and no upload, its small
+colour targets writing back under the proven selection;
+a small final a writeback names keeps its readback bytes
+and no final image, as the proven chain hands back; a
+raw final grid, a refused chain and every CPU or
+software picture present through the same swapchain
+quad, the raw and refused shapes invalidating the
+surfaces the software writer redraws over. Bytes are
+named before a pass records, so an unnamed intermediate
+and a presentable final pay no readback buffer, copy or
+map at all. A later scene writing or sampling the final
+surface, or retention retiring it, moves its generation
+or removes it, and presenting the stale identity refuses
+as `FinalImageGone` before anything is acquired; the
+next chain, a refused plan's invalidation and a raw
+fallback all wait the previous present's fence first, so
+nothing it sampled dies or changes under it. The
+retained CPU picture identity in the quad stands
+untouched across final presents. Pixel-exact on lavapipe:
+the final image in place against the same picture
+uploaded across fit with sharp bilinear, stretch with
+nearest, a quarter turn with bilinear and integer with
+FXAA, the CPU identity surviving final presents, a stale
+generation refusing with counts unmoved, the fresh image
+presenting, and a raw final handing back grid bytes and
+no final image target for target with the proven chain;
+the chain targets now compare final image against final
+image where both drop the readback. The bench prices a
+write-and-sample chain old against new on lavapipe only,
+debug profile, a hundred rounds: refounded 913.9 us a
+chain, its final image presented offscreen with readback
+460.2 us a present (an upper bound on the swapchain
+quad's host cost, which records the same quad without
+that readback), proven 1014.9 us a chain; host numbers,
+never a phone frame time. Swap gate: 0 pass, 5 partial,
+5 blocked; present and readback stay partial because no
+phone has run the wired loop, the raw final resolved
+picture and depth writeback planes are still owed, and
+headless lavapipe cannot exercise a real surface cycle.
+Remaining, named: chain finish and deferral, depth
+readback and writeback planes, the raw final resolved
+picture, graveyard and pools, guest speed on a workload
+and the phone, phone proof, then the one swap commit;
+wgpu deletion separate after that. Speed gain zero on a
+phone, download no.

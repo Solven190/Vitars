@@ -31,11 +31,11 @@ use super::{Recorder, RecorderError};
 
 type GuestImage = (vk::Image, vk::DeviceMemory, vk::ImageView);
 
-struct RetainedColour {
-    key: ColourKey,
-    image: GuestImage,
-    layout: vk::ImageLayout,
-    last_used: u64,
+pub(super) struct RetainedColour {
+    pub(super) key: ColourKey,
+    pub(super) image: GuestImage,
+    pub(super) layout: vk::ImageLayout,
+    pub(super) last_used: u64,
 }
 
 struct RetainedDepth {
@@ -52,7 +52,7 @@ struct RetainedDepth {
 /// for the frame TTL.
 #[derive(Default)]
 pub(super) struct GuestSurfaceStore {
-    colour: Vec<RetainedColour>,
+    pub(super) colour: Vec<RetainedColour>,
     depth: Vec<RetainedDepth>,
     pub(super) aux_passes: Vec<AuxPass>,
     pub(super) aux_pipelines: Vec<AuxPipeline>,
@@ -94,8 +94,11 @@ pub(super) struct GuestAttachments {
     pub(super) depth_load_source: Option<(vk::Image, vk::ImageLayout)>,
     pub(super) depth_store_image: Option<vk::Image>,
     pub(super) depth_store_layout: vk::ImageLayout,
-    pub(super) readback: vk::Buffer,
-    pub(super) readback_memory: vk::DeviceMemory,
+    /// The readback the stored picture lands in, where
+    /// the caller named its bytes; `None` where the
+    /// picture stays in its retained image alone, so
+    /// no buffer, copy or map stands behind it.
+    pub(super) readback: Option<(vk::Buffer, vk::DeviceMemory)>,
     transient: Vec<GuestImage>,
     framebuffers: Vec<vk::Framebuffer>,
     pool: Option<vk::DescriptorPool>,
@@ -422,11 +425,12 @@ impl Recorder {
     pub(super) fn prepare_guest_attachments(
         &mut self,
         plan: &GuestScenePlan,
+        readback: bool,
     ) -> Result<GuestAttachments, RecorderError> {
         let pass = self.guest_pass(plan, false)?;
         let colour_before = self.guest_surfaces.colour.len();
         let depth_before = self.guest_surfaces.depth.len();
-        match self.prepare_guest_attachments_inner(plan, pass) {
+        match self.prepare_guest_attachments_inner(plan, pass, readback) {
             Ok(attachments) => Ok(attachments),
             Err(why) => {
                 if self.guest_surfaces.colour.len() > colour_before {
@@ -446,6 +450,7 @@ impl Recorder {
         &mut self,
         plan: &GuestScenePlan,
         pass: vk::RenderPass,
+        readback: bool,
     ) -> Result<GuestAttachments, RecorderError> {
         let mut transient: Vec<GuestImage> = Vec::new();
         let mut framebuffers: Vec<vk::Framebuffer> = Vec::new();
@@ -643,10 +648,14 @@ impl Recorder {
                 framebuffers.push(expand.framebuffer);
             }
 
-            let (readback, readback_memory) = self.host_buffer(
-                u64::from(picture.1) * u64::from(picture.2) * 4,
-                vk::BufferUsageFlags::TRANSFER_DST,
-            )?;
+            let readback = if readback {
+                Some(self.host_buffer(
+                    u64::from(picture.1) * u64::from(picture.2) * 4,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                )?)
+            } else {
+                None
+            };
             Ok(GuestAttachments {
                 pass,
                 continuation_pass,
@@ -669,7 +678,6 @@ impl Recorder {
                 depth_store_image,
                 depth_store_layout,
                 readback,
-                readback_memory,
                 transient: Vec::new(),
                 framebuffers: Vec::new(),
                 pool: None,
@@ -711,8 +719,10 @@ impl Recorder {
             if let Some(pool) = attachments.pool {
                 self.device.destroy_descriptor_pool(pool, None);
             }
-            self.device.destroy_buffer(attachments.readback, None);
-            self.device.free_memory(attachments.readback_memory, None);
+            if let Some((readback, readback_memory)) = attachments.readback {
+                self.device.destroy_buffer(readback, None);
+                self.device.free_memory(readback_memory, None);
+            }
         }
         for image in attachments.transient {
             self.destroy_guest_image(image);
