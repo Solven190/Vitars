@@ -190,6 +190,37 @@ pub fn integer_format(gxm_format: u8, components: u8) -> Option<FetchFormat> {
     })
 }
 
+/// The fill one surplus lane is fed: the linker's value,
+/// unless the `VITARS_GXP_ATTR_FILL` knob overrides it
+/// whole (`api` the fetch's own (0, 0, 0, 1), `zero`, or
+/// `one`), read once as the proven path reads it.
+pub fn surplus_fill(component: usize, linked: f32) -> f32 {
+    use std::sync::OnceLock;
+    static MODE: OnceLock<Option<f32>> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        match vitars_platform::knobs::var("VITARS_GXP_ATTR_FILL")
+            .ok()
+            .as_deref()
+        {
+            Some("api") => Some(f32::NAN),
+            Some("zero") => Some(0.0),
+            Some("one") => Some(1.0),
+            _ => None,
+        }
+    });
+    match mode {
+        Some(value) if value.is_nan() => {
+            if component == 3 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Some(value) => value,
+        None => linked,
+    }
+}
+
 /// One linked attribute as the module declares it: its
 /// location, the guest lane it reads, the fill each surplus
 /// lane is fed and whether anything reads that lane, the
@@ -269,7 +300,7 @@ pub fn judge_layout(
     linked: &[LinkedAttribute],
     guest: &[GxpAttr],
     limits: VertexLimits,
-    fetchable: impl Fn(FetchFormat) -> bool,
+    mut fetchable: impl FnMut(FetchFormat) -> bool,
 ) -> Result<VertexLayout, Refusal> {
     let mut attributes = Vec::with_capacity(linked.len());
     let mut offset = 0u32;
@@ -294,7 +325,7 @@ pub fn judge_layout(
                 u64::from(bound.gxm_format),
             ));
         }
-        let format = spell(attr, bound, &fetchable);
+        let format = spell(attr, bound, &mut fetchable);
         attributes.push(PackedAttribute {
             location: attr.location,
             offset,
@@ -324,7 +355,7 @@ pub fn judge_layout(
 fn spell(
     attr: &LinkedAttribute,
     bound: Option<GxpAttr>,
-    fetchable: &impl Fn(FetchFormat) -> bool,
+    fetchable: &mut impl FnMut(FetchFormat) -> bool,
 ) -> FetchFormat {
     let repacked = FetchFormat {
         kind: match attr.int_fetch {

@@ -112,8 +112,8 @@ pub const SWAP_GATES: &[SwapGate] = &[
                depth and stencil, pixel-exact, and \
                guest-memory windows in either stage, filling \
                from an earlier retained surface where one \
-               stands, and a vertex sampler alone and beside \
-               a fragment sampler); \
+               stands, sampler units in either stage, and \
+               attribute formats and component counts); \
                the rest \
                of the guest shape is not yet compared",
     },
@@ -158,14 +158,25 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    own-surface, retained-depth, \
                    texel-splitting and missing-capture \
                    windows and store windows refusing under \
-                   the proven families; one sampler a stage \
-                   binds a single-level RGBA8 texture, the \
-                   vertex pair after the fragment pair, \
-                   pixel-exact alone, linear-repeating, \
-                   both stages sampling and beside a plain \
-                   textured draw",
+                   the proven families; plain 2D samplers \
+                   in either stage bind single-level RGBA8 \
+                   textures at any unit the descriptor \
+                   limits carry, pairs fragment first in \
+                   ascending unit order and vertex after \
+                   them, pixel-exact alone, \
+                   linear-repeating, both stages sampling, \
+                   two units a stage with dependent \
+                   fetches crossed, and beside a plain \
+                   textured draw; attributes fetch in the \
+                   guest's own formats and component \
+                   counts, the repacked lane where the \
+                   device cannot fetch whole, surplus \
+                   lanes at the linker's fill, pixel-exact \
+                   for unorm, snorm, scaled, half and \
+                   float colours, two-component position \
+                   and colour, three attributes and an \
+                   unbound one",
         owed: "the rest of the guest shape: \
-               more attribute formats and sampler units, \
                chains of scenes, and wiring into the \
                Android frame loop",
     },

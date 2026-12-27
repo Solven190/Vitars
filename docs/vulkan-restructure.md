@@ -1865,3 +1865,46 @@ graveyard and pools, Android frame-loop wiring, guest
 speed on a workload and the phone, phone proof, then
 the one swap commit; wgpu deletion separate after
 that. Speed gain zero on a phone, download no.
+
+More attribute formats and sampler units landed next,
+over the recorder, with `renderer/guest_attribute_test.rs`
+beside the guest tests (new file: the attribute shapes
+are one responsibility and neither guest test file grows
+past its budget): every linked attribute fetches in the
+guest's own format and component count where the device
+fetches it whole, judged against the device's vertex
+limits and format features read at opening, and keeps
+the repacked lane where it cannot or where a surplus
+lane's fill is not the fetch's, the fill and its
+observation the linker's under the fill knob; an
+unbound attribute stands at its fill whole and a format
+outside the eleven established ones refuses under the
+attribute family. Plain 2D samplers in either stage
+bind a single-level tight RGBA8 texture at any unit
+the device's descriptor limits carry, each declared
+sampler taking the first texture bound at its unit as
+the proven path binds it, the pairs standing fragment
+first in ascending unit order and vertex after them
+whole, the descriptor pool sized from the pairs a draw
+binds, and each bound fragment unit's LOD bias in its
+own clip-block lane, a unit bound twice standing at
+its last bias. A declared unit nothing binds, a cube,
+raw or three-coordinate sampler and a fragment unit
+past the bias lanes refuse whole named; counts past
+the descriptor limits refuse under the resource-limit
+family. Pixel-exact on lavapipe against the proven
+renderer for unorm, snorm, scaled, half and float
+colours, two-component position and colour, three
+attributes in two formats and an unbound colour; two
+fragment units bound in reverse order with the second
+fetch depending on the first, two vertex units beside
+a fragment sampler with every fetch crossed, a
+one-coordinate sampler, and extra and duplicate bound
+textures standing unfetched. Swap gate: 0 pass, 3
+partial, 7 blocked. Remaining, named: scene chains,
+present, chain finish and deferral, readback and
+writeback to guest memory, graveyard and pools,
+Android frame-loop wiring, guest speed on a workload
+and the phone, phone proof, then the one swap commit;
+wgpu deletion separate after that. Speed gain zero on
+a phone, download no.

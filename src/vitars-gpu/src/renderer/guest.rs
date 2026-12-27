@@ -17,7 +17,10 @@
 //! stencil on either face over a depth-stencil attachment
 //! where any draw needs one or a retained hand-off stands
 //! (no attachment where neither does), judged blend and
-//! cull, two vec4-float attributes, guest-memory windows
+//! cull, attributes fetching in the guest's own formats
+//! and component counts (the repacked lane where the
+//! device cannot fetch a format whole, surplus lanes at
+//! the linker's fill), guest-memory windows
 //! in either stage bound beside the SA banks (fixed, or
 //! per-draw storage sized from the draw's reach; a window
 //! over the scene's own surfaces refuses by name, a window
@@ -32,11 +35,14 @@
 //! denies (multisampled, the opt-out knob, a format or
 //! limit short of the in-place spelling; the dual-source
 //! and recovered-blend lowerings blend in the unit and
-//! read nothing), and at most one sampler a stage, each
-//! bound to a single-level RGBA8 texture, the vertex
-//! pair standing after the fragment pair in the sampler
-//! set. The colour picture is retained at its stored extent and a
-//! later scene composes onto it; a raw grid seeds and
+//! read nothing), and plain 2D samplers in either stage
+//! at any unit the device's descriptor limits carry,
+//! each bound to a single-level RGBA8 texture, the
+//! pairs standing fragment first in ascending unit
+//! order and vertex after them whole, each fragment
+//! unit's LOD bias in its own clip-block lane. The
+//! colour picture is retained at its stored extent and
+//! a later scene composes onto it; a raw grid seeds and
 //! expands per sample; depth FORCE_LOAD and FORCE_STORE
 //! hand the retained surface over, split load and store
 //! addresses included. An empty scene returns its clear
@@ -77,8 +83,8 @@ use super::msaa::{
     SceneSampleFacts, Setting, TargetGrid, guest_spelling, judge_framebuffer, seed_refuses,
 };
 use super::recorder::{
-    GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, GuestWindowFill,
-    MAX_GUEST_DRAWS, Recorder, RecorderError,
+    GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan,
+    GuestWindowFill, MAX_GUEST_DRAWS, Recorder, RecorderError,
 };
 use super::retained::{ColourKey, DepthKey, DepthSource, TargetFacts, resolve_depth};
 use super::shader::{
@@ -96,8 +102,8 @@ use super::texture::{
 use super::transform::{GuestGeometry, Orientation, SceneTransform, judge as judge_transform};
 use super::uniforms::{SaStage, UniformLimits, UniformRing, judge_sa, sa_range};
 use super::vertex::{
-    FetchKind, GeometryRing, IndexWidth, LinkedAttribute, VertexLimits, clamp_into, judge_geometry,
-    judge_indices, judge_layout, pack_into,
+    FetchFormat, GeometryRing, IndexWidth, LinkedAttribute, clamp_into, judge_geometry,
+    judge_indices, judge_layout, pack_into, surplus_fill,
 };
 use super::{RendererChoice, select_renderer};
 use crate::vulkan::refusal::{IneligibleReason, diagnostic_knob_set};
@@ -199,6 +205,10 @@ pub struct GuestRecorder {
     uniforms: UniformRing,
     clip: ClipFeed,
     dest_memo: Vec<DestMemo>,
+    /// Whether the device fetches each attribute format
+    /// asked about, memoised: the answer is the device's
+    /// whole, and planning asks it per attribute.
+    fetchable: Vec<(FetchFormat, bool)>,
     /// Test seam: deny the in-place spelling whole, as
     /// the opt-out knob does, so the copy split records
     /// at one sample beside the multisampled shapes.
@@ -245,6 +255,7 @@ impl GuestRecorder {
             uniforms: UniformRing::default(),
             clip: ClipFeed::default(),
             dest_memo: Vec::new(),
+            fetchable: Vec::new(),
             #[cfg(test)]
             force_dest_copy: false,
             scenes_recorded: 0,
@@ -884,16 +895,13 @@ impl GuestRecorder {
     }
 
     /// One bound texture judged whole for either stage:
-    /// unit 0, single-level tight RGBA8, descriptor and
-    /// sampler from the `texture` judgement, staging
-    /// placed in the ring the slot rewinds.
+    /// single-level tight RGBA8, descriptor and sampler
+    /// from the `texture` judgement, staging placed in
+    /// the ring the slot rewinds.
     fn plan_texture(
         &mut self,
         bound: &vitars_platform::gpu::GxpTex,
     ) -> Result<GuestTexturePlan, GuestError> {
-        if bound.unit != 0 {
-            return Err(unsupported("bound texture is not unit 0"));
-        }
         let tex = &bound.tex;
         if tex.texel != TexelSeam::Rgba8 || tex.gamma || tex.levels != 1 || tex.faces != 1 {
             return Err(unsupported("texture is not single-level RGBA8"));
@@ -950,6 +958,33 @@ impl GuestRecorder {
         })
     }
 
+    /// One stage's samplers judged whole in ascending
+    /// unit order, the order the link spells their pairs
+    /// in: each declared sampler takes the first texture
+    /// bound at its unit, as the proven path binds it,
+    /// and a declared unit nothing binds refuses whole
+    /// rather than fetching a guessed texture. A cube,
+    /// raw or three-coordinate sampler is a later slice
+    /// and refuses named here.
+    fn plan_samplers(
+        &mut self,
+        declared: &[vitars_shader::wgsl::TexBinding],
+        bound: &[vitars_platform::gpu::GxpTex],
+    ) -> Result<Vec<GuestTexturePlan>, GuestError> {
+        let mut plans = Vec::with_capacity(declared.len());
+        for sampler in declared {
+            if sampler.cube || sampler.raw || sampler.coords > 2 {
+                return Err(unsupported("sampler is not a plain 2D sampler"));
+            }
+            let Some(texture) = bound.iter().find(|texture| texture.unit == sampler.unit)
+            else {
+                return Err(unsupported("declared sampler has no bound texture"));
+            };
+            plans.push(self.plan_texture(texture)?);
+        }
+        Ok(plans)
+    }
+
     fn plan_draw(
         &mut self,
         draw: &GxmDraw,
@@ -979,12 +1014,6 @@ impl GuestRecorder {
         // Store windows refuse whole in the eligibility
         // judgement before planning, by name, as on the
         // proven path; nothing here binds a mirror.
-        if gxp.vertex_textures.len() > 1 {
-            return Err(unsupported("more than one vertex sampler is bound"));
-        }
-        if gxp.textures.len() > 1 {
-            return Err(unsupported("more than one fragment sampler is bound"));
-        }
 
         // Shader first, because the destination spelling
         // the link names (a dual-source lowering, a
@@ -1025,21 +1054,39 @@ impl GuestRecorder {
             reason: IneligibleReason::LinkFailed,
             detail: format!("{why:?}"),
         })?;
-        if linked.vertex_bindings.samplers.len() != gxp.vertex_textures.len()
-            || linked.fragment_bindings.samplers.len() != gxp.textures.len()
+        // Sampler counts against the device's descriptor
+        // limits whole, as the proven planner judges them:
+        // a stage past its per-stage count, or both stages
+        // past the set's, refuses by family rather than
+        // building a layout the device cannot bind. A
+        // fragment unit past the clip block's bias lanes
+        // has no lane to spell its bias in.
+        let (stage_samplers, stage_images, set_samplers, set_images) =
+            self.recorder.sampler_limits();
+        let fragment_samplers = linked.fragment_bindings.samplers.len() as u32;
+        let vertex_samplers = linked.vertex_bindings.samplers.len() as u32;
+        if fragment_samplers > stage_samplers
+            || vertex_samplers > stage_samplers
+            || fragment_samplers > stage_images
+            || vertex_samplers > stage_images
+            || fragment_samplers + vertex_samplers > set_samplers
+            || fragment_samplers + vertex_samplers > set_images
         {
-            return Err(unsupported("declared samplers do not match bound textures"));
+            return Err(GuestError::Refused {
+                reason: IneligibleReason::ResourceLimit,
+                detail: format!(
+                    "samplers fragment {fragment_samplers} vertex {vertex_samplers} \
+                     per-stage {stage_samplers} set {set_samplers}"
+                ),
+            });
         }
         if linked
-            .vertex_bindings
+            .fragment_bindings
             .samplers
             .iter()
-            .chain(&linked.fragment_bindings.samplers)
-            .any(|sampler| {
-                sampler.unit != 0 || sampler.cube || sampler.raw || sampler.coords != 2
-            })
+            .any(|sampler| sampler.unit >= 16)
         {
-            return Err(unsupported("sampler is not a plain 2D unit 0"));
+            return Err(unsupported("fragment sampler unit has no bias lane"));
         }
         // The destination verdicts by name. A reader the
         // gate denied (multisampled, the opt-out knob, a
@@ -1306,7 +1353,13 @@ impl GuestRecorder {
             transform.clip,
         );
 
-        // Vertex: layout, geometry, indices, ring placement.
+        // Vertex: layout, geometry, indices, ring
+        // placement. Every linked attribute fetches in
+        // the guest's own format where the device fetches
+        // it whole, and keeps the repacked lane where it
+        // cannot or where a surplus lane's fill is not
+        // the fetch's; the fill and its observation are
+        // the linker's, under the fill knob.
         let linked_attrs: Vec<LinkedAttribute> = linked
             .vertex_bindings
             .attributes
@@ -1314,39 +1367,27 @@ impl GuestRecorder {
             .map(|attr| LinkedAttribute {
                 location: attr.location,
                 base_lane: attr.base_lane,
-                fill: [0.0, 0.0, 0.0, 1.0],
-                observed: [true; 4],
+                fill: std::array::from_fn(|c| surplus_fill(c, attr.surplus_fill[c].value())),
+                observed: std::array::from_fn(|c| attr.surplus_fill[c].observed()),
                 int_fetch: attr.int_fetch,
                 guest_components: attr.guest_components,
             })
             .collect();
-        if linked_attrs.len() != 2
-            || gxp
-                .attributes
-                .iter()
-                .any(|attr| attr.gxm_format != 9 || attr.components != 4)
-        {
-            return Err(unsupported("attributes are not two vec4-float fetches"));
-        }
-        let limits = VertexLimits {
-            max_attributes: 16,
-            max_binding_stride: 2048,
-            max_attribute_offset: 2047,
-        };
-        let layout =
-            judge_layout(&linked_attrs, &gxp.attributes, limits, |_| true).map_err(|refusal| {
-                GuestError::Refused {
-                    reason: refusal.reason,
-                    detail: format!("vertex detail {}", refusal.detail),
-                }
-            })?;
-        if layout
-            .attributes
-            .iter()
-            .any(|attr| attr.format.kind != FetchKind::Float32 || attr.format.components != 4)
-        {
-            return Err(unsupported("attribute fetch is not native vec4 float"));
-        }
+        let limits = self.recorder.vertex_limits();
+        let fetchable = &mut self.fetchable;
+        let recorder = &self.recorder;
+        let layout = judge_layout(&linked_attrs, &gxp.attributes, limits, |format| {
+            if let Some((_, answer)) = fetchable.iter().find(|(held, _)| *held == format) {
+                return *answer;
+            }
+            let answer = recorder.vertex_fetchable(format);
+            fetchable.push((format, answer));
+            answer
+        })
+        .map_err(|refusal| GuestError::Refused {
+            reason: refusal.reason,
+            detail: format!("vertex detail {}", refusal.detail),
+        })?;
         let geometry = judge_geometry(&layout, gxp.vertex_stride, gxp.vertices.len(), limits)
             .map_err(|refusal| GuestError::Refused {
                 reason: refusal.reason,
@@ -1407,16 +1448,13 @@ impl GuestRecorder {
         // Textures, a stage at a time in pair order:
         // descriptor and sampler judged, staging placed,
         // texels exact. The vertex fetch reads level 0
-        // whole, so no bias lane stands for it; the
-        // fragment bias rides the clip block below.
-        let fragment_texture = match gxp.textures.first() {
-            None => None,
-            Some(bound) => Some(self.plan_texture(bound)?),
-        };
-        let vertex_texture = match gxp.vertex_textures.first() {
-            None => None,
-            Some(bound) => Some(self.plan_texture(bound)?),
-        };
+        // whole, so no bias lane stands for it; each
+        // fragment unit's bias rides its clip-block lane
+        // below.
+        let fragment_textures =
+            self.plan_samplers(&linked.fragment_bindings.samplers, &gxp.textures)?;
+        let vertex_textures =
+            self.plan_samplers(&linked.vertex_bindings.samplers, &gxp.vertex_textures)?;
 
         // Uniforms: SA banks judged and placed, padded to
         // the declared range; the clip block beside them.
@@ -1479,9 +1517,8 @@ impl GuestRecorder {
         // The clip block the fixup reads: range with the
         // measured sign word, fit with the depth encoding
         // and mapping, vp with the y sense and window
-        // factors, and the sampler's LOD bias.
-        let lod_bias = gxp.textures.first().map_or(0.0, |bound| bound.lod_bias);
-        let lanes: [f32; 28] = [
+        // factors, and the samplers' LOD biases.
+        let mut lanes: [f32; 28] = [
             0.0,
             1.0,
             clip.w_sign,
@@ -1494,7 +1531,7 @@ impl GuestRecorder {
             if clip.window.is_some() { 1.0 } else { 0.0 },
             clip.window.map_or(0.0, |window| window[0]),
             clip.window.map_or(0.0, |window| window[1]),
-            lod_bias,
+            0.0,
             0.0,
             0.0,
             0.0,
@@ -1511,6 +1548,15 @@ impl GuestRecorder {
             0.0,
             0.0,
         ];
+        // Each bound fragment unit's bias in its own lane,
+        // every binding spelling it in order so a unit
+        // bound twice stands at its last bias, as the
+        // proven block spells it.
+        for bound in gxp.textures.iter() {
+            if bound.unit < 16 {
+                lanes[12 + bound.unit as usize] = bound.lod_bias;
+            }
+        }
         let mut clip_block = [0u8; 112];
         for (at, lane) in lanes.iter().enumerate() {
             clip_block[at * 4..at * 4 + 4].copy_from_slice(&lane.to_le_bytes());
@@ -1521,7 +1567,11 @@ impl GuestRecorder {
             attributes: layout
                 .attributes
                 .iter()
-                .map(|attr| (attr.location, attr.offset))
+                .map(|attr| GuestAttributePlan {
+                    location: attr.location,
+                    offset: attr.offset,
+                    format: attr.format,
+                })
                 .collect(),
             stride: layout.stride,
             vertices,
@@ -1532,8 +1582,8 @@ impl GuestRecorder {
             frag_window,
             window_fills,
             clip_block,
-            fragment_texture,
-            vertex_texture,
+            fragment_textures,
+            vertex_textures,
             viewport: transform.viewport,
             scissor: transform.scissor,
             state,
@@ -1552,6 +1602,9 @@ mod dest_tests;
 #[cfg(test)]
 #[path = "guest_sampler_test.rs"]
 mod sampler_tests;
+#[cfg(test)]
+#[path = "guest_attribute_test.rs"]
+mod attribute_tests;
 #[cfg(test)]
 #[path = "guest_retained_test.rs"]
 mod retained_tests;

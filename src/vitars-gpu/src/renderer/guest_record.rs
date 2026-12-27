@@ -57,9 +57,10 @@ use super::super::input::{PassSpelling, reader_barrier};
 use super::super::msaa::sample_flag_word;
 use super::super::shader::{BindingShape, DescriptorKind, Stage, guest_bindings};
 use super::super::texture::AddressMode;
+use super::super::vertex::FetchFormat;
 use super::guest_pass::{
-    GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_PIPELINES, judge_guest_plan,
-    judged_accesses, judged_layout, judged_stages,
+    GuestAttributePlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_PIPELINES,
+    judge_guest_plan, judged_accesses, judged_layout, judged_stages, vertex_format,
 };
 use super::guest_surface::GuestAttachments;
 use super::{PlanRefusal, Recorder, RecorderError, colour_range};
@@ -83,10 +84,10 @@ struct GuestPipelineKey {
     frag_sa: bool,
     vert_window: Option<bool>,
     frag_window: Option<bool>,
-    fragment_textured: bool,
-    vertex_textured: bool,
+    fragment_samplers: usize,
+    vertex_samplers: usize,
     stride: u32,
-    attributes: Vec<(u32, u32)>,
+    attributes: Vec<GuestAttributePlan>,
     cull_word: u32,
     clamp_enable: bool,
     blend_enable: bool,
@@ -123,8 +124,8 @@ impl GuestPipelineKey {
             frag_sa: !draw.frag_sa.is_empty(),
             vert_window: draw.vert_window.as_ref().map(|block| block.storage),
             frag_window: draw.frag_window.as_ref().map(|block| block.storage),
-            fragment_textured: draw.fragment_texture.is_some(),
-            vertex_textured: draw.vertex_texture.is_some(),
+            fragment_samplers: draw.fragment_textures.len(),
+            vertex_samplers: draw.vertex_textures.len(),
             stride: draw.stride,
             attributes: draw.attributes.clone(),
             cull_word: draw.state.cull.word(),
@@ -166,9 +167,9 @@ struct GuestObjects {
     /// fill copies into.
     window_buffers: [Option<vk::Buffer>; 2],
     geometry: vk::Buffer,
-    /// The bound textures in pair order: fragment
-    /// first, vertex after it, either standing alone.
-    textures: [Option<GuestTextureObjects>; 2],
+    /// The bound textures in pair order: every fragment
+    /// pair first, then every vertex pair.
+    textures: Vec<GuestTextureObjects>,
 }
 
 struct GuestTextureObjects {
@@ -191,6 +192,21 @@ fn address_mode(mode: AddressMode) -> vk::SamplerAddressMode {
 }
 
 impl Recorder {
+    /// Whether this device fetches one judged format
+    /// from a vertex buffer; where it cannot, the layout
+    /// judgement keeps the repacked lane instead.
+    pub(crate) fn vertex_fetchable(&self, format: FetchFormat) -> bool {
+        let Some(vk_format) = vertex_format(format) else {
+            return false;
+        };
+        unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, vk_format)
+        }
+        .buffer_features
+        .contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
+    }
+
     /// Guest pipelines held in the cache, for the log and
     /// the speed shape: a repeated scene must not rebuild.
     pub fn guest_pipelines_cached(&self) -> usize {
@@ -239,8 +255,8 @@ impl Recorder {
                 draw.vert_window.as_ref().map(|block| block.storage),
                 draw.frag_window.as_ref().map(|block| block.storage),
             ],
-            fragment_samplers: usize::from(draw.fragment_texture.is_some()),
-            vertex_samplers: usize::from(draw.vertex_texture.is_some()),
+            fragment_samplers: draw.fragment_textures.len(),
+            vertex_samplers: draw.vertex_textures.len(),
             needs_dest: draw.needs_dest,
             dest_input: plan.dest_input,
             max_uniform_dynamic: 0,
@@ -328,12 +344,12 @@ impl Recorder {
         let attributes: Vec<vk::VertexInputAttributeDescription> = draw
             .attributes
             .iter()
-            .map(|(location, offset)| {
+            .map(|attr| {
                 vk::VertexInputAttributeDescription::default()
-                    .location(*location)
+                    .location(attr.location)
                     .binding(0)
-                    .format(vk::Format::R32G32B32A32_SFLOAT)
-                    .offset(*offset)
+                    .format(vertex_format(attr.format).expect("judged plan"))
+                    .offset(attr.offset)
             })
             .collect();
         let stages = [
@@ -547,6 +563,14 @@ impl Recorder {
         let pass = attachments.pass;
 
         let draws = plan.draws.len() as u32;
+        // The most sampler pairs one draw binds; the pool
+        // sizes from it whole, beside a copied destination.
+        let pairs = plan
+            .draws
+            .iter()
+            .map(|draw| draw.fragment_textures.len() + draw.vertex_textures.len())
+            .max()
+            .unwrap_or(0) as u32;
         let mut pool_sizes = vec![
             vk::DescriptorPoolSize {
                 // Three SA and clip blocks, and a uniform
@@ -559,14 +583,12 @@ impl Recorder {
                 descriptor_count: (draws * 2).max(1),
             },
             vk::DescriptorPoolSize {
-                // A fragment texture, a vertex texture and
-                // a copied destination can stand in one draw.
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (draws * 3).max(1),
+                descriptor_count: (draws * (pairs + 1)).max(1),
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: (draws * 2).max(1),
+                descriptor_count: (draws * pairs).max(1),
             },
         ];
         if plan.dest_input {
@@ -616,7 +638,7 @@ impl Recorder {
             self.commit_guest_surfaces(plan);
         }
         for object in objects {
-            for texture in object.textures.into_iter().flatten() {
+            for texture in object.textures {
                 self.destroy_guest_texture(texture);
             }
             for (buffer, memory) in object.buffers {
@@ -787,21 +809,21 @@ impl Recorder {
         buffers.push((buffer, memory));
         let geometry = buffer;
 
-        // The sampler pairs in binding order, fragment
-        // first and vertex after it: a stage standing
-        // alone takes pair 0, both standing the vertex
-        // pair follows the fragment pair whole.
-        let mut textures: [Option<GuestTextureObjects>; 2] = [None, None];
-        let mut pair = 0u32;
-        for (slot, bound) in textures
-            .iter_mut()
-            .zip([&draw.fragment_texture, &draw.vertex_texture])
+        // The sampler pairs in binding order, every
+        // fragment pair first and every vertex pair after
+        // them whole, each stage in ascending unit order.
+        let mut textures: Vec<GuestTextureObjects> = Vec::new();
+        for (pair, plan) in draw
+            .fragment_textures
+            .iter()
+            .chain(&draw.vertex_textures)
+            .enumerate()
         {
-            let Some(plan) = bound else { continue };
+            let pair = pair as u32;
             let objects = match self.guest_texture(plan) {
                 Ok(objects) => objects,
                 Err(why) => {
-                    for built in textures.into_iter().flatten() {
+                    for built in textures {
                         self.destroy_guest_texture(built);
                     }
                     return Err(why);
@@ -828,8 +850,7 @@ impl Recorder {
                     &[],
                 );
             }
-            *slot = Some(objects);
-            pair += 1;
+            textures.push(objects);
         }
         Ok(GuestObjects {
             pipeline,
@@ -1256,15 +1277,12 @@ impl Recorder {
             }
             unsafe {
                 for (draw, object) in plan.draws.iter().zip(objects) {
-                    for (texture_plan, texture) in
-                        [&draw.fragment_texture, &draw.vertex_texture]
-                            .into_iter()
-                            .zip(&object.textures)
+                    for (texture_plan, texture) in draw
+                        .fragment_textures
+                        .iter()
+                        .chain(&draw.vertex_textures)
+                        .zip(&object.textures)
                     {
-                        let (Some(texture_plan), Some(texture)) = (texture_plan, texture)
-                        else {
-                            continue;
-                        };
                         self.device.cmd_pipeline_barrier(
                             self.prerender,
                             vk::PipelineStageFlags::TOP_OF_PIPE,

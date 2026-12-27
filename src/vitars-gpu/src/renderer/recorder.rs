@@ -36,7 +36,7 @@
 //! proven renderer on lavapipe in the test below, and one
 //! eligible guest scene shape end to end through
 //! `guest_record`: guest SPIR-V, packed attributes,
-//! clamped indices, SA and clip blocks, one sampler pair
+//! clamped indices, SA and clip blocks, sampler pairs
 //! and judged state over colour, depth-stencil and
 //! multisample-resolve attachments, planned by `guest`,
 //! with retained colour and depth surfaces and the raw
@@ -57,6 +57,7 @@ use super::device::{
 };
 use super::guest_window::WindowLimits;
 use super::scene::SceneRecorder;
+use super::vertex::VertexLimits;
 use super::{RendererChoice, select_renderer};
 
 /// One draw in a governed plan. Positions are corrected
@@ -284,6 +285,11 @@ pub struct Recorder {
     framebuffer_counts: (u32, u32, u32),
     input_attachment_limits: (u32, u32),
     window_limits: WindowLimits,
+    vertex_limits: VertexLimits,
+    /// Sampler descriptor limits: per-stage samplers,
+    /// per-stage sampled images, set samplers, set
+    /// sampled images, read once at opening.
+    sampler_limits: (u32, u32, u32, u32),
     device: ash::Device,
     queue: vk::Queue,
     decision: DeviceDecision,
@@ -609,6 +615,7 @@ impl Recorder {
             )
         }?;
 
+        let limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
         Ok(Self {
             _entry: entry,
             instance,
@@ -616,6 +623,17 @@ impl Recorder {
             framebuffer_counts,
             input_attachment_limits,
             window_limits,
+            vertex_limits: VertexLimits {
+                max_attributes: limits.max_vertex_input_attributes,
+                max_binding_stride: limits.max_vertex_input_binding_stride,
+                max_attribute_offset: limits.max_vertex_input_attribute_offset,
+            },
+            sampler_limits: (
+                limits.max_per_stage_descriptor_samplers,
+                limits.max_per_stage_descriptor_sampled_images,
+                limits.max_descriptor_set_samplers,
+                limits.max_descriptor_set_sampled_images,
+            ),
             device,
             queue,
             decision,
@@ -1479,8 +1497,8 @@ mod guest_surface;
 mod guest_surface_aux;
 
 pub use guest_pass::{
-    GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, GuestWindowFill,
-    MAX_GUEST_DRAWS, judge_guest_plan,
+    GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan,
+    GuestWindowFill, MAX_GUEST_DRAWS, judge_guest_plan,
 };
 
 #[cfg(test)]

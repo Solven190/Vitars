@@ -34,6 +34,7 @@ use super::super::state::{
     DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
 };
 use super::super::texture::SamplerState;
+use super::super::vertex::{FetchFormat, FetchKind};
 use super::{PlanRefusal, Recorder, RecorderError};
 
 /// One bound texture as the texture plan judged it: the
@@ -44,6 +45,15 @@ pub struct GuestTexturePlan {
     pub height: u32,
     pub texels: Vec<u8>,
     pub sampler: SamplerState,
+}
+
+/// One attribute as the packed row spells it: its
+/// location, its offset in the row, and its fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestAttributePlan {
+    pub location: u32,
+    pub offset: u32,
+    pub format: FetchFormat,
 }
 
 /// One guest draw as every governed plan judged it.
@@ -57,9 +67,11 @@ pub struct GuestTexturePlan {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestDrawPlan {
     pub words: Arc<[u32]>,
-    /// `(location, offset)` per attribute, each a vec4
-    /// float fetch in the packed row.
-    pub attributes: Vec<(u32, u32)>,
+    /// One packed-row attribute a linked location: where
+    /// it lands and how the vertex stage fetches it, the
+    /// guest's own format where the device fetches it
+    /// whole and the repacked lane where it cannot.
+    pub attributes: Vec<GuestAttributePlan>,
     pub stride: u32,
     pub vertices: Vec<u8>,
     pub indices: Vec<u32>,
@@ -76,15 +88,15 @@ pub struct GuestDrawPlan {
     /// reads its captured bytes whole.
     pub window_fills: Vec<GuestWindowFill>,
     pub clip_block: [u8; 112],
-    /// The one fragment sampler's texture, where the
-    /// fragment program declares one; its pair stands
+    /// The fragment samplers' textures in ascending unit
+    /// order, one a declared sampler; their pairs stand
     /// first in the sampler set.
-    pub fragment_texture: Option<GuestTexturePlan>,
-    /// The one vertex sampler's texture, where the
-    /// vertex program declares one; its pair stands
-    /// after every fragment pair in the sampler set, the
-    /// stages numbering their units independently.
-    pub vertex_texture: Option<GuestTexturePlan>,
+    pub fragment_textures: Vec<GuestTexturePlan>,
+    /// The vertex samplers' textures in ascending unit
+    /// order; their pairs stand after every fragment
+    /// pair in the sampler set, the stages numbering
+    /// their units independently.
+    pub vertex_textures: Vec<GuestTexturePlan>,
     pub viewport: [f32; 4],
     pub scissor: [i32; 4],
     pub state: JudgedState,
@@ -291,10 +303,15 @@ pub fn judge_guest_plan(
             || !draw.vertices.len().is_multiple_of(draw.stride as usize)
             || draw.indices.is_empty()
             || !draw.indices.len().is_multiple_of(3)
-            || draw
-                .attributes
-                .iter()
-                .any(|(_, offset)| u64::from(*offset) + 16 > u64::from(draw.stride))
+            || draw.attributes.iter().enumerate().any(|(at, attr)| {
+                vertex_format(attr.format).is_none()
+                    || u64::from(attr.offset) + u64::from(attr.format.bytes())
+                        > u64::from(draw.stride)
+                    || draw.attributes[..at]
+                        .iter()
+                        .any(|held| held.location == attr.location)
+            })
+            || draw.fragment_textures.len() + draw.vertex_textures.len() > 64
             || draw.viewport.iter().any(|value| !value.is_finite())
             || draw.scissor[2] < 0
             || draw.scissor[3] < 0
@@ -344,9 +361,10 @@ pub fn judge_guest_plan(
                 return Err(PlanRefusal::GuestShape);
             }
         }
-        for texture in [&draw.fragment_texture, &draw.vertex_texture]
-            .into_iter()
-            .flatten()
+        for texture in draw
+            .fragment_textures
+            .iter()
+            .chain(&draw.vertex_textures)
         {
             let wanted = u64::from(texture.width)
                 .checked_mul(u64::from(texture.height))
@@ -360,6 +378,76 @@ pub fn judge_guest_plan(
         }
     }
     Ok(())
+}
+
+/// One judged fetch as Vulkan spells it: the conversion
+/// the guest format means, at its component count and
+/// width. `None` outside the spellings the vertex plan
+/// can name, so a plan carrying one refuses whole.
+pub(super) fn vertex_format(format: FetchFormat) -> Option<vk::Format> {
+    use vk::Format as F;
+    Some(match (format.kind, format.component_bytes, format.components) {
+        (FetchKind::ScaledUnsigned, 1, 1) => F::R8_USCALED,
+        (FetchKind::ScaledUnsigned, 1, 2) => F::R8G8_USCALED,
+        (FetchKind::ScaledUnsigned, 1, 3) => F::R8G8B8_USCALED,
+        (FetchKind::ScaledUnsigned, 1, 4) => F::R8G8B8A8_USCALED,
+        (FetchKind::ScaledUnsigned, 2, 1) => F::R16_USCALED,
+        (FetchKind::ScaledUnsigned, 2, 2) => F::R16G16_USCALED,
+        (FetchKind::ScaledUnsigned, 2, 3) => F::R16G16B16_USCALED,
+        (FetchKind::ScaledUnsigned, 2, 4) => F::R16G16B16A16_USCALED,
+        (FetchKind::ScaledSigned, 1, 1) => F::R8_SSCALED,
+        (FetchKind::ScaledSigned, 1, 2) => F::R8G8_SSCALED,
+        (FetchKind::ScaledSigned, 1, 3) => F::R8G8B8_SSCALED,
+        (FetchKind::ScaledSigned, 1, 4) => F::R8G8B8A8_SSCALED,
+        (FetchKind::ScaledSigned, 2, 1) => F::R16_SSCALED,
+        (FetchKind::ScaledSigned, 2, 2) => F::R16G16_SSCALED,
+        (FetchKind::ScaledSigned, 2, 3) => F::R16G16B16_SSCALED,
+        (FetchKind::ScaledSigned, 2, 4) => F::R16G16B16A16_SSCALED,
+        (FetchKind::Unorm, 1, 1) => F::R8_UNORM,
+        (FetchKind::Unorm, 1, 2) => F::R8G8_UNORM,
+        (FetchKind::Unorm, 1, 3) => F::R8G8B8_UNORM,
+        (FetchKind::Unorm, 1, 4) => F::R8G8B8A8_UNORM,
+        (FetchKind::Unorm, 2, 1) => F::R16_UNORM,
+        (FetchKind::Unorm, 2, 2) => F::R16G16_UNORM,
+        (FetchKind::Unorm, 2, 3) => F::R16G16B16_UNORM,
+        (FetchKind::Unorm, 2, 4) => F::R16G16B16A16_UNORM,
+        (FetchKind::Snorm, 1, 1) => F::R8_SNORM,
+        (FetchKind::Snorm, 1, 2) => F::R8G8_SNORM,
+        (FetchKind::Snorm, 1, 3) => F::R8G8B8_SNORM,
+        (FetchKind::Snorm, 1, 4) => F::R8G8B8A8_SNORM,
+        (FetchKind::Snorm, 2, 1) => F::R16_SNORM,
+        (FetchKind::Snorm, 2, 2) => F::R16G16_SNORM,
+        (FetchKind::Snorm, 2, 3) => F::R16G16B16_SNORM,
+        (FetchKind::Snorm, 2, 4) => F::R16G16B16A16_SNORM,
+        (FetchKind::Float16, 2, 1) => F::R16_SFLOAT,
+        (FetchKind::Float16, 2, 2) => F::R16G16_SFLOAT,
+        (FetchKind::Float16, 2, 3) => F::R16G16B16_SFLOAT,
+        (FetchKind::Float16, 2, 4) => F::R16G16B16A16_SFLOAT,
+        (FetchKind::Float32, 4, 1) => F::R32_SFLOAT,
+        (FetchKind::Float32, 4, 2) => F::R32G32_SFLOAT,
+        (FetchKind::Float32, 4, 3) => F::R32G32B32_SFLOAT,
+        (FetchKind::Float32, 4, 4) => F::R32G32B32A32_SFLOAT,
+        (FetchKind::Uint, 1, 1) => F::R8_UINT,
+        (FetchKind::Uint, 1, 2) => F::R8G8_UINT,
+        (FetchKind::Uint, 1, 3) => F::R8G8B8_UINT,
+        (FetchKind::Uint, 1, 4) => F::R8G8B8A8_UINT,
+        (FetchKind::Uint, 2, 1) => F::R16_UINT,
+        (FetchKind::Uint, 2, 2) => F::R16G16_UINT,
+        (FetchKind::Uint, 2, 3) => F::R16G16B16_UINT,
+        (FetchKind::Uint, 2, 4) => F::R16G16B16A16_UINT,
+        (FetchKind::Sint, 1, 1) => F::R8_SINT,
+        (FetchKind::Sint, 1, 2) => F::R8G8_SINT,
+        (FetchKind::Sint, 1, 3) => F::R8G8B8_SINT,
+        (FetchKind::Sint, 1, 4) => F::R8G8B8A8_SINT,
+        (FetchKind::Sint, 2, 1) => F::R16_SINT,
+        (FetchKind::Sint, 2, 2) => F::R16G16_SINT,
+        (FetchKind::Sint, 2, 3) => F::R16G16B16_SINT,
+        (FetchKind::Sint, 2, 4) => F::R16G16B16A16_SINT,
+        (FetchKind::RepackedFloat, 4, 4) => F::R32G32B32A32_SFLOAT,
+        (FetchKind::RepackedUint, 4, 4) => F::R32G32B32A32_UINT,
+        (FetchKind::RepackedSint, 4, 4) => F::R32G32B32A32_SINT,
+        _ => return None,
+    })
 }
 
 /// One guest pass spelling, cached by the attachments it
@@ -509,6 +597,19 @@ impl Recorder {
     /// judges against, read once at opening.
     pub(crate) fn window_limits(&self) -> super::super::guest_window::WindowLimits {
         self.window_limits
+    }
+
+    /// The device's vertex-input limits, as the layout
+    /// judgement reads them.
+    pub(crate) fn vertex_limits(&self) -> super::super::vertex::VertexLimits {
+        self.vertex_limits
+    }
+
+    /// The device's sampler descriptor limits (per-stage
+    /// samplers, per-stage sampled images, set samplers,
+    /// set sampled images).
+    pub(crate) fn sampler_limits(&self) -> (u32, u32, u32, u32) {
+        self.sampler_limits
     }
 
     /// Whether the colour format carries input-attachment
