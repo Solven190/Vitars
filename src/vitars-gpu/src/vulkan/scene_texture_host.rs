@@ -11,10 +11,12 @@
 //! `scene_seed_plan` and the judgements they read).
 //! What they cannot own yet is the state behind a
 //! handful of steps, because that state still lives
-//! in the old tree: the self-window sampled-surface
-//! spelling, the retained colour and depth stores,
-//! the auxiliary conversion pipeline caches and the
-//! convert support judged at creation. Each is one
+//! in the old tree: the retained colour and depth
+//! stores, the auxiliary conversion pipeline caches
+//! and the convert support judged at creation. The
+//! self-window sampled-surface planning stands in
+//! the target tree (`scene_self_window_plan`) and
+//! texture planning calls it whole. Each is one
 //! method here, called at exactly the point planning
 //! always called it, so refusal precedence, cache
 //! contents and bind order are unchanged. As those
@@ -26,18 +28,14 @@
 use std::cell::RefCell;
 
 use ash::vk;
-use vitars_platform::gpu::{GxmDraw, GxmTexture, RttTarget};
+use vitars_platform::gpu::GxmTexture;
 
 use super::Device;
 use super::scene_aux::AuxShared;
 use super::scene_convert_support::ConvertSupport;
-use super::scene_draw_loop::DrawnRects;
 use super::scene_gates::PlanResult;
-use super::scene_plan_scene::PlannedScene;
-use super::scene_plan_surface::{
-    ColourConvertSpec, DepthKey, GuestDecodeSpec, GuestEncodeSpec, SampleBind,
-};
-use super::scene_plan_texture::TextureDedup;
+use super::scene_plan_surface::{ColourConvertSpec, DepthKey, GuestDecodeSpec, GuestEncodeSpec};
+use super::scene_retained_targets::RetainedKey;
 use super::scene_sample_plan::{CachedDepthConvert, DepthSampleSource};
 use super::texture_cache::{CachedTextureImage, TextureCache};
 
@@ -46,25 +44,10 @@ use super::texture_cache::{CachedTextureImage, TextureCache};
 /// is called at the one point planning always
 /// reached it.
 pub(crate) trait TexturePlanHost {
-    /// Plan one texture binding through the
-    /// self-window spelling, where it answers. The
-    /// sampled-surface planning behind it stays with
-    /// its owner.
-    #[allow(clippy::too_many_arguments)]
-    fn plan_texture_self_window(
-        &mut self,
-        device: &Device,
-        target: &RttTarget,
-        texture: &GxmTexture,
-        cube_sampler: bool,
-        limits: &vk::PhysicalDeviceLimits,
-        planned: &mut PlannedScene,
-        dedup: &mut TextureDedup,
-        direct: Option<&SampleBind>,
-        drawn: &DrawnRects,
-        reader: &GxmDraw,
-        keep_earlier: &mut bool,
-    ) -> PlanResult<Option<usize>>;
+    /// Whether a retained colour surface other than
+    /// `except` overlaps the guest range: the claim a
+    /// self window's start conversion must not cross.
+    fn retained_overlaps_except(&self, addr: u32, bytes: u64, except: &RetainedKey) -> bool;
 
     /// Whether a retained colour surface overlaps
     /// the guest range, claiming its unwritten bytes.

@@ -10,8 +10,10 @@
 //! steps, because that state still lives in the old
 //! tree: the retained depth stores a hand-off resolves
 //! against, the auxiliary expansion and render-pass
-//! caches, the plan spares, the self-window conversion
-//! spelling and the clip verdict. The draw and state
+//! caches, the plan spares and the clip verdict. The
+//! self-window judgement stands in the target tree
+//! (`scene_self_window`) and sequencing calls it
+//! whole. The draw and state
 //! sub-plans stand in the target tree and sequencing
 //! calls their loop whole; the state they drive is
 //! the `scene_draw_host` seam this trait extends.
@@ -24,7 +26,7 @@
 //! sequencing drives the renderer state directly.
 
 use ash::vk;
-use vitars_platform::gpu::{RenderScene, RttTarget};
+use vitars_platform::gpu::RenderScene;
 
 use super::Device;
 use super::VulkanError;
@@ -55,18 +57,6 @@ pub(crate) struct DepthPlanResolution {
 /// where the gate before it still allows, exactly as
 /// the planner's chain short-circuited before it.
 pub(crate) trait ScenePlanHost: super::scene_draw_host::DrawPlanHost {
-    /// Whether any rasterising draw binds the target's
-    /// own surface in a spelling the self window takes.
-    /// The conversion spelling behind it is sampled-
-    /// surface planning and stays with its owner.
-    fn self_window_reader(
-        &self,
-        scene: &RenderScene,
-        target: &RttTarget,
-        samples: u32,
-        colour: ColourKind,
-    ) -> bool;
-
     /// The cached per-sample expansion pipeline for a
     /// raw pass retaining its surface, by index.
     fn expand_pipeline(

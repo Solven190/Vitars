@@ -999,7 +999,101 @@ expansion and render-pass caches; and beside them
 the record sequencing inside each command half.
 Each host method leaves its seam as its owner
 moves, and the seams themselves go at the swap.
-Next: gate 5's speed measurement, the ignored
-benches and the per-frame cost ledger, and moving
-that remaining record-sequencing and
-sampled-surface work; the swap stays gated on both.
+The record sequencing inside both command halves
+and the sampled-surface planning and records landed
+next, the largest coherent group behind the three
+seams, as recorded splits of `scene.rs` so each
+file stays inside its budget: `scene_record.rs` the
+sequencing whole - window fills, conversions, seed,
+texture uploads, depth load, alpha fix and self
+start in the prerender half, the pass, seed draw
+and draws in the render half, then direct returns,
+expansion and the colour and depth stores - with
+every record spelling it calls (`scene_draw_record`,
+`scene_convert_record` with its push spelling and
+`scene_convert_finish` split out so each stays
+inside its budget, `scene_seed_record`,
+`scene_scratch_record` with the encode dispatch,
+`scene_window_fill_record`,
+`scene_texture_upload_record`,
+`scene_depth_load_record`, `scene_alpha_fix_record`,
+`scene_self_start_record` and `scene_self_convert`,
+`scene_seed_draw_record`,
+`scene_direct_return_record`, `scene_expand_record`,
+`scene_colour_store_record`,
+`scene_depth_store_record` and the barriers in
+`scene_record_barriers`); the scene resources
+recording names (`scene_resources` with the staged
+guards, flight, submit spares, statistics, upload
+writes, converted image and scaled seed and
+readback spellings, `scene_resource_shape` the
+pooled shape and needs, `scene_depth_image` the
+retained depth image and its pool); and the
+sampled-surface planning whole - the substitution
+scan with its touches, clone, windows, memo,
+retained and overlay answers and chain entry
+(`scene_substitute_scan`, `scene_substitute_touch`,
+`scene_substitute_clone`, `scene_substitute_windows`,
+`scene_substitute_memo`, `scene_substitute_retained`,
+`scene_substitute_overlay`, `scene_chain_substitute`,
+`scene_chain_shape`), the direct and mixed sample
+judgements, earlier planes and plane geometry
+(`scene_direct_sample`, `scene_mixed_sample`,
+`scene_earlier_pass`, `scene_plane_geometry`), and
+the self-window judgement, spec cache and planning
+(`scene_self_window`, `scene_self_window_plan`).
+The cached pipelines recording binds cross the one
+record host seam in `scene_record_host.rs`, with
+the seed, alpha-fix, expansion and guest-encode
+entry types recording names; their creation and
+ownership stay with the auxiliary families. The
+planning seams shrank by the move: sequencing calls
+the self-window reader whole, so
+`self_window_reader` left `ScenePlanHost`, and
+texture planning calls the self-window plan whole,
+so `plan_texture_self_window` left
+`TexturePlanHost`, replaced by the one retained
+store query behind it,
+`retained_overlaps_except`. The old renderer calls
+all of it through its imports and the emptied old
+files stay as shells, so record order, barrier
+scopes, bind order and counts, substitution
+verdicts and their memoisation, refusal names and
+counts and log spellings are unchanged; the bodies
+are the old bodies with only the host steps
+renamed. The dual-run harness grew with the move:
+self-window live and start scenes joined the drawn
+list (27 scenes, cold against warm and single
+against chain), and sampling an earlier window and
+a self window an earlier pass answers joined the
+chain comparisons against their uploaded-bytes
+spelling (6 chain comparisons), zero pixel and
+refusal differences on lavapipe; four new oracle
+tests pin the encode dispatch grouping, the
+discarded colour store, the depth store judgement
+and the scaled seed and readback round trip, with
+fail-before proof that shifting the dispatch
+grouping or dropping the readback arm fails its
+pin. No family became dual-runnable: recording and
+substitution are still one spelling, now in the
+target modules, and the harness compares the same
+scenes through them. Recorded as staying in the
+old tree, behind the seams: the auxiliary
+conversion pipeline families' creation and cache
+ownership (colour and depth conversion, guest
+decode and encode, plane patch, seed, alpha fix
+and expansion), the retained stores' ownership,
+the vertex and sampler caches, the plan spares,
+the clip verdict, the expansion and render-pass
+caches; and beside them the chain entry, submit,
+tail and finish sequencing, creating and recycling
+the pooled scene and converted resources, the pass
+cache, readback and materialisation, the live
+state and graveyard, the dry run and the surface
+diagnostics. Each host method leaves its seam as
+its owner moves, and the seams themselves go at
+the swap. Next: gate 5's speed measurement, the
+ignored benches and the per-frame cost ledger,
+and moving that remaining ownership and chain
+work; the swap stays gated on both, and on gates
+2 to 5 green on the exact tree being committed.

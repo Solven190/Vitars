@@ -54,21 +54,6 @@ struct RecordingHost {
 }
 
 impl ScenePlanHost for RecordingHost {
-    fn self_window_reader(
-        &self,
-        _scene: &RenderScene,
-        _target: &RttTarget,
-        _samples: u32,
-        _colour: ColourKind,
-    ) -> bool {
-        // The judgement takes &self, as the gate's
-        // closure did; recording it needs interior
-        // state the real host does not carry, so the
-        // order pin starts at the first &mut step and
-        // this answer stands as the plain no.
-        false
-    }
-
     fn expand_pipeline(
         &mut self,
         _device: &Device,

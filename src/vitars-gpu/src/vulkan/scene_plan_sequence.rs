@@ -36,6 +36,7 @@ use super::scene_plan_spares::{arena_reserve_estimate, arena_window_bytes};
 use super::scene_plan_state::{DrawStateScene, DrawStateSceneFacts};
 use super::scene_plan_surface::{DirectBinds, SampleBind, depth_key_samples, depth_load_adopts};
 use super::scene_plan_texture::direct_bind_index;
+use super::scene_self_window::self_window_reader;
 use super::scene_surface_gates::{
     DepthHandoffGate, DepthSampleStoreGate, MsaaFramebufferGate, RawExpand, RawExpandGate,
     RawSeedGate, SampleCount, SampleCountGate, SceneLimitsGate,
@@ -183,7 +184,7 @@ pub(crate) fn plan_scene_sequence<H: ScenePlanHost>(
         depth_only,
         samples,
     }
-    .allows(|| host.self_window_reader(scene, target, samples, colour));
+    .allows(|| self_window_reader(scene, target, samples, colour));
     let colour_required = ColourRequired {
         raw_colour: colour == ColourKind::Raw64,
         loads: start.loads(),

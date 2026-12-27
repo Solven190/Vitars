@@ -34,4 +34,3 @@ pub(super) use crate::vulkan::texture_cache::{
 };
 #[cfg(test)]
 pub(super) use crate::vulkan::texture_cache::{EVICTED_RING_CAP, TextureCacheKey};
-pub(super) use texture_upload_record::*;

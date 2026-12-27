@@ -1,5 +1,6 @@
 //! Planning one texture binding whole: the self-window, direct, convert and depth answers first in their order, then the shape and refusal gates, the mip judgement, the dedup and retained-cache hits, the format gate and the miss. Recorded split of `scene.rs` (the restructure's texture sub-plan slice, `docs/vulkan-restructure.md`, gate 3).
 
+use super::scene_self_window_plan::plan_texture_self_window;
 use super::Device;
 use super::refusal::IneligibleReason;
 use super::refusal::note_texture_refusal;
@@ -55,7 +56,8 @@ pub(crate) fn plan_texture(
     reader: &GxmDraw,
 ) -> PlanResult<usize> {
     let mut keep_earlier = false;
-    if let Some(index) = host.plan_texture_self_window(
+    if let Some(index) = plan_texture_self_window(
+        host,
         device,
         target,
         texture,

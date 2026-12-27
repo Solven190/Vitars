@@ -422,41 +422,6 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
     )
 }
 
-/// Push one conversion's window geometry: the source
-/// offset and, byte-mapped, the row texels, surface
-/// stride and extent the load divides by and the
-/// stride's reciprocal it divides with, in the
-/// shader's `ConvertPush` order. The caller is
-/// recording inside its safety contract, the pipeline
-/// and its layout already bound.
-pub(super) unsafe fn record_convert_push(
-    d: &ash::Device,
-    command: vk::CommandBuffer,
-    layout: vk::PipelineLayout,
-    spec: ColourConvertSpec,
-) {
-    let mut push = [0u8; 28];
-    for (slot, value) in push.chunks_exact_mut(4).zip([
-        spec.src_offset.0,
-        spec.src_offset.1,
-        spec.byte_map[0],
-        spec.byte_map[1],
-        spec.byte_map[2],
-        spec.byte_map[3],
-        if spec.byte_map[1] == 0 {
-            0
-        } else {
-            (1.0f32 / spec.byte_map[1] as f32).to_bits()
-        },
-    ]) {
-        slot.copy_from_slice(&value.to_le_bytes());
-    }
-    // SAFETY: as the caller's recording contract.
-    unsafe {
-        d.cmd_push_constants(command, layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
-    }
-}
-
 impl GxmSceneRenderer {
     /// The cached conversion pipeline for `spec`, creating
     /// it on a miss. Substitution probes this first, so by

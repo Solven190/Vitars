@@ -11,10 +11,9 @@
 //! draw host seam below; the texture, depth, seed,
 //! convert and sample sub-plans stand in the target
 //! tree and drive the state behind the texture host
-//! seam below - the sampled-surface spelling behind
-//! the self-window judgement, the retained colour
-//! and depth stores, the auxiliary conversion caches
-//! and the convert support - and the spares and the
+//! seam below - the retained colour and depth
+//! stores, the auxiliary conversion caches and the
+//! convert support - and the spares and the
 //! clip verdict stay here until they move; the
 //! document names them as the remainder.
 
@@ -52,34 +51,6 @@ impl GxmSceneRenderer {
 }
 
 impl ScenePlanHost for GxmSceneRenderer {
-    fn self_window_reader(
-        &self,
-        scene: &RenderScene,
-        target: &RttTarget,
-        samples: u32,
-        colour: ColourKind,
-    ) -> bool {
-        scene
-            .draws
-            .iter()
-            .filter(|draw| draw_rasterises_in(draw, target.width, target.height))
-            .any(|draw| {
-                draw.gxp.as_ref().is_some_and(|gxp| {
-                    gxp.textures
-                        .iter()
-                        .chain(gxp.vertex_textures.iter())
-                        .any(|bound| {
-                            own_surface_sample_refused(
-                                &bound.tex,
-                                target.data_addr,
-                                target_bytes(target),
-                            ) && self_window_spec(&bound.tex, target, samples, colour, false)
-                                .is_some()
-                        })
-                })
-            })
-    }
-
     fn expand_pipeline(
         &mut self,
         device: &Device,
@@ -331,35 +302,12 @@ impl DrawPlanHost for GxmSceneRenderer {
 }
 
 impl TexturePlanHost for GxmSceneRenderer {
-    #[allow(clippy::too_many_arguments)]
-    fn plan_texture_self_window(
-        &mut self,
-        device: &Device,
-        target: &RttTarget,
-        texture: &GxmTexture,
-        cube_sampler: bool,
-        limits: &vk::PhysicalDeviceLimits,
-        planned: &mut PlannedScene,
-        dedup: &mut TextureDedup,
-        direct: Option<&SampleBind>,
-        drawn: &DrawnRects,
-        reader: &GxmDraw,
-        keep_earlier: &mut bool,
-    ) -> PlanResult<Option<usize>> {
-        GxmSceneRenderer::plan_texture_self_window(
-            self,
-            device,
-            target,
-            texture,
-            cube_sampler,
-            limits,
-            planned,
-            dedup,
-            direct,
-            drawn,
-            reader,
-            keep_earlier,
-        )
+    fn retained_overlaps_except(&self, addr: u32, bytes: u64, except: &RetainedKey) -> bool {
+        self.state
+            .retained
+            .entries
+            .keys()
+            .any(|key| key != except && colour_surface_overlaps(addr, bytes, key))
     }
 
     fn retained_overlaps(&self, addr: u32, bytes: u64) -> bool {

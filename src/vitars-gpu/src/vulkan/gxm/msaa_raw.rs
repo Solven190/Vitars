@@ -48,30 +48,6 @@ pub(super) fn expand_wgsl(samples: u32) -> String {
     )
 }
 
-/// One cached expansion pipeline: the multisampled
-/// attachment sampled per stored texel into a
-/// single-sample image of the same colour kind.
-pub(super) struct CachedExpand {
-    pub(super) samples: u32,
-    pub(super) kind: ColourKind,
-    pub(super) set_layout: vk::DescriptorSetLayout,
-    pub(super) layout: vk::PipelineLayout,
-    pub(super) pipeline: vk::Pipeline,
-    pub(super) render_pass: vk::RenderPass,
-}
-
-impl CachedExpand {
-    pub(super) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and
-        // the pipeline was created on it by
-        // `expand_pipeline`. The layouts, module and pass
-        // are shared auxiliary entries and outlive it.
-        unsafe {
-            device.destroy_pipeline(self.pipeline, None);
-        }
-    }
-}
-
 impl GxmSceneRenderer {
     /// The cached expansion pipeline for `samples` into
     /// a `kind` image, creating it on a miss.

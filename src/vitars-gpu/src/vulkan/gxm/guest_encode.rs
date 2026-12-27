@@ -281,26 +281,6 @@ pub(super) fn colour_encode_wgsl(spec: ColourConvertSpec) -> String {
 }
 
 
-/// Workgroups one encode dispatch launches for a part:
-/// a one- or two-byte guest texel groups the texels
-/// sharing a scratch word under one thread, so the
-/// word lands in one store instead of two atomics a
-/// texel contending for it; wider texels keep a
-/// thread each. The dispatch is two-dimensional -
-/// group columns across, rows down - so an invocation
-/// names its row and column itself where a flat
-/// dispatch divided and took the remainder by the
-/// runtime group count a thread. The shader derives
-/// the same grouping from the push constants, so the
-/// two spellings of the count must agree.
-pub(super) fn guest_encode_dispatch(width: u32, rows: u32, guest_bpp: u32) -> (u32, u32) {
-    let group = match guest_bpp {
-        1 => 4,
-        2 => 2,
-        _ => 1,
-    };
-    (width.div_ceil(group).div_ceil(64), rows)
-}
 
 /// Widening one raw half to the f32 bits the CPU
 /// encode spells: subnormals normalised, infinity
@@ -461,26 +441,6 @@ pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
              }}\n\
          }}\n"
     )
-}
-
-/// One cached encode pipeline, by spelling.
-pub(super) struct CachedGuestEncode {
-    pub(super) spec: GuestEncodeSpec,
-    pub(super) set_layout: vk::DescriptorSetLayout,
-    pub(super) layout: vk::PipelineLayout,
-    pub(super) pipeline: vk::Pipeline,
-}
-
-impl CachedGuestEncode {
-    pub(super) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and
-        // the pipeline was created on it by
-        // `guest_encode_pipeline`. The layouts and module
-        // are shared auxiliary entries and outlive it.
-        unsafe {
-            device.destroy_pipeline(self.pipeline, None);
-        }
-    }
 }
 
 impl GxmSceneRenderer {

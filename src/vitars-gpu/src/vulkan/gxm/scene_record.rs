@@ -1,9 +1,57 @@
-//! Recording a planned scene into a command buffer: uploads,
-//! converts, draws and readbacks, in the order the plan named.
+//! The record host the target tree's record sequencing
+//! drives: the cached auxiliary pipelines recording
+//! binds, still owned here, and the `record` entry the
+//! scene submit calls, forwarding whole to
+//! `crate::vulkan::scene_record::record_scene` (the
+//! restructure's record-sequencing slice,
+//! `docs/vulkan-restructure.md`, gate 3).
 
 use super::*;
 
+use crate::vulkan::pipeline_cache::CachedPipeline;
+use crate::vulkan::scene_plane_patch::CachedPlanePatch;
+use crate::vulkan::scene_record::record_scene;
+use crate::vulkan::scene_record_host::RecordHost;
+use crate::vulkan::scene_sample_plan::{
+    CachedColourConvert, CachedDepthConvert, CachedGuestDecode,
+};
+
+impl RecordHost for GxmSceneRenderer {
+    fn guest_pipelines(&self) -> &[CachedPipeline] {
+        &self.state.pipeline.pipelines
+    }
+
+    fn colour_converts(&self) -> &[CachedColourConvert] {
+        &self.state.colour_converts
+    }
+
+    fn depth_converts(&self) -> &[CachedDepthConvert] {
+        &self.state.depth_converts
+    }
+
+    fn guest_decodes(&self) -> &[CachedGuestDecode] {
+        &self.state.guest_decodes
+    }
+
+    fn guest_encodes(&self) -> &[CachedGuestEncode] {
+        &self.state.guest_encodes
+    }
+
+    fn plane_patches(&self) -> &[CachedPlanePatch] {
+        &self.state.plane_patches
+    }
+
+    fn seed_pipelines(&self) -> &[CachedSeed] {
+        &self.state.seed_pipelines
+    }
+
+    fn expands(&self) -> &[CachedExpand] {
+        &self.state.expands
+    }
+}
+
 impl GxmSceneRenderer {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record(
         &self,
         device: &Device,
@@ -29,152 +77,30 @@ impl GxmSceneRenderer {
         alpha_fix: Option<(vk::RenderPass, vk::Pipeline, vk::Framebuffer)>,
         expand_set: Option<(usize, vk::DescriptorSet, vk::Framebuffer)>,
     ) -> BindCounts {
-        let d = device.handle();
-        let binds;
-        // SAFETY: recording on the live command buffer; every
-        // resource named outlives the submission through its
-        // owner: `res` and the staged and adopted colour guards
-        // in the flight that carries this recording, the
-        // pipeline, sampler, conversion, texture and resident
-        // vertex caches, and the retained and depth stores. An
-        // image a retirement already took out of those stores
-        // while this recording may still name it sits in the
-        // graveyard, destroyed or recycled only once the chain
-        // drains or an error path drops the flights and idles
-        // the device first. The load and conversion sources
-        // rest in transfer-source layout, their last write made
-        // visible by the writer's store barrier across
-        // submissions on the same queue, and the store image
-        // registers in its store at submission, before any
-        // later pass plans against it.
-        unsafe {
-            record_window_fills(d, command, planned, res);
-            let mut scratch_used = record_conversions(
-                self,
-                d,
-                command,
-                planned,
-                res,
-                convert_sets,
-                patch_sets,
-                encode_sets,
-            );
-            scratch_used = record_seed(
-                self,
-                d,
-                command,
-                planned,
-                res,
-                colour_attachment,
-                seed_encode_sets,
-                seed_offset,
-                gpu_seed_set,
-                scratch_used,
-            );
-
-            // The seed copy precedes the texture barriers:
-            // a pass may sample the very surface it composes
-            // onto, and the copy must read that image in its
-            // resting layout before a direct bind moves it
-            // to shader-read.
-            record_texture_uploads(d, command, planned, res);
-
-            record_depth_load(d, command, planned, depth_attachment);
-
-            record_alpha_fix(d, command, planned, alpha_fix);
-
-            record_self_start(
-                self,
-                d,
-                command,
-                planned,
-                res,
-                colour_attachment,
-                convert_sets,
-            );
-
-            let clears = [
-                vk::ClearValue {
-                    color: if planned.colour == ColourKind::Raw64 {
-                        vk::ClearColorValue { uint32: [0; 4] }
-                    } else {
-                        vk::ClearColorValue {
-                        // Ignored under LOAD; named only for CLEAR.
-                        float32: match planned.start {
-                            ColourStart::Clear(clear) => planned.colour.clear_value(clear),
-                            ColourStart::LoadGpu(_)
-                            | ColourStart::LoadCpu(_)
-                            | ColourStart::LoadSeed(_) => [0.0; 4],
-                        },
-                        }
-                    },
-                },
-                vk::ClearValue {
-                    depth_stencil: vk::ClearDepthStencilValue {
-                        depth: planned.depth_clear,
-                        stencil: planned.stencil_clear as u32,
-                    },
-                },
-            ];
-            // A depth-only pass clears its sole attachment,
-            // the depth-stencil value alone; a depthless
-            // pass clears colour alone.
-            let clears: &[vk::ClearValue] = if planned.depth_only {
-                &clears[1..]
-            } else if planned.depth_unused {
-                &clears[..1]
-            } else {
-                &clears
-            };
-            let pass_begin = vk::RenderPassBeginInfo::default()
-                .render_pass(render_pass)
-                .framebuffer(framebuffer)
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: vk::Extent2D {
-                        width: planned.width,
-                        height: planned.height,
-                    },
-                })
-                .clear_values(clears);
-            // The prerender half stands recorded; the
-            // render half begins at the pass.
-            res.commands.begin_render();
-            d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
-            record_seed_draw(self, d, command, planned, seed_set);
-            binds = record_draws(
-                self,
-                d,
-                command,
-                planned,
-                res,
-                framebuffer,
-                colour_attachment,
-                draw_sets,
-                draw_offsets,
-                convert_sets,
-                resume_pass,
-                clears,
-            );
-            d.cmd_end_render_pass(command);
-
-            record_direct_returns(d, command, planned, res);
-
-            record_expand(self, d, command, planned, res, store_colour, expand_set);
-
-            record_colour_store(
-                d,
-                command,
-                planned,
-                res,
-                colour_attachment,
-                store_colour,
-                expand_set,
-                scratch_used,
-            );
-
-            record_depth_store(d, command, planned, depth_attachment, store_image);
-        }
-        binds
+        record_scene(
+            self,
+            device,
+            planned,
+            res,
+            render_pass,
+            framebuffer,
+            colour_attachment,
+            depth_attachment,
+            command,
+            draw_sets,
+            draw_offsets,
+            convert_sets,
+            patch_sets,
+            encode_sets,
+            seed_encode_sets,
+            seed_offset,
+            store_image,
+            store_colour,
+            seed_set,
+            gpu_seed_set,
+            resume_pass,
+            alpha_fix,
+            expand_set,
+        )
     }
 }

@@ -1,120 +1,15 @@
-//! Scene state the direct Vulkan GXM renderer plans against:
-//! pipeline and sampler cache keys, planned draws and textures,
-//! retained colour and depth-stencil surfaces, and the pure
-//! helpers that judge guest state before any Vulkan object for
-//! a scene exists. The renderer itself lives in the parent
-//! module; everything here is visible to it alone.
+//! Emptied shell: the seed and alpha-fix entry types
+//! and the scaled seed and readback spellings live in
+//! `crate::vulkan::scene_record_host` and
+//! `crate::vulkan::scene_resources` (the restructure's
+//! record-sequencing and sampled-surface slice,
+//! `docs/vulkan-restructure.md`, gate 3). The oracle
+//! tests that stood here stay until the swap deletes
+//! the old tree, because push tooling cannot delete
+//! the file in the same commit.
 
+#[cfg(test)]
 use super::*;
-
-/// One cached composition-seed pipeline, by sample count and
-/// depth format: a fullscreen texel load that writes the
-/// retained colour into every sample of a multisampled pass
-/// before the guest draws compose onto it. The resolve then
-/// hands uncovered texels back exactly as retained, which a
-/// clear or a load of undefined samples could not.
-pub(super) struct CachedSeed {
-    pub(super) samples: u32,
-    pub(super) depth_format: vk::Format,
-    /// Built against the depthless pass spelling, where
-    /// `depth_format` names nothing.
-    pub(super) depthless: bool,
-    pub(super) colour: ColourKind,
-    /// The seed forces the alpha lane to one: an
-    /// F11F11F10 surface's unstored lane, exact as its
-    /// CPU bytes always carried it.
-    pub(super) alpha_fix: bool,
-    /// The seed contracts a stored raw-sample grid into
-    /// each sample instead of seeding every sample with
-    /// the resolved texel.
-    pub(super) raw: bool,
-    pub(super) set_layout: vk::DescriptorSetLayout,
-    pub(super) layout: vk::PipelineLayout,
-    pub(super) pipeline: vk::Pipeline,
-}
-
-impl CachedSeed {
-    pub(super) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and
-        // the pipeline was created on it by
-        // `seed_pipeline`. The layouts and module are
-        // shared auxiliary entries and outlive it.
-        unsafe {
-            device.destroy_pipeline(self.pipeline, None);
-        }
-    }
-}
-
-/// The cached alpha-fix pipeline: a fullscreen draw
-/// writing alpha one through an alpha-only write mask
-/// into a single-sample F11F11F10 attachment its seed
-/// loaded, preserving the RGB halves exactly where a
-/// CPU seed once forced the lane across a fence wait.
-/// One entry: the attachment format is the float kind's
-/// own, whatever the depth format beside it.
-pub(super) struct CachedAlphaFix {
-    pub(super) module: vk::ShaderModule,
-    pub(super) layout: vk::PipelineLayout,
-    pub(super) pipeline: vk::Pipeline,
-    pub(super) render_pass: vk::RenderPass,
-}
-
-impl CachedAlphaFix {
-    pub(super) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and every
-        // handle here was created on it by `alpha_fix_pipeline`.
-        unsafe {
-            device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_shader_module(self.module, None);
-            device.destroy_render_pass(self.render_pass, None);
-        }
-    }
-}
-
-/// Box-resolve a 2x RGBA8 readback to the guest extent:
-/// each guest texel is the rounded mean of its four scaled
-/// texels, in linear space where the attachment held sRGB
-/// bytes. The scaled final pass's writeback and present
-/// bytes, exactly the supersample resolve the wgpu chain
-/// spells in a shader.
-pub(super) fn box_downscale_2x(pixels: &[u8], width: u32, height: u32, srgb: bool) -> Vec<u8> {
-    let (w, h) = (width as usize, height as usize);
-    let mut out = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let at = |dx: usize, dy: usize| {
-                let base = ((2 * y + dy) * 2 * w + 2 * x + dx) * 4;
-                [pixels[base], pixels[base + 1], pixels[base + 2], pixels[base + 3]]
-            };
-            let mean = average_rgba8([at(0, 0), at(1, 0), at(0, 1), at(1, 1)], srgb);
-            out[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&mean);
-        }
-    }
-    out
-}
-
-/// Nearest-upscale guest RGBA8 seed bytes to the 2x extent
-/// a scaled final pass renders into: each guest texel
-/// becomes its exact 2x2 block, so the composition load
-/// starts from the surface the guest left, undistorted.
-pub(super) fn upscale_nearest_2x(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let (w, h) = (width as usize, height as usize);
-    let mut out = vec![0u8; w * h * 16];
-    for y in 0..h {
-        for x in 0..w {
-            let texel = &pixels[(y * w + x) * 4..(y * w + x) * 4 + 4];
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let at = ((2 * y + dy) * 2 * w + 2 * x + dx) * 4;
-                    out[at..at + 4].copy_from_slice(texel);
-                }
-            }
-        }
-    }
-    out
-}
-
 
 #[cfg(test)]
 mod tests {

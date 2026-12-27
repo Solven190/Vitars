@@ -29,14 +29,16 @@
 //!
 //! Families with no independent spelling yet are named in
 //! the restructure document, not silently skipped here:
-//! planning and judging a scene, the record sequencing
-//! inside each command half, and the sampled-surface
-//! substitution cases beyond the direct earlier-target
-//! sample below all still have exactly one spelling, in
-//! the old tree, until the swap deletes it. This harness
-//! is the comparison those spellings will be held to: a
-//! second renderer plugs into `DualOutcome` without the
-//! scene list changing.
+//! planning and judging a scene and the record sequencing
+//! inside each command half still have exactly one
+//! spelling, now in the target tree, until the swap
+//! deletes the old tree around them. The sampled-surface
+//! cases the substitution scan answers - direct, window
+//! and self-window earlier answers - are compared below
+//! against their uploaded-bytes spelling. This harness
+//! is the comparison a second renderer will be held to:
+//! it plugs into `DualOutcome` without the scene list
+//! changing.
 
 use std::sync::Arc;
 
@@ -418,6 +420,40 @@ fn drawn_scenes() -> Vec<(&'static str, RenderScene, [f32; 4])> {
     lines.gxp.as_mut().expect("gxp").primitive = 0x0400_0000;
     push("line list", scene(vec![lines]));
 
+    // Self windows, live and start: a reader sampling the
+    // 4x2 window at its own target's base, unwritten in
+    // guest memory, beside the writer that painted it and
+    // under its own pixels. Single against chain judges
+    // the window through substitution on one side and the
+    // direct plan on the other.
+    let viewport = |draw: &mut vitars_platform::gpu::GxmDraw, x: f32, width: f32| {
+        let viewport = [x + width / 2.0, width / 2.0, 2.0, -2.0, 0.5, 0.5];
+        draw.viewport = viewport;
+        draw.gxp.as_mut().expect("gxp").viewport = viewport;
+    };
+    let window_reader = |x: f32| {
+        let mut reader = textured_draw(2, 0.0, 1.0);
+        {
+            let tex = &mut Arc::make_mut(&mut reader.gxp.as_mut().expect("gxp").textures)[0].tex;
+            tex.data_addr = 0x1000;
+            tex.width = 4;
+            tex.height = 2;
+            tex.base_format = 0x0c;
+            tex.row_bytes = 32;
+            tex.guest_bytes_unwritten = true;
+            tex.rgba = Texels::ready(vec![0; 4 * 2 * 4]);
+        }
+        viewport(&mut reader, x, 4.0);
+        reader
+    };
+    let mut writer = draw([1.0, 0.0, 0.0, 1.0]);
+    viewport(&mut writer, 0.0, 4.0);
+    push(
+        "self window live",
+        scene(vec![writer.clone(), window_reader(4.0)]),
+    );
+    push("self window start", scene(vec![writer, window_reader(0.0)]));
+
     scenes
 }
 
@@ -537,7 +573,7 @@ fn dual_run_drawn_scenes_agree_pixel_for_pixel() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let scenes = drawn_scenes();
-    assert_eq!(scenes.len(), 25, "dual-run drawn scene count");
+    assert_eq!(scenes.len(), 27, "dual-run drawn scene count");
     let mut run = DualRun::default();
     for (name, scene, clear) in &scenes {
         let mut renderer = GxmSceneRenderer::new(&device);
@@ -646,9 +682,10 @@ fn dual_run_refused_scenes_agree_family_for_family() {
 /// composing onto a retained target against drawing both
 /// passes in one scene, and a depth hand-off against
 /// in-pass depth. These are the spellings whose retained
-/// surfaces the surface cache owns; the overlay, mixed,
-/// self-window and dest-input sampled cases still have
-/// one spelling each and are named in the document.
+/// surfaces the surface cache owns, the window and
+/// self-window earlier answers substitution spells, and
+/// the mixed and dest-input cases still named in the
+/// document as one spelling each.
 #[test]
 fn dual_run_chains_agree_with_their_single_scene_spelling() {
     let _knob = knob_read_lock();
@@ -780,7 +817,93 @@ fn dual_run_chains_agree_with_their_single_scene_spelling() {
     let single_outcome = single(&mut renderer, &device, &in_pass, blue);
     run.check("depth hand-off", chained, single_outcome);
 
-    run.assert_zero(4);
+    // Sample a window of an earlier target: the second
+    // pass names a 4x2 window at the first target's base
+    // with the target's own row pitch and stale black
+    // guest bytes, so substitution answers it from the
+    // standing surface; the single scene uploads the red
+    // window as an ordinary guest texture.
+    let mut windowed = textured_draw(2, 0.25, 0.75);
+    {
+        let tex = &mut Arc::make_mut(&mut windowed.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 4;
+        tex.height = 2;
+        tex.rgba = Texels::ready(vec![0; 4 * 2 * 4]);
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+    }
+    let mut window_display = scene(vec![windowed]);
+    window_display.target.as_mut().expect("target").data_addr = 0x3000;
+    let mut uploaded_window = textured_draw(2, 0.25, 0.75);
+    {
+        let tex = &mut Arc::make_mut(&mut uploaded_window.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x7000;
+        tex.width = 4;
+        tex.height = 2;
+        tex.rgba = Texels::ready([255, 0, 0, 255].repeat(8));
+        tex.row_bytes = 16;
+    }
+    let mut uploaded_window_scene = scene(vec![uploaded_window]);
+    uploaded_window_scene.target.as_mut().expect("target").data_addr = 0x3000;
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let chained = chain(&mut renderer, &device, &[red.clone(), window_display], clear);
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let single_outcome = single(&mut renderer, &device, &uploaded_window_scene, clear);
+    run.check("sample earlier window", chained, single_outcome);
+
+    // A self window an earlier pass answers: the second
+    // pass paints blue over the right half and reads the
+    // window at its own base neither written nor under
+    // itself, so the earlier red stands; the single scene
+    // spells the same picture with the red uploaded.
+    let viewport = |draw: &mut vitars_platform::gpu::GxmDraw, x: f32, width: f32| {
+        let viewport = [x + width / 2.0, width / 2.0, 2.0, -2.0, 0.5, 0.5];
+        draw.viewport = viewport;
+        draw.gxp.as_mut().expect("gxp").viewport = viewport;
+    };
+    let mut painter = draw([0.0, 0.0, 1.0, 1.0]);
+    viewport(&mut painter, 4.0, 4.0);
+    let mut reader = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut reader.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 4;
+        tex.height = 2;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 32;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0; 4 * 2 * 4]);
+    }
+    viewport(&mut reader, 4.0, 4.0);
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let chained = chain(
+        &mut renderer,
+        &device,
+        &[red.clone(), scene(vec![painter.clone(), reader])],
+        clear,
+    );
+    let mut uploaded_reader = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut uploaded_reader.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x7000;
+        tex.width = 4;
+        tex.height = 2;
+        tex.rgba = Texels::ready([255, 0, 0, 255].repeat(8));
+        tex.row_bytes = 16;
+    }
+    viewport(&mut uploaded_reader, 4.0, 4.0);
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let single_outcome = single(
+        &mut renderer,
+        &device,
+        &scene(vec![draw([1.0, 0.0, 0.0, 1.0]), painter, uploaded_reader]),
+        clear,
+    );
+    run.check("self window earlier answer", chained, single_outcome);
+
+    run.assert_zero(6);
 }
 
 /// Fail-before on a real device: two scenes that differ
