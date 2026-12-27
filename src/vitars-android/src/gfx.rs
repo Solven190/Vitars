@@ -780,6 +780,8 @@ impl Gfx {
                     picture_since: None,
                     panel_has_picture: false,
                     retained_no_picture_logged: false,
+                    shadow: None,
+                    shadow_checked: false,
                 })))
             }
             BackendChoice::WgpuFallback => {
@@ -1350,6 +1352,16 @@ pub(crate) struct VulkanGfx {
     /// because each blanks the panel it describes.
     panel_has_picture: bool,
     retained_no_picture_logged: bool,
+    /// The refounded renderer's shadow judge, only where
+    /// `VITARS_RENDERER=refounded` asks for it: it extracts
+    /// and tallies every submitted guest chain beside the
+    /// proven outcome and draws nothing, so the default
+    /// run constructs none and pays nothing.
+    shadow: Option<vitars_gpu::renderer::swap_gate::ShadowJudge>,
+    /// The knob was read at the first submitted chain, so
+    /// a surface created before the run knobs land still
+    /// wires the shadow, and the default run reads it once.
+    shadow_checked: bool,
 }
 
 /// Quad outcomes counted between timing lines.
@@ -2258,6 +2270,46 @@ impl VulkanGfx {
             clear_colour(),
             vitars_core::rtt_writeback::rtt_writeback_texels(),
         );
+        // The refounded shadow, where the knob asks for it,
+        // judges the same guest chain beside the proven
+        // outcome and tallies agreement; it draws nothing
+        // and the picture below is the proven renderer's
+        // alone. An errored submit has no verdict to compare.
+        if !self.shadow_checked {
+            self.shadow_checked = true;
+            self.shadow = vitars_gpu::renderer::swap_gate::ShadowJudge::from_knob(
+                vitars_platform::knobs::var("VITARS_RENDERER")
+                    .ok()
+                    .as_deref(),
+            );
+            if self.shadow.is_some() {
+                tracing::info!(
+                    target: "vitars::gxm",
+                    "refounded shadow judge wired beside the proven \
+                     renderer; it tallies guest chains and draws nothing"
+                );
+            }
+        }
+        if let Some(shadow) = self.shadow.as_mut() {
+            let proven = match &outcome {
+                Ok(ChainSubmission::Drawn(_)) => Some(None),
+                Ok(ChainSubmission::Ineligible(reason)) => Some(Some(*reason)),
+                Err(_) => None,
+            };
+            if let Some(proven) = proven {
+                let agreement = shadow.observe_chain(&render_scenes, proven);
+                if agreement
+                    == vitars_gpu::renderer::dual_run::Agreement::EligibilityDifference
+                    || shadow.chains() % 30 == 0
+                {
+                    tracing::info!(
+                        target: "vitars::gxm",
+                        "{}",
+                        shadow.summary()
+                    );
+                }
+            }
+        }
         // A deferrable chain is held across the guest's
         // next frame: its predicted final image presents
         // queued behind it on the same queue, and the

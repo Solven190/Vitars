@@ -120,6 +120,21 @@ impl UndecidedFacts {
         self.bits.count_ones() as usize
     }
 
+    /// Every family either set leaves undecided: a chain
+    /// is settled only where every scene settles it.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            bits: self.bits | other.bits,
+        }
+    }
+
+    /// This set with one family decided: a positive fact
+    /// for it anywhere in the chain settles it whole.
+    pub fn without(mut self, reason: IneligibleReason) -> Self {
+        self.clear(reason);
+        self
+    }
+
     /// The undecided families, in refusal-contract order.
     pub fn families(&self) -> impl Iterator<Item = IneligibleReason> + '_ {
         IneligibleReason::ALL

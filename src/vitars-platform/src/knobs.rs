@@ -639,6 +639,10 @@ pub const OVERRIDABLE: &[&str] = &[
     // a rectangle set for one render target stays in the GXM context and scissors the next
     // scene. Browser-reachable because the picture defect it fixes was reported from a phone.
     "VITARS_REGION_CLIP_SCENE",
+    // `refounded`: the refounded renderer's shadow judge tallies every submitted
+    // guest chain beside the proven direct-Vulkan outcome and draws nothing.
+    // Any other value, or unset, keeps the proven default alone.
+    "VITARS_RENDERER",
     // `0`: a resident heap below its budget always DOUBLES when full instead of compacting a
     // mostly-dead heap at its current size.
     "VITARS_RESIDENT_COMPACT_EARLY",

@@ -1509,3 +1509,52 @@ five verdict families still have no single-scene shape.
 None of it is wired into the Android loop yet, speed
 gain zero, download no. Next: vertex attributes and
 index buffers through the new recording.
+
+Swap gate audit and first guest wiring landed next, written
+fresh in `renderer/swap_gate.rs` (new file: the gate
+checklist and the shadow judge are one audit responsibility
+beside `dual_run`, and no existing foundation file owns
+either). The audit against the proven entry path (Android
+frame loop holding a `Presentation` and a
+`GxmSceneRenderer`: `submit_chain`, a deferrable chain held
+across the next guest frame presenting its predicted final
+image, `finish_chain` draining fences then committing,
+held and owed colour and depth writebacks landing in guest
+memory, present through the swapchain quad with
+`wait_presented`, renderer dropped before the presentation
+after an idle) is blunt: this tree's non-test code (24
+files, 21,616 lines at audit) names no `ash` handle and
+records no command buffer, so it is judgement, not yet a
+renderer. `SWAP_GATES` pins the standing with counts, and
+tests pin the checklist so it cannot read greener: verdict
+dual-run partial (117 spelled shapes, 89 agree, 27
+undecided by extraction, 1 precedence difference, 0
+eligibility differences, five families with no
+single-scene shape), pixel dual-run partial (exact bytes
+on spelled lavapipe shapes, 0 guest scenes recorded), and
+guest submission and recording, present, chain finish and
+deferral, readback and writeback, graveyard and pools,
+guest speed old against new, phone proof, and wgpu
+deletion blocked on wiring or proof that does not exist
+yet. `swap_ready()` is false and stays false until every
+gate passes whole; a partial gate is not a pass.
+
+The smallest honest wiring executed: behind
+`VITARS_RENDERER=refounded` (exact value only, default the
+proven renderer alone, constructing nothing), the Android
+frame loop now hands every submitted guest chain to the
+refounded shadow judge, which extracts and judges it
+beside the proven outcome and tallies agreement, logging
+the structured summary every 30 chains and at once on an
+eligibility difference. It draws nothing, owns no device
+and cannot change the picture; a drawn chain extraction
+cannot settle counts undecided, never agreement, and
+recording stops at a named cap so a long run cannot grow
+without bound. This wires guest scenes into the verdict
+only. Remaining wiring, in order: a device-owning recorder
+spelling the judged plans into command buffers, present,
+chain finish and deferral, readback and writeback, the
+graveyard and pools, guest speed measurement, phone
+proof, then the one swap commit deleting the old tree;
+wgpu deletion stays separate after that. Speed gain zero,
+download no.

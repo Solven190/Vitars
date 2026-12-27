@@ -1,0 +1,478 @@
+//! The swap gate audit and the first guest-scene wiring,
+//! written from zero for the refounded renderer
+//! (`docs/vulkan-restructure.md`, restart 2026-12-27).
+//!
+//! The audit, stated plainly. The proven entry path is
+//! Android's frame loop (`vitars-android` gfx) holding a
+//! `Presentation` and a `GxmSceneRenderer`: it submits a
+//! whole guest chain (`submit_chain`), holds a deferrable
+//! chain across the next guest frame while presenting its
+//! predicted final image, finishes the held chain at the
+//! next head (`finish_chain`: fence drain, colour and
+//! depth readback, commit), lands held and owed colour and
+//! depth writebacks into guest memory, presents through
+//! the swapchain quad (`present_image` / `present_scene` /
+//! `present_clear`, `wait_presented`), and drops the
+//! renderer before the presentation, its graveyard and
+//! pools destroyed after an idle. Direct Vulkan is that
+//! default, wgpu the first fallback tier, the software
+//! path serving refused chains.
+//!
+//! Against that path this tree is judgement, not yet a
+//! renderer: its non-test code names no `ash` handle and
+//! records no command buffer, so guest scene submission,
+//! present, chain finish, readback and writeback, and the
+//! graveyard have no refounded spelling to wire to. What
+//! can wire honestly today is the verdict: behind the
+//! `VITARS_RENDERER=refounded` knob, [`ShadowJudge`]
+//! extracts and judges every guest chain the proven
+//! renderer submits and tallies agreement against its
+//! outcome, while the proven renderer alone draws. The
+//! default run constructs no shadow and changes nothing.
+//! [`SWAP_GATES`] pins each gate's standing with its
+//! counts, so the swap cannot read greener than it is:
+//! no gate below is passed whole, and [`swap_ready`]
+//! stays false until every one is.
+
+use vitars_platform::gpu::RenderScene;
+
+use super::dual_run::{Agreement, DualRunReport};
+use super::eligibility::judge_final;
+use super::facts::{ExtractedFacts, ExtractionContext, extract};
+use super::{RendererChoice, select_renderer};
+use crate::vulkan::refusal::{IneligibleReason, diagnostic_knob_set};
+
+/// How one swap gate stands. `Partial` is spelled-shape
+/// proof without guest scenes; `Blocked` names wiring
+/// that does not exist yet. Neither is a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateStatus {
+    Pass,
+    Partial,
+    Blocked,
+}
+
+/// One swap gate: its standing, the counts behind it, and
+/// the exact wiring or proof still owed. Evidence is
+/// measured, never estimated: spelled-shape tallies from
+/// the dual-run fixtures, file and line counts from the
+/// trees as audited 2026-12-27.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapGate {
+    pub name: &'static str,
+    pub status: GateStatus,
+    pub evidence: &'static str,
+    pub owed: &'static str,
+}
+
+/// Every gate between this tree and the one swap commit
+/// that deletes the old tree. The order is the wiring
+/// order: verdict and pixels on spelled shapes first,
+/// then the guest path in submission order, then speed,
+/// phone proof, and wgpu deletion last and separate.
+pub const SWAP_GATES: &[SwapGate] = &[
+    SwapGate {
+        name: "verdict dual-run on spelled shapes",
+        status: GateStatus::Partial,
+        evidence: "117 shapes: 89 agree, 27 undecided by extraction, \
+                   1 precedence difference, 0 eligibility differences; \
+                   16 of 21 refusal families spelled alone and in pairs",
+        owed: "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob \
+               and ChainShape families have no single-scene shape; \
+               extraction still leaves link, clip fixup, declared \
+               sampler units, linked attribute locations and device \
+               limits undecided on guest descriptors",
+    },
+    SwapGate {
+        name: "pixel dual-run on spelled shapes",
+        status: GateStatus::Partial,
+        evidence: "exact bytes on lavapipe across the dual-run test \
+                   files (85 test functions) for transform, shader, \
+                   vertex, texture, state, MSAA, retained, uniforms, \
+                   pipeline, destination input and clip-w shapes",
+        owed: "0 guest scenes have recorded through this tree, so no \
+               guest picture has compared byte for byte",
+    },
+    SwapGate {
+        name: "guest scene submission and recording",
+        status: GateStatus::Blocked,
+        evidence: "24 non-test files, 21616 lines of judgement; no \
+                   ash handle named outside tests; the proven entry \
+                   is submit_chain over RenderScene chains",
+        owed: "a device-owning recorder: instance and device choice \
+               spelled as objects, command pools and frame slots, \
+               prerender uploads, pass and draw recording through \
+               the judged shader, vertex, texture, state, MSAA, \
+               retained, uniform, pipeline, input and clip plans, \
+               whole-scene refusal before anything records",
+    },
+    SwapGate {
+        name: "present",
+        status: GateStatus::Blocked,
+        evidence: "no swapchain, surface or quad in this tree; the \
+                   proven Presentation presents a final image, a CPU \
+                   scene or a clear, recreates on suboptimal and \
+                   out-of-date, and wait_presented fences the quad \
+                   sampling a retained image",
+        owed: "surface and swapchain ownership, the scaled filtered \
+               quad in all eight orientations, acquire and present \
+               outcomes with recreation, the present fence the next \
+               chain waits before evicting the sampled image",
+    },
+    SwapGate {
+        name: "chain finish and deferral",
+        status: GateStatus::Blocked,
+        evidence: "no pending-chain type here; the proven path holds \
+                   one unfinished chain at a time, predicts its final \
+                   image for present, and finish_chain drains fences \
+                   then commits standing images and depth stores",
+        owed: "the pending chain with its deferral gate and refusal \
+               families, one-unfinished-chain exclusion, fence drain, \
+               commit and invalidation on error, chain timing line",
+    },
+    SwapGate {
+        name: "readback and writeback",
+        status: GateStatus::Blocked,
+        evidence: "no readback pool or target type here; the proven \
+                   chain hands back per-target tight-row bytes, depth \
+                   writeback planes and a final GPU image, and the \
+                   frame loop lands held and owed writebacks only \
+                   where guest planes still match their fingerprints",
+        owed: "colour readback by surface kind, depth and stencil \
+               plane readback in guest encoding, the small-target \
+               and depth texel caps, materialisation where the CPU \
+               must read a surface, held and owed writeback landing",
+    },
+    SwapGate {
+        name: "graveyard, pools and drop",
+        status: GateStatus::Blocked,
+        evidence: "retirement is judged as values only; the proven \
+                   renderer recycles colour, depth and converted \
+                   images by shape, flushes its graveyard at drain, \
+                   and drops after device_wait_idle before the device",
+        owed: "image pools by shape, fence-gated graveyard flush and \
+               recycling, cache eviction only where no chain flies, \
+               drop order against the presentation and device",
+    },
+    SwapGate {
+        name: "speed old against new on guest scenes",
+        status: GateStatus::Blocked,
+        evidence: "synthetic host benches only, each labelled as \
+                   pricing its own judgement; no guest scene records, \
+                   so there is no old-against-new frame cost to read",
+        owed: "the same guest workload through both renderers with \
+               the per-frame cost ledger compared, then phone frame \
+               times; host and lavapipe numbers never stand in",
+    },
+    SwapGate {
+        name: "phone proof",
+        status: GateStatus::Blocked,
+        evidence: "nothing here is the Android default; the knob \
+                   wires shadow judgement only and the proven \
+                   renderer draws every frame",
+        owed: "a swap build on the Samsung A15 with correct graphics \
+               and frame times at least as good as the pre-swap \
+               build, judged from the phone log, before anything \
+               else is removed",
+    },
+    SwapGate {
+        name: "wgpu deletion",
+        status: GateStatus::Blocked,
+        evidence: "wgpu stays the first fallback tier and the \
+                   software path serves refused chains; neither is \
+                   touched by this audit",
+        owed: "separate from the swap: refusal counts zero on the \
+               phone workload, graphics phone-proven, shared \
+               helpers extracted, and fresh say-so",
+    },
+];
+
+/// Whether the one swap commit may land: every gate
+/// passed whole. A partial gate is not a pass, so spelled
+/// shapes alone can never open the swap.
+pub fn swap_ready() -> bool {
+    SWAP_GATES
+        .iter()
+        .all(|gate| gate.status == GateStatus::Pass)
+}
+
+/// The gates still owed, in wiring order.
+pub fn owed_gates() -> impl Iterator<Item = &'static SwapGate> {
+    SWAP_GATES
+        .iter()
+        .filter(|gate| gate.status != GateStatus::Pass)
+}
+
+/// Chains one shadow run tallies before it stops
+/// recording: difference lists grow per chain, and a
+/// diagnostic knob must not grow without bound on a long
+/// title run. Past the cap the judge counts skipped
+/// chains and says so in its summary.
+pub const SHADOW_CHAIN_CAP: u64 = 4096;
+
+/// The refounded verdict judged beside the proven
+/// renderer on live guest chains, behind the knob. It
+/// draws nothing, owns no device and cannot change the
+/// picture: its whole output is the tally. A drawn chain
+/// proves every scene drew; a refused chain names one
+/// family for the chain, so the refounded side answers
+/// with the first scene in guest order whose extracted
+/// facts refuse, and the undecided families union across
+/// the chain. Extraction proving a refusal where the
+/// proven renderer drew is the signal this wiring exists
+/// to catch; a drawn chain extraction cannot settle
+/// counts undecided, never agreement.
+#[derive(Debug, Default)]
+pub struct ShadowJudge {
+    report: DualRunReport,
+    chains: u64,
+    scenes: u64,
+    skipped: u64,
+}
+
+impl ShadowJudge {
+    /// The shadow for a `VITARS_RENDERER` value: only the
+    /// exact opt-in constructs one, so the default run
+    /// pays nothing and judges nothing.
+    pub fn from_knob(value: Option<&str>) -> Option<Self> {
+        match select_renderer(value) {
+            RendererChoice::Refounded => Some(Self::default()),
+            RendererChoice::Proven => None,
+        }
+    }
+
+    /// Judge one submitted guest chain against the proven
+    /// outcome: `None` where it drew, its refusing family
+    /// where it refused whole. The extraction context
+    /// states the run's own settings, read where the
+    /// proven renderer reads them: the MSAA mode and the
+    /// diagnostic-knob set. A chain is never a single
+    /// scene entry, so chain shape stays undecided, and
+    /// the depth format's stencil plane is the device's
+    /// choice, unstated here.
+    pub fn observe_chain(
+        &mut self,
+        scenes: &[RenderScene],
+        proven: Option<IneligibleReason>,
+    ) -> Agreement {
+        if self.chains >= SHADOW_CHAIN_CAP {
+            self.skipped += 1;
+            return Agreement::UndecidedByExtraction;
+        }
+        let context = ExtractionContext {
+            msaa_mode: vitars_platform::knobs::msaa_mode(),
+            diagnostic_knob: diagnostic_knob_set(),
+            single_scene: false,
+            depth_has_stencil: None,
+        };
+        let mut chain = ExtractedFacts::default();
+        let mut refusing: Option<ExtractedFacts> = None;
+        for scene in scenes {
+            let extracted = extract(scene, &context);
+            chain.undecided = chain.undecided.union(extracted.undecided);
+            if refusing.is_none() && judge_final(&extracted.facts).reason().is_some() {
+                refusing = Some(extracted);
+            }
+        }
+        if let Some(first) = refusing {
+            chain.facts = first.facts;
+            // A family the chain proves is decided, whatever
+            // another scene left open about it.
+            for reason in IneligibleReason::ALL {
+                if chain.facts.fact(reason).is_some() {
+                    chain.undecided = chain.undecided.without(reason);
+                }
+            }
+        }
+        self.chains += 1;
+        self.scenes += scenes.len() as u64;
+        let shape = format!("guest chain scenes={}", scenes.len());
+        self.report.record_extracted(&shape, &chain, proven)
+    }
+
+    pub fn chains(&self) -> u64 {
+        self.chains
+    }
+
+    pub fn scenes(&self) -> u64 {
+        self.scenes
+    }
+
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    pub fn report(&self) -> &DualRunReport {
+        &self.report
+    }
+
+    /// The structured line the frame loop logs: chains and
+    /// scenes judged, skipped past the cap, then the
+    /// dual-run tally with both sides' refusal counts.
+    pub fn summary(&self) -> String {
+        format!(
+            "refounded shadow: chains={} scenes={} skipped={} {}",
+            self.chains,
+            self.scenes,
+            self.skipped,
+            self.report.summary()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vulkan::oracle_fixtures::{draw, scene};
+
+    #[test]
+    fn the_swap_gate_is_not_ready_and_names_every_owed_gate() {
+        assert!(!swap_ready());
+        let owed: Vec<&str> = owed_gates().map(|gate| gate.name).collect();
+        assert_eq!(
+            owed,
+            [
+                "verdict dual-run on spelled shapes",
+                "pixel dual-run on spelled shapes",
+                "guest scene submission and recording",
+                "present",
+                "chain finish and deferral",
+                "readback and writeback",
+                "graveyard, pools and drop",
+                "speed old against new on guest scenes",
+                "phone proof",
+                "wgpu deletion",
+            ]
+        );
+        // Two partial gates on spelled shapes, eight blocked
+        // on wiring or proof that does not exist yet, none
+        // passed: the checklist cannot read greener.
+        let count = |status| {
+            SWAP_GATES
+                .iter()
+                .filter(|gate| gate.status == status)
+                .count()
+        };
+        assert_eq!(count(GateStatus::Pass), 0);
+        assert_eq!(count(GateStatus::Partial), 2);
+        assert_eq!(count(GateStatus::Blocked), 8);
+        for gate in SWAP_GATES {
+            assert!(gate.evidence.len() > 40, "{}", gate.name);
+            assert!(gate.owed.len() > 40, "{}", gate.name);
+        }
+    }
+
+    #[test]
+    fn only_the_exact_knob_constructs_a_shadow() {
+        assert!(ShadowJudge::from_knob(None).is_none());
+        assert!(ShadowJudge::from_knob(Some("")).is_none());
+        assert!(ShadowJudge::from_knob(Some("new")).is_none());
+        assert!(ShadowJudge::from_knob(Some("Refounded")).is_none());
+        let shadow = ShadowJudge::from_knob(Some("refounded")).expect("opt-in");
+        assert_eq!(shadow.chains(), 0);
+        assert_eq!(shadow.scenes(), 0);
+        assert!(shadow.summary().contains("chains=0"));
+    }
+
+    #[test]
+    fn a_drawn_chain_extraction_cannot_settle_counts_undecided() {
+        let mut shadow = ShadowJudge::default();
+        let scenes = [scene(vec![draw([1.0, 0.0, 0.0, 1.0])])];
+        // The descriptor alone leaves the link and device
+        // families open, so a proven draw is neither
+        // agreement nor difference.
+        assert_eq!(
+            shadow.observe_chain(&scenes, None),
+            Agreement::UndecidedByExtraction
+        );
+        assert_eq!(shadow.chains(), 1);
+        assert_eq!(shadow.scenes(), 1);
+        assert_eq!(shadow.report().agreements(), 0);
+        assert_eq!(shadow.report().undecided().len(), 1);
+        assert!(shadow.report().eligibility_differences().is_empty());
+    }
+
+    #[test]
+    fn an_extracted_refusal_where_the_proven_drew_is_named() {
+        let mut shadow = ShadowJudge::default();
+        let mut no_target = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        no_target.target = None;
+        // Extraction proves NoTarget from the descriptor; a
+        // proven draw beside it is the eligibility
+        // difference the shadow exists to catch, named with
+        // both sides.
+        assert_eq!(
+            shadow.observe_chain(&[no_target], None),
+            Agreement::EligibilityDifference
+        );
+        let differences = shadow.report().eligibility_differences();
+        assert_eq!(differences.len(), 1);
+        assert_eq!(differences[0].proven, None);
+        assert_eq!(differences[0].refounded, Some(IneligibleReason::NoTarget));
+        assert_eq!(
+            shadow
+                .report()
+                .refounded_refusal_count(IneligibleReason::NoTarget),
+            1
+        );
+    }
+
+    #[test]
+    fn a_refused_chain_answers_with_the_first_refusing_scene() {
+        let mut shadow = ShadowJudge::default();
+        let clean = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        let mut no_target = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+        no_target.target = None;
+        // Guest order decides the chain's family: the clean
+        // scene first proves nothing, the second refuses,
+        // and the proven side naming the same family
+        // agrees even though other families stand undecided.
+        assert_eq!(
+            shadow.observe_chain(&[clean, no_target], Some(IneligibleReason::NoTarget)),
+            Agreement::Agree
+        );
+        assert_eq!(shadow.scenes(), 2);
+        assert!(shadow.report().refusal_counts_match());
+    }
+
+    #[test]
+    fn the_shadow_stops_recording_at_its_cap_and_says_so() {
+        let mut shadow = ShadowJudge::default();
+        shadow.chains = SHADOW_CHAIN_CAP;
+        let scenes = [scene(vec![])];
+        assert_eq!(
+            shadow.observe_chain(&scenes, None),
+            Agreement::UndecidedByExtraction
+        );
+        assert_eq!(shadow.chains(), SHADOW_CHAIN_CAP);
+        assert_eq!(shadow.skipped(), 1);
+        assert_eq!(shadow.report().shapes(), 0);
+        assert!(shadow.summary().contains("skipped=1"));
+    }
+
+    /// Speed shape, run explicitly. Synthetic: shadow
+    /// judgement over one spelled guest chain on this
+    /// host. It prices the knob's diagnostic cost, not
+    /// either renderer: the default run constructs no
+    /// shadow, and no guest scene records through this
+    /// tree, so there is no old-against-new speed here.
+    #[test]
+    #[ignore = "bench: run with --ignored"]
+    fn bench_shadow_observe_synthetic() {
+        let scenes = [
+            scene(vec![draw([1.0, 0.0, 0.0, 1.0])]),
+            scene(vec![draw([0.0, 1.0, 0.0, 1.0])]),
+        ];
+        let mut shadow = ShadowJudge::default();
+        let start = std::time::Instant::now();
+        for _ in 0..2000 {
+            shadow.observe_chain(&scenes, None);
+        }
+        eprintln!(
+            "shadow observe 2-scene chain x2000: {:?}; {}",
+            start.elapsed(),
+            shadow.summary()
+        );
+        assert_eq!(shadow.chains(), 2000);
+    }
+}
