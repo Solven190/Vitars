@@ -37,8 +37,9 @@
 //! eligible guest scene shape end to end through
 //! `guest_record`: guest SPIR-V, packed attributes,
 //! clamped indices, SA and clip blocks, one sampler pair
-//! and judged state, planned by `guest`. Depth, MSAA,
-//! retained surfaces and the rest of the judged state
+//! and judged state over colour, depth-stencil and
+//! multisample-resolve attachments, planned by `guest`.
+//! Retained surfaces and the rest of the judged state
 //! join as their recording wires; until then this
 //! recorder is reachable only behind
 //! `VITARS_RENDERER=refounded` ([`Recorder::open_selected`])
@@ -98,8 +99,9 @@ pub enum PlanRefusal {
     NonFinite,
     /// More textured draws than the descriptor pool holds.
     TooManyTextured,
-    /// A guest plan the colour-only pass cannot spell:
-    /// depth or stencil state, masked colour, or counts
+    /// A guest plan the attachments cannot spell: depth
+    /// or stencil state with no depth attachment standing,
+    /// a sample count outside one, two and four, or counts
     /// that do not assemble whole triangles.
     GuestShape,
 }
@@ -273,6 +275,8 @@ pub struct Recorder {
     // Held so the loader outlives the instance.
     _entry: ash::Entry,
     instance: ash::Instance,
+    physical: vk::PhysicalDevice,
+    framebuffer_counts: (u32, u32, u32),
     device: ash::Device,
     queue: vk::Queue,
     decision: DeviceDecision,
@@ -292,6 +296,8 @@ pub struct Recorder {
     descriptor_pool: vk::DescriptorPool,
     sampler: vk::Sampler,
     target: Option<Target>,
+    guest_target: Option<guest_pass::GuestTarget>,
+    guest_passes: Vec<guest_pass::GuestPass>,
     vertex_buffer: vk::Buffer,
     vertex_memory: vk::DeviceMemory,
     vertex_capacity: u64,
@@ -393,6 +399,25 @@ impl Recorder {
             return Err(RecorderError::NoDevice);
         };
         let physical = physicals[decision.candidate_index];
+        let limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
+        let count_mask = |flags: vk::SampleCountFlags| {
+            let mut mask = 0;
+            for (flag, count) in [
+                (vk::SampleCountFlags::TYPE_1, 1),
+                (vk::SampleCountFlags::TYPE_2, 2),
+                (vk::SampleCountFlags::TYPE_4, 4),
+            ] {
+                if flags.contains(flag) {
+                    mask |= 1 << count;
+                }
+            }
+            mask
+        };
+        let framebuffer_counts = (
+            count_mask(limits.framebuffer_color_sample_counts),
+            count_mask(limits.framebuffer_depth_sample_counts),
+            count_mask(limits.framebuffer_stencil_sample_counts),
+        );
         let max_image_dimension_2d = candidates[decision.candidate_index]
             .limits
             .max_image_dimension_2d;
@@ -423,6 +448,8 @@ impl Recorder {
         match Self::build(
             entry,
             instance.clone(),
+            physical,
+            framebuffer_counts,
             device.clone(),
             queue,
             decision,
@@ -447,6 +474,8 @@ impl Recorder {
     fn build(
         entry: ash::Entry,
         instance: ash::Instance,
+        physical: vk::PhysicalDevice,
+        framebuffer_counts: (u32, u32, u32),
         device: ash::Device,
         queue: vk::Queue,
         decision: DeviceDecision,
@@ -562,6 +591,8 @@ impl Recorder {
         Ok(Self {
             _entry: entry,
             instance,
+            physical,
+            framebuffer_counts,
             device,
             queue,
             decision,
@@ -581,6 +612,8 @@ impl Recorder {
             descriptor_pool,
             sampler,
             target: None,
+            guest_target: None,
+            guest_passes: Vec::new(),
             vertex_buffer: vk::Buffer::null(),
             vertex_memory: vk::DeviceMemory::null(),
             vertex_capacity: 0,
@@ -1366,6 +1399,12 @@ impl Drop for Recorder {
             if let Some(target) = self.target.take() {
                 self.destroy_target(target);
             }
+            if let Some(target) = self.guest_target.take() {
+                self.destroy_guest_target(target);
+            }
+            for held in self.guest_passes.drain(..) {
+                self.device.destroy_render_pass(held.pass, None);
+            }
             if self.vertex_buffer != vk::Buffer::null() {
                 self.device.destroy_buffer(self.vertex_buffer, None);
                 self.device.free_memory(self.vertex_memory, None);
@@ -1397,11 +1436,14 @@ impl Drop for Recorder {
     }
 }
 
+#[path = "guest_pass.rs"]
+mod guest_pass;
 #[path = "guest_record.rs"]
 mod guest_record;
 
-pub use guest_record::{
-    GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_DRAWS, judge_guest_plan,
+pub use guest_pass::{
+    GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_DRAWS,
+    judge_guest_plan,
 };
 
 #[cfg(test)]

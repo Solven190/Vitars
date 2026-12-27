@@ -1597,3 +1597,43 @@ writeback, graveyard and pools, Android frame-loop wiring,
 guest speed on a workload and the phone, phone proof, then
 the one swap commit; wgpu deletion separate after that.
 Speed gain zero on a phone, download no.
+
+Guest depth, stencil and MSAA recording landed next, over
+the recorder, with `renderer/guest_pass.rs` as its child
+(new file: the guest plan and its pass and attachment
+spellings are one responsibility, split from
+`guest_record` so neither file grows past its budget):
+the eligible guest shape widened to judged
+depth test, write and bias and stencil on either face
+over a depth-stencil attachment cleared to the guest
+depth and stencil values where any draw needs one (no
+attachment where none does, exactly as before), the
+format chosen by the `state` judgement among the formats
+the device offers at the scene's sample count, and
+multisample colour at the count the anti-aliasing
+setting judges resolving in-pass into its single-sample
+image, the pass operations read from the `msaa` and
+`state` judgements and the framebuffer count gate
+refusing by name where the device stops short. A target
+storing raw multisample samples and a scene naming a
+retained depth surface still refuse whole by name; their
+grid, hand-off and guest-memory load and store are later
+slices. Dual-run pixel-exact against the proven renderer
+on lavapipe for depth order, colour-masked depth write,
+reversed depth clear, depth bias, stencil mark and
+paint, two-sided stencil, and 4x resolve plain, with
+depth and textured; lavapipe carries no 2x framebuffer
+count, so the 2x guest count refuses as `TargetMsaa` on
+both renderers and the verdicts agree, stated plainly
+rather than skipped. The guest bench now also prices a
+depth-writing 4x scene old against new on lavapipe only.
+Swap gate: 0 pass, 3 partial, 7 blocked. Remaining,
+named: retained colour and depth with the raw grid,
+destination input, memory and store windows, vertex
+samplers, more attribute formats and sampler units,
+scene chains, present, chain finish and deferral,
+readback and writeback, graveyard and pools, Android
+frame-loop wiring, guest speed on a workload and the
+phone, phone proof, then the one swap commit; wgpu
+deletion separate after that. Speed gain zero on a
+phone, download no.

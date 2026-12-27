@@ -12,6 +12,16 @@
 //! consistency, and a plan that fails that check records
 //! nothing.
 //!
+//! The pass spells the attachments the plan judged: a
+//! colour attachment at the plan's sample count resolving
+//! into its single-sample image where multisampled, and a
+//! depth-stencil attachment cleared to the guest values
+//! where any draw tests depth or stencil, its operations
+//! read from the `msaa` and `state` judgements rather than
+//! re-derived here. Retained surfaces, raw multisample
+//! grids and depth load or store to guest memory are not
+//! spelled yet and refuse upstream by name.
+//!
 //! Pipelines cache by the words' identity beside every
 //! state word creation bakes, so a repeated scene rebinds
 //! instead of rebuilding; descriptor sets, uniform buffers
@@ -25,131 +35,13 @@ use std::sync::Arc;
 
 use ash::vk;
 
+use super::super::msaa::sample_flag_word;
 use super::super::shader::{BindingShape, DescriptorKind, Stage, guest_bindings};
-use super::super::state::JudgedState;
-use super::super::texture::{AddressMode, SamplerState};
-use super::{PlanRefusal, Recorder, RecorderError, colour_range};
-
-/// One bound texture as the texture plan judged it: the
-/// texels to upload whole and the sampler spelling.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GuestTexturePlan {
-    pub width: u32,
-    pub height: u32,
-    pub texels: Vec<u8>,
-    pub sampler: SamplerState,
-}
-
-/// One guest draw as every governed plan judged it.
-/// `words` are the guest module's SPIR-V (both entries,
-/// `vs_main` and `fs_main`); `vertices` is the packed row
-/// stream with the zero vertex's row appended, so a
-/// clamped index fetches it; the SA banks stand padded to
-/// the range their declared lanes bind, empty where the
-/// program declares none; `clip_block` is the 112-byte
-/// block the clip fixup reads.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GuestDrawPlan {
-    pub words: Arc<[u32]>,
-    /// `(location, offset)` per attribute, each a vec4
-    /// float fetch in the packed row.
-    pub attributes: Vec<(u32, u32)>,
-    pub stride: u32,
-    pub vertices: Vec<u8>,
-    pub indices: Vec<u32>,
-    pub vert_sa: Vec<u8>,
-    pub frag_sa: Vec<u8>,
-    pub clip_block: [u8; 112],
-    pub texture: Option<GuestTexturePlan>,
-    pub viewport: [f32; 4],
-    pub scissor: [i32; 4],
-    pub state: JudgedState,
-}
-
-/// One guest scene as judged whole: extent, clear and
-/// draws in submission order.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GuestScenePlan {
-    pub width: u32,
-    pub height: u32,
-    pub clear: [f32; 4],
-    pub draws: Vec<GuestDrawPlan>,
-}
-
-/// Most guest draws one scene records: the descriptor
-/// pool is sized from the draw count, and a scene past
-/// this refuses whole instead of growing it without
-/// bound.
-pub const MAX_GUEST_DRAWS: usize = 64;
-
-/// Most guest pipelines the cache holds before clearing
-/// whole between scenes.
-pub const MAX_GUEST_PIPELINES: usize = 256;
-
-/// Judge a guest plan whole before recording: extent
-/// inside the device limit, every count exact, and the
-/// state the colour-only pass can spell (no depth or
-/// stencil test, a blend attachment present). The guest
-/// judgement upstream already proved these; this check
-/// is the recorder refusing a plan it cannot spell,
-/// whoever built it.
-pub fn judge_guest_plan(
-    plan: &GuestScenePlan,
-    max_image_dimension_2d: u32,
-) -> Result<(), PlanRefusal> {
-    if plan.width == 0
-        || plan.height == 0
-        || plan.width > max_image_dimension_2d
-        || plan.height > max_image_dimension_2d
-    {
-        return Err(PlanRefusal::Extent);
-    }
-    if plan.draws.len() > MAX_GUEST_DRAWS {
-        return Err(PlanRefusal::TooManyTextured);
-    }
-    if !plan.clear.iter().all(|value| value.is_finite()) {
-        return Err(PlanRefusal::NonFinite);
-    }
-    for draw in &plan.draws {
-        let state = &draw.state;
-        if state.depth.test_enable
-            || state.depth.write_enable
-            || state.stencil.test_enable
-            || state.blend.is_none()
-            || state.colour_masked_off
-        {
-            return Err(PlanRefusal::GuestShape);
-        }
-        if draw.words.is_empty()
-            || draw.stride == 0
-            || draw.vertices.is_empty()
-            || !draw.vertices.len().is_multiple_of(draw.stride as usize)
-            || draw.indices.is_empty()
-            || !draw.indices.len().is_multiple_of(3)
-            || draw
-                .attributes
-                .iter()
-                .any(|(_, offset)| u64::from(*offset) + 16 > u64::from(draw.stride))
-            || draw.viewport.iter().any(|value| !value.is_finite())
-            || draw.scissor[2] < 0
-            || draw.scissor[3] < 0
-        {
-            return Err(PlanRefusal::GuestShape);
-        }
-        if let Some(texture) = &draw.texture {
-            let wanted = u64::from(texture.width)
-                .checked_mul(u64::from(texture.height))
-                .and_then(|count| count.checked_mul(4));
-            if texture.width == 0
-                || texture.height == 0
-                || wanted != Some(texture.texels.len() as u64)
-            {
-                return Err(PlanRefusal::TexelCount);
-            }
-        }
-    }
-    Ok(())
-}
+use super::super::texture::AddressMode;
+use super::guest_pass::{
+    GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_PIPELINES, judge_guest_plan,
+};
+use super::{Recorder, RecorderError, colour_range};
 
 /// One cached guest pipeline with the set layouts it was
 /// created against. The words' `Arc` stands in the entry
@@ -176,11 +68,28 @@ struct GuestPipelineKey {
     blend_enable: bool,
     blend_words: [u32; 6],
     write_mask: u32,
+    samples: u32,
+    depth_word: u32,
+    depth_words: [u32; 4],
+    bias_bits: [u32; 3],
+    stencil_test: bool,
+    stencil_faces: [[u32; 6]; 2],
 }
 
 impl GuestPipelineKey {
-    fn of(draw: &GuestDrawPlan) -> Self {
+    fn of(plan: &GuestScenePlan, draw: &GuestDrawPlan) -> Self {
         let blend = draw.state.blend.expect("judged plan");
+        let depth = draw.state.depth;
+        let face = |face: super::super::state::StencilFace| {
+            [
+                face.fail.word(),
+                face.pass.word(),
+                face.depth_fail.word(),
+                face.compare.word(),
+                face.compare_mask,
+                face.write_mask,
+            ]
+        };
         Self {
             words_at: draw.words.as_ptr() as usize,
             words_len: draw.words.len(),
@@ -194,6 +103,24 @@ impl GuestPipelineKey {
             blend_enable: blend.enable,
             blend_words: draw.state.blend_words(),
             write_mask: blend.write_mask,
+            samples: plan.samples,
+            depth_word: plan.depth.map_or(0, |depth| depth.format.word()),
+            depth_words: [
+                u32::from(depth.test_enable),
+                u32::from(depth.write_enable),
+                depth.compare.word(),
+                u32::from(depth.bias_enable),
+            ],
+            bias_bits: [
+                depth.bias_constant.to_bits(),
+                depth.bias_slope.to_bits(),
+                depth.bias_clamp.to_bits(),
+            ],
+            stencil_test: draw.state.stencil.test_enable,
+            stencil_faces: [
+                face(draw.state.stencil.front),
+                face(draw.state.stencil.back),
+            ],
         }
     }
 }
@@ -233,7 +160,12 @@ impl Recorder {
         self.guest_pipelines.len()
     }
 
-    fn guest_pipeline(&mut self, draw: &GuestDrawPlan) -> Result<usize, RecorderError> {
+    fn guest_pipeline(
+        &mut self,
+        plan: &GuestScenePlan,
+        pass: vk::RenderPass,
+        draw: &GuestDrawPlan,
+    ) -> Result<usize, RecorderError> {
         // The cache is bounded: at the cap it clears whole
         // between scenes (execution is synchronous, so no
         // recorded work reads a cleared pipeline).
@@ -248,7 +180,7 @@ impl Recorder {
                 }
             }
         }
-        let key = GuestPipelineKey::of(draw);
+        let key = GuestPipelineKey::of(plan, draw);
         if let Some(at) = self
             .guest_pipelines
             .iter()
@@ -361,81 +293,95 @@ impl Recorder {
                     .offset(*offset)
             })
             .collect();
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(module)
+                .name(c"vs_main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(module)
+                .name(c"fs_main"),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&bindings_in)
+            .vertex_attribute_descriptions(&attributes);
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        // The stencil references bind per draw where the
+        // depth attachment stands; viewport and scissor
+        // always do.
+        let mut dynamic = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        if plan.depth.is_some() {
+            dynamic.push(vk::DynamicState::STENCIL_REFERENCE);
+        }
+        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(draw.state.depth.clamp_enable)
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::from_raw(draw.state.cull.word()))
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .depth_bias_enable(draw.state.depth.bias_enable)
+            .depth_bias_constant_factor(draw.state.depth.bias_constant)
+            .depth_bias_clamp(draw.state.depth.bias_clamp)
+            .depth_bias_slope_factor(draw.state.depth.bias_slope)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(
+            vk::SampleCountFlags::from_raw(sample_flag_word(plan.samples)),
+        );
+        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(blend.enable)
+            .src_color_blend_factor(vk::BlendFactor::from_raw(blend.colour.src.word() as i32))
+            .dst_color_blend_factor(vk::BlendFactor::from_raw(blend.colour.dst.word() as i32))
+            .color_blend_op(vk::BlendOp::from_raw(blend.colour.op.word() as i32))
+            .src_alpha_blend_factor(vk::BlendFactor::from_raw(blend.alpha.src.word() as i32))
+            .dst_alpha_blend_factor(vk::BlendFactor::from_raw(blend.alpha.dst.word() as i32))
+            .alpha_blend_op(vk::BlendOp::from_raw(blend.alpha.op.word() as i32))
+            .color_write_mask(vk::ColorComponentFlags::from_raw(blend.write_mask))];
+        let colour_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+        let face = |face: super::super::state::StencilFace| {
+            vk::StencilOpState::default()
+                .fail_op(vk::StencilOp::from_raw(face.fail.word() as i32))
+                .pass_op(vk::StencilOp::from_raw(face.pass.word() as i32))
+                .depth_fail_op(vk::StencilOp::from_raw(face.depth_fail.word() as i32))
+                .compare_op(vk::CompareOp::from_raw(face.compare.word() as i32))
+                .compare_mask(face.compare_mask)
+                .write_mask(face.write_mask)
+                .reference(face.reference)
+        };
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(draw.state.depth.test_enable)
+            .depth_write_enable(draw.state.depth.write_enable)
+            .depth_compare_op(vk::CompareOp::from_raw(
+                draw.state.depth.compare.word() as i32
+            ))
+            .depth_bounds_test_enable(false)
+            .stencil_test_enable(draw.state.stencil.test_enable)
+            .front(face(draw.state.stencil.front))
+            .back(face(draw.state.stencil.back))
+            .min_depth_bounds(0.0)
+            .max_depth_bounds(1.0);
+        let mut info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&rasterization)
+            .multisample_state(&multisample)
+            .color_blend_state(&colour_blend)
+            .layout(layout)
+            .render_pass(pass);
+        if plan.depth.is_some() {
+            info = info.depth_stencil_state(&depth_stencil);
+        }
         let created = unsafe {
-            self.device.create_graphics_pipelines(
-                vk::PipelineCache::null(),
-                &[vk::GraphicsPipelineCreateInfo::default()
-                    .stages(&[
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::VERTEX)
-                            .module(module)
-                            .name(c"vs_main"),
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::FRAGMENT)
-                            .module(module)
-                            .name(c"fs_main"),
-                    ])
-                    .vertex_input_state(
-                        &vk::PipelineVertexInputStateCreateInfo::default()
-                            .vertex_binding_descriptions(&bindings_in)
-                            .vertex_attribute_descriptions(&attributes),
-                    )
-                    .input_assembly_state(
-                        &vk::PipelineInputAssemblyStateCreateInfo::default()
-                            .topology(vk::PrimitiveTopology::TRIANGLE_LIST),
-                    )
-                    .viewport_state(
-                        &vk::PipelineViewportStateCreateInfo::default()
-                            .viewport_count(1)
-                            .scissor_count(1),
-                    )
-                    .dynamic_state(
-                        &vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[
-                            vk::DynamicState::VIEWPORT,
-                            vk::DynamicState::SCISSOR,
-                        ]),
-                    )
-                    .rasterization_state(
-                        &vk::PipelineRasterizationStateCreateInfo::default()
-                            .depth_clamp_enable(draw.state.depth.clamp_enable)
-                            .polygon_mode(vk::PolygonMode::FILL)
-                            .cull_mode(vk::CullModeFlags::from_raw(draw.state.cull.word()))
-                            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-                            .line_width(1.0),
-                    )
-                    .multisample_state(
-                        &vk::PipelineMultisampleStateCreateInfo::default()
-                            .rasterization_samples(vk::SampleCountFlags::TYPE_1),
-                    )
-                    .color_blend_state(
-                        &vk::PipelineColorBlendStateCreateInfo::default().attachments(&[
-                            vk::PipelineColorBlendAttachmentState::default()
-                                .blend_enable(blend.enable)
-                                .src_color_blend_factor(vk::BlendFactor::from_raw(
-                                    blend.colour.src.word() as i32,
-                                ))
-                                .dst_color_blend_factor(vk::BlendFactor::from_raw(
-                                    blend.colour.dst.word() as i32,
-                                ))
-                                .color_blend_op(
-                                    vk::BlendOp::from_raw(blend.colour.op.word() as i32),
-                                )
-                                .src_alpha_blend_factor(vk::BlendFactor::from_raw(
-                                    blend.alpha.src.word() as i32,
-                                ))
-                                .dst_alpha_blend_factor(vk::BlendFactor::from_raw(
-                                    blend.alpha.dst.word() as i32,
-                                ))
-                                .alpha_blend_op(vk::BlendOp::from_raw(blend.alpha.op.word() as i32))
-                                .color_write_mask(vk::ColorComponentFlags::from_raw(
-                                    blend.write_mask,
-                                )),
-                        ]),
-                    )
-                    .layout(layout)
-                    .render_pass(self.render_pass)],
-                None,
-            )
+            self.device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
         };
         unsafe { self.device.destroy_shader_module(module, None) };
         let pipeline = match created {
@@ -551,7 +497,7 @@ impl Recorder {
     /// exact. A refused plan records and submits nothing.
     pub fn execute_guest(&mut self, plan: &GuestScenePlan) -> Result<Vec<u8>, RecorderError> {
         judge_guest_plan(plan, self.max_image_dimension_2d).map_err(RecorderError::Refused)?;
-        self.ensure_target(plan.width, plan.height)?;
+        let pass = self.ensure_guest_target(plan)?;
 
         let draws = plan.draws.len() as u32;
         let pool = unsafe {
@@ -579,7 +525,7 @@ impl Recorder {
         let mut objects: Vec<GuestObjects> = Vec::new();
         let mut built = Ok(());
         for draw in &plan.draws {
-            match self.guest_objects(pool, draw) {
+            match self.guest_objects(pool, plan, pass, draw) {
                 Ok(built_draw) => objects.push(built_draw),
                 Err(why) => {
                     built = Err(why);
@@ -623,9 +569,11 @@ impl Recorder {
     fn guest_objects(
         &mut self,
         pool: vk::DescriptorPool,
+        plan: &GuestScenePlan,
+        pass: vk::RenderPass,
         draw: &GuestDrawPlan,
     ) -> Result<GuestObjects, RecorderError> {
-        let pipeline = self.guest_pipeline(draw)?;
+        let pipeline = self.guest_pipeline(plan, pass, draw)?;
         let set_layouts = self.guest_pipelines[pipeline].set_layouts;
         let sets: [vk::DescriptorSet; 4] = unsafe {
             self.device.allocate_descriptor_sets(
@@ -722,7 +670,16 @@ impl Recorder {
         plan: &GuestScenePlan,
         objects: &[GuestObjects],
     ) -> Result<Vec<u8>, RecorderError> {
-        let target = self.target.as_ref().expect("target ensured");
+        let target = self.guest_target.as_ref().expect("guest target ensured");
+        let pass = self
+            .guest_passes
+            .iter()
+            .find(|held| {
+                held.samples == plan.samples
+                    && held.depth_format == plan.depth.map(|depth| depth.format)
+            })
+            .expect("guest pass ensured")
+            .pass;
         let (width, height) = (plan.width, plan.height);
         let barrier = |image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout| {
             vk::ImageMemoryBarrier::default()
@@ -792,6 +749,28 @@ impl Recorder {
                     );
                     self.scene.note_prerender_op()?;
                 }
+                // Every attachment starts undefined: the
+                // pass clears colour and depth and the
+                // resolve overwrites whole, so nothing
+                // prior is read.
+                let mut colour_barriers = vec![
+                    barrier(
+                        target.colour.0,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    )
+                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+                ];
+                if let Some(resolve) = &target.resolve {
+                    colour_barriers.push(
+                        barrier(
+                            resolve.0,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        )
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+                    );
+                }
                 self.device.cmd_pipeline_barrier(
                     self.prerender,
                     vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -799,13 +778,38 @@ impl Recorder {
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
-                    &[barrier(
-                        target.image,
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    )
-                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)],
+                    &colour_barriers,
                 );
+                if let (Some(depth), Some(image)) = (&plan.depth, &target.depth) {
+                    self.device.cmd_pipeline_barrier(
+                        self.prerender,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[vk::ImageMemoryBarrier::default()
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(image.0)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::from_raw(
+                                    depth.format.aspect_word(),
+                                ),
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .dst_access_mask(
+                                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                            )],
+                    );
+                }
                 self.device.end_command_buffer(self.prerender)?;
             }
             self.scene.note_prerender_op()?;
@@ -813,20 +817,36 @@ impl Recorder {
             unsafe {
                 self.device
                     .begin_command_buffer(self.render, &vk::CommandBufferBeginInfo::default())?;
+                let mut clears = vec![vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: plan.clear,
+                    },
+                }];
+                if let Some(depth) = &plan.depth {
+                    clears.push(vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: depth.clear_depth,
+                            stencil: depth.clear_stencil,
+                        },
+                    });
+                }
+                if plan.samples > 1 {
+                    // The resolve overwrites every texel;
+                    // its clear value is never read.
+                    clears.push(vk::ClearValue {
+                        color: vk::ClearColorValue { float32: [0.0; 4] },
+                    });
+                }
                 self.device.cmd_begin_render_pass(
                     self.render,
                     &vk::RenderPassBeginInfo::default()
-                        .render_pass(self.render_pass)
+                        .render_pass(pass)
                         .framebuffer(target.framebuffer)
                         .render_area(vk::Rect2D {
                             offset: vk::Offset2D { x: 0, y: 0 },
                             extent: vk::Extent2D { width, height },
                         })
-                        .clear_values(&[vk::ClearValue {
-                            color: vk::ClearColorValue {
-                                float32: plan.clear,
-                            },
-                        }]),
+                        .clear_values(&clears),
                     vk::SubpassContents::INLINE,
                 );
             }
@@ -861,6 +881,18 @@ impl Recorder {
                             },
                         }],
                     );
+                    if plan.depth.is_some() {
+                        self.device.cmd_set_stencil_reference(
+                            self.render,
+                            vk::StencilFaceFlags::FRONT,
+                            draw.state.stencil.references.0,
+                        );
+                        self.device.cmd_set_stencil_reference(
+                            self.render,
+                            vk::StencilFaceFlags::BACK,
+                            draw.state.stencil.references.1,
+                        );
+                    }
                     self.device.cmd_bind_pipeline(
                         self.render,
                         vk::PipelineBindPoint::GRAPHICS,
@@ -897,6 +929,10 @@ impl Recorder {
                 self.device.cmd_end_render_pass(self.render);
             }
             self.scene.end_pass()?;
+            // The picture read back is the resolve image
+            // where multisampled, the colour image itself
+            // at one sample.
+            let picture = target.resolve.as_ref().unwrap_or(&target.colour).0;
             unsafe {
                 self.device.cmd_pipeline_barrier(
                     self.render,
@@ -906,7 +942,7 @@ impl Recorder {
                     &[],
                     &[],
                     &[barrier(
-                        target.image,
+                        picture,
                         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     )
@@ -915,7 +951,7 @@ impl Recorder {
                 );
                 self.device.cmd_copy_image_to_buffer(
                     self.render,
-                    target.image,
+                    picture,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     target.readback,
                     &[vk::BufferImageCopy::default()

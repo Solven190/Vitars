@@ -99,9 +99,10 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    vertex, texture, state, MSAA, retained, uniforms, \
                    pipeline, destination input and clip-w shapes",
         owed: "one eligible guest scene shape compares byte for \
-               byte (clear, solid, textured, blended, multi-draw); \
-               depth, MSAA, retained and destination shapes have \
-               no guest picture compared yet",
+               byte (clear, solid, textured, blended, multi-draw, \
+               depth, stencil, multisample resolve); retained \
+               and destination shapes have no guest picture \
+               compared yet",
     },
     SwapGate {
         name: "guest scene submission and recording",
@@ -115,13 +116,24 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    state, transform, clip and uniform plans, \
                    guest SPIR-V pipelines cached, prerender \
                    uploads, fence submission, exact readback, \
-                   whole-scene refusal before anything records",
-        owed: "the rest of the guest shape: depth and stencil \
-               attachments, MSAA, retained colour and depth, \
-               destination input, memory and store windows, \
-               vertex samplers, more attribute formats and \
-               sampler units, chains of scenes, and wiring \
-               into the Android frame loop",
+                   whole-scene refusal before anything records; \
+                   the shape now stands depth and stencil \
+                   attachments cleared to the guest values and \
+                   multisample colour resolving in-pass, \
+                   pixel-exact on lavapipe for depth order, \
+                   masked depth write, reversed clear, bias, \
+                   stencil and two-sided stencil, and 4x \
+                   resolve with depth and texture (lavapipe \
+                   carries no 2x framebuffer count, so both \
+                   renderers refuse that count as TargetMsaa \
+                   and the verdicts agree)",
+        owed: "the rest of the guest shape: retained colour \
+               and depth with the raw multisample grid and \
+               depth load and store, destination input, \
+               memory and store windows, vertex samplers, \
+               more attribute formats and sampler units, \
+               chains of scenes, and wiring into the \
+               Android frame loop",
     },
     SwapGate {
         name: "present",

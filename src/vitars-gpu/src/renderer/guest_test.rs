@@ -9,7 +9,9 @@
 //! drew nothing.
 
 use super::*;
-use crate::vulkan::oracle_fixtures::{draw, knob_read_lock, open_device, scene, textured_draw};
+use crate::vulkan::oracle_fixtures::{
+    draw, knob_read_lock, open_device, scene, textured_draw, vertices_at,
+};
 use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
 use vitars_platform::gpu::{GxmDraw, RegionClip, SCE_GXM_VIEWPORT_DISABLED};
 
@@ -151,12 +153,36 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
 
-    // The oracle draw as captured writes depth: outside
-    // this slice, named, and no slot or scene stands.
-    let depth = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    // A raw multisample grid and a retained depth surface
+    // are past this slice, named, and no slot or scene
+    // stands for either.
+    let mut raw = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    raw.target.as_mut().expect("target").multisample = 1;
     assert!(matches!(
-        guest.execute_scene(&depth, [0.0; 4]),
-        Err(GuestError::Unsupported("draw tests or writes depth"))
+        guest.execute_scene(&raw, [0.0; 4]),
+        Err(GuestError::Unsupported(
+            "target stores a raw multisample grid"
+        ))
+    ));
+    let mut retained = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    retained.depth_addr = 0x4000;
+    assert!(matches!(
+        guest.execute_scene(&retained, [0.0; 4]),
+        Err(GuestError::Unsupported(
+            "scene names a retained depth surface"
+        ))
+    ));
+    // An unknown multisample mode refuses under the
+    // eligibility contract's own family.
+    let mut unknown = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    unknown.target.as_mut().expect("target").multisample = 3;
+    unknown.target.as_mut().expect("target").msaa_downscale = true;
+    assert!(matches!(
+        guest.execute_scene(&unknown, [0.0; 4]),
+        Err(GuestError::Refused {
+            reason: IneligibleReason::TargetMsaa,
+            ..
+        })
     ));
     // No target refuses under the eligibility contract's
     // own family, the name the proven renderer uses.
@@ -179,7 +205,7 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
         Err(GuestError::Unsupported("texture is not single-level RGBA8"))
     ));
     assert_eq!(guest.scenes_recorded(), 0);
-    assert_eq!(guest.scenes_refused(), 3);
+    assert_eq!(guest.scenes_refused(), 5);
     assert_eq!(guest.frames_held(), 0);
 
     // The recorder still records the next eligible scene
@@ -190,6 +216,241 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
         .expect("after refusals");
     assert_eq!(recorded, proven_pixels(&device, &shape, [0.0; 4]));
     assert_eq!(guest.scenes_recorded(), 1);
+}
+
+/// Depth, stencil and MSAA guest scenes, byte for byte
+/// against the proven renderer: the attachments this
+/// slice wires, each shape spelled so its state decides
+/// the picture (a later draw rejected by depth or
+/// stencil, a diagonal edge resolved from samples), so
+/// equality cannot pass on a clear alone.
+#[test]
+fn depth_stencil_and_msaa_scenes_record_pixel_exact_against_the_proven() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let at_depth = |colour: [f32; 4], z: f32| {
+        let mut d = draw(colour);
+        d.gxp.as_mut().expect("gxp").vertices = vertices_at(
+            [
+                [-1.0, -1.0, z, 1.0],
+                [3.0, -1.0, z, 1.0],
+                [-1.0, 3.0, z, 1.0],
+            ],
+            colour,
+        )
+        .into();
+        d
+    };
+    let diagonal = |colour: [f32; 4]| {
+        let mut d = draw(colour);
+        d.gxp.as_mut().expect("gxp").vertices = vertices_at(
+            [
+                [-1.0, -1.0, 0.0, 1.0],
+                [1.0, -1.0, 0.0, 1.0],
+                [-1.0, 1.0, 0.0, 1.0],
+            ],
+            colour,
+        )
+        .into();
+        d
+    };
+    let mut shapes: Vec<(&str, RenderScene)> = Vec::new();
+    // Depth order as captured: green near, red far behind
+    // it, the far draw rejected whole.
+    shapes.push((
+        "depth order",
+        scene(vec![
+            at_depth([0.0, 1.0, 0.0, 1.0], -1.0),
+            at_depth([1.0, 0.0, 0.0, 1.0], 1.0),
+        ]),
+    ));
+    // Colour masked off, depth written: the near draw
+    // paints nothing and still occludes the far one.
+    let mut masked = at_depth([1.0, 1.0, 1.0, 1.0], -1.0);
+    masked.gxp.as_mut().expect("gxp").blend_state[0] = 0;
+    shapes.push((
+        "masked depth write",
+        scene(vec![masked, at_depth([1.0, 0.0, 0.0, 1.0], 1.0)]),
+    ));
+    // Reversed clear with a greater test: the guest clear
+    // value decides, not a fixed far plane.
+    let mut reversed = at_depth([0.0, 0.0, 1.0, 1.0], 0.0);
+    reversed.gxp.as_mut().expect("gxp").depth_func = 4 << 22;
+    let mut reversed_scene = scene(vec![reversed]);
+    reversed_scene.depth_clear = 0.0;
+    shapes.push(("reversed depth clear", reversed_scene));
+    // Depth bias on coplanar draws.
+    let mut biased = at_depth([1.0, 0.0, 0.0, 1.0], 0.0);
+    biased.gxp.as_mut().expect("gxp").depth_bias = (0, -8);
+    shapes.push((
+        "depth bias",
+        scene(vec![at_depth([0.0, 1.0, 0.0, 1.0], 0.0), biased]),
+    ));
+    // Stencil mark then paint only where marked, the
+    // oracle shape: colour masked mark replaces the
+    // stencil, paint tests equal against it.
+    let mut mark = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = mark.gxp.as_mut().expect("gxp");
+        gxp.blend_state[0] = 0;
+        gxp.depth_write = false;
+        gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 1, 0, 2, 0, 0, 0xff, 0xff, 1];
+    }
+    let mut paint = draw([0.0, 1.0, 0.0, 1.0]);
+    paint.gxp.as_mut().expect("gxp").stencil = [
+        2 << 25,
+        0,
+        0,
+        0,
+        0xff,
+        0xff,
+        1,
+        2 << 25,
+        0,
+        0,
+        0,
+        0xff,
+        0xff,
+        1,
+    ];
+    shapes.push(("stencil", scene(vec![mark, paint])));
+    // Two-sided stencil: the paint triangle winds the
+    // other way, so its back face decides, with a
+    // reference only the back spelling names.
+    let mut mark = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = mark.gxp.as_mut().expect("gxp");
+        gxp.blend_state[0] = 0;
+        gxp.depth_write = false;
+        gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 1, 0, 2, 0, 0, 0xff, 0xff, 1];
+    }
+    let mut back_paint = draw([0.0, 1.0, 0.0, 1.0]);
+    {
+        let gxp = back_paint.gxp.as_mut().expect("gxp");
+        gxp.vertices = vertices_at(
+            [
+                [-1.0, -1.0, 0.0, 1.0],
+                [-1.0, 3.0, 0.0, 1.0],
+                [3.0, -1.0, 0.0, 1.0],
+            ],
+            [0.0, 1.0, 0.0, 1.0],
+        )
+        .into();
+        gxp.two_sided = true;
+        gxp.stencil = [
+            2 << 25,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            7,
+            2 << 25,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            1,
+        ];
+    }
+    back_paint.two_sided = true;
+    back_paint.stencil = back_paint.gxp.as_ref().expect("gxp").stencil;
+    shapes.push(("two-sided stencil", scene(vec![mark, back_paint])));
+    // MSAA resolve over a diagonal edge at the count
+    // this device carries, depthless so the colour count
+    // alone decides, then with depth and a textured draw
+    // beside. The other guest count's verdict agreement
+    // stands below, where a device short of it refuses
+    // on both sides.
+    let mut msaa = scene(vec![eligible(diagonal([1.0, 0.0, 0.0, 1.0]))]);
+    {
+        let target = msaa.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    shapes.push(("msaa 4x resolve", msaa));
+    let mut msaa_depth = scene(vec![
+        at_depth([0.0, 1.0, 0.0, 1.0], -1.0),
+        diagonal([1.0, 0.0, 0.0, 1.0]),
+    ]);
+    {
+        let target = msaa_depth.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    shapes.push(("msaa depth", msaa_depth));
+    let mut msaa_textured = scene(vec![eligible(textured_draw(2, 0.0, 1.0))]);
+    {
+        let target = msaa_textured.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    shapes.push(("msaa textured", msaa_textured));
+
+    for (name, shape) in &shapes {
+        let recorded = guest
+            .execute_scene(shape, [0.0, 0.0, 0.0, 1.0])
+            .unwrap_or_else(|why| panic!("{name} records: {why:?}"));
+        let proven = proven_pixels(&device, shape, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(recorded, proven, "{name} pixels");
+        assert_eq!(guest.frames_held(), 0, "{name} slot released");
+    }
+    assert_eq!(guest.scenes_recorded(), shapes.len() as u64);
+    assert_eq!(guest.scenes_refused(), 0);
+
+    // The 2x guest count, depthless and with depth, on a
+    // device whose framebuffer or depth formats stop
+    // short of it refuses under the same family on both
+    // renderers; where the device carries it, both draw
+    // the same picture. Either way the verdicts agree,
+    // never one drawing alone.
+    let mut renderer = GxmSceneRenderer::new(&device);
+    for (name, shape) in [
+        (
+            "msaa 2x resolve",
+            scene(vec![eligible(diagonal([1.0, 0.0, 0.0, 1.0]))]),
+        ),
+        (
+            "msaa 2x depth",
+            scene(vec![diagonal([1.0, 0.0, 0.0, 1.0])]),
+        ),
+    ] {
+        let mut shape = shape;
+        {
+            let target = shape.target.as_mut().expect("target");
+            target.multisample = 1;
+            target.msaa_downscale = true;
+        }
+        let proven = renderer
+            .draw_scene(&device, &shape, [0.0, 0.0, 0.0, 1.0])
+            .expect("proven msaa verdict");
+        match guest.execute_scene(&shape, [0.0, 0.0, 0.0, 1.0]) {
+            Ok(recorded) => assert_eq!(recorded, drawn_pixels(proven), "{name} pixels"),
+            Err(GuestError::Refused { reason, .. }) => {
+                assert_eq!(reason, IneligibleReason::TargetMsaa, "{name}");
+                assert!(
+                    matches!(
+                        proven,
+                        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+                    ),
+                    "{name} proven verdict"
+                );
+            }
+            Err(why) => panic!("{name} verdict: {why:?}"),
+        }
+    }
+    eprintln!("{}", guest.summary());
+}
+
+fn drawn_pixels(outcome: GxmSceneOutcome) -> Vec<u8> {
+    match outcome {
+        GxmSceneOutcome::Drawn(pixels) => pixels,
+        GxmSceneOutcome::Ineligible(reason) => {
+            panic!("guest pixel shape refused: {}", reason.as_str())
+        }
+    }
 }
 
 /// Speed shape, run explicitly: the same eligible guest
@@ -225,6 +486,41 @@ fn bench_guest_scene_against_proven() {
     let proven_elapsed = start.elapsed();
     eprintln!(
         "guest scene x{rounds}: refounded {:?} ({:?}/scene), proven {:?} ({:?}/scene); {}",
+        guest_elapsed,
+        guest_elapsed / rounds,
+        proven_elapsed,
+        proven_elapsed / rounds,
+        guest.summary()
+    );
+
+    // The same bench over the depth and MSAA attachments:
+    // depth-writing draws resolving from four samples.
+    let mut shape = scene(vec![
+        draw([0.25, 0.5, 0.75, 1.0]),
+        textured_draw(2, 0.0, 1.0),
+    ]);
+    {
+        let target = shape.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    guest.execute_scene(&shape, [0.0; 4]).expect("warmup msaa");
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest
+            .execute_scene(&shape, [0.0; 4])
+            .expect("bench guest msaa");
+    }
+    let guest_elapsed = start.elapsed();
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        renderer
+            .draw_scene(&device, &shape, [0.0; 4])
+            .expect("bench proven msaa");
+    }
+    let proven_elapsed = start.elapsed();
+    eprintln!(
+        "guest depth+msaa scene x{rounds}: refounded {:?} ({:?}/scene),          proven {:?} ({:?}/scene); {}",
         guest_elapsed,
         guest_elapsed / rounds,
         proven_elapsed,

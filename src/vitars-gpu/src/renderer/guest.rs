@@ -8,15 +8,22 @@
 //! path serves refused chains, and Dynarmic is untouched.
 //!
 //! The shape, stated exactly. A scene with a tight RGBA8
-//! colour target (no gamma, no MSAA, no retained depth or
-//! colour claim) and up to [`MAX_GUEST_DRAWS`] draws, each
-//! a guest-shader triangle list whose state the colour-only
-//! pass spells whole: fragment program enabled, no depth
-//! test or write (always, no write), default stencil, no
-//! depth bias, judged blend and cull, two vec4-float
+//! colour target (no gamma, no retained depth or colour
+//! claim; multisampled where the stored picture is the
+//! resolve, at the count the anti-aliasing setting judges)
+//! and up to [`MAX_GUEST_DRAWS`] draws, each a
+//! guest-shader triangle list whose state the attachments
+//! spell whole: fragment program enabled, judged depth
+//! test, write and bias and stencil on either face over a
+//! depth-stencil attachment cleared to the guest values
+//! where any draw needs one (no attachment where none
+//! does), judged blend and cull, two vec4-float
 //! attributes, no memory or store windows, no destination
 //! read, and at most one fragment sampler bound to a
-//! single-level RGBA8 texture. Every draw is planned by
+//! single-level RGBA8 texture. A target storing raw
+//! multisample samples and a scene naming a retained depth
+//! surface refuse whole by name: their grids and hand-off
+//! are later slices. Every draw is planned by
 //! the module that owns its judgement: `eligibility` over
 //! `facts` first, then `shader` (link, binding shape,
 //! clip fixup, module cache), `vertex` (layout, geometry,
@@ -35,8 +42,8 @@
 //! slot lifecycle the finished renderer pipelines on is
 //! the one exercised here. One scene in flight: present,
 //! chain finish and deferral, readback and writeback to
-//! guest memory, retained surfaces, depth and MSAA
-//! attachments, and guest speed remain owed, and
+//! guest memory, retained surfaces and the raw
+//! multisample grid, and guest speed remain owed, and
 //! `swap_gate` says so. Nothing here is reachable without
 //! the knob, and nothing a phone can see changes.
 
@@ -47,13 +54,18 @@ use super::clip::{ClipFeed, FeedDraw};
 use super::eligibility::judge_final;
 use super::facts::{ExtractionContext, extract};
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
+use super::msaa::{SceneSampleFacts, Setting, guest_spelling, judge_framebuffer};
 use super::recorder::{
-    GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_DRAWS, Recorder, RecorderError,
+    GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_DRAWS, Recorder,
+    RecorderError,
 };
 use super::shader::{
     BindingShape, DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling, guest_bindings,
 };
-use super::state::{ColourKind, DepthFormat, GuestState, SceneState, judge_state};
+use super::state::{
+    ColourKind, DepthFormat, DrawStencil, GuestState, SceneState, StencilNeed, choose_depth_format,
+    depth_clear, draw_needs_depth, judge_state, stencil_needed,
+};
 use super::texture::{
     Claims, Descriptor, MipKnobs, StagingRing, TextureLimits, judge_descriptor, judge_sampler,
 };
@@ -248,13 +260,18 @@ impl GuestRecorder {
         scene: &RenderScene,
         clear: [f32; 4],
     ) -> Result<GuestScenePlan, GuestError> {
+        let msaa_mode = vitars_platform::knobs::msaa_mode();
         let extracted = extract(
             scene,
             &ExtractionContext {
-                msaa_mode: MsaaMode::Off,
+                msaa_mode,
                 diagnostic_knob: diagnostic_knob_set(),
                 single_scene: true,
-                depth_has_stencil: Some(false),
+                // The format choice below reads the device;
+                // extraction leaves the stencil family open
+                // and `judge_state` refuses it by name where
+                // no stencil format is offered.
+                depth_has_stencil: None,
             },
         );
         if let Some(reason) = judge_final(&extracted.facts).reason() {
@@ -269,9 +286,6 @@ impl GuestRecorder {
         if target.format != 0 || target.gamma {
             return Err(unsupported("target is not plain RGBA8 colour"));
         }
-        if target.multisample != 0 || target.msaa_downscale {
-            return Err(unsupported("target is multisampled"));
-        }
         if target.stride_px != target.width {
             return Err(unsupported("target rows are not tight"));
         }
@@ -281,8 +295,92 @@ impl GuestRecorder {
             || scene.zls_control != 0
             || scene.depth_extent.is_some()
         {
-            return Err(unsupported("scene carries a depth surface"));
+            return Err(unsupported("scene names a retained depth surface"));
         }
+        // The sample count whole, in the proven order:
+        // extraction already judged the diagnostic knob,
+        // so the count judgement reads the setting alone.
+        // A raw stored grid refuses by name; the resolve
+        // spelling records.
+        let setting = match msaa_mode {
+            MsaaMode::Native => Setting::Native,
+            MsaaMode::Off => Setting::Off,
+            MsaaMode::Force2 => Setting::Force2,
+            MsaaMode::Force4 => Setting::Force4,
+        };
+        let samples = SceneSampleFacts {
+            draws_anything: !scene.draws.is_empty(),
+            depth_only: false,
+            raw64: false,
+            guest_mode: target.multisample,
+            downscale: target.msaa_downscale,
+        }
+        .judge(|| false, || setting)
+        .map_err(|refusal| GuestError::Refused {
+            reason: refusal.reason,
+            detail: format!("sample detail {}", refusal.detail),
+        })?;
+        if samples > 1 && target.multisample != 0 && !target.msaa_downscale {
+            return Err(unsupported("target stores a raw multisample grid"));
+        }
+        guest_spelling(samples, false, false, false, || false).map_err(|refusal| {
+            GuestError::Refused {
+                reason: refusal.reason,
+                detail: format!("multisample detail {}", refusal.detail),
+            }
+        })?;
+
+        // The depth attachment stands only where a draw
+        // can touch it: a depth test or write, or stencil
+        // state past the guest default. Where none stands
+        // the pass is depthless exactly as before.
+        let stencil = stencil_needed(
+            &StencilNeed {
+                has_draws: !scene.draws.is_empty(),
+                ..StencilNeed::default()
+            },
+            scene.draws.iter().map(|draw| DrawStencil {
+                rasterises: true,
+                stencil: draw.gxp.as_ref().map(|gxp| (gxp.stencil, gxp.two_sided)),
+            }),
+        );
+        let depth_needed = scene.draws.iter().any(|draw| {
+            draw_needs_depth(
+                draw.gxp
+                    .as_ref()
+                    .map(|gxp| (gxp.depth_func, gxp.depth_write)),
+            )
+        });
+        let depthless = !depth_needed && !stencil;
+        // The format chooses whole even where the pass
+        // stands depthless, as the proven planner orders
+        // it: the framebuffer gate reads its stencil plane
+        // either way, and no offered format refuses by
+        // name rather than rasterising at another count.
+        let depth_format = choose_depth_format(stencil, |format| {
+            self.recorder.depth_format_offered(format, samples)
+        })
+        .ok_or_else(|| GuestError::Refused {
+            reason: if samples > 1 {
+                IneligibleReason::TargetMsaa
+            } else {
+                IneligibleReason::ResourceLimit
+            },
+            detail: format!("no depth format attaches at {samples} samples"),
+        })?;
+        let (fb_colour, fb_depth, fb_stencil) = self.recorder.framebuffer_sample_counts();
+        judge_framebuffer(
+            samples,
+            depth_format.has_stencil(),
+            || self.recorder.colour_sample_counts(),
+            fb_colour,
+            fb_depth,
+            fb_stencil,
+        )
+        .map_err(|refusal| GuestError::Refused {
+            reason: refusal.reason,
+            detail: format!("framebuffer detail {}", refusal.detail),
+        })?;
         if scene.draws.len() > MAX_GUEST_DRAWS {
             return Err(unsupported("scene has more draws than one recording holds"));
         }
@@ -311,12 +409,18 @@ impl GuestRecorder {
         };
         let mut draws = Vec::with_capacity(scene.draws.len());
         for draw in &scene.draws {
-            draws.push(self.plan_draw(draw, context, decision)?);
+            draws.push(self.plan_draw(draw, context, decision, depthless, depth_format)?);
         }
         Ok(GuestScenePlan {
             width: target.width,
             height: target.height,
             clear,
+            samples,
+            depth: (!depthless).then_some(GuestDepthPlan {
+                format: depth_format,
+                clear_depth: depth_clear(scene.depth_clear),
+                clear_stencil: u32::from(scene.stencil_clear),
+            }),
             draws,
         })
     }
@@ -326,6 +430,8 @@ impl GuestRecorder {
         draw: &GxmDraw,
         context: SceneTransform,
         decision: super::clip::Decision,
+        depthless: bool,
+        depth_format: DepthFormat,
     ) -> Result<GuestDrawPlan, GuestError> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return Err(unsupported("draw has no guest shader pair"));
@@ -342,12 +448,6 @@ impl GuestRecorder {
         if gxp.primitive != 0 {
             return Err(unsupported("primitive is not a triangle list"));
         }
-        if gxp.depth_write || (gxp.depth_func >> 22) & 0x7 != 7 || gxp.depth_bias != (0, 0) {
-            return Err(unsupported("draw tests or writes depth"));
-        }
-        if draw.two_sided || gxp.two_sided {
-            return Err(unsupported("stencil state is two-sided"));
-        }
         if !gxp.mem_windows.is_empty()
             || !gxp.frag_mem_windows.is_empty()
             || !gxp.frag_store_windows.is_empty()
@@ -361,8 +461,8 @@ impl GuestRecorder {
             return Err(unsupported("more than one fragment sampler is bound"));
         }
 
-        // State: judged whole, then the colour-only pass
-        // must spell it exactly.
+        // State: judged whole against the scene's
+        // attachments; the recorder spells exactly this.
         let state = judge_state(
             &GuestState {
                 blend_state: gxp.blend_state,
@@ -378,9 +478,9 @@ impl GuestRecorder {
             &SceneState {
                 colour: ColourKind::Unorm8,
                 alpha_single: false,
-                depth_format: DepthFormat::D32,
+                depth_format,
                 depth_only: false,
-                depthless: true,
+                depthless,
                 dual_source: false,
                 dest_blend: None,
                 device_depth_clamp: self.recorder.decision().features.depth_clamp,
@@ -390,8 +490,8 @@ impl GuestRecorder {
             reason: refusal.reason,
             detail: format!("state detail {}", refusal.detail),
         })?;
-        if state.stencil.test_enable || state.colour_masked_off || state.blend.is_none() {
-            return Err(unsupported("state needs a depth or stencil attachment"));
+        if state.blend.is_none() {
+            return Err(unsupported("state has no blend attachment"));
         }
 
         // Transform: viewport, scissor and clip factors.

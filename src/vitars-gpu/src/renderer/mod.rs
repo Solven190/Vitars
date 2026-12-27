@@ -135,9 +135,10 @@
 //! `guest` (one eligible guest scene shape planned whole
 //! through the governed shader, vertex, texture, state,
 //! transform, clip and uniform plans and recorded end to
-//! end over the recorder under a frame slot, guest
-//! SPIR-V pipelines cached, whole-scene refusal by name
-//! outside the shape, pixel-exact on lavapipe).
+//! end over the recorder under a frame slot over colour,
+//! depth-stencil and multisample-resolve attachments,
+//! guest SPIR-V pipelines cached, whole-scene refusal by
+//! name outside the shape, pixel-exact on lavapipe).
 //! The shipped default is still the proven direct-Vulkan
 //! renderer, and this module changes nothing a phone can
 //! see: the knob wires shadow judgement on guest chains
