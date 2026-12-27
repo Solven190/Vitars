@@ -8,15 +8,18 @@
 //! where multisampled, depth-stencil beside it where the
 //! plan stands one, operations from the `msaa` and
 //! `state` judgements); `guest_record` records draws into
-//! them. Retained surfaces, raw multisample grids and
-//! depth load or store to guest memory are not spelled
-//! here and refuse upstream by name.
+//! them. Retained colour and depth surfaces and the raw
+//! multisample grid are spelled here as plan identities
+//! and attachment operations; `guest_surface` owns the
+//! retained images themselves. Depth load or store to
+//! guest memory is not spelled here.
 
 use std::sync::Arc;
 
 use ash::vk;
 
-use super::super::msaa::{colour_attachments, sample_flag_word};
+use super::super::msaa::{colour_attachments, grid_scale, sample_flag_word};
+use super::super::retained::{ColourKey, DepthKey};
 use super::super::state::{
     DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
 };
@@ -60,30 +63,55 @@ pub struct GuestDrawPlan {
 }
 
 /// The depth-stencil attachment one guest scene stands,
-/// as judged whole: the chosen format and the guest clear
-/// values the pass loads. No load or store to guest
-/// memory: a retained depth surface is a later slice and
-/// refuses upstream by name.
+/// as judged whole: the chosen format, the guest clear
+/// values a cleared start loads, and the retained
+/// surfaces a FORCE_LOAD starts from and a FORCE_STORE
+/// leaves behind. `load_served` names a load an exact
+/// retained surface answers; a load with nothing retained
+/// starts cleared. No load or store to guest memory is
+/// spelled here.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GuestDepthPlan {
     pub format: DepthFormat,
     pub clear_depth: f32,
     pub clear_stencil: u32,
+    pub load: Option<DepthKey>,
+    pub store: Option<DepthKey>,
+    pub load_served: bool,
+    pub stencil_addr: u32,
 }
 
-/// One guest scene as judged whole: extent, clear, the
-/// sample count the colour attachment rasterises at (one,
-/// two or four, resolving in-pass where multisampled),
-/// the depth-stencil attachment where any draw needs one,
-/// and draws in submission order.
+/// One guest scene as judged whole: raster extent, clear,
+/// the sample count the colour attachment rasterises at
+/// (one, two or four, resolving in-pass where the stored
+/// picture is the resolve), the retained colour identity
+/// at its stored extent (the raw sample grid where `raw`
+/// stands), whether that surface loads instead of
+/// clearing and whether this scene retains its result,
+/// the depth-stencil attachment where the scene stands
+/// one, and draws in submission order. An empty scene
+/// retains nothing and disturbs no retained surface.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestScenePlan {
     pub width: u32,
     pub height: u32,
     pub clear: [f32; 4],
     pub samples: u32,
+    pub colour_key: ColourKey,
+    pub raw: bool,
+    pub load_colour: bool,
+    pub retain_colour: bool,
     pub depth: Option<GuestDepthPlan>,
     pub draws: Vec<GuestDrawPlan>,
+}
+
+impl GuestScenePlan {
+    /// The stored picture's extent: the raw grid where
+    /// the target stores samples, the raster extent
+    /// otherwise.
+    pub fn stored_extent(&self) -> (u32, u32) {
+        (self.colour_key.width, self.colour_key.height)
+    }
 }
 
 /// Most guest draws one scene records: the descriptor
@@ -125,10 +153,47 @@ pub fn judge_guest_plan(
     if !matches!(plan.samples, 1 | 2 | 4) {
         return Err(PlanRefusal::GuestShape);
     }
-    if let Some(depth) = &plan.depth
-        && (!depth.clear_depth.is_finite() || !(0.0..=1.0).contains(&depth.clear_depth))
+    let (scale_x, scale_y) = grid_scale(plan.samples);
+    let stored = if plan.raw {
+        (
+            plan.width.checked_mul(scale_x),
+            plan.height.checked_mul(scale_y),
+        )
+    } else {
+        (Some(plan.width), Some(plan.height))
+    };
+    if (plan.retain_colour && plan.colour_key.addr == 0)
+        || plan.colour_key.format != 0
+        || plan.colour_key.gamma
+        || plan.colour_key.stride_px != plan.colour_key.width
+        || stored.0 != Some(plan.colour_key.width)
+        || stored.1 != Some(plan.colour_key.height)
+        || plan.colour_key.width > max_image_dimension_2d
+        || plan.colour_key.height > max_image_dimension_2d
+        || (plan.raw && plan.samples == 1)
+        || (plan.load_colour && !plan.retain_colour)
+        || (plan.draws.is_empty() && (plan.load_colour || plan.retain_colour))
     {
         return Err(PlanRefusal::GuestShape);
+    }
+    if let Some(depth) = &plan.depth {
+        if !depth.clear_depth.is_finite() || !(0.0..=1.0).contains(&depth.clear_depth) {
+            return Err(PlanRefusal::GuestShape);
+        }
+        let key_spells = |key: DepthKey| {
+            key.addr != 0
+                && key.width == plan.width
+                && key.height == plan.height
+                && key.format_word == depth.format.word() as i32
+                && key.samples == plan.samples
+        };
+        if depth.load.is_some_and(|key| !key_spells(key))
+            || depth.store.is_some_and(|key| !key_spells(key))
+            || (depth.load_served && depth.load.is_none())
+            || (plan.draws.is_empty() && (depth.load.is_some() || depth.store.is_some()))
+        {
+            return Err(PlanRefusal::GuestShape);
+        }
     }
     for draw in &plan.draws {
         let state = &draw.state;
@@ -180,25 +245,11 @@ pub fn judge_guest_plan(
 pub(super) struct GuestPass {
     pub(super) samples: u32,
     pub(super) depth_format: Option<DepthFormat>,
+    pub(super) raw: bool,
+    pub(super) load_colour: bool,
+    pub(super) load_depth: bool,
+    pub(super) store_depth: bool,
     pub(super) pass: vk::RenderPass,
-}
-
-/// The cached guest attachments at one extent and shape,
-/// recreated only when any of the three changes. The
-/// resolve image stands only where multisampled and is
-/// the picture read back; single-sample reads the colour
-/// image itself.
-pub(super) struct GuestTarget {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) samples: u32,
-    pub(super) depth_format: Option<DepthFormat>,
-    pub(super) colour: (vk::Image, vk::DeviceMemory, vk::ImageView),
-    pub(super) resolve: Option<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
-    pub(super) depth: Option<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
-    pub(super) framebuffer: vk::Framebuffer,
-    pub(super) readback: vk::Buffer,
-    pub(super) readback_memory: vk::DeviceMemory,
 }
 
 fn load_op(op: LoadOp) -> vk::AttachmentLoadOp {
@@ -266,6 +317,44 @@ impl Recorder {
         self.framebuffer_counts
     }
 
+    /// Whether the colour format samples at `samples`:
+    /// the sampled feature, and the count the image query
+    /// carries where multisampled. The raw expansion
+    /// loads samples through it.
+    pub(crate) fn colour_sampled_at(&self, samples: u32) -> bool {
+        let features = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, super::FORMAT)
+        }
+        .optimal_tiling_features;
+        features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+            && (samples == 1
+                || self
+                    .image_sample_counts(super::FORMAT, vk::ImageUsageFlags::SAMPLED)
+                    .is_some_and(|mask| mask & (1 << samples) != 0))
+    }
+
+    /// Whether one depth format transfers both ways at
+    /// `samples`, as a hand-off copy between retained and
+    /// transient images needs.
+    pub(crate) fn depth_transfer_offered(&self, format: DepthFormat, samples: u32) -> bool {
+        let vk_format = vk::Format::from_raw(format.word() as i32);
+        let features = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, vk_format)
+        }
+        .optimal_tiling_features;
+        features.contains(
+            vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST,
+        ) && (samples == 1
+            || self
+                .image_sample_counts(
+                    vk_format,
+                    vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+                )
+                .is_some_and(|mask| mask & (1 << samples) != 0))
+    }
+
     fn image_sample_counts(&self, format: vk::Format, usage: vk::ImageUsageFlags) -> Option<u32> {
         let properties = unsafe {
             self.instance.get_physical_device_image_format_properties(
@@ -282,26 +371,31 @@ impl Recorder {
     }
 
     /// The guest pass for one plan shape, created once
-    /// and cached: colour at the plan's count resolving
-    /// in-pass where multisampled, depth beside it where
-    /// the plan stands one, operations from the `msaa`
-    /// and `state` judgements (cleared, nothing loaded,
-    /// samples and depth discarded after the pass, the
-    /// resolved or single-sample colour stored).
-    fn guest_pass(&mut self, plan: &GuestScenePlan) -> Result<vk::RenderPass, RecorderError> {
+    /// and cached by every operation it spells: colour
+    /// loads or clears and resolves in-pass where the
+    /// stored picture is the resolve, a raw grid keeps
+    /// its samples for the expansion instead, and depth
+    /// loads only where a retained surface seeded it and
+    /// stores only where a retained store follows.
+    pub(super) fn guest_pass(&mut self, plan: &GuestScenePlan) -> Result<vk::RenderPass, RecorderError> {
         let depth_format = plan.depth.map(|depth| depth.format);
-        if let Some(held) = self
-            .guest_passes
-            .iter()
-            .find(|held| held.samples == plan.samples && held.depth_format == depth_format)
-        {
+        let load_depth = plan.depth.is_some_and(|depth| depth.load_served);
+        let store_depth = plan.depth.is_some_and(|depth| depth.store.is_some());
+        if let Some(held) = self.guest_passes.iter().find(|held| {
+            held.samples == plan.samples
+                && held.depth_format == depth_format
+                && held.raw == plan.raw
+                && held.load_colour == plan.load_colour
+                && held.load_depth == load_depth
+                && held.store_depth == store_depth
+        }) {
             return Ok(held.pass);
         }
         let colour = colour_attachments(
             plan.samples,
-            false,
+            plan.load_colour,
             true,
-            false,
+            plan.raw,
             false,
             depth_format.is_none(),
         )
@@ -309,8 +403,8 @@ impl Recorder {
         let depth_ops = depth_attachment(&DepthAttachmentFacts {
             depth_only: false,
             depthless: depth_format.is_none(),
-            load_depth: false,
-            store_depth: false,
+            load_depth,
+            store_depth,
             preserve: false,
         });
         let samples = vk::SampleCountFlags::from_raw(sample_flag_word(plan.samples));
@@ -346,7 +440,8 @@ impl Recorder {
                     .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
             );
         }
-        if let Some(resolve) = colour.resolve {
+        let resolve = if plan.raw { None } else { colour.resolve };
+        if let Some(resolve) = resolve {
             debug_assert_eq!(resolve.index as usize, attachments.len());
             attachments.push(
                 vk::AttachmentDescription::default()
@@ -378,9 +473,13 @@ impl Recorder {
         if depth_format.is_some() {
             subpass = subpass.depth_stencil_attachment(&depth_ref);
         }
-        if colour.resolve.is_some() {
+        if resolve.is_some() {
             subpass = subpass.resolve_attachments(&resolve_ref);
         }
+        // The seed, expansion and copy work around the
+        // pass is ordered by explicit barriers in the
+        // prerender and render halves; the pass itself
+        // needs no external dependency beyond them.
         let pass = unsafe {
             self.device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
@@ -392,12 +491,16 @@ impl Recorder {
         self.guest_passes.push(GuestPass {
             samples: plan.samples,
             depth_format,
+            raw: plan.raw,
+            load_colour: plan.load_colour,
+            load_depth,
+            store_depth,
             pass,
         });
         Ok(pass)
     }
 
-    fn guest_image(
+    pub(super) fn guest_image(
         &self,
         format: vk::Format,
         width: u32,
@@ -472,146 +575,4 @@ impl Recorder {
         }
     }
 
-    pub(super) fn destroy_guest_target(&self, target: GuestTarget) {
-        unsafe {
-            self.device.destroy_framebuffer(target.framebuffer, None);
-            self.device.destroy_buffer(target.readback, None);
-            self.device.free_memory(target.readback_memory, None);
-        }
-        self.destroy_guest_image(target.colour);
-        if let Some(resolve) = target.resolve {
-            self.destroy_guest_image(resolve);
-        }
-        if let Some(depth) = target.depth {
-            self.destroy_guest_image(depth);
-        }
-    }
-
-    /// The guest attachments for one plan, cached at its
-    /// extent and shape; the pass they framebuffer
-    /// against comes back beside them.
-    pub(super) fn ensure_guest_target(
-        &mut self,
-        plan: &GuestScenePlan,
-    ) -> Result<vk::RenderPass, RecorderError> {
-        let pass = self.guest_pass(plan)?;
-        let depth_format = plan.depth.map(|depth| depth.format);
-        if self.guest_target.as_ref().is_some_and(|target| {
-            target.width == plan.width
-                && target.height == plan.height
-                && target.samples == plan.samples
-                && target.depth_format == depth_format
-        }) {
-            return Ok(pass);
-        }
-        if let Some(target) = self.guest_target.take() {
-            self.destroy_guest_target(target);
-        }
-        let (width, height) = (plan.width, plan.height);
-        let colour = self.guest_image(
-            super::FORMAT,
-            width,
-            height,
-            plan.samples,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
-            vk::ImageAspectFlags::COLOR,
-        )?;
-        let resolve = if plan.samples > 1 {
-            match self.guest_image(
-                super::FORMAT,
-                width,
-                height,
-                1,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
-                vk::ImageAspectFlags::COLOR,
-            ) {
-                Ok(image) => Some(image),
-                Err(why) => {
-                    self.destroy_guest_image(colour);
-                    return Err(why);
-                }
-            }
-        } else {
-            None
-        };
-        let depth = match depth_format {
-            None => None,
-            Some(format) => match self.guest_image(
-                vk::Format::from_raw(format.word() as i32),
-                width,
-                height,
-                plan.samples,
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-                vk::ImageAspectFlags::from_raw(format.aspect_word()),
-            ) {
-                Ok(image) => Some(image),
-                Err(why) => {
-                    self.destroy_guest_image(colour);
-                    if let Some(resolve) = resolve {
-                        self.destroy_guest_image(resolve);
-                    }
-                    return Err(why);
-                }
-            },
-        };
-        let mut views = vec![colour.2];
-        if let Some(depth) = &depth {
-            views.push(depth.2);
-        }
-        if let Some(resolve) = &resolve {
-            views.push(resolve.2);
-        }
-        let framebuffer = unsafe {
-            self.device.create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(pass)
-                    .attachments(&views)
-                    .width(width)
-                    .height(height)
-                    .layers(1),
-                None,
-            )
-        };
-        let built = framebuffer.and_then(|framebuffer| {
-            match self.host_buffer(
-                u64::from(width) * u64::from(height) * 4,
-                vk::BufferUsageFlags::TRANSFER_DST,
-            ) {
-                Ok(readback) => Ok((framebuffer, readback)),
-                Err(why) => {
-                    unsafe { self.device.destroy_framebuffer(framebuffer, None) };
-                    Err(match why {
-                        RecorderError::Vulkan(result) => result,
-                        _ => vk::Result::ERROR_INITIALIZATION_FAILED,
-                    })
-                }
-            }
-        });
-        let (framebuffer, (readback, readback_memory)) = match built {
-            Ok(built) => built,
-            Err(why) => {
-                self.destroy_guest_image(colour);
-                if let Some(resolve) = resolve {
-                    self.destroy_guest_image(resolve);
-                }
-                if let Some(depth) = depth {
-                    self.destroy_guest_image(depth);
-                }
-                return Err(why.into());
-            }
-        };
-        self.guest_target = Some(GuestTarget {
-            width,
-            height,
-            samples: plan.samples,
-            depth_format,
-            colour,
-            resolve,
-            depth,
-            framebuffer,
-            readback,
-            readback_memory,
-        });
-        Ok(pass)
-    }
 }

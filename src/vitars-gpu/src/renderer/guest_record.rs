@@ -14,13 +14,18 @@
 //!
 //! The pass spells the attachments the plan judged: a
 //! colour attachment at the plan's sample count resolving
-//! into its single-sample image where multisampled, and a
-//! depth-stencil attachment cleared to the guest values
-//! where any draw tests depth or stencil, its operations
-//! read from the `msaa` and `state` judgements rather than
-//! re-derived here. Retained surfaces, raw multisample
-//! grids and depth load or store to guest memory are not
-//! spelled yet and refuse upstream by name.
+//! into its retained single-sample image where the stored
+//! picture is the resolve, expanding onto its retained raw
+//! grid where samples store, seeding its samples from the
+//! retained picture where a scene composes, and a
+//! depth-stencil attachment where any draw tests depth or
+//! stencil or a retained hand-off stands, loaded and
+//! stored as the plan names. Operations read from the
+//! `msaa` and `state` judgements rather than re-derived
+//! here; `guest_surface` owns the retained images and
+//! this file records the seed, expansion and copy work
+//! around the pass. Depth load or store to guest memory
+//! is not spelled yet.
 //!
 //! Pipelines cache by the words' identity beside every
 //! state word creation bakes, so a repeated scene rebinds
@@ -41,6 +46,7 @@ use super::super::texture::AddressMode;
 use super::guest_pass::{
     GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_PIPELINES, judge_guest_plan,
 };
+use super::guest_surface::GuestAttachments;
 use super::{Recorder, RecorderError, colour_range};
 
 /// One cached guest pipeline with the set layouts it was
@@ -493,11 +499,15 @@ impl Recorder {
     }
 
     /// Record one judged guest scene into the command pair,
-    /// submit it behind the fence and read the picture back
-    /// exact. A refused plan records and submits nothing.
+    /// submit it behind the fence and read the stored
+    /// picture back exact: the retained resolve, the raw
+    /// grid, or the clear an empty scene returns. A refused
+    /// plan records and submits nothing; a failed scene
+    /// leaves no retained surface standing as its result.
     pub fn execute_guest(&mut self, plan: &GuestScenePlan) -> Result<Vec<u8>, RecorderError> {
         judge_guest_plan(plan, self.max_image_dimension_2d).map_err(RecorderError::Refused)?;
-        let pass = self.ensure_guest_target(plan)?;
+        let attachments = self.prepare_guest_attachments(plan)?;
+        let pass = attachments.pass;
 
         let draws = plan.draws.len() as u32;
         let pool = unsafe {
@@ -520,7 +530,15 @@ impl Recorder {
                     ]),
                 None,
             )
-        }?;
+        };
+        let pool = match pool {
+            Ok(pool) => pool,
+            Err(why) => {
+                self.fail_guest_surfaces(plan);
+                self.destroy_guest_attachments(attachments);
+                return Err(why.into());
+            }
+        };
 
         let mut objects: Vec<GuestObjects> = Vec::new();
         let mut built = Ok(());
@@ -533,11 +551,17 @@ impl Recorder {
                 }
             }
         }
-        let outcome = built.and_then(|()| self.record_guest(plan, &objects));
+        let outcome = built.and_then(|()| self.record_guest(plan, &attachments, &objects));
         if outcome.is_err() {
             unsafe {
                 let _ = self.device.device_wait_idle();
             }
+            self.fail_guest_surfaces(plan);
+        } else {
+            // The fence completed inside the recording, so
+            // retained order, layouts and invalidation
+            // commit now, before transient objects die.
+            self.commit_guest_surfaces(plan);
         }
         for object in objects {
             if let Some(texture) = object.texture {
@@ -552,6 +576,9 @@ impl Recorder {
         }
         unsafe {
             self.device.destroy_descriptor_pool(pool, None);
+        }
+        self.destroy_guest_attachments(attachments);
+        unsafe {
             let _ = self
                 .device
                 .reset_command_buffer(self.prerender, vk::CommandBufferResetFlags::empty());
@@ -668,27 +695,77 @@ impl Recorder {
     fn record_guest(
         &mut self,
         plan: &GuestScenePlan,
+        attachments: &GuestAttachments,
         objects: &[GuestObjects],
     ) -> Result<Vec<u8>, RecorderError> {
-        let target = self.guest_target.as_ref().expect("guest target ensured");
-        let pass = self
-            .guest_passes
-            .iter()
-            .find(|held| {
-                held.samples == plan.samples
-                    && held.depth_format == plan.depth.map(|depth| depth.format)
-            })
-            .expect("guest pass ensured")
-            .pass;
         let (width, height) = (plan.width, plan.height);
-        let barrier = |image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout| {
+        let barrier = |image: vk::Image,
+                       from: vk::ImageLayout,
+                       to: vk::ImageLayout,
+                       aspect: vk::ImageAspectFlags| {
             vk::ImageMemoryBarrier::default()
                 .old_layout(from)
                 .new_layout(to)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(image)
-                .subresource_range(colour_range())
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+        };
+        let colour_barrier = |image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout| {
+            barrier(image, from, to, vk::ImageAspectFlags::COLOR)
+        };
+        let depth_aspect = plan
+            .depth
+            .map(|depth| vk::ImageAspectFlags::from_raw(depth.format.aspect_word()))
+            .unwrap_or(vk::ImageAspectFlags::DEPTH);
+        let depth_regions = |aspect: vk::ImageAspectFlags| {
+            let mut regions = vec![vk::ImageCopy::default()
+                .src_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .dst_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })];
+            if aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                regions.push(
+                    vk::ImageCopy::default()
+                        .src_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::STENCIL,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .dst_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::STENCIL,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth: 1,
+                        }),
+                );
+            }
+            regions
         };
         self.scene.begin()?;
         let recorded = (|| -> Result<(), RecorderError> {
@@ -707,7 +784,7 @@ impl Recorder {
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
-                        &[barrier(
+                        &[colour_barrier(
                             texture.image,
                             vk::ImageLayout::UNDEFINED,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -739,7 +816,7 @@ impl Recorder {
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
-                        &[barrier(
+                        &[colour_barrier(
                             texture.image,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -749,66 +826,189 @@ impl Recorder {
                     );
                     self.scene.note_prerender_op()?;
                 }
-                // Every attachment starts undefined: the
-                // pass clears colour and depth and the
-                // resolve overwrites whole, so nothing
-                // prior is read.
-                let mut colour_barriers = vec![
-                    barrier(
-                        target.colour.0,
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    )
-                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
-                ];
-                if let Some(resolve) = &target.resolve {
-                    colour_barriers.push(
-                        barrier(
-                            resolve.0,
-                            vk::ImageLayout::UNDEFINED,
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        )
-                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
-                    );
-                }
-                self.device.cmd_pipeline_barrier(
-                    self.prerender,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &colour_barriers,
-                );
-                if let (Some(depth), Some(image)) = (&plan.depth, &target.depth) {
+                // The seed: the retained picture samples
+                // into every attachment sample, then the
+                // main pass loads what the seed wrote.
+                if let (Some(seed), Some((source, layout))) =
+                    (&attachments.seed, attachments.seed_source)
+                {
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::TOP_OF_PIPE,
-                        vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
-                        &[vk::ImageMemoryBarrier::default()
-                            .old_layout(vk::ImageLayout::UNDEFINED)
-                            .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .image(image.0)
-                            .subresource_range(vk::ImageSubresourceRange {
-                                aspect_mask: vk::ImageAspectFlags::from_raw(
-                                    depth.format.aspect_word(),
-                                ),
-                                base_mip_level: 0,
-                                level_count: 1,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })
+                        &[colour_barrier(
+                            source,
+                            layout,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        )
+                        .src_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    );
+                    self.record_aux(self.prerender, seed);
+                    self.device.cmd_pipeline_barrier(
+                        self.prerender,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[colour_barrier(
+                            attachments.colour_image,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        )
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        )],
+                    );
+                    self.scene.note_prerender_op()?;
+                } else {
+                    // A cleared attachment starts undefined
+                    // whatever it held; a single-sample load
+                    // transitions its retained layout whole.
+                    let from = if plan.load_colour {
+                        attachments.colour_layout
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    };
+                    self.device.cmd_pipeline_barrier(
+                        self.prerender,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[colour_barrier(
+                            attachments.colour_image,
+                            from,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        )
+                        .src_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                        .dst_access_mask(
+                            vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        )],
+                    );
+                }
+                if let Some(resolve) = attachments.resolve_image {
+                    self.device.cmd_pipeline_barrier(
+                        self.prerender,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[colour_barrier(
+                            resolve,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        )
+                        .src_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)],
+                    );
+                }
+                // The depth hand-off in: a copy where load
+                // stands apart from the attachment, a layout
+                // transition where the retained surface is
+                // the attachment, undefined where it clears.
+                if let (Some(_depth), Some(image)) = (&plan.depth, attachments.depth_image) {
+                    if let Some((source, layout)) = attachments.depth_load_source {
+                        self.device.cmd_pipeline_barrier(
+                            self.prerender,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[
+                                barrier(
+                                    source,
+                                    layout,
+                                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                    depth_aspect,
+                                )
+                                .src_access_mask(
+                                    vk::AccessFlags::MEMORY_READ
+                                        | vk::AccessFlags::MEMORY_WRITE,
+                                )
+                                .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+                                barrier(
+                                    image,
+                                    vk::ImageLayout::UNDEFINED,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    depth_aspect,
+                                )
+                                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+                            ],
+                        );
+                        self.device.cmd_copy_image(
+                            self.prerender,
+                            source,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &depth_regions(depth_aspect),
+                        );
+                        self.device.cmd_pipeline_barrier(
+                            self.prerender,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[barrier(
+                                image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                depth_aspect,
+                            )
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                             .dst_access_mask(
                                 vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
                             )],
-                    );
+                        );
+                    } else {
+                        let from = if plan.depth.is_some_and(|depth| depth.load_served) {
+                            attachments.depth_layout
+                        } else {
+                            vk::ImageLayout::UNDEFINED
+                        };
+                        self.device.cmd_pipeline_barrier(
+                            self.prerender,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[barrier(
+                                image,
+                                from,
+                                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                depth_aspect,
+                            )
+                            .src_access_mask(
+                                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                            )
+                            .dst_access_mask(
+                                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                            )],
+                        );
+                    }
                 }
                 self.device.end_command_buffer(self.prerender)?;
             }
@@ -830,7 +1030,7 @@ impl Recorder {
                         },
                     });
                 }
-                if plan.samples > 1 {
+                if plan.samples > 1 && !plan.raw {
                     // The resolve overwrites every texel;
                     // its clear value is never read.
                     clears.push(vk::ClearValue {
@@ -840,8 +1040,8 @@ impl Recorder {
                 self.device.cmd_begin_render_pass(
                     self.render,
                     &vk::RenderPassBeginInfo::default()
-                        .render_pass(pass)
-                        .framebuffer(target.framebuffer)
+                        .render_pass(attachments.pass)
+                        .framebuffer(attachments.framebuffer)
                         .render_area(vk::Rect2D {
                             offset: vk::Offset2D { x: 0, y: 0 },
                             extent: vk::Extent2D { width, height },
@@ -929,11 +1129,77 @@ impl Recorder {
                 self.device.cmd_end_render_pass(self.render);
             }
             self.scene.end_pass()?;
-            // The picture read back is the resolve image
-            // where multisampled, the colour image itself
-            // at one sample.
-            let picture = target.resolve.as_ref().unwrap_or(&target.colour).0;
             unsafe {
+                // The expansion: each stored grid texel
+                // loads its own sample whole.
+                if let Some(expand) = &attachments.expand {
+                    self.device.cmd_pipeline_barrier(
+                        self.render,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[colour_barrier(
+                            attachments.colour_image,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        )
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    );
+                    self.record_aux(self.render, expand);
+                }
+                // The depth hand-off out: the attachment
+                // copies into the retained store where the
+                // two stand apart.
+                if let (Some(image), Some(store)) =
+                    (attachments.depth_image, attachments.depth_store_image)
+                {
+                    self.device.cmd_pipeline_barrier(
+                        self.render,
+                        vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[
+                            barrier(
+                                image,
+                                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                depth_aspect,
+                            )
+                            .src_access_mask(
+                                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                            )
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+                            barrier(
+                                store,
+                                attachments.depth_store_layout,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                depth_aspect,
+                            )
+                            .src_access_mask(
+                                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                            )
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+                        ],
+                    );
+                    self.device.cmd_copy_image(
+                        self.render,
+                        image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        store,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &depth_regions(depth_aspect),
+                    );
+                }
+                // The stored picture read back whole: the
+                // retained resolve or grid, or an empty
+                // scene's clear.
                 self.device.cmd_pipeline_barrier(
                     self.render,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -941,8 +1207,8 @@ impl Recorder {
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
-                    &[barrier(
-                        picture,
+                    &[colour_barrier(
+                        attachments.picture_image,
                         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     )
@@ -951,9 +1217,9 @@ impl Recorder {
                 );
                 self.device.cmd_copy_image_to_buffer(
                     self.render,
-                    picture,
+                    attachments.picture_image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    target.readback,
+                    attachments.readback,
                     &[vk::BufferImageCopy::default()
                         .image_subresource(vk::ImageSubresourceLayers {
                             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -962,8 +1228,8 @@ impl Recorder {
                             layer_count: 1,
                         })
                         .image_extent(vk::Extent3D {
-                            width,
-                            height,
+                            width: attachments.picture_width,
+                            height: attachments.picture_height,
                             depth: 1,
                         })],
                 );
@@ -987,16 +1253,16 @@ impl Recorder {
             let _ = self.scene.abandon();
             return Err(why);
         }
-        let size = (width * height * 4) as usize;
+        let size = (attachments.picture_width * attachments.picture_height * 4) as usize;
         let pixels = unsafe {
             let mapped = self.device.map_memory(
-                target.readback_memory,
+                attachments.readback_memory,
                 0,
                 size as u64,
                 vk::MemoryMapFlags::empty(),
             )?;
             let pixels = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
-            self.device.unmap_memory(target.readback_memory);
+            self.device.unmap_memory(attachments.readback_memory);
             pixels
         };
         Ok(pixels)

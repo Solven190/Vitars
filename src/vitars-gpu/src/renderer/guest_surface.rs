@@ -1,0 +1,778 @@
+//! Retained guest surfaces for the refounded renderer,
+//! written from zero: the colour picture a scene leaves
+//! standing at its guest target (the resolved image, or
+//! the raw sample grid where the target stores samples),
+//! and the depth-stencil surface a FORCE_STORE leaves for
+//! a later FORCE_LOAD. A scene composes onto its exact
+//! retained colour where the `retained` judgement says
+//! the latest overlapping surface is itself, seeds its
+//! samples from that picture where multisampled, expands
+//! a raw grid back per sample, and hands depth over by
+//! attachment where load and store name one surface or
+//! by copy where they differ. Overlap invalidation,
+//! record order, and the byte cap with frame ageing are
+//! the `retained` and `surface_cache` judgements applied
+//! to the images this file owns; nothing here reads or
+//! writes guest memory, which is a later slice.
+
+use ash::vk;
+
+use super::super::retained::{
+    colour_start, depth_store_retires, invalidate_colour, invalidate_depth, ColourKey,
+    ColourStart, DepthKey, HeldColour, HeldDepth,
+};
+use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
+use super::guest_pass::GuestScenePlan;
+use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline};
+use super::{Recorder, RecorderError};
+
+type GuestImage = (vk::Image, vk::DeviceMemory, vk::ImageView);
+
+struct RetainedColour {
+    key: ColourKey,
+    image: GuestImage,
+    layout: vk::ImageLayout,
+    last_used: u64,
+}
+
+struct RetainedDepth {
+    key: DepthKey,
+    stencil_addr: u32,
+    image: GuestImage,
+    layout: vk::ImageLayout,
+    last_used: u64,
+}
+
+/// Every retained guest surface the recorder holds, in
+/// record order, with the auxiliary spellings that seed
+/// and expand them. The scene sequence ages surfaces
+/// for the frame TTL.
+#[derive(Default)]
+pub(super) struct GuestSurfaceStore {
+    colour: Vec<RetainedColour>,
+    depth: Vec<RetainedDepth>,
+    pub(super) aux_passes: Vec<AuxPass>,
+    pub(super) aux_pipelines: Vec<AuxPipeline>,
+    sequence: u64,
+}
+
+/// One scene's attachments as prepared whole: the pass
+/// and framebuffer the draws record against, the images
+/// each attachment names with the layout each starts in,
+/// the seed and expansion draws around the pass, the
+/// depth copy arms, and the readback the stored picture
+/// lands in. Transient images and framebuffers die with
+/// the scene; retained images stand in the store.
+pub(super) struct GuestAttachments {
+    pub(super) pass: vk::RenderPass,
+    pub(super) framebuffer: vk::Framebuffer,
+    pub(super) colour_image: vk::Image,
+    pub(super) colour_layout: vk::ImageLayout,
+    pub(super) resolve_image: Option<vk::Image>,
+    pub(super) depth_image: Option<vk::Image>,
+    pub(super) depth_layout: vk::ImageLayout,
+    pub(super) picture_image: vk::Image,
+    pub(super) picture_width: u32,
+    pub(super) picture_height: u32,
+    pub(super) seed: Option<AuxDraw>,
+    pub(super) seed_source: Option<(vk::Image, vk::ImageLayout)>,
+    pub(super) expand: Option<AuxDraw>,
+    pub(super) depth_load_source: Option<(vk::Image, vk::ImageLayout)>,
+    pub(super) depth_store_image: Option<vk::Image>,
+    pub(super) depth_store_layout: vk::ImageLayout,
+    pub(super) readback: vk::Buffer,
+    pub(super) readback_memory: vk::DeviceMemory,
+    transient: Vec<GuestImage>,
+    framebuffers: Vec<vk::Framebuffer>,
+    pool: Option<vk::DescriptorPool>,
+}
+
+impl Recorder {
+    /// Whether the exact retained colour stands latest
+    /// over its range, so this scene loads it instead of
+    /// clearing, as the `retained` judgement rules.
+    pub(crate) fn guest_colour_loads(&self, key: ColourKey, clear_every_frame: bool) -> bool {
+        let held: Vec<HeldColour> = self
+            .guest_surfaces
+            .colour
+            .iter()
+            .map(|surface| HeldColour {
+                key: surface.key,
+                gpu: true,
+                cpu: false,
+                reference: false,
+                direct_view: false,
+            })
+            .collect();
+        matches!(
+            colour_start(key, &held, clear_every_frame),
+            ColourStart::LoadGpu(_)
+        )
+    }
+
+    /// The retained depth keys standing at one address
+    /// and extent, whatever format or count spells them:
+    /// the candidates a load resolves against.
+    pub(crate) fn guest_depth_candidates(
+        &self,
+        addr: u32,
+        width: u32,
+        height: u32,
+    ) -> Vec<DepthKey> {
+        self.guest_surfaces
+            .depth
+            .iter()
+            .map(|surface| surface.key)
+            .filter(|key| key.addr == addr && key.width == width && key.height == height)
+            .collect()
+    }
+
+    /// Retained counts and accounted bytes, for the
+    /// recorder summary line.
+    pub(crate) fn guest_surface_summary(&self) -> (usize, usize, u64) {
+        let bytes = self
+            .guest_surfaces
+            .colour
+            .iter()
+            .map(|surface| surface.key.bytes())
+            .chain(
+                self.guest_surfaces
+                    .depth
+                    .iter()
+                    .map(|surface| surface.key.retained_bytes() as u64),
+            )
+            .sum();
+        (
+            self.guest_surfaces.colour.len(),
+            self.guest_surfaces.depth.len(),
+            bytes,
+        )
+    }
+
+    fn held_colour(&self) -> Vec<HeldColour> {
+        self.guest_surfaces
+            .colour
+            .iter()
+            .map(|surface| HeldColour {
+                key: surface.key,
+                gpu: true,
+                cpu: false,
+                reference: false,
+                direct_view: false,
+            })
+            .collect()
+    }
+
+    fn held_depth(&self) -> Vec<HeldDepth> {
+        self.guest_surfaces
+            .depth
+            .iter()
+            .map(|surface| HeldDepth {
+                key: surface.key,
+                stencil_addr: surface.stencil_addr,
+            })
+            .collect()
+    }
+
+    fn retire_colour(&mut self, indices: &[usize]) {
+        let mut indices: Vec<usize> = indices.to_vec();
+        indices.sort_unstable();
+        indices.dedup();
+        for at in indices.into_iter().rev() {
+            let surface = self.guest_surfaces.colour.remove(at);
+            self.destroy_guest_image(surface.image);
+        }
+    }
+
+    fn retire_depth(&mut self, indices: &[usize]) {
+        let mut indices: Vec<usize> = indices.to_vec();
+        indices.sort_unstable();
+        indices.dedup();
+        for at in indices.into_iter().rev() {
+            let surface = self.guest_surfaces.depth.remove(at);
+            self.destroy_guest_image(surface.image);
+        }
+    }
+
+    /// A refused or failed non-empty scene names surfaces
+    /// another writer draws instead: nothing retained
+    /// over its colour or depth ranges may stand as what
+    /// the guest memory holds. An empty scene never
+    /// reaches here; it disturbs nothing.
+    pub(crate) fn invalidate_guest_ranges(
+        &mut self,
+        colour: Option<(u32, u64)>,
+        depth: &[(u32, u64)],
+    ) {
+        if let Some((addr, range)) = colour {
+            let held = self.held_colour();
+            let at = invalidate_colour(&held, addr, range, None);
+            self.retire_colour(&at);
+            let held = self.held_depth();
+            let at = invalidate_depth(&held, addr, range, None);
+            self.retire_depth(&at);
+        }
+        for &(addr, range) in depth {
+            if addr == 0 {
+                continue;
+            }
+            let held = self.held_depth();
+            let at = invalidate_depth(&held, addr, range, None);
+            self.retire_depth(&at);
+            let held = self.held_colour();
+            let at = invalidate_colour(&held, addr, range, None);
+            self.retire_colour(&at);
+        }
+    }
+
+    fn retained_colour_at(&mut self, plan: &GuestScenePlan) -> Result<Option<usize>, RecorderError> {
+        if !plan.retain_colour {
+            return Ok(None);
+        }
+        if let Some(at) = self
+            .guest_surfaces
+            .colour
+            .iter()
+            .position(|surface| surface.key == plan.colour_key)
+        {
+            return Ok(Some(at));
+        }
+        let (width, height) = plan.stored_extent();
+        let image = self.guest_image(
+            super::FORMAT,
+            width,
+            height,
+            1,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        self.guest_surfaces.colour.push(RetainedColour {
+            key: plan.colour_key,
+            image,
+            layout: vk::ImageLayout::UNDEFINED,
+            last_used: self.guest_surfaces.sequence,
+        });
+        Ok(Some(self.guest_surfaces.colour.len() - 1))
+    }
+
+    fn retained_depth_at(&mut self, plan: &GuestScenePlan) -> Result<Option<usize>, RecorderError> {
+        let Some(depth) = plan.depth else {
+            return Ok(None);
+        };
+        let Some(key) = depth.store else {
+            return Ok(None);
+        };
+        if let Some(at) = self
+            .guest_surfaces
+            .depth
+            .iter()
+            .position(|surface| surface.key == key)
+        {
+            self.guest_surfaces.depth[at].stencil_addr = depth.stencil_addr;
+            return Ok(Some(at));
+        }
+        let image = self.guest_image(
+            vk::Format::from_raw(depth.format.word() as i32),
+            plan.width,
+            plan.height,
+            plan.samples,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageAspectFlags::from_raw(depth.format.aspect_word()),
+        )?;
+        self.guest_surfaces.depth.push(RetainedDepth {
+            key,
+            stencil_addr: depth.stencil_addr,
+            image,
+            layout: vk::ImageLayout::UNDEFINED,
+            last_used: self.guest_surfaces.sequence,
+        });
+        Ok(Some(self.guest_surfaces.depth.len() - 1))
+    }
+
+    /// Prepare one scene's attachments whole. On any
+    /// failure the transient work dies and a retained
+    /// surface created for this scene dies with it, so a
+    /// half-prepared scene leaves nothing standing.
+    pub(super) fn prepare_guest_attachments(
+        &mut self,
+        plan: &GuestScenePlan,
+    ) -> Result<GuestAttachments, RecorderError> {
+        let pass = self.guest_pass(plan)?;
+        let colour_before = self.guest_surfaces.colour.len();
+        let depth_before = self.guest_surfaces.depth.len();
+        match self.prepare_guest_attachments_inner(plan, pass) {
+            Ok(attachments) => Ok(attachments),
+            Err(why) => {
+                if self.guest_surfaces.colour.len() > colour_before {
+                    let at = self.guest_surfaces.colour.len() - 1;
+                    self.retire_colour(&[at]);
+                }
+                if self.guest_surfaces.depth.len() > depth_before {
+                    let at = self.guest_surfaces.depth.len() - 1;
+                    self.retire_depth(&[at]);
+                }
+                Err(why)
+            }
+        }
+    }
+
+    fn prepare_guest_attachments_inner(
+        &mut self,
+        plan: &GuestScenePlan,
+        pass: vk::RenderPass,
+    ) -> Result<GuestAttachments, RecorderError> {
+        let mut transient: Vec<GuestImage> = Vec::new();
+        let mut framebuffers: Vec<vk::Framebuffer> = Vec::new();
+        let mut pool: Option<vk::DescriptorPool> = None;
+        let built = (|| -> Result<GuestAttachments, RecorderError> {
+            let colour_at = self.retained_colour_at(plan)?;
+            let depth_at = self.retained_depth_at(plan)?;
+            let (stored_width, stored_height) = plan.stored_extent();
+
+            // The colour attachment: the retained picture
+            // itself single-sample, a transient multisample
+            // image resolving into it or expanding onto its
+            // grid, or a transient image for an empty scene
+            // that retains nothing.
+            let (colour_image, colour_view, colour_layout) = if plan.samples > 1 || !plan.retain_colour {
+                let image = self.guest_image(
+                    super::FORMAT,
+                    plan.width,
+                    plan.height,
+                    plan.samples,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                    vk::ImageAspectFlags::COLOR,
+                )?;
+                let named = (image.0, image.2, vk::ImageLayout::UNDEFINED);
+                transient.push(image);
+                named
+            } else {
+                let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
+                (surface.image.0, surface.image.2, surface.layout)
+            };
+            let resolve = if plan.samples > 1 && !plan.raw {
+                let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
+                Some((surface.image.0, surface.image.2))
+            } else {
+                None
+            };
+            let picture = if plan.retain_colour {
+                let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
+                (surface.image.0, stored_width, stored_height)
+            } else {
+                (colour_image, plan.width, plan.height)
+            };
+
+            // The depth attachment: the retained store
+            // itself where load and store name one surface
+            // or only a store stands, a transient image
+            // seeded by copy where a load stands apart.
+            let adopt = plan.depth.is_some_and(|depth| {
+                depth.store.is_some() && (depth.load.is_none() || depth.load == depth.store)
+            });
+            let (depth_image, depth_view, depth_layout) = match plan.depth {
+                None => (None, None, vk::ImageLayout::UNDEFINED),
+                Some(_) if adopt => {
+                    let surface = &self.guest_surfaces.depth[depth_at.expect("retained depth")];
+                    (
+                        Some(surface.image.0),
+                        Some(surface.image.2),
+                        surface.layout,
+                    )
+                }
+                Some(depth) => {
+                    let image = self.guest_image(
+                        vk::Format::from_raw(depth.format.word() as i32),
+                        plan.width,
+                        plan.height,
+                        plan.samples,
+                        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST,
+                        vk::ImageAspectFlags::from_raw(depth.format.aspect_word()),
+                    )?;
+                    let named = (Some(image.0), Some(image.2), vk::ImageLayout::UNDEFINED);
+                    transient.push(image);
+                    named
+                }
+            };
+            let depth_load_source = match plan.depth {
+                Some(depth) if depth.load_served && !adopt => {
+                    let key = depth.load.expect("served load");
+                    let surface = self
+                        .guest_surfaces
+                        .depth
+                        .iter()
+                        .find(|surface| surface.key == key)
+                        .expect("served load retained");
+                    Some((surface.image.0, surface.layout))
+                }
+                _ => None,
+            };
+            let (depth_store_image, depth_store_layout) = match plan.depth {
+                Some(depth) if depth.store.is_some() && !adopt => {
+                    let surface = &self.guest_surfaces.depth[depth_at.expect("retained depth")];
+                    (Some(surface.image.0), surface.layout)
+                }
+                _ => (None, vk::ImageLayout::UNDEFINED),
+            };
+
+            let mut views = vec![colour_view];
+            if let Some(view) = depth_view {
+                views.push(view);
+            }
+            if let Some((_, view)) = resolve {
+                views.push(view);
+            }
+            let framebuffer = unsafe {
+                self.device.create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(pass)
+                        .attachments(&views)
+                        .width(plan.width)
+                        .height(plan.height)
+                        .layers(1),
+                    None,
+                )
+            }?;
+            framebuffers.push(framebuffer);
+
+            let needs_aux = (plan.load_colour && plan.samples > 1) || plan.raw;
+            if needs_aux {
+                pool = Some(unsafe {
+                    self.device.create_descriptor_pool(
+                        &vk::DescriptorPoolCreateInfo::default()
+                            .max_sets(2)
+                            .pool_sizes(&[vk::DescriptorPoolSize {
+                                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                                descriptor_count: 2,
+                            }]),
+                        None,
+                    )
+                }?);
+            }
+            let seed = if plan.load_colour && plan.samples > 1 {
+                let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
+                Some(self.prepare_aux(
+                    pool.expect("aux pool"),
+                    AuxKind::Seed,
+                    plan.samples,
+                    plan.raw,
+                    surface.image.2,
+                    colour_view,
+                    plan.width,
+                    plan.height,
+                )?)
+            } else {
+                None
+            };
+            if let Some(seed) = &seed {
+                framebuffers.push(seed.framebuffer);
+            }
+            let seed_source = if plan.load_colour && plan.samples > 1 {
+                let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
+                Some((surface.image.0, surface.layout))
+            } else {
+                None
+            };
+            let expand = if plan.raw {
+                let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
+                Some(self.prepare_aux(
+                    pool.expect("aux pool"),
+                    AuxKind::Expand,
+                    plan.samples,
+                    true,
+                    colour_view,
+                    surface.image.2,
+                    stored_width,
+                    stored_height,
+                )?)
+            } else {
+                None
+            };
+            if let Some(expand) = &expand {
+                framebuffers.push(expand.framebuffer);
+            }
+
+            let (readback, readback_memory) = self.host_buffer(
+                u64::from(picture.1) * u64::from(picture.2) * 4,
+                vk::BufferUsageFlags::TRANSFER_DST,
+            )?;
+            Ok(GuestAttachments {
+                pass,
+                framebuffer,
+                colour_image,
+                colour_layout,
+                resolve_image: resolve.map(|(image, _)| image),
+                depth_image,
+                depth_layout,
+                picture_image: picture.0,
+                picture_width: picture.1,
+                picture_height: picture.2,
+                seed,
+                seed_source,
+                expand,
+                depth_load_source,
+                depth_store_image,
+                depth_store_layout,
+                readback,
+                readback_memory,
+                transient: Vec::new(),
+                framebuffers: Vec::new(),
+                pool: None,
+            })
+        })();
+        match built {
+            Ok(mut attachments) => {
+                attachments.transient = transient;
+                attachments.framebuffers = framebuffers;
+                attachments.pool = pool;
+                Ok(attachments)
+            }
+            Err(why) => {
+                unsafe {
+                    for framebuffer in framebuffers {
+                        self.device.destroy_framebuffer(framebuffer, None);
+                    }
+                    if let Some(pool) = pool {
+                        self.device.destroy_descriptor_pool(pool, None);
+                    }
+                }
+                for image in transient {
+                    self.destroy_guest_image(image);
+                }
+                Err(why)
+            }
+        }
+    }
+
+    /// Destroy one scene's transient attachments after
+    /// its fence: framebuffers, descriptor pool, transient
+    /// images and the readback buffer. Retained images
+    /// stand.
+    pub(super) fn destroy_guest_attachments(&self, attachments: GuestAttachments) {
+        unsafe {
+            for framebuffer in attachments.framebuffers {
+                self.device.destroy_framebuffer(framebuffer, None);
+            }
+            if let Some(pool) = attachments.pool {
+                self.device.destroy_descriptor_pool(pool, None);
+            }
+            self.device.destroy_buffer(attachments.readback, None);
+            self.device.free_memory(attachments.readback_memory, None);
+        }
+        for image in attachments.transient {
+            self.destroy_guest_image(image);
+        }
+    }
+
+    /// Commit one drawn scene's retained surfaces after
+    /// its fence: record order and layouts stand, overlap
+    /// invalidation retires what this scene overwrote
+    /// (sparing its own colour over its depth store and
+    /// its depth store over its colour), and the cap and
+    /// frame TTL retire the least recently used beyond
+    /// them, sparing this scene's own surfaces.
+    pub(super) fn commit_guest_surfaces(&mut self, plan: &GuestScenePlan) {
+        self.guest_surfaces.sequence += 1;
+        let sequence = self.guest_surfaces.sequence;
+        if plan.retain_colour
+            && let Some(at) = self
+                .guest_surfaces
+                .colour
+                .iter()
+                .position(|surface| surface.key == plan.colour_key)
+        {
+            let mut surface = self.guest_surfaces.colour.remove(at);
+            surface.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+            surface.last_used = sequence;
+            self.guest_surfaces.colour.push(surface);
+        }
+        if let Some(depth) = plan.depth {
+            if let Some(load) =
+                depth.load.filter(|_| depth.load_served && depth.load != depth.store)
+                && let Some(surface) = self
+                    .guest_surfaces
+                    .depth
+                    .iter_mut()
+                    .find(|surface| surface.key == load)
+            {
+                surface.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                surface.last_used = sequence;
+            }
+            if let Some(store) = depth.store
+                && let Some(at) = self
+                    .guest_surfaces
+                    .depth
+                    .iter()
+                    .position(|surface| surface.key == store)
+            {
+                let mut surface = self.guest_surfaces.depth.remove(at);
+                surface.layout = if depth.load == depth.store || depth.load.is_none() {
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                } else {
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL
+                };
+                surface.last_used = sequence;
+                self.guest_surfaces.depth.push(surface);
+            }
+        }
+        if plan.retain_colour {
+            let held = self.held_depth();
+            let except = plan.depth.and_then(|depth| depth.store);
+            let at = invalidate_depth(
+                &held,
+                plan.colour_key.addr,
+                plan.colour_key.bytes(),
+                except,
+            );
+            self.retire_depth(&at);
+        }
+        if let Some(depth) = plan.depth
+            && let Some(store) = depth.store
+        {
+            let held = self.held_depth();
+            let at = depth_store_retires(&held, store, depth.stencil_addr);
+            self.retire_depth(&at);
+            let held = self.held_colour();
+            let keep = plan.retain_colour.then_some(plan.colour_key.addr);
+            let mut at = invalidate_colour(
+                &held,
+                store.addr,
+                store.depth_guest_bytes(),
+                keep,
+            );
+            if depth.stencil_addr != 0 {
+                at.extend(invalidate_colour(
+                    &held,
+                    depth.stencil_addr,
+                    store.stencil_guest_bytes(),
+                    keep,
+                ));
+            }
+            self.retire_colour(&at);
+        }
+        self.sweep_guest_surfaces(plan);
+    }
+
+    fn sweep_guest_surfaces(&mut self, plan: &GuestScenePlan) {
+        let sequence = self.guest_surfaces.sequence;
+        let ttl = DEFAULT_TTL_FRAMES;
+        let keep_colour = plan.retain_colour.then_some(plan.colour_key);
+        let keep_depth = plan.depth.and_then(|depth| depth.store);
+        let aged_colour: Vec<usize> = self
+            .guest_surfaces
+            .colour
+            .iter()
+            .enumerate()
+            .filter(|(_, surface)| {
+                Some(surface.key) != keep_colour
+                    && sequence.saturating_sub(surface.last_used) > ttl
+            })
+            .map(|(at, _)| at)
+            .collect();
+        self.retire_colour(&aged_colour);
+        let aged_depth: Vec<usize> = self
+            .guest_surfaces
+            .depth
+            .iter()
+            .enumerate()
+            .filter(|(_, surface)| {
+                Some(surface.key) != keep_depth
+                    && sequence.saturating_sub(surface.last_used) > ttl
+            })
+            .map(|(at, _)| at)
+            .collect();
+        self.retire_depth(&aged_depth);
+        loop {
+            let bytes: u64 = self
+                .guest_surfaces
+                .colour
+                .iter()
+                .map(|surface| surface.key.bytes())
+                .chain(
+                    self.guest_surfaces
+                        .depth
+                        .iter()
+                        .map(|surface| surface.key.retained_bytes() as u64),
+                )
+                .sum();
+            if bytes <= DEFAULT_CAP_BYTES {
+                break;
+            }
+            let oldest_colour = self
+                .guest_surfaces
+                .colour
+                .iter()
+                .enumerate()
+                .filter(|(_, surface)| Some(surface.key) != keep_colour)
+                .min_by_key(|(_, surface)| surface.last_used)
+                .map(|(at, surface)| (surface.last_used, at));
+            let oldest_depth = self
+                .guest_surfaces
+                .depth
+                .iter()
+                .enumerate()
+                .filter(|(_, surface)| Some(surface.key) != keep_depth)
+                .min_by_key(|(_, surface)| surface.last_used)
+                .map(|(at, surface)| (surface.last_used, at));
+            match (oldest_colour, oldest_depth) {
+                (Some((colour_used, at)), Some((depth_used, _))) if colour_used <= depth_used => {
+                    self.retire_colour(&[at]);
+                }
+                (_, Some((_, at))) => self.retire_depth(&[at]),
+                (Some((_, at)), None) => self.retire_colour(&[at]),
+                (None, None) => break,
+            }
+        }
+    }
+
+    /// A scene that failed after preparation leaves no
+    /// retained surface standing as its result: the exact
+    /// colour and depth store it named retire, and a
+    /// surface created for it never stood at all.
+    pub(super) fn fail_guest_surfaces(&mut self, plan: &GuestScenePlan) {
+        if plan.retain_colour {
+            let at: Vec<usize> = self
+                .guest_surfaces
+                .colour
+                .iter()
+                .enumerate()
+                .filter(|(_, surface)| surface.key == plan.colour_key)
+                .map(|(at, _)| at)
+                .collect();
+            self.retire_colour(&at);
+        }
+        if let Some(store) = plan.depth.and_then(|depth| depth.store) {
+            let at: Vec<usize> = self
+                .guest_surfaces
+                .depth
+                .iter()
+                .enumerate()
+                .filter(|(_, surface)| surface.key == store)
+                .map(|(at, _)| at)
+                .collect();
+            self.retire_depth(&at);
+        }
+    }
+
+    /// Destroy every retained surface and auxiliary
+    /// spelling, at recorder drop after the device idles.
+    pub(super) fn destroy_guest_surfaces(&mut self) {
+        self.destroy_aux();
+        let colour = std::mem::take(&mut self.guest_surfaces.colour);
+        for surface in colour {
+            self.destroy_guest_image(surface.image);
+        }
+        let depth = std::mem::take(&mut self.guest_surfaces.depth);
+        for surface in depth {
+            self.destroy_guest_image(surface.image);
+        }
+    }
+}

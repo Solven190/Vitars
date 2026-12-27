@@ -1,0 +1,386 @@
+//! Seed and expansion passes for retained guest surfaces,
+//! written from zero for the refounded renderer: the
+//! fullscreen contract that seeds a multisampled colour
+//! attachment from its retained stored image (each sample
+//! its own stored texel where the grid is raw), and the
+//! expansion that writes a raw grid back per sample.
+//! Split from `guest_surface` by responsibility: this file
+//! owns the auxiliary pass and pipeline spellings, cached
+//! by kind and sample count; `guest_surface` owns the
+//! retained images they read and write. The shaders are
+//! the `msaa` judgements' own spellings, translated
+//! through the recorder's SPIR-V path.
+
+use ash::vk;
+
+use super::super::msaa::{
+    contract_spelling, contract_wgsl, expand_spelling, expand_wgsl, sample_flag_word,
+};
+use super::super::state::ColourKind;
+use super::{Recorder, RecorderError};
+
+/// Which auxiliary pass one spelling stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AuxKind {
+    Seed,
+    Expand,
+}
+
+/// One cached auxiliary render pass: a single colour
+/// attachment written whole by a fullscreen triangle, so
+/// it loads nothing and stores everything.
+pub(super) struct AuxPass {
+    kind: AuxKind,
+    samples: u32,
+    pub(super) pass: vk::RenderPass,
+}
+
+/// One cached auxiliary pipeline with its set layout: one
+/// sampled image in the fragment stage, no vertex input,
+/// dynamic viewport and scissor.
+pub(super) struct AuxPipeline {
+    kind: AuxKind,
+    samples: u32,
+    raw: bool,
+    set_layout: vk::DescriptorSetLayout,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
+}
+
+/// One auxiliary draw prepared for a scene: its pass,
+/// framebuffer, pipeline and descriptor set, and the
+/// extent it rasterises at.
+pub(super) struct AuxDraw {
+    pub(super) pass: vk::RenderPass,
+    pub(super) framebuffer: vk::Framebuffer,
+    pub(super) pipeline: vk::Pipeline,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) set: vk::DescriptorSet,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
+impl Recorder {
+    fn aux_pass(&mut self, kind: AuxKind, samples: u32) -> Result<vk::RenderPass, RecorderError> {
+        if let Some(held) = self
+            .guest_surfaces
+            .aux_passes
+            .iter()
+            .find(|held| held.kind == kind && held.samples == samples)
+        {
+            return Ok(held.pass);
+        }
+        let colour_ref = [vk::AttachmentReference {
+            attachment: 0,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        }];
+        let pass = unsafe {
+            self.device.create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(&[vk::AttachmentDescription::default()
+                        .format(super::FORMAT)
+                        .samples(vk::SampleCountFlags::from_raw(sample_flag_word(samples)))
+                        .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                        .initial_layout(vk::ImageLayout::UNDEFINED)
+                        .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)])
+                    .subpasses(&[vk::SubpassDescription::default()
+                        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                        .color_attachments(&colour_ref)]),
+                None,
+            )
+        }?;
+        self.guest_surfaces.aux_passes.push(AuxPass {
+            kind,
+            samples,
+            pass,
+        });
+        Ok(pass)
+    }
+
+    fn aux_pipeline(
+        &mut self,
+        kind: AuxKind,
+        samples: u32,
+        raw: bool,
+        pass: vk::RenderPass,
+    ) -> Result<usize, RecorderError> {
+        if let Some(at) = self.guest_surfaces.aux_pipelines.iter().position(|held| {
+            held.kind == kind && held.samples == samples && held.raw == raw
+        }) {
+            return Ok(at);
+        }
+        let wgsl = match kind {
+            AuxKind::Seed => contract_wgsl(samples, raw, ColourKind::Unorm8, false),
+            AuxKind::Expand => expand_wgsl(samples),
+        };
+        let spelling = match kind {
+            AuxKind::Seed => contract_spelling(samples, raw),
+            AuxKind::Expand => expand_spelling(),
+        };
+        let set_layout = unsafe {
+            self.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(0)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                ]),
+                None,
+            )
+        }?;
+        let layout = match unsafe {
+            self.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]),
+                None,
+            )
+        } {
+            Ok(layout) => layout,
+            Err(why) => {
+                unsafe { self.device.destroy_descriptor_set_layout(set_layout, None) };
+                return Err(why.into());
+            }
+        };
+        let mut modules = Vec::new();
+        let built = (|| -> Result<vk::Pipeline, RecorderError> {
+            for (stage, entry) in [
+                (naga::ShaderStage::Vertex, "vs"),
+                (naga::ShaderStage::Fragment, "fs"),
+            ] {
+                let words = super::spirv(&wgsl, stage, entry)?;
+                modules.push(unsafe {
+                    self.device.create_shader_module(
+                        &vk::ShaderModuleCreateInfo::default().code(&words),
+                        None,
+                    )
+                }?);
+            }
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(modules[0])
+                    .name(c"vs"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(modules[1])
+                    .name(c"fs"),
+            ];
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+            let dynamic_state = vk::PipelineDynamicStateCreateInfo::default()
+                .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+            let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                .line_width(1.0);
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::from_raw(sample_flag_word(
+                    spelling.samples,
+                )))
+                .sample_shading_enable(spelling.sample_shading)
+                .min_sample_shading(spelling.min_sample_shading)
+                .alpha_to_coverage_enable(spelling.alpha_to_coverage);
+            let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let colour_blend =
+                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+            let created = unsafe {
+                self.device.create_graphics_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::GraphicsPipelineCreateInfo::default()
+                        .stages(&stages)
+                        .vertex_input_state(&vertex_input)
+                        .input_assembly_state(&input_assembly)
+                        .viewport_state(&viewport_state)
+                        .dynamic_state(&dynamic_state)
+                        .rasterization_state(&rasterization)
+                        .multisample_state(&multisample)
+                        .color_blend_state(&colour_blend)
+                        .layout(layout)
+                        .render_pass(pass)],
+                    None,
+                )
+            };
+            match created {
+                Ok(pipelines) => Ok(pipelines[0]),
+                Err((pipelines, why)) => {
+                    for pipeline in pipelines {
+                        if pipeline != vk::Pipeline::null() {
+                            unsafe { self.device.destroy_pipeline(pipeline, None) };
+                        }
+                    }
+                    Err(why.into())
+                }
+            }
+        })();
+        for module in modules {
+            unsafe { self.device.destroy_shader_module(module, None) };
+        }
+        let pipeline = match built {
+            Ok(pipeline) => pipeline,
+            Err(why) => {
+                unsafe {
+                    self.device.destroy_pipeline_layout(layout, None);
+                    self.device.destroy_descriptor_set_layout(set_layout, None);
+                }
+                return Err(why);
+            }
+        };
+        self.guest_surfaces.aux_pipelines.push(AuxPipeline {
+            kind,
+            samples,
+            raw,
+            set_layout,
+            layout,
+            pipeline,
+        });
+        Ok(self.guest_surfaces.aux_pipelines.len() - 1)
+    }
+
+    /// Prepare one auxiliary draw: the cached pass and
+    /// pipeline for its kind, a framebuffer over the
+    /// destination view, and a descriptor set naming the
+    /// source view, allocated from the scene's pool.
+    pub(super) fn prepare_aux(
+        &mut self,
+        pool: vk::DescriptorPool,
+        kind: AuxKind,
+        samples: u32,
+        raw: bool,
+        source_view: vk::ImageView,
+        dest_view: vk::ImageView,
+        width: u32,
+        height: u32,
+    ) -> Result<AuxDraw, RecorderError> {
+        let pass_samples = match kind {
+            AuxKind::Seed => samples,
+            AuxKind::Expand => 1,
+        };
+        let pass = self.aux_pass(kind, pass_samples)?;
+        let at = self.aux_pipeline(kind, samples, raw, pass)?;
+        let (set_layout, layout, pipeline) = {
+            let held = &self.guest_surfaces.aux_pipelines[at];
+            (held.set_layout, held.layout, held.pipeline)
+        };
+        let set = unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&[set_layout]),
+            )
+        }?[0];
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(source_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        unsafe {
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&image_info)],
+                &[],
+            );
+        }
+        let framebuffer = unsafe {
+            self.device.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(pass)
+                    .attachments(&[dest_view])
+                    .width(width)
+                    .height(height)
+                    .layers(1),
+                None,
+            )
+        }?;
+        Ok(AuxDraw {
+            pass,
+            framebuffer,
+            pipeline,
+            layout,
+            set,
+            width,
+            height,
+        })
+    }
+
+    /// Record one auxiliary fullscreen triangle into the
+    /// open command buffer.
+    pub(super) fn record_aux(&self, command: vk::CommandBuffer, draw: &AuxDraw) {
+        unsafe {
+            self.device.cmd_begin_render_pass(
+                command,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(draw.pass)
+                    .framebuffer(draw.framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: draw.width,
+                            height: draw.height,
+                        },
+                    }),
+                vk::SubpassContents::INLINE,
+            );
+            self.device.cmd_set_viewport(
+                command,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: draw.width as f32,
+                    height: draw.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            self.device.cmd_set_scissor(
+                command,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: draw.width,
+                        height: draw.height,
+                    },
+                }],
+            );
+            self.device
+                .cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, draw.pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                draw.layout,
+                0,
+                &[draw.set],
+                &[],
+            );
+            self.device.cmd_draw(command, 3, 1, 0, 0);
+            self.device.cmd_end_render_pass(command);
+        }
+    }
+
+    /// Destroy the auxiliary caches whole, at recorder
+    /// drop after the device idles.
+    pub(super) fn destroy_aux(&mut self) {
+        unsafe {
+            for held in self.guest_surfaces.aux_pipelines.drain(..) {
+                self.device.destroy_pipeline(held.pipeline, None);
+                self.device.destroy_pipeline_layout(held.layout, None);
+                self.device
+                    .destroy_descriptor_set_layout(held.set_layout, None);
+            }
+            for held in self.guest_surfaces.aux_passes.drain(..) {
+                self.device.destroy_render_pass(held.pass, None);
+            }
+        }
+    }
+}

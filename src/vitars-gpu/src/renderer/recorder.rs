@@ -38,9 +38,11 @@
 //! `guest_record`: guest SPIR-V, packed attributes,
 //! clamped indices, SA and clip blocks, one sampler pair
 //! and judged state over colour, depth-stencil and
-//! multisample-resolve attachments, planned by `guest`.
-//! Retained surfaces and the rest of the judged state
-//! join as their recording wires; until then this
+//! multisample-resolve attachments, planned by `guest`,
+//! with retained colour and depth surfaces and the raw
+//! multisample grid owned by `guest_surface`. The rest
+//! of the judged state joins as its recording wires;
+//! until then this
 //! recorder is reachable only behind
 //! `VITARS_RENDERER=refounded` ([`Recorder::open_selected`])
 //! and the proven direct-Vulkan renderer stays the default,
@@ -296,7 +298,7 @@ pub struct Recorder {
     descriptor_pool: vk::DescriptorPool,
     sampler: vk::Sampler,
     target: Option<Target>,
-    guest_target: Option<guest_pass::GuestTarget>,
+    guest_surfaces: guest_surface::GuestSurfaceStore,
     guest_passes: Vec<guest_pass::GuestPass>,
     vertex_buffer: vk::Buffer,
     vertex_memory: vk::DeviceMemory,
@@ -612,7 +614,7 @@ impl Recorder {
             descriptor_pool,
             sampler,
             target: None,
-            guest_target: None,
+            guest_surfaces: guest_surface::GuestSurfaceStore::default(),
             guest_passes: Vec::new(),
             vertex_buffer: vk::Buffer::null(),
             vertex_memory: vk::DeviceMemory::null(),
@@ -746,6 +748,18 @@ impl Recorder {
 
     pub fn draws_executed(&self) -> u64 {
         self.draws_executed
+    }
+
+    /// Retained guest surfaces standing: colour count,
+    /// depth count, accounted bytes.
+    pub fn guest_surfaces_held(&self) -> (usize, usize, u64) {
+        self.guest_surface_summary()
+    }
+
+    /// Whether the opened device shades per sample, as
+    /// the device judgement enabled it.
+    pub(crate) fn sample_rate_shading(&self) -> bool {
+        self.decision.features.sample_rate_shading
     }
 
     fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -1399,9 +1413,7 @@ impl Drop for Recorder {
             if let Some(target) = self.target.take() {
                 self.destroy_target(target);
             }
-            if let Some(target) = self.guest_target.take() {
-                self.destroy_guest_target(target);
-            }
+            self.destroy_guest_surfaces();
             for held in self.guest_passes.drain(..) {
                 self.device.destroy_render_pass(held.pass, None);
             }
@@ -1440,6 +1452,10 @@ impl Drop for Recorder {
 mod guest_pass;
 #[path = "guest_record.rs"]
 mod guest_record;
+#[path = "guest_surface.rs"]
+mod guest_surface;
+#[path = "guest_surface_aux.rs"]
+mod guest_surface_aux;
 
 pub use guest_pass::{
     GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_DRAWS,

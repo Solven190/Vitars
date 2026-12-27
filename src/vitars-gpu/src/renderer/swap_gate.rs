@@ -100,9 +100,10 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    pipeline, destination input and clip-w shapes",
         owed: "one eligible guest scene shape compares byte for \
                byte (clear, solid, textured, blended, multi-draw, \
-               depth, stencil, multisample resolve); retained \
-               and destination shapes have no guest picture \
-               compared yet",
+               depth, stencil, multisample resolve, retained \
+               colour and raw-grid composition, depth and \
+               stencil hand-off); destination shapes have no \
+               guest picture compared yet",
     },
     SwapGate {
         name: "guest scene submission and recording",
@@ -126,10 +127,13 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    resolve with depth and texture (lavapipe \
                    carries no 2x framebuffer count, so both \
                    renderers refuse that count as TargetMsaa \
-                   and the verdicts agree)",
-        owed: "the rest of the guest shape: retained colour \
-               and depth with the raw multisample grid and \
-               depth load and store, destination input, \
+                   and the verdicts agree); retained colour \
+                   composes at its stored extent, the raw grid \
+                   seeds and expands per sample, and depth \
+                   FORCE_LOAD and FORCE_STORE hand off in \
+                   place or by copy, split addresses included, \
+                   with refusal and overlap invalidation",
+        owed: "the rest of the guest shape: destination input, \
                memory and store windows, vertex samplers, \
                more attribute formats and sampler units, \
                chains of scenes, and wiring into the \

@@ -8,22 +8,25 @@
 //! path serves refused chains, and Dynarmic is untouched.
 //!
 //! The shape, stated exactly. A scene with a tight RGBA8
-//! colour target (no gamma, no retained depth or colour
-//! claim; multisampled where the stored picture is the
-//! resolve, at the count the anti-aliasing setting judges)
-//! and up to [`MAX_GUEST_DRAWS`] draws, each a
-//! guest-shader triangle list whose state the attachments
-//! spell whole: fragment program enabled, judged depth
-//! test, write and bias and stencil on either face over a
-//! depth-stencil attachment cleared to the guest values
-//! where any draw needs one (no attachment where none
-//! does), judged blend and cull, two vec4-float
-//! attributes, no memory or store windows, no destination
-//! read, and at most one fragment sampler bound to a
-//! single-level RGBA8 texture. A target storing raw
-//! multisample samples and a scene naming a retained depth
-//! surface refuse whole by name: their grids and hand-off
-//! are later slices. Every draw is planned by
+//! colour target (no gamma; multisampled where the stored
+//! picture is the resolve or the raw sample grid, at the
+//! count the anti-aliasing setting judges) and up to
+//! [`MAX_GUEST_DRAWS`] draws, each a guest-shader triangle
+//! list whose state the attachments spell whole: fragment
+//! program enabled, judged depth test, write and bias and
+//! stencil on either face over a depth-stencil attachment
+//! where any draw needs one or a retained hand-off stands
+//! (no attachment where neither does), judged blend and
+//! cull, two vec4-float attributes, no memory or store
+//! windows, no destination read, and at most one fragment
+//! sampler bound to a single-level RGBA8 texture. The
+//! colour picture is retained at its stored extent and a
+//! later scene composes onto it; a raw grid seeds and
+//! expands per sample; depth FORCE_LOAD and FORCE_STORE
+//! hand the retained surface over, split load and store
+//! addresses included. An empty scene returns its clear
+//! and disturbs no retained surface. Every draw is
+//! planned by
 //! the module that owns its judgement: `eligibility` over
 //! `facts` first, then `shader` (link, binding shape,
 //! clip fixup, module cache), `vertex` (layout, geometry,
@@ -42,8 +45,7 @@
 //! slot lifecycle the finished renderer pipelines on is
 //! the one exercised here. One scene in flight: present,
 //! chain finish and deferral, readback and writeback to
-//! guest memory, retained surfaces and the raw
-//! multisample grid, and guest speed remain owed, and
+//! guest memory, and guest speed remain owed, and
 //! `swap_gate` says so. Nothing here is reachable without
 //! the knob, and nothing a phone can see changes.
 
@@ -54,7 +56,10 @@ use super::clip::{ClipFeed, FeedDraw};
 use super::eligibility::judge_final;
 use super::facts::{ExtractionContext, extract};
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
-use super::msaa::{SceneSampleFacts, Setting, guest_spelling, judge_framebuffer};
+use super::msaa::{
+    SceneSampleFacts, Setting, TargetGrid, guest_spelling, judge_framebuffer, seed_refuses,
+};
+use super::retained::{ColourKey, DepthKey, DepthSource, TargetFacts, resolve_depth};
 use super::recorder::{
     GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_DRAWS, Recorder,
     RecorderError,
@@ -63,8 +68,8 @@ use super::shader::{
     BindingShape, DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling, guest_bindings,
 };
 use super::state::{
-    ColourKind, DepthFormat, DrawStencil, GuestState, SceneState, StencilNeed, choose_depth_format,
-    depth_clear, draw_needs_depth, judge_state, stencil_needed,
+    ColourKind, DepthFormat, DepthIntentFacts, DrawStencil, GuestState, SceneState, StencilNeed,
+    choose_depth_format, depth_clear, depth_intent, draw_needs_depth, judge_state, stencil_needed,
 };
 use super::texture::{
     Claims, Descriptor, MipKnobs, StagingRing, TextureLimits, judge_descriptor, judge_sampler,
@@ -183,9 +188,11 @@ impl GuestRecorder {
     /// renderer's own: what recorded, what refused whole,
     /// and the plan caches' standing.
     pub fn summary(&self) -> String {
+        let (colour_held, depth_held, surface_bytes) = self.recorder.guest_surfaces_held();
         format!(
             "refounded guest: scenes={} draws={} refused={} \
-             modules={} module_hits={} pipelines={} frames_held={}",
+             modules={} module_hits={} pipelines={} frames_held={} \
+             retained_colour={} retained_depth={} retained_bytes={}",
             self.scenes_recorded,
             self.draws_recorded,
             self.scenes_refused,
@@ -193,6 +200,9 @@ impl GuestRecorder {
             self.modules.hits(),
             self.recorder.guest_pipelines_cached(),
             self.frames.held(),
+            colour_held,
+            depth_held,
+            surface_bytes,
         )
     }
 
@@ -210,6 +220,13 @@ impl GuestRecorder {
             Err(why) => {
                 // Placements a refused plan made rewind with
                 // it: no slot was taken and nothing recorded.
+                // A refused non-empty scene is drawn by
+                // another writer, so nothing retained over
+                // its ranges stands; an empty scene refuses
+                // nothing and disturbs nothing.
+                if !scene.draws.is_empty() {
+                    self.invalidate_scene(scene);
+                }
                 self.geometry.rewind();
                 self.staging.rewind();
                 self.uniforms.rewind();
@@ -218,6 +235,12 @@ impl GuestRecorder {
             }
         };
         let Some(slot) = self.frames.acquire() else {
+            if !scene.draws.is_empty() {
+                self.invalidate_scene(scene);
+            }
+            self.geometry.rewind();
+            self.staging.rewind();
+            self.uniforms.rewind();
             self.scenes_refused += 1;
             return Err(unsupported("every frame slot is held"));
         };
@@ -249,6 +272,39 @@ impl GuestRecorder {
                 Err(why.into())
             }
         }
+    }
+
+    fn invalidate_scene(&mut self, scene: &RenderScene) {
+        let colour = scene.target.as_ref().map(|target| {
+            let samples = match target.multisample {
+                1 => 2,
+                2 => 4,
+                _ => 1,
+            };
+            let stored = if target.msaa_downscale { 1 } else { samples };
+            (
+                target.data_addr,
+                u64::from(target.stride_px.max(target.width))
+                    .saturating_mul(u64::from(target.height))
+                    .saturating_mul(4)
+                    .saturating_mul(stored),
+            )
+        });
+        let extent = scene
+            .target
+            .as_ref()
+            .map(|target| (target.width, target.height))
+            .or(scene.depth_extent)
+            .unwrap_or((0, 0));
+        let plane = u64::from(extent.0)
+            .saturating_mul(u64::from(extent.1))
+            .saturating_mul(16);
+        let depth = [
+            (scene.depth_addr, plane),
+            (scene.depth_load_addr, plane),
+            (scene.stencil_addr, plane),
+        ];
+        self.recorder.invalidate_guest_ranges(colour, &depth);
     }
 
     /// Plan one scene whole: eligibility first, then each
@@ -286,22 +342,18 @@ impl GuestRecorder {
         if target.format != 0 || target.gamma {
             return Err(unsupported("target is not plain RGBA8 colour"));
         }
-        if target.stride_px != target.width {
-            return Err(unsupported("target rows are not tight"));
+        if scene.depth_extent.is_some() && scene.draws.is_empty() {
+            return Err(unsupported("scene is a depth-only pass"));
         }
-        if scene.depth_addr != 0
-            || scene.stencil_addr != 0
-            || scene.depth_load_addr != 0
-            || scene.zls_control != 0
-            || scene.depth_extent.is_some()
+        if scene
+            .depth_extent
+            .is_some_and(|extent| extent != (target.width, target.height))
         {
-            return Err(unsupported("scene names a retained depth surface"));
+            return Err(unsupported("depth extent differs from the colour target"));
         }
         // The sample count whole, in the proven order:
         // extraction already judged the diagnostic knob,
         // so the count judgement reads the setting alone.
-        // A raw stored grid refuses by name; the resolve
-        // spelling records.
         let setting = match msaa_mode {
             MsaaMode::Native => Setting::Native,
             MsaaMode::Off => Setting::Off,
@@ -320,24 +372,85 @@ impl GuestRecorder {
             reason: refusal.reason,
             detail: format!("sample detail {}", refusal.detail),
         })?;
-        if samples > 1 && target.multisample != 0 && !target.msaa_downscale {
-            return Err(unsupported("target stores a raw multisample grid"));
-        }
         guest_spelling(samples, false, false, false, || false).map_err(|refusal| {
             GuestError::Refused {
                 reason: refusal.reason,
                 detail: format!("multisample detail {}", refusal.detail),
             }
         })?;
+        // The retained colour identity at its stored
+        // extent: the raw sample grid where the target
+        // stores samples, the raster picture otherwise.
+        // Tight rows at the stored width are this shape;
+        // a wider guest pitch is a later slice.
+        let grid = TargetGrid {
+            width: target.width,
+            height: target.height,
+            guest_mode: target.multisample,
+            downscale: target.msaa_downscale,
+            raw64: false,
+            setting,
+        };
+        let raw = grid.raw() && !scene.draws.is_empty();
+        let mut colour_key = ColourKey::of_target(&TargetFacts {
+            addr: target.data_addr,
+            width: target.width,
+            height: target.height,
+            stride_px: target.stride_px,
+            format: target.format,
+            gamma: target.gamma,
+            raw,
+            guest_mode: target.multisample,
+        });
+        let retain_colour = !scene.draws.is_empty();
+        if retain_colour && target.data_addr == 0 {
+            return Err(unsupported("colour target names no guest address"));
+        }
+        if retain_colour && target.stride_px != colour_key.width {
+            return Err(unsupported("target rows are not tight at the stored width"));
+        }
+        if !retain_colour {
+            // An empty scene returns its clear at the
+            // raster extent whatever the stored pitch.
+            colour_key.stride_px = colour_key.width;
+        }
+        let load_colour = retain_colour
+            && self
+                .recorder
+                .guest_colour_loads(colour_key, crate::gpu_state::rtt_clear_every_frame());
+        if seed_refuses(raw, load_colour, || self.recorder.sample_rate_shading()) {
+            return Err(GuestError::Refused {
+                reason: IneligibleReason::TargetMsaa,
+                detail: "raw grid load seed needs sample-rate shading".to_string(),
+            });
+        }
+        if raw && !self.recorder.colour_sampled_at(samples) {
+            return Err(GuestError::Refused {
+                reason: IneligibleReason::TargetMsaa,
+                detail: format!("colour format does not sample at {samples} samples"),
+            });
+        }
 
-        // The depth attachment stands only where a draw
-        // can touch it: a depth test or write, or stencil
-        // state past the guest default. Where none stands
-        // the pass is depthless exactly as before.
+        // The depth attachment stands where a draw can
+        // touch it or a retained hand-off names it: a
+        // depth test or write, stencil state past the
+        // guest default, a named stencil plane, or the
+        // FORCE_LOAD / FORCE_STORE bits with a depth
+        // surface named. Where none stands the pass is
+        // depthless exactly as before.
+        let zls_on = crate::gpu_state::zls_on();
+        let hand_off = zls_on
+            && scene.depth_addr != 0
+            && !scene.draws.is_empty()
+            && scene.zls_control & 0x6 != 0;
         let stencil = stencil_needed(
             &StencilNeed {
+                stencil_named: scene.stencil_addr != 0,
+                retain_depth_sample: false,
+                zls_on,
+                depth_named: scene.depth_addr != 0,
                 has_draws: !scene.draws.is_empty(),
-                ..StencilNeed::default()
+                zls_control: scene.zls_control,
             },
             scene.draws.iter().map(|draw| DrawStencil {
                 rasterises: true,
@@ -351,23 +464,48 @@ impl GuestRecorder {
                     .map(|gxp| (gxp.depth_func, gxp.depth_write)),
             )
         });
-        let depthless = !depth_needed && !stencil;
+        let depthless = !depth_needed && !stencil && !hand_off;
         // The format chooses whole even where the pass
         // stands depthless, as the proven planner orders
         // it: the framebuffer gate reads its stencil plane
         // either way, and no offered format refuses by
-        // name rather than rasterising at another count.
-        let depth_format = choose_depth_format(stencil, |format| {
-            self.recorder.depth_format_offered(format, samples)
-        })
-        .ok_or_else(|| GuestError::Refused {
-            reason: if samples > 1 {
-                IneligibleReason::TargetMsaa
-            } else {
-                IneligibleReason::ResourceLimit
-            },
-            detail: format!("no depth format attaches at {samples} samples"),
-        })?;
+        // name rather than rasterising at another count. A
+        // load an exact retained surface answers keeps
+        // that surface's format, where it spells the
+        // stencil need and the device still offers it.
+        let load_addr = if scene.depth_load_addr != 0 {
+            scene.depth_load_addr
+        } else {
+            scene.depth_addr
+        };
+        let retained_format = (hand_off && scene.zls_control & 0x2 != 0)
+            .then(|| {
+                self.recorder
+                    .guest_depth_candidates(load_addr, target.width, target.height)
+                    .into_iter()
+                    .filter(|key| key.samples == samples)
+                    .find_map(|key| {
+                        DepthFormat::from_word(key.format_word as u32).filter(|format| {
+                            (!stencil || format.has_stencil())
+                                && self.recorder.depth_format_offered(*format, samples)
+                        })
+                    })
+            })
+            .flatten();
+        let depth_format = match retained_format {
+            Some(format) => format,
+            None => choose_depth_format(stencil, |format| {
+                self.recorder.depth_format_offered(format, samples)
+            })
+            .ok_or_else(|| GuestError::Refused {
+                reason: if samples > 1 {
+                    IneligibleReason::TargetMsaa
+                } else {
+                    IneligibleReason::ResourceLimit
+                },
+                detail: format!("no depth format attaches at {samples} samples"),
+            })?,
+        };
         let (fb_colour, fb_depth, fb_stencil) = self.recorder.framebuffer_sample_counts();
         judge_framebuffer(
             samples,
@@ -381,6 +519,67 @@ impl GuestRecorder {
             reason: refusal.reason,
             detail: format!("framebuffer detail {}", refusal.detail),
         })?;
+        // The hand-off resolved against what stands
+        // retained: an exact surface loads, nothing
+        // retained starts cleared, and another spelling
+        // alone refuses by name rather than inventing the
+        // surface. A copy arm needs transfer both ways.
+        let intent = depth_intent(&DepthIntentFacts {
+            zls_on,
+            depth_addr: scene.depth_addr,
+            depth_load_addr: scene.depth_load_addr,
+            zls_control: scene.zls_control,
+            has_draws: !scene.draws.is_empty(),
+            width: target.width,
+            height: target.height,
+            format: depth_format,
+            samples,
+        });
+        let depth_key = |key: Option<super::state::DepthSurfaceKey>| {
+            key.map(|key| DepthKey {
+                addr: key.addr,
+                width: key.width,
+                height: key.height,
+                format_word: key.format.word() as i32,
+                samples: key.samples,
+            })
+        };
+        let committed: Vec<super::retained::HeldDepth> = match intent.load {
+            Some(load) => self
+                .recorder
+                .guest_depth_candidates(load.addr, target.width, target.height)
+                .into_iter()
+                .map(|key| super::retained::HeldDepth {
+                    key,
+                    stencil_addr: 0,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let resolution = resolve_depth(
+            depth_key(intent.load),
+            depth_key(intent.store),
+            &[],
+            &committed,
+        );
+        if resolution.source == DepthSource::Mismatch {
+            return Err(GuestError::Refused {
+                reason: IneligibleReason::TargetMsaa,
+                detail: format!(
+                    "retained depth at {:#x} stands at another format or count",
+                    load_addr
+                ),
+            });
+        }
+        let load_served = matches!(resolution.source, DepthSource::Committed(_));
+        let copy_arm = (load_served && !resolution.adopt)
+            || (resolution.store.is_some() && resolution.load.is_some() && !resolution.adopt);
+        if copy_arm && !self.recorder.depth_transfer_offered(depth_format, samples) {
+            return Err(GuestError::Refused {
+                reason: IneligibleReason::DepthLoad,
+                detail: format!("depth format does not transfer at {samples} samples"),
+            });
+        }
         if scene.draws.len() > MAX_GUEST_DRAWS {
             return Err(unsupported("scene has more draws than one recording holds"));
         }
@@ -416,10 +615,18 @@ impl GuestRecorder {
             height: target.height,
             clear,
             samples,
+            colour_key,
+            raw,
+            load_colour,
+            retain_colour,
             depth: (!depthless).then_some(GuestDepthPlan {
                 format: depth_format,
                 clear_depth: depth_clear(scene.depth_clear),
                 clear_stencil: u32::from(scene.stencil_clear),
+                load: resolution.load,
+                store: resolution.store,
+                load_served,
+                stencil_addr: scene.stencil_addr,
             }),
             draws,
         })
@@ -854,3 +1061,6 @@ impl GuestRecorder {
 #[cfg(test)]
 #[path = "guest_test.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "guest_retained_test.rs"]
+mod retained_tests;

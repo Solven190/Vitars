@@ -642,6 +642,18 @@ impl DepthFormat {
         self as u32
     }
 
+    /// The format one retained key's word names, where
+    /// it names a format this renderer chooses.
+    pub fn from_word(word: u32) -> Option<Self> {
+        match word {
+            124 => Some(DepthFormat::D16),
+            126 => Some(DepthFormat::D32),
+            129 => Some(DepthFormat::D24S8),
+            130 => Some(DepthFormat::D32S8),
+            _ => None,
+        }
+    }
+
     pub fn has_stencil(self) -> bool {
         matches!(self, DepthFormat::D32S8 | DepthFormat::D24S8)
     }

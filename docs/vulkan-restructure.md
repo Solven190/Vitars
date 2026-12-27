@@ -1637,3 +1637,38 @@ frame-loop wiring, guest speed on a workload and the
 phone, phone proof, then the one swap commit; wgpu
 deletion separate after that. Speed gain zero on a
 phone, download no.
+
+Retained guest surfaces landed next, over the recorder,
+with `renderer/guest_surface.rs` and
+`renderer/guest_surface_aux.rs` as its children (new
+files: retained image ownership with record order,
+overlap invalidation and the cap and frame TTL is one
+responsibility, and the seed and expansion pass and
+pipeline spellings another, split from `guest_record` so
+no file grows past its budget): the colour picture is
+retained at its stored extent and a later scene composes
+onto the exact surface where the `retained` judgement
+says it stands latest, seeding every sample from the
+retained resolve or raw grid where multisampled; a raw
+target stores its sample grid by per-sample expansion
+and returns the grid whole; depth FORCE_LOAD and
+FORCE_STORE hand the retained depth-stencil surface
+between scenes, in place where load and store name one
+surface and by copy where they differ, split load and
+store addresses included, another spelling alone
+refusing as `TargetMsaa`; an empty scene returns its
+clear and disturbs nothing, and a refused or failed
+scene retires what it named. Pixel-exact on lavapipe
+for single-sample, resolved-MSAA and raw-grid
+composition, depth and stencil hand-off against the
+proven renderer's own sequence, split load and store,
+mismatch refusal, and refusal and overlap invalidation.
+Swap gate: 0 pass, 3 partial, 7 blocked. Remaining,
+named: destination input, memory and store windows,
+vertex samplers, more attribute formats and sampler
+units, scene chains, present, chain finish and
+deferral, readback and writeback to guest memory,
+graveyard and pools, Android frame-loop wiring, guest
+speed on a workload and the phone, phone proof, then
+the one swap commit; wgpu deletion separate after
+that. Speed gain zero on a phone, download no.

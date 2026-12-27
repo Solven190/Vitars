@@ -31,6 +31,14 @@ fn proven_pixels(device: &Device, scene: &RenderScene, clear: [f32; 4]) -> Vec<u
 /// The oracle draw brought inside this slice's shape: no
 /// depth test or write, so the colour-only pass spells
 /// its state whole. Everything else stands as captured.
+/// One independent shape at its own retained address:
+/// retained colour composes, so shapes that must not
+/// compose never share a target.
+fn at_addr(mut shape: RenderScene, addr: u32) -> RenderScene {
+    shape.target.as_mut().expect("target").data_addr = addr;
+    shape
+}
+
 fn eligible(mut draw: GxmDraw) -> GxmDraw {
     let gxp = draw.gxp.as_mut().expect("gxp");
     gxp.depth_write = false;
@@ -107,6 +115,11 @@ fn guest_scenes_record_pixel_exact_against_the_proven() {
     shapes.push(("region clipped", scene(vec![clipped]), [0.0, 0.0, 0.0, 1.0]));
     shapes.push(("linear repeat", scene(vec![linear]), [0.0, 0.0, 1.0, 1.0]));
     shapes.push(("window pixels", scene(vec![window]), [0.0, 0.0, 0.0, 1.0]));
+    let shapes: Vec<(&str, RenderScene, [f32; 4])> = shapes
+        .into_iter()
+        .enumerate()
+        .map(|(at, (name, shape, clear))| (name, at_addr(shape, 0x1000 + at as u32 * 0x1000), clear))
+        .collect();
     for (name, shape, clear) in &shapes {
         let proven = proven_pixels(&device, shape, *clear);
         let recorded = guest
@@ -121,7 +134,7 @@ fn guest_scenes_record_pixel_exact_against_the_proven() {
 
     // The same scene again: module words and pipelines
     // come from their caches, pixels still exact.
-    let shape = scene(vec![eligible(draw(colour))]);
+    let shape = at_addr(scene(vec![eligible(draw(colour))]), 0x9000);
     let pipelines = guest.guest_pipelines_cached();
     assert!(pipelines >= 2, "{}", guest.summary());
     let recorded = guest.execute_scene(&shape, [0.0; 4]).expect("repeat");
@@ -153,24 +166,13 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
 
-    // A raw multisample grid and a retained depth surface
-    // are past this slice, named, and no slot or scene
-    // stands for either.
-    let mut raw = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
-    raw.target.as_mut().expect("target").multisample = 1;
+    // A depth-only pass is past this slice, named, and
+    // no slot or scene stands for it.
+    let mut depth_only = scene(vec![]);
+    depth_only.depth_extent = Some((8, 4));
     assert!(matches!(
-        guest.execute_scene(&raw, [0.0; 4]),
-        Err(GuestError::Unsupported(
-            "target stores a raw multisample grid"
-        ))
-    ));
-    let mut retained = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
-    retained.depth_addr = 0x4000;
-    assert!(matches!(
-        guest.execute_scene(&retained, [0.0; 4]),
-        Err(GuestError::Unsupported(
-            "scene names a retained depth surface"
-        ))
+        guest.execute_scene(&depth_only, [0.0; 4]),
+        Err(GuestError::Unsupported("scene is a depth-only pass"))
     ));
     // An unknown multisample mode refuses under the
     // eligibility contract's own family.
@@ -205,7 +207,7 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
         Err(GuestError::Unsupported("texture is not single-level RGBA8"))
     ));
     assert_eq!(guest.scenes_recorded(), 0);
-    assert_eq!(guest.scenes_refused(), 5);
+    assert_eq!(guest.scenes_refused(), 4);
     assert_eq!(guest.frames_held(), 0);
 
     // The recorder still records the next eligible scene
@@ -389,6 +391,11 @@ fn depth_stencil_and_msaa_scenes_record_pixel_exact_against_the_proven() {
     }
     shapes.push(("msaa textured", msaa_textured));
 
+    let shapes: Vec<(&str, RenderScene)> = shapes
+        .into_iter()
+        .enumerate()
+        .map(|(at, (name, shape))| (name, at_addr(shape, 0x1000 + at as u32 * 0x1000)))
+        .collect();
     for (name, shape) in &shapes {
         let recorded = guest
             .execute_scene(shape, [0.0, 0.0, 0.0, 1.0])
@@ -417,7 +424,7 @@ fn depth_stencil_and_msaa_scenes_record_pixel_exact_against_the_proven() {
             scene(vec![diagonal([1.0, 0.0, 0.0, 1.0])]),
         ),
     ] {
-        let mut shape = shape;
+        let mut shape = at_addr(shape, 0x9000);
         {
             let target = shape.target.as_mut().expect("target");
             target.multisample = 1;

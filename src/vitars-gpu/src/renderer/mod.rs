@@ -136,9 +136,12 @@
 //! through the governed shader, vertex, texture, state,
 //! transform, clip and uniform plans and recorded end to
 //! end over the recorder under a frame slot over colour,
-//! depth-stencil and multisample-resolve attachments,
-//! guest SPIR-V pipelines cached, whole-scene refusal by
-//! name outside the shape, pixel-exact on lavapipe).
+//! depth-stencil and multisample attachments, retained
+//! colour composing and depth handing off between scenes
+//! and the raw sample grid seeding and expanding per
+//! sample, guest SPIR-V pipelines cached, whole-scene
+//! refusal by name outside the shape, pixel-exact on
+//! lavapipe).
 //! The shipped default is still the proven direct-Vulkan
 //! renderer, and this module changes nothing a phone can
 //! see: the knob wires shadow judgement on guest chains
