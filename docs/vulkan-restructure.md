@@ -1908,3 +1908,51 @@ Android frame-loop wiring, guest speed on a workload
 and the phone, phone proof, then the one swap commit;
 wgpu deletion separate after that. Speed gain zero on
 a phone, download no.
+
+Scene chains landed next, over the recorder, with
+`renderer/guest_chain_test.rs` beside the guest tests
+(new file: the chain shapes are one responsibility and
+neither guest test file grows past its budget): a whole
+chain records in submission order strict as the proven
+chain, passes fencing one at a time under the frame
+slot. A target's first pass loads the retained picture
+standing at it, clearing a new intermediate image
+transparent black and the final drawn pass to the chain
+clear; a later pass into the same target composes onto
+the image already there and depth hands off between
+passes as its bits name. A pass sampling an earlier
+target exact - address, extent, tight pitch, the plain
+RGBA8 spelling, no swizzle - binds its retained image
+in place and never uploads the stale captured bytes;
+one meeting a retained surface inexactly, a retained
+depth plane or the scene's own target refuses whole
+named, the overlay, mixed, plane-conversion and
+self-window servings still owed. A pass with no
+effective draw and no depth side effect skips exactly
+where it names no surface or a surface a drawn pass
+writes; any other empty pass, a drawn pass naming no
+address, and a chain drawing nothing refuse whole as
+`ChainShape`. One entry returns a drawn pass, bytes
+named for the final pass and the latest small-writeback
+target and empty elsewhere; until present lands the
+final bytes stand named where the proven chain drops
+that readback for its final GPU image, and a raw
+target's bytes are its stored grid, the resolved final
+picture and depth writeback planes still owed. A
+refused chain hands nothing back and invalidates every
+surface it named, passes already recorded included.
+Pixel-exact on lavapipe against the proven chain for
+composition, sampling an earlier target, the
+intermediate transparent clear, small-writeback naming,
+exact empty skips in every position, inexact skips
+refusing under the chain family on both, a refused
+chain leaving nothing standing for the next blend, and
+depth hand-off inside the chain; the guest bench now
+also prices a write-and-sample chain old against new on
+lavapipe only. Swap gate: 0 pass, 3 partial, 7 blocked.
+Remaining, named: present, chain finish and deferral,
+readback and writeback to guest memory, graveyard and
+pools, Android frame-loop wiring, guest speed on a
+workload and the phone, phone proof, then the one swap
+commit; wgpu deletion separate after that. Speed gain
+zero on a phone, download no.

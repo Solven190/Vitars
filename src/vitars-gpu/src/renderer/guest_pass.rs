@@ -38,13 +38,17 @@ use super::super::vertex::{FetchFormat, FetchKind};
 use super::{PlanRefusal, Recorder, RecorderError};
 
 /// One bound texture as the texture plan judged it: the
-/// texels to upload whole and the sampler spelling.
+/// texels to upload whole and the sampler spelling, or
+/// the retained colour surface standing exact at the
+/// texture's guest address, whose image binds in place
+/// and whose captured texels are stale and never upload.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestTexturePlan {
     pub width: u32,
     pub height: u32,
     pub texels: Vec<u8>,
     pub sampler: SamplerState,
+    pub source: Option<ColourKey>,
 }
 
 /// One attribute as the packed row spells it: its
@@ -371,7 +375,15 @@ pub fn judge_guest_plan(
                 .and_then(|count| count.checked_mul(4));
             if texture.width == 0
                 || texture.height == 0
-                || wanted != Some(texture.texels.len() as u64)
+                || (texture.source.is_none() && wanted != Some(texture.texels.len() as u64))
+                || (texture.source.is_some() && !texture.texels.is_empty())
+                || texture.source.is_some_and(|key| {
+                    key.width != texture.width
+                        || key.height != texture.height
+                        || key.stride_px != texture.width
+                        || key.format != 0
+                        || key.gamma
+                })
             {
                 return Err(PlanRefusal::TexelCount);
             }

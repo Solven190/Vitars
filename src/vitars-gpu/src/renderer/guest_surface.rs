@@ -202,6 +202,40 @@ impl Recorder {
             .map(|surface| (surface.image.0, surface.layout))
     }
 
+    /// The retained colour keys a guest range meets, in
+    /// record order: a texture naming one exact binds its
+    /// image, and one meeting a surface inexactly reads
+    /// pixels the captured bytes do not hold.
+    pub(crate) fn guest_colour_meeting(&self, addr: u32, bytes: u64) -> Vec<ColourKey> {
+        if addr == 0 || bytes == 0 {
+            return Vec::new();
+        }
+        self.guest_surfaces
+            .colour
+            .iter()
+            .map(|surface| surface.key)
+            .filter(|key| {
+                u64::from(addr) < u64::from(key.addr).saturating_add(key.bytes())
+                    && u64::from(key.addr) < u64::from(addr).saturating_add(bytes)
+            })
+            .collect()
+    }
+
+    /// The retained colour image and view one exact
+    /// sampled source binds, with the layout it stands
+    /// in. `None` where it no longer stands, which
+    /// recording refuses rather than guessing.
+    pub(super) fn guest_sample_source(
+        &self,
+        key: ColourKey,
+    ) -> Option<(vk::Image, vk::ImageView, vk::ImageLayout)> {
+        self.guest_surfaces
+            .colour
+            .iter()
+            .find(|surface| surface.key == key)
+            .map(|surface| (surface.image.0, surface.image.2, surface.layout))
+    }
+
     /// Retained counts and accounted bytes, for the
     /// recorder summary line.
     pub(crate) fn guest_surface_summary(&self) -> (usize, usize, u64) {
@@ -695,6 +729,30 @@ impl Recorder {
     pub(super) fn commit_guest_surfaces(&mut self, plan: &GuestScenePlan) {
         self.guest_surfaces.sequence += 1;
         let sequence = self.guest_surfaces.sequence;
+        // A sampled retained source stands in the
+        // shader-read layout recording left it in, used
+        // at this sequence; its own colour commit below
+        // restates the layout where this scene also wrote
+        // it, which planning refuses, so the two never
+        // name one surface.
+        for draw in &plan.draws {
+            for texture in draw
+                .fragment_textures
+                .iter()
+                .chain(&draw.vertex_textures)
+            {
+                if let Some(key) = texture.source
+                    && let Some(surface) = self
+                        .guest_surfaces
+                        .colour
+                        .iter_mut()
+                        .find(|surface| surface.key == key)
+                {
+                    surface.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                    surface.last_used = sequence;
+                }
+            }
+        }
         if plan.retain_colour
             && let Some(at) = self
                 .guest_surfaces
@@ -851,6 +909,30 @@ impl Recorder {
     /// colour and depth store it named retire, and a
     /// surface created for it never stood at all.
     pub(super) fn fail_guest_surfaces(&mut self, plan: &GuestScenePlan) {
+        // A sampled source's layout is unknown after a
+        // failure mid-recording, so it retires with the
+        // surfaces this scene named.
+        let sampled: Vec<ColourKey> = plan
+            .draws
+            .iter()
+            .flat_map(|draw| {
+                draw.fragment_textures
+                    .iter()
+                    .chain(&draw.vertex_textures)
+                    .filter_map(|texture| texture.source)
+            })
+            .collect();
+        if !sampled.is_empty() {
+            let at: Vec<usize> = self
+                .guest_surfaces
+                .colour
+                .iter()
+                .enumerate()
+                .filter(|(_, surface)| sampled.contains(&surface.key))
+                .map(|(at, _)| at)
+                .collect();
+            self.retire_colour(&at);
+        }
         if plan.retain_colour {
             let at: Vec<usize> = self
                 .guest_surfaces

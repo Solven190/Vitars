@@ -144,8 +144,11 @@
 //! allows and by the copy split where it denies, beside
 //! the dual-source and recovered-blend lowerings, guest
 //! SPIR-V pipelines cached, whole-scene
-//! refusal by name outside the shape, pixel-exact on
-//! lavapipe).
+//! refusal by name outside the shape, whole chains in
+//! submission order composing, sampling an earlier
+//! target exact, handing depth off, skipping exact
+//! empty passes and refusing strict whole, pixel-exact
+//! on lavapipe).
 //! The shipped default is still the proven direct-Vulkan
 //! renderer, and this module changes nothing a phone can
 //! see: the knob wires shadow judgement on guest chains

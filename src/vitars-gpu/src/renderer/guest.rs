@@ -40,7 +40,12 @@
 //! each bound to a single-level RGBA8 texture, the
 //! pairs standing fragment first in ascending unit
 //! order and vertex after them whole, each fragment
-//! unit's LOD bias in its own clip-block lane. The
+//! unit's LOD bias in its own clip-block lane, a texture
+//! naming an earlier retained colour surface exact
+//! sampling that surface's image in place and one
+//! meeting a retained surface inexactly, a retained
+//! depth plane or the scene's own target refusing whole
+//! named. The
 //! colour picture is retained at its stored extent and
 //! a later scene composes onto it; a raw grid seeds and
 //! expands per sample; depth FORCE_LOAD and FORCE_STORE
@@ -64,7 +69,15 @@
 //! submits it when the recorder's fence completes, and
 //! rewinds the rings only after that completion, so the
 //! slot lifecycle the finished renderer pipelines on is
-//! the one exercised here. One scene in flight: present,
+//! the one exercised here. A whole chain records in
+//! submission order under the same slot discipline a
+//! pass at a time, strict as the proven chain: exact
+//! empty passes skip, inexact ones and a drawn pass
+//! naming no address refuse as `ChainShape`, an
+//! intermediate image clears transparent black and the
+//! final drawn pass to the chain clear, and a refused
+//! chain hands nothing back and invalidates every
+//! surface it named. One scene in flight: present,
 //! chain finish and deferral, readback and writeback to
 //! guest memory, and guest speed remain owed, and
 //! `swap_gate` says so. Nothing here is reachable without
@@ -131,11 +144,38 @@ impl From<RecorderError> for GuestError {
     }
 }
 
+/// One drawn chain pass's target, as the chain hands it
+/// back: the guest colour address and extent it wrote,
+/// with tight-row bytes only where the CPU needs them -
+/// the final drawn pass, and the latest pass at an
+/// address small enough for a writeback - and empty
+/// where the picture stayed in its retained GPU image.
+/// A raw multisample target's bytes are its stored
+/// sample grid at the grid extent, never writeback
+/// bytes for that grid; the resolved final picture a
+/// presenter reads is present work, still owed, beside
+/// the depth writeback planes and the final GPU image.
+/// Until present lands the final bytes stand named
+/// here where the proven chain drops that readback and
+/// hands back its final GPU image instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestChainTarget {
+    pub data_addr: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride_px: u32,
+    pub format: u32,
+    pub gamma: bool,
+    pub raw_msaa: bool,
+    pub rgba: Vec<u8>,
+}
+
 /// The guest ranges one scene's memory windows judge
 /// against: its own colour surface and depth planes, and
 /// the raster extent a per-draw window's reach reads.
 #[derive(Clone, Copy)]
 struct WindowRanges {
+    own: ColourKey,
     colour: (u32, u64),
     depth: [(u32, u64); 2],
     extent: (u32, u32),
@@ -193,6 +233,35 @@ fn dest_input_enabled() -> bool {
     input_enabled(*OFF.get_or_init(|| vitars_platform::knobs::flag(OPT_OUT_KNOB)))
 }
 
+/// Whether a chain pass draws anything: a draw whose
+/// indices assemble no primitive rasterises nothing, so
+/// a pass of only those stands empty beside a pass with
+/// no draws at all.
+fn scene_draws(scene: &RenderScene) -> bool {
+    scene.draws.iter().any(|draw| {
+        draw.gxp
+            .as_ref()
+            .is_none_or(|gxp| gxp.index_count != 0)
+    })
+}
+
+/// Whether an empty chain pass skips exactly: no depth
+/// side effect stands for it - no FORCE_LOAD or
+/// FORCE_STORE hand-off, no depth-only extent - and it
+/// names no colour surface, or one a drawn pass writes,
+/// so skipping it changes no picture and no surface.
+fn scene_skips_exact(scene: &RenderScene, drawn_addrs: &[u32]) -> bool {
+    let depth_side_effect = scene.depth_extent.is_some()
+        || (scene.depth_addr != 0 && scene.zls_control & 0x6 != 0);
+    if depth_side_effect {
+        return false;
+    }
+    match scene.target.as_ref() {
+        None => true,
+        Some(target) => target.data_addr == 0 || drawn_addrs.contains(&target.data_addr),
+    }
+}
+
 /// The guest recorder: the device-owning recorder beside
 /// the frame slots and the governed plan state one scene
 /// plans against. Constructed only behind the knob.
@@ -217,6 +286,8 @@ pub struct GuestRecorder {
     scenes_recorded: u64,
     draws_recorded: u64,
     scenes_refused: u64,
+    chains_recorded: u64,
+    chains_refused: u64,
 }
 
 impl GuestRecorder {
@@ -261,6 +332,8 @@ impl GuestRecorder {
             scenes_recorded: 0,
             draws_recorded: 0,
             scenes_refused: 0,
+            chains_recorded: 0,
+            chains_refused: 0,
         }
     }
 
@@ -274,6 +347,14 @@ impl GuestRecorder {
 
     pub fn scenes_refused(&self) -> u64 {
         self.scenes_refused
+    }
+
+    pub fn chains_recorded(&self) -> u64 {
+        self.chains_recorded
+    }
+
+    pub fn chains_refused(&self) -> u64 {
+        self.chains_refused
     }
 
     pub fn frames_held(&self) -> usize {
@@ -294,12 +375,14 @@ impl GuestRecorder {
     pub fn summary(&self) -> String {
         let (colour_held, depth_held, surface_bytes) = self.recorder.guest_surfaces_held();
         format!(
-            "refounded guest: scenes={} draws={} refused={} \
+            "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              modules={} module_hits={} pipelines={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={}",
             self.scenes_recorded,
             self.draws_recorded,
             self.scenes_refused,
+            self.chains_recorded,
+            self.chains_refused,
             self.modules.len(),
             self.modules.hits(),
             self.recorder.guest_pipelines_cached(),
@@ -319,7 +402,148 @@ impl GuestRecorder {
         scene: &RenderScene,
         clear: [f32; 4],
     ) -> Result<Vec<u8>, GuestError> {
-        let plan = match self.plan_scene(scene, clear) {
+        self.execute_scene_in(scene, clear, false)
+    }
+
+    /// One whole guest chain in submission order, strict
+    /// as the proven chain: every drawn pass eligible
+    /// whole or nothing is handed back and every surface
+    /// the chain named invalidates, because another
+    /// writer draws the frame instead. A pass with no
+    /// effective draw and no depth side effect skips
+    /// exactly where it names no surface or a surface a
+    /// drawn pass writes; any other empty pass, a drawn
+    /// pass naming no address, and a chain with no drawn
+    /// pass refuse whole as `ChainShape`. A target's
+    /// first pass loads the retained picture standing at
+    /// it, clearing a new intermediate image transparent
+    /// black and the final drawn pass to `clear`; a later
+    /// pass into the same target composes onto the image
+    /// already there, depth hands off between passes as
+    /// its bits name, and a pass sampling an earlier
+    /// target exact binds its retained image. One entry
+    /// returns a drawn pass, bytes named as
+    /// [`GuestChainTarget`] spells. Passes record and
+    /// fence one at a time: holding a chain across a
+    /// guest frame, its predicted final image and the
+    /// finish drain are the chain-finish slice, still
+    /// owed, and nothing here is reachable without the
+    /// knob.
+    pub fn execute_chain(
+        &mut self,
+        scenes: &[RenderScene],
+        clear: [f32; 4],
+        writeback_texels: u32,
+    ) -> Result<Vec<GuestChainTarget>, GuestError> {
+        let drawn: Vec<bool> = scenes.iter().map(scene_draws).collect();
+        let drawn_addrs: Vec<u32> = scenes
+            .iter()
+            .zip(&drawn)
+            .filter(|(_, drawn)| **drawn)
+            .filter_map(|(scene, _)| scene.target.as_ref().map(|target| target.data_addr))
+            .collect();
+        let final_drawn = drawn.iter().rposition(|drawn| *drawn);
+        let shape_refusal = |detail: &str| GuestError::Refused {
+            reason: IneligibleReason::ChainShape,
+            detail: detail.to_string(),
+        };
+        let mut refusal: Option<GuestError> = None;
+        if final_drawn.is_none() {
+            refusal = Some(shape_refusal("chain has no drawn pass"));
+        }
+        for (scene, drawn) in scenes.iter().zip(&drawn) {
+            if refusal.is_some() {
+                break;
+            }
+            if *drawn {
+                if scene
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.data_addr == 0)
+                {
+                    refusal = Some(shape_refusal("drawn pass names no colour address"));
+                }
+            } else if !scene_skips_exact(scene, &drawn_addrs) {
+                refusal = Some(shape_refusal(
+                    "empty pass names a surface no drawn pass writes, or a depth side effect",
+                ));
+            }
+        }
+        if let Some(why) = refusal {
+            for scene in scenes {
+                self.invalidate_scene(scene);
+            }
+            self.chains_refused += 1;
+            return Err(why);
+        }
+        let final_drawn = final_drawn.expect("drawn pass judged");
+        let mut targets: Vec<GuestChainTarget> = Vec::new();
+        for (at, scene) in scenes.iter().enumerate() {
+            if !drawn[at] {
+                continue;
+            }
+            let scene_clear = if at == final_drawn {
+                clear
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            };
+            match self.execute_scene_in(scene, scene_clear, true) {
+                Ok(pixels) => {
+                    let Some(target) = scene.target.as_ref() else {
+                        for scene in scenes {
+                            self.invalidate_scene(scene);
+                        }
+                        self.chains_refused += 1;
+                        return Err(unsupported("drawn pass has no colour target"));
+                    };
+                    let raw_msaa = target.multisample != 0 && !target.msaa_downscale;
+                    let latest = !scenes[at + 1..].iter().any(|later| {
+                        later
+                            .target
+                            .as_ref()
+                            .is_some_and(|later| later.data_addr == target.data_addr)
+                    });
+                    let texels = u64::from(target.width).saturating_mul(u64::from(target.height));
+                    let named = at == final_drawn
+                        || (latest
+                            && !raw_msaa
+                            && writeback_texels != 0
+                            && texels <= u64::from(writeback_texels));
+                    targets.push(GuestChainTarget {
+                        data_addr: target.data_addr,
+                        width: target.width,
+                        height: target.height,
+                        stride_px: target.stride_px,
+                        format: target.format,
+                        gamma: target.gamma,
+                        raw_msaa,
+                        rgba: if named { pixels } else { Vec::new() },
+                    });
+                }
+                Err(why) => {
+                    // The chain is strict: passes already
+                    // recorded leave nothing standing,
+                    // because the fallback writer redraws
+                    // the whole frame over their surfaces.
+                    for scene in scenes {
+                        self.invalidate_scene(scene);
+                    }
+                    self.chains_refused += 1;
+                    return Err(why);
+                }
+            }
+        }
+        self.chains_recorded += 1;
+        Ok(targets)
+    }
+
+    fn execute_scene_in(
+        &mut self,
+        scene: &RenderScene,
+        clear: [f32; 4],
+        in_chain: bool,
+    ) -> Result<Vec<u8>, GuestError> {
+        let plan = match self.plan_scene(scene, clear, in_chain) {
             Ok(plan) => plan,
             Err(why) => {
                 // Placements a refused plan made rewind with
@@ -476,6 +700,7 @@ impl GuestRecorder {
         &mut self,
         scene: &RenderScene,
         clear: [f32; 4],
+        in_chain: bool,
     ) -> Result<GuestScenePlan, GuestError> {
         let msaa_mode = vitars_platform::knobs::msaa_mode();
         let extracted = extract(
@@ -483,7 +708,7 @@ impl GuestRecorder {
             &ExtractionContext {
                 msaa_mode,
                 diagnostic_knob: diagnostic_knob_set(),
-                single_scene: true,
+                single_scene: !in_chain,
                 // The format choice below reads the device;
                 // extraction leaves the stencil family open
                 // and `judge_state` refuses it by name where
@@ -842,6 +1067,7 @@ impl GuestRecorder {
             _ => (4, true),
         };
         let ranges = WindowRanges {
+            own: colour_key,
             colour: (target.data_addr, colour_key.bytes()),
             depth: [
                 (scene.depth_addr, plane_rows(depth_sample)),
@@ -863,6 +1089,7 @@ impl GuestRecorder {
                 samples,
                 dest_input,
                 ranges,
+                in_chain,
             )?);
         }
         // The gate judged a reader standing; where the
@@ -901,6 +1128,8 @@ impl GuestRecorder {
     fn plan_texture(
         &mut self,
         bound: &vitars_platform::gpu::GxpTex,
+        own: ColourKey,
+        in_chain: bool,
     ) -> Result<GuestTexturePlan, GuestError> {
         let tex = &bound.tex;
         if tex.texel != TexelSeam::Rgba8 || tex.gamma || tex.levels != 1 || tex.faces != 1 {
@@ -944,17 +1173,74 @@ impl GuestRecorder {
         if shape.levels != 1 || tex.rgba.len() != shape.expected_bytes {
             return Err(unsupported("texture texels do not match its shape"));
         }
-        self.staging
-            .place(shape.expected_bytes, 4)
-            .map_err(|refusal| GuestError::Refused {
-                reason: refusal.reason,
-                detail: format!("staging detail {}", refusal.detail),
-            })?;
+        // In a chain, a texture naming an earlier
+        // retained colour
+        // surface exact - address, extent, tight pitch,
+        // plain format - samples that surface's image,
+        // never the stale captured bytes behind it. One
+        // meeting a retained surface inexactly, or a
+        // retained depth plane, or this scene's own
+        // target, reads pixels no upload spells and
+        // refuses whole named rather than guessing: the
+        // overlay, plane conversion and self-window
+        // servings are later slices.
+        let meeting = if in_chain {
+            self.recorder
+                .guest_colour_meeting(tex.data_addr, shape.expected_bytes as u64)
+        } else {
+            // A single scene uploads its captured bytes
+            // whole, as the proven scene entry does;
+            // substitution is the chain's judgement.
+            Vec::new()
+        };
+        let source = meeting.iter().copied().find(|key| {
+            key.addr == tex.data_addr
+                && key.width == tex.width
+                && key.height == tex.height
+                && key.stride_px == tex.width
+                && key.format == 0
+                && !key.gamma
+                // The plain RGBA8 spelling alone binds the
+                // retained view whole; another base format
+                // or a swizzle reads the surface converted,
+                // which is the overlay serving still owed.
+                && tex.base_format == 0x0c
+                && tex.swizzle == 0
+        });
+        if source == Some(own) {
+            return Err(unsupported("texture samples the scene's own target"));
+        }
+        if source.is_none() && !meeting.is_empty() {
+            return Err(unsupported(
+                "texture meets a retained surface inexactly",
+            ));
+        }
+        if in_chain
+            && source.is_none()
+            && self
+                .recorder
+                .guest_range_meets_retained_depth(tex.data_addr, shape.expected_bytes as u64)
+        {
+            return Err(unsupported("texture samples a retained depth plane"));
+        }
+        if source.is_none() {
+            self.staging
+                .place(shape.expected_bytes, 4)
+                .map_err(|refusal| GuestError::Refused {
+                    reason: refusal.reason,
+                    detail: format!("staging detail {}", refusal.detail),
+                })?;
+        }
         Ok(GuestTexturePlan {
             width: tex.width,
             height: tex.height,
-            texels: tex.rgba.to_vec(),
+            texels: if source.is_some() {
+                Vec::new()
+            } else {
+                tex.rgba.to_vec()
+            },
             sampler: judge_sampler(&descriptor, shape.levels, true, 1),
+            source,
         })
     }
 
@@ -970,6 +1256,8 @@ impl GuestRecorder {
         &mut self,
         declared: &[vitars_shader::wgsl::TexBinding],
         bound: &[vitars_platform::gpu::GxpTex],
+        own: ColourKey,
+        in_chain: bool,
     ) -> Result<Vec<GuestTexturePlan>, GuestError> {
         let mut plans = Vec::with_capacity(declared.len());
         for sampler in declared {
@@ -980,7 +1268,7 @@ impl GuestRecorder {
             else {
                 return Err(unsupported("declared sampler has no bound texture"));
             };
-            plans.push(self.plan_texture(texture)?);
+            plans.push(self.plan_texture(texture, own, in_chain)?);
         }
         Ok(plans)
     }
@@ -995,6 +1283,7 @@ impl GuestRecorder {
         samples: u32,
         dest_input: bool,
         ranges: WindowRanges,
+        in_chain: bool,
     ) -> Result<GuestDrawPlan, GuestError> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return Err(unsupported("draw has no guest shader pair"));
@@ -1451,10 +1740,18 @@ impl GuestRecorder {
         // whole, so no bias lane stands for it; each
         // fragment unit's bias rides its clip-block lane
         // below.
-        let fragment_textures =
-            self.plan_samplers(&linked.fragment_bindings.samplers, &gxp.textures)?;
-        let vertex_textures =
-            self.plan_samplers(&linked.vertex_bindings.samplers, &gxp.vertex_textures)?;
+        let fragment_textures = self.plan_samplers(
+            &linked.fragment_bindings.samplers,
+            &gxp.textures,
+            ranges.own,
+            in_chain,
+        )?;
+        let vertex_textures = self.plan_samplers(
+            &linked.vertex_bindings.samplers,
+            &gxp.vertex_textures,
+            ranges.own,
+            in_chain,
+        )?;
 
         // Uniforms: SA banks judged and placed, padded to
         // the declared range; the clip block beside them.
@@ -1608,6 +1905,9 @@ mod attribute_tests;
 #[cfg(test)]
 #[path = "guest_retained_test.rs"]
 mod retained_tests;
+#[cfg(test)]
+#[path = "guest_chain_test.rs"]
+mod chain_tests;
 #[cfg(test)]
 #[path = "guest_test.rs"]
 mod tests;

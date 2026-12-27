@@ -175,10 +175,22 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    for unorm, snorm, scaled, half and \
                    float colours, two-component position \
                    and colour, three attributes and an \
-                   unbound one",
-        owed: "the rest of the guest shape: \
-               chains of scenes, and wiring into the \
-               Android frame loop",
+                   unbound one; whole chains record in \
+                   submission order, composing onto \
+                   retained targets, sampling an earlier \
+                   target exact in place, handing depth \
+                   off between passes, skipping exact \
+                   empty passes, an intermediate image \
+                   clearing transparent black, targets \
+                   named final and small-writeback, and \
+                   a refused chain handing nothing back \
+                   and invalidating every surface it \
+                   named, pixel-exact against the proven \
+                   chain on lavapipe, passes fencing one \
+                   at a time",
+        owed: "the rest of the guest shape, the overlay, \
+               mixed and self-window sampled servings, \
+               and wiring into the Android frame loop",
     },
     SwapGate {
         name: "present",
