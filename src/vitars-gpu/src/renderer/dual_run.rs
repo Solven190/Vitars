@@ -58,7 +58,7 @@ use crate::vulkan::refusal::{IneligibleReason, RefusalCounts, record_refusal, re
 /// shapes actually run.
 pub const REMAINING: &[&str] = &[
     "extraction undecided families: link, clip fixup, declared sampler units, \
-     linked attribute locations, device limits and features, retained surfaces",
+     linked attribute locations, device limits and features",
     "refusal detail-word spelling against the proven log (its outcome carries \
      only the family; extracted details are pinned by extraction tests alone)",
     "guest draws recording through shader modules (translation, clip fixup, \
@@ -78,7 +78,11 @@ pub const REMAINING: &[&str] = &[
      stored grid expand and contract, resolve and depth writeback \
      dual-run exact and pixel-proven on spelled shapes; guest \
      draws do not record through them yet)",
-    "retained surfaces, chains and substitution through the new recording",
+    "retained surfaces, chains and substitution through the new recording \
+     (identity, start, depth resolution, chain verdicts, overlay, mixed, \
+     self-window, direct, destination-input case and materialisation \
+     dual-run exact and pixel-proven on spelled shapes; guest draws do \
+     not record through them yet)",
     "destination blend and guest-memory windows through the new recording",
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
      families as verdict shapes (device, link, knob-cache and chain state a \

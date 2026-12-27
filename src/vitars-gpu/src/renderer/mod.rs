@@ -71,7 +71,12 @@
 //! clamp spelled once with the shader arm, the canonical
 //! state creation reads, and the depth format, load and
 //! store verdicts with their attachment operations),
-//! `msaa` (the sample count judgement with the setting
+//! `retained` (colour identity and start, the depth
+//! FORCE_LOAD / FORCE_STORE resolution, chain readback
+//! and retain verdicts, the overlay and mixed sampled
+//! judgements, self-window and direct binding, the
+//! destination-input case and the materialisation
+//! escape), `msaa` (the sample count judgement with the setting
 //! and the raw grid's guest count kept, the stored
 //! grid expand and contract with their refusals, the
 //! framebuffer and resolve verdicts, and the depth
@@ -99,6 +104,7 @@ pub mod facts;
 pub mod frame_ring;
 pub mod msaa;
 pub mod pipeline_key;
+pub mod retained;
 pub mod scene;
 pub mod shader;
 pub mod state;
