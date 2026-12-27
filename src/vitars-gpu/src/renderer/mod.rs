@@ -56,7 +56,13 @@
 //! `vertex` (native format fetch judged against the
 //! repack's conversion, the packed row, whole-primitive
 //! index judgement with the zero-vertex clamp, and the
-//! geometry ring placement judged whole),
+//! geometry ring placement judged whole), `texture`
+//! (descriptor judgement in the proven order, the seam
+//! and gamma format table with the RG32F half respelling,
+//! sampler spelling downgraded only by what cannot
+//! filter, mip and gamma verdicts reading the guest
+//! declaration, and upload staging pieces and copies
+//! judged whole against the ring),
 //! and `dual_run` (the gate-4 comparison harness: refusal
 //! name and count scene by scene over extracted facts,
 //! precedence differences and extraction-undecided shapes
@@ -82,6 +88,7 @@ pub mod scene;
 pub mod shader;
 pub mod surface_cache;
 pub mod surface_index;
+pub mod texture;
 pub mod texture_cache;
 pub mod transform;
 pub mod vertex;
@@ -125,6 +132,8 @@ pub struct Foundation {
     pub shaders: shader::ModuleCache,
     /// The geometry upload ring placements judge against.
     pub geometry: vertex::GeometryRing,
+    /// The texture staging ring uploads judge against.
+    pub staging: texture::StagingRing,
     /// The orientation the live presentation declares;
     /// identity until a swapchain judges otherwise.
     pub orientation: transform::Orientation,
@@ -160,6 +169,7 @@ mod tests {
         assert_eq!(foundation.draw.draws(), 0);
         assert!(foundation.shaders.is_empty());
         assert_eq!(foundation.geometry.head(), 0);
+        assert_eq!(foundation.staging.head(), 0);
         assert_eq!(foundation.orientation, transform::Orientation::Identity);
         assert_eq!(
             foundation.draw.pool().capacity(draw::SetRole::Draw),

@@ -1,0 +1,1489 @@
+//! Guest textures and samplers, written from zero for the
+//! refounded renderer (`docs/vulkan-restructure.md`,
+//! restart 2026-12-27).
+//!
+//! One place spells how a bound guest texture becomes a
+//! sampled image, so no recording site re-derives a rule a
+//! speckled road or a yellow grade once taught:
+//!
+//! - the descriptor judges whole, in the proven order: the
+//!   shape the sampler can name (a cube sampler takes six
+//!   square faces or replicates one flat face over them, a
+//!   2D sampler takes face 0 of a cube), then the retained
+//!   claims on unwritten guest bytes, then the address
+//!   modes. A shape no spelling carries and a claim no
+//!   substitution served refuse as `Texture`; an address
+//!   mode past the guest's eight refuses as `SamplerState`;
+//! - format conversion is a table, not a ladder: the
+//!   decoded seam and the gamma ask name the upload format
+//!   in one row each, gamma selecting the sRGB spelling for
+//!   the byte seam alone, because gamma is a property of
+//!   colour and nothing on a float seam is colour. The one
+//!   respelling is RG32F as half float, only where a linear
+//!   ask meets a device that cannot filter the 32-bit
+//!   lanes but can sample, receive and filter the half
+//!   lanes: precision traded for the interpolation the
+//!   guest asked for, never where the guest points;
+//! - the sampler spells the guest ask downgraded only by
+//!   what the format cannot filter on this device: linear
+//!   where asked and supported, nearest otherwise, never a
+//!   refusal. Anisotropy rides only where minification
+//!   filters linearly through the mips, the LOD clamp
+//!   stands inside the chain, and the border is
+//!   transparent black, as full-border clamp reads it;
+//! - mip verdicts read the guest, not a guess: a texture
+//!   the guest gave one level gets no invented chain, a
+//!   declared chain stops at the declared count, the
+//!   guest's own levels upload as written where the
+//!   snapshot held them whole, and a chain nobody authored
+//!   generates on the GPU where the device blits it
+//!   linearly, on the CPU for the byte seam where it
+//!   cannot, and not at all for a float seam neither
+//!   carries, which keeps its one level rather than
+//!   refusing a scene that drew before. A video frame
+//!   never gets a chain: it is drawn once at 1:1;
+//! - upload staging lands in the frame slot's ring piece
+//!   by piece at each piece's alignment, judged whole
+//!   against the cap before the head moves, and every
+//!   layer's copy reads its face's one staging, a
+//!   replicated face included. The CPU chain averages
+//!   area-weighted, odd rows and columns at their true
+//!   weight, sRGB colour in linear light as the hardware
+//!   sampler filtering an sRGB image does, alpha plain.
+//!
+//! What this file does not do yet, named: guest draws do
+//! not record through it (the retained and direct binds,
+//! the compressed passthrough and the GPU transcodes are
+//! the recording slice's, beside pipeline creation), and
+//! no Vulkan handles live here; the caller spells
+//! [`UploadFormat`] and [`SamplerState`] into its create
+//! infos and records the copies the upload plan names, as
+//! `draw` already judges the binds.
+
+use vitars_platform::gpu::TexelSeam;
+
+use super::vertex::Refusal;
+use crate::vulkan::refusal::IneligibleReason;
+
+/// The staging ring's cap: past it a scene refuses whole
+/// by name instead of growing the host allocation without
+/// bound, the geometry ring's budget spelled for textures.
+pub const STAGING_CAP: u64 = 512 * 1024 * 1024;
+
+fn refuse(reason: IneligibleReason, detail: u64) -> Refusal {
+    Refusal { reason, detail }
+}
+
+/// How one decoded texel seam uploads. Plain values: the
+/// recording judgement spells the Vulkan format from this,
+/// and the dual-run comparison maps it back against the
+/// proven spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UploadFormat {
+    Rgba8Unorm,
+    Rgba8Srgb,
+    Rgba16Float,
+    Rg32Float,
+    /// The RG32F lanes respelled as half float where a
+    /// linear ask needs filtering the device cannot do at
+    /// 32 bits. Staging carries four bytes a texel.
+    Rg16Float,
+}
+
+impl UploadFormat {
+    /// Bytes one texel of this format occupies in staging
+    /// and in the image.
+    pub fn staging_bytes(self) -> usize {
+        match self {
+            UploadFormat::Rgba8Unorm | UploadFormat::Rgba8Srgb | UploadFormat::Rg16Float => 4,
+            UploadFormat::Rgba16Float | UploadFormat::Rg32Float => 8,
+        }
+    }
+
+    /// Whether the sampler sRGB-decodes this format's
+    /// texels before filtering, the gamma ask's spelling.
+    pub fn is_srgb(self) -> bool {
+        self == UploadFormat::Rgba8Srgb
+    }
+}
+
+/// The format conversion table: one row per decoded seam
+/// and gamma ask. Gamma selects the sRGB spelling for
+/// the byte seam alone; there is no sRGB float format and
+/// none is needed, because nothing that reaches a float
+/// seam is colour.
+const FORMAT_TABLE: [(TexelSeam, bool, UploadFormat); 6] = [
+    (TexelSeam::Rgba8, false, UploadFormat::Rgba8Unorm),
+    (TexelSeam::Rgba8, true, UploadFormat::Rgba8Srgb),
+    (TexelSeam::Rgba16Float, false, UploadFormat::Rgba16Float),
+    (TexelSeam::Rgba16Float, true, UploadFormat::Rgba16Float),
+    (TexelSeam::Rg32Float, false, UploadFormat::Rg32Float),
+    (TexelSeam::Rg32Float, true, UploadFormat::Rg32Float),
+];
+
+/// The upload format one seam and gamma ask spell.
+pub fn upload_format(seam: TexelSeam, gamma: bool) -> UploadFormat {
+    FORMAT_TABLE
+        .iter()
+        .find(|(row_seam, row_gamma, _)| *row_seam == seam && *row_gamma == gamma)
+        .map(|(_, _, format)| *format)
+        .expect("every seam and gamma ask has a row")
+}
+
+/// One guest address mode as the sampler spells it.
+/// Full-border clamp reads the border colour outside the
+/// texture; ignore-border clamp is clamp-to-edge by name;
+/// half-border clamp has no exact spelling, its outside
+/// half border and half edge under linear filtering, so
+/// it keeps clamp-to-edge and stays counted as silent
+/// state. Past the guest's eight modes there is no
+/// spelling and the descriptor refuses by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AddressMode {
+    Repeat,
+    MirroredRepeat,
+    ClampToEdge,
+    MirrorClampToEdge,
+    ClampToBorder,
+}
+
+const ADDRESS_TABLE: [AddressMode; 8] = [
+    AddressMode::Repeat,
+    AddressMode::MirroredRepeat,
+    AddressMode::ClampToEdge,
+    AddressMode::MirrorClampToEdge,
+    AddressMode::Repeat,
+    AddressMode::ClampToBorder,
+    AddressMode::ClampToEdge,
+    AddressMode::ClampToEdge,
+];
+
+/// The sampler spelling of one guest address mode, or
+/// `None` past the guest's eight.
+pub fn address_mode(mode: u32) -> Option<AddressMode> {
+    ADDRESS_TABLE.get(mode as usize).copied()
+}
+
+/// The diagnostic arms the mip verdicts read, as plain
+/// values the caller judges from its knobs once:
+/// whether guest-authored levels are selected over
+/// generated ones, and whether generated chains are on
+/// at all. Both stand on in the shipped spelling; each
+/// off arm is the diagnostic that restores the older
+/// picture whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MipKnobs {
+    pub guest_levels: bool,
+    pub generated: bool,
+}
+
+impl Default for MipKnobs {
+    fn default() -> Self {
+        Self {
+            guest_levels: true,
+            generated: true,
+        }
+    }
+}
+
+/// One bound guest texture as its descriptor states it:
+/// extent, faces, the seam its texels decoded onto, the
+/// gamma and filter asks, the declared levels and the
+/// guest chain the snapshot held, by count and byte
+/// length alone so judging never forces the decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Descriptor {
+    pub width: u32,
+    pub height: u32,
+    pub faces: u32,
+    pub seam: TexelSeam,
+    pub gamma: bool,
+    pub base_format: u32,
+    pub min_filter_linear: bool,
+    pub mag_filter_linear: bool,
+    pub addr_mode_u: u32,
+    pub addr_mode_v: u32,
+    pub lod_min: u32,
+    pub levels: u32,
+    pub mip_filter: u32,
+    pub guest_bytes_unwritten: bool,
+    /// The guest's own chain below level 0, `(levels,
+    /// decoded bytes)` counting level 0 in the levels, or
+    /// `None` where the snapshot held level 0 alone.
+    pub guest_mips: Option<(u32, usize)>,
+}
+
+/// The device limits the descriptor judgement reads, as
+/// plain values from the limit query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureLimits {
+    pub max_dimension_2d: u32,
+    pub max_dimension_cube: u32,
+    pub max_array_layers: u32,
+}
+
+/// What retained state claims about this descriptor,
+/// judged by the retained slice and read here in the
+/// proven order: a retained surface overlaps the
+/// unwritten guest bytes, the texture is its own target's
+/// surface, and an earlier substitution already served
+/// the claim, which stands both refusals down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Claims {
+    pub keep_earlier: bool,
+    pub retained_claim: bool,
+    pub own_surface: bool,
+}
+
+/// The upload shape of one bound texture: the format its
+/// seam spells, the layers and levels its image takes,
+/// and the decoded byte count that shape expects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub format: UploadFormat,
+    /// Image array layers: six for a cube, one otherwise.
+    pub layers: u32,
+    /// Faces the decoded source actually carries: one
+    /// for a flat texture replicated onto a cube
+    /// sampler's faces, six for a cube on a 2D sampler
+    /// whose face 0 alone binds.
+    pub faces: u32,
+    pub cube: bool,
+    pub levels: u32,
+    /// Decoded bytes a texel, the source's own width
+    /// even where staging respells it narrower.
+    pub bytes_per_texel: usize,
+    pub expected_bytes: usize,
+    /// The decoded RG32F lanes respell as half float on
+    /// upload; set by the mip judgement, which alone
+    /// knows the device.
+    pub half_convert: bool,
+}
+
+impl Shape {
+    /// Bytes a texel occupies in staging: four under the
+    /// half respelling, the decoded width otherwise. That
+    /// is also the image's texel width in every spelling.
+    pub fn staging_bytes_per_texel(&self) -> usize {
+        if self.half_convert {
+            4
+        } else {
+            self.bytes_per_texel
+        }
+    }
+
+    /// Faces staging builds once: every cube face, the
+    /// one flat face a cube sampler replicates, or face 0
+    /// of a cube on a 2D sampler.
+    pub fn built_faces(&self) -> u32 {
+        if self.cube { self.faces } else { 1 }
+    }
+}
+
+/// Whether this descriptor's seam and declaration take a
+/// generated chain candidate at all: the byte seam where
+/// generated chains are on and the guest declared levels
+/// for it (or the diagnostic arm restores the invented
+/// chain whole), a float seam where the guest declared
+/// levels the device may generate. A video frame never:
+/// drawn once at 1:1, its chain is a third more upload
+/// nobody reads.
+fn chain_candidate(descriptor: &Descriptor, knobs: MipKnobs) -> bool {
+    // The YUV base formats, as the platform names them.
+    let video = matches!(descriptor.base_format, 0x90..=0x92);
+    let byte_chain = !video
+        && descriptor.seam == TexelSeam::Rgba8
+        && knobs.generated
+        && (descriptor.levels > 1 || !knobs.guest_levels);
+    let float_chain =
+        descriptor.levels > 1 && descriptor.seam != TexelSeam::Rgba8 && knobs.generated;
+    byte_chain || float_chain
+}
+
+/// The most levels a generated chain for this descriptor
+/// may hold: the guest's declared count, because the
+/// device never samples past it, so a partial chain grown
+/// to 1x1 filters minified surfaces the hardware reads
+/// sharper. A one-level texture reaches a chain only
+/// through the diagnostic arm, which restores the
+/// invented full chain whole, so it stays uncapped.
+fn chain_cap(descriptor: &Descriptor) -> u32 {
+    if descriptor.levels > 1 {
+        descriptor.levels
+    } else {
+        u32::MAX
+    }
+}
+
+/// Levels in the whole chain an extent spells, halving
+/// to 1x1.
+pub fn full_chain_levels(width: u32, height: u32) -> u32 {
+    32 - width.max(height).max(1).leading_zeros()
+}
+
+/// The chain level count the descriptor's shape carries
+/// before the device verdicts: the declared stop where a
+/// chain is a candidate, one level where none is. The
+/// sampler's max LOD and the lod-min clamp both read
+/// this count, so they inherit the stop.
+pub fn chain_levels(descriptor: &Descriptor, knobs: MipKnobs) -> u32 {
+    if chain_candidate(descriptor, knobs) {
+        full_chain_levels(descriptor.width, descriptor.height).min(chain_cap(descriptor))
+    } else {
+        1
+    }
+}
+
+/// Judge one bound texture's descriptor whole, once, in
+/// the proven order. A cube sampler takes the six square
+/// faces the guest captured, or replicates one flat
+/// square face into all six rather than refusing the
+/// scene whole; a 2D sampler takes face 0 of a cube. An
+/// extent or face count the sampler cannot name, a
+/// retained claim on unwritten bytes no substitution
+/// served, and the texture's own surface refuse as
+/// `Texture`; an address mode past the guest's eight
+/// refuses as `SamplerState`, after all three.
+pub fn judge_descriptor(
+    descriptor: &Descriptor,
+    cube_sampler: bool,
+    limits: TextureLimits,
+    claims: Claims,
+    knobs: MipKnobs,
+) -> Result<Shape, Refusal> {
+    let cube = match (cube_sampler, descriptor.faces) {
+        (true, 6 | 1) => true,
+        (false, 1 | 6) => false,
+        _ => {
+            return Err(refuse(
+                IneligibleReason::Texture,
+                u64::from(descriptor.faces),
+            ));
+        }
+    };
+    if descriptor.width == 0 || descriptor.height == 0 {
+        return Err(refuse(
+            IneligibleReason::Texture,
+            u64::from(descriptor.width.max(descriptor.height)),
+        ));
+    }
+    if cube {
+        if descriptor.width != descriptor.height
+            || descriptor.width > limits.max_dimension_cube
+            || limits.max_array_layers < 6
+        {
+            return Err(refuse(
+                IneligibleReason::Texture,
+                u64::from(descriptor.width),
+            ));
+        }
+    } else if descriptor.width > limits.max_dimension_2d
+        || descriptor.height > limits.max_dimension_2d
+    {
+        return Err(refuse(
+            IneligibleReason::Texture,
+            u64::from(descriptor.width.max(descriptor.height)),
+        ));
+    }
+    let bytes_per_texel = descriptor.seam.bytes_per_texel();
+    let expected_bytes = (descriptor.width as usize)
+        .checked_mul(descriptor.height as usize)
+        .and_then(|texels| texels.checked_mul(bytes_per_texel))
+        .and_then(|face| face.checked_mul(descriptor.faces as usize))
+        .ok_or_else(|| refuse(IneligibleReason::Texture, u64::from(descriptor.width)))?;
+    if !claims.keep_earlier && descriptor.guest_bytes_unwritten && claims.retained_claim {
+        // A retained surface claims these unwritten bytes
+        // and no substitution served it: uploading the
+        // snapshot would bind stale guest bytes over
+        // pixels only the GPU holds.
+        return Err(refuse(IneligibleReason::Texture, 0));
+    }
+    if !claims.keep_earlier && claims.own_surface {
+        return Err(refuse(IneligibleReason::Texture, 0));
+    }
+    if address_mode(descriptor.addr_mode_u).is_none()
+        || address_mode(descriptor.addr_mode_v).is_none()
+    {
+        return Err(refuse(
+            IneligibleReason::SamplerState,
+            u64::from(descriptor.addr_mode_u.max(descriptor.addr_mode_v)),
+        ));
+    }
+    Ok(Shape {
+        format: upload_format(descriptor.seam, descriptor.gamma),
+        layers: if cube { 6 } else { 1 },
+        faces: descriptor.faces,
+        cube,
+        levels: chain_levels(descriptor, knobs),
+        bytes_per_texel,
+        expected_bytes,
+        half_convert: false,
+    })
+}
+
+/// Whether the guest filter asks for linear sampling at
+/// `levels`: magnification and minification always can,
+/// mip filtering only across a chain the sampler may
+/// actually reach.
+pub fn filter_linear(descriptor: &Descriptor, levels: u32) -> bool {
+    descriptor.min_filter_linear
+        || descriptor.mag_filter_linear
+        || (descriptor.mip_filter != 0 && levels > 1)
+}
+
+/// What one format's optimal tiling carries on this
+/// device, as plain values from the format query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FormatFeatures {
+    pub sampled: bool,
+    pub transfer_dst: bool,
+    pub filter_linear: bool,
+    pub blit_src: bool,
+    pub blit_dst: bool,
+}
+
+impl FormatFeatures {
+    /// Whether the format carries an uploaded sampled
+    /// image, filtering linearly when asked.
+    pub fn usable(self, linear: bool) -> bool {
+        self.sampled && self.transfer_dst && (!linear || self.filter_linear)
+    }
+
+    /// Whether a mip chain generates on the GPU in this
+    /// format: every level blits linearly down from the
+    /// one below, so the format must be a blit source and
+    /// destination and filter linearly. The blit filters
+    /// in the format's own space: sRGB levels average in
+    /// linear light, float levels in float.
+    pub fn generates_mips(self) -> bool {
+        self.blit_src && self.blit_dst && self.filter_linear
+    }
+}
+
+/// The upload spelling of an RG32F texture, and whether
+/// its lanes convert to half float on the way: the exact
+/// lanes wherever the guest points or the device filters
+/// them linearly, the half lanes only where a linear ask
+/// meets a device that cannot filter the 32-bit lanes
+/// but can sample, receive and filter the half lanes.
+/// Where neither filters, the exact spelling stands and
+/// the sampler downgrades to nearest.
+pub fn rg32_spelling(
+    linear_ask: bool,
+    features: impl Fn(UploadFormat) -> FormatFeatures,
+) -> (UploadFormat, bool) {
+    if linear_ask
+        && !features(UploadFormat::Rg32Float).filter_linear
+        && features(UploadFormat::Rg16Float).usable(true)
+    {
+        (UploadFormat::Rg16Float, true)
+    } else {
+        (UploadFormat::Rg32Float, false)
+    }
+}
+
+/// Decoded bytes of the guest levels below level 0 for
+/// one shape, layer-major over `faces`.
+pub fn guest_mip_bytes(
+    width: u32,
+    height: u32,
+    levels: u32,
+    bytes_per_texel: usize,
+    faces: u32,
+) -> usize {
+    (1..levels)
+        .map(|level| {
+            (width >> level).max(1) as usize * (height >> level).max(1) as usize * bytes_per_texel
+        })
+        .sum::<usize>()
+        * faces as usize
+}
+
+/// Whether the guest's own chain is the selected chain:
+/// the knob selects it, and the held count and byte
+/// length match the shape whole. Judged without reading
+/// the lazy decode, so a cache hit never forces it.
+pub fn guest_chain_selected(
+    knobs: MipKnobs,
+    levels: u32,
+    held: Option<(u32, usize)>,
+    want_bytes: usize,
+) -> bool {
+    knobs.guest_levels
+        && levels > 1
+        && held.is_some_and(|(held_levels, bytes)| held_levels == levels && bytes == want_bytes)
+}
+
+/// The mip verdicts for one shape: whether the guest's
+/// own chain uploads as written, and whether the chain
+/// generates on the GPU from level 0. Neither, at more
+/// than one level, is the CPU chain the byte seam builds
+/// into staging.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MipVerdict {
+    pub guest_chain: bool,
+    pub generate: bool,
+}
+
+impl MipVerdict {
+    /// Whether staging builds the chain on the CPU: a
+    /// chain the guest did not author and the device
+    /// does not generate, which only the byte seam
+    /// reaches, the float seams having kept one level.
+    pub fn cpu_chain(self, levels: u32) -> bool {
+        levels > 1 && !self.guest_chain && !self.generate
+    }
+}
+
+/// Judge the mip chain and the RG32F respelling for
+/// `shape` against the device, respelling and
+/// downgrading the shape in place where the format or
+/// the device cannot carry the chain as declared.
+/// Judged before the identity and cache keys name the
+/// level count, so a downgraded binding keys as the
+/// one-level image it uploads. `image_fits` answers
+/// whether the format's image properties carry the
+/// shape's extent, layers and levels, told whether
+/// generation would also read the image back as a blit
+/// source.
+pub fn judge_mips(
+    descriptor: &Descriptor,
+    shape: &mut Shape,
+    knobs: MipKnobs,
+    features: impl Fn(UploadFormat) -> FormatFeatures,
+    image_fits: impl Fn(&Shape, bool) -> bool,
+) -> MipVerdict {
+    // An RG32F binding respells as half float where its
+    // linear ask needs it, the ask judged at the declared
+    // levels: a mip-linear ask over a chain the half
+    // lanes can generate and filter takes them, where the
+    // exact lanes would keep one level and step. The
+    // format keys the dedup and the retained cache, so a
+    // point binding of the same texels keeps its own
+    // exact image beside the half one.
+    if descriptor.seam == TexelSeam::Rg32Float {
+        (shape.format, shape.half_convert) =
+            rg32_spelling(filter_linear(descriptor, shape.levels), &features);
+    }
+    // The guest's own levels, where the snapshot held the
+    // whole declared chain, upload as written: generating
+    // over them samples a chain the guest never authored.
+    let guest_chain = guest_chain_selected(
+        knobs,
+        shape.levels,
+        descriptor.guest_mips,
+        guest_mip_bytes(
+            descriptor.width,
+            descriptor.height,
+            shape.levels,
+            shape.bytes_per_texel,
+            shape.faces,
+        ),
+    );
+    // A chain the guest did not author generates on the
+    // GPU where the device blits it. A float chain exists
+    // only that way or as the guest's own, so where
+    // neither holds, or the format's image answer cannot
+    // carry the chain, the float image keeps the one
+    // level it always had instead of refusing a scene
+    // that drew before the declaration was honoured. The
+    // byte seam keeps its CPU chain where the blit is
+    // missing.
+    let mut generate = shape.levels > 1 && !guest_chain && features(shape.format).generates_mips();
+    if shape.levels > 1 && descriptor.seam != TexelSeam::Rgba8 {
+        let fits = (generate || guest_chain) && image_fits(shape, generate);
+        if !fits {
+            shape.levels = 1;
+            generate = false;
+            // A half respelling the mip ask alone forced
+            // buys nothing once the chain is gone: the
+            // exact lanes stand again, rather than point
+            // sampling narrower ones.
+            if shape.half_convert && !filter_linear(descriptor, 1) {
+                shape.format = UploadFormat::Rg32Float;
+                shape.half_convert = false;
+            }
+        }
+    }
+    MipVerdict {
+        guest_chain,
+        generate,
+    }
+}
+
+/// Judge the shape's format against the device: usable
+/// as the linear ask requires, and its image answer
+/// carrying the shape's extent, layers and levels,
+/// refusing whole as `Texture` where either fails, here
+/// rather than at upload. `linear` is the guest ask
+/// already judged against the format's filtering, so a
+/// format that cannot filter linearly has downgraded
+/// the sampler to nearest and asks nothing it cannot do.
+pub fn judge_format(
+    linear: bool,
+    features: FormatFeatures,
+    image_fits: bool,
+) -> Result<(), Refusal> {
+    if !features.usable(linear) || !image_fits {
+        return Err(refuse(IneligibleReason::Texture, 0));
+    }
+    Ok(())
+}
+
+/// The anisotropy ceiling a device offers: its limit
+/// where the feature stands, floored at the single
+/// sample every sampler may spell, and that floor alone
+/// where the feature is absent whatever the limit field
+/// carries.
+pub fn anisotropy_ceiling(supported: bool, limit: f32) -> f32 {
+    if supported { limit.max(1.0) } else { 1.0 }
+}
+
+/// The anisotropy cap one scene plans at: the Settings
+/// ask clamped to the device ceiling, whole samples
+/// only, so a ceiling between levels takes the level
+/// below it and never a level the device did not
+/// promise.
+pub fn anisotropy_cap(settings: u32, ceiling: f32) -> u32 {
+    (settings as f32).min(ceiling) as u32
+}
+
+/// Effective sampler LOD clamp: the sampler requires
+/// min LOD at or below max LOD, so a guest `lod_min`
+/// past the chain's last level, or past the guest's own
+/// four-bit field, clamps to it.
+pub fn effective_lod_min(lod_min: u32, levels: u32) -> u32 {
+    lod_min.min(15).min(levels.saturating_sub(1))
+}
+
+/// One sampler state, exactly as created: the filters
+/// the guest ask survived as, the address spellings, the
+/// LOD clamps inside the chain, and the anisotropy. The
+/// border colour is transparent black and the W mode
+/// repeats, in every spelling, so neither is state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SamplerState {
+    pub min_linear: bool,
+    pub mag_linear: bool,
+    pub mip_linear: bool,
+    pub addr_u: AddressMode,
+    pub addr_v: AddressMode,
+    pub lod_min: u32,
+    /// The chain's last level, as the sampler's max LOD
+    /// bits: the chain stops at the guest's declaration,
+    /// and the sampler inherits the stop.
+    pub max_lod_bits: u32,
+    pub anisotropy: u32,
+}
+
+/// Spell the sampler for one bound texture: linear where
+/// the guest asked and the planned format filters
+/// linearly on this device, nearest otherwise, never a
+/// refusal, so a wide-float surface samples on a device
+/// with no linear float filtering. Anisotropy takes the
+/// Settings cap only where minification survived linear
+/// through the mips: it is a minification footprint
+/// technique, so a nearest magnification leg never
+/// participates and does not withhold it, while nearest
+/// minification or a disabled mip filter is the guest's
+/// own ask and stays exact. The descriptor judgement
+/// has already refused an unspellable address mode.
+pub fn judge_sampler(
+    descriptor: &Descriptor,
+    levels: u32,
+    linear_supported: bool,
+    anisotropy_cap: u32,
+) -> SamplerState {
+    let nearest = !linear_supported;
+    let anisotropy_eligible =
+        descriptor.min_filter_linear && descriptor.mip_filter != 0 && !nearest;
+    SamplerState {
+        min_linear: descriptor.min_filter_linear && !nearest,
+        mag_linear: descriptor.mag_filter_linear && !nearest,
+        mip_linear: descriptor.mip_filter != 0 && !nearest,
+        addr_u: address_mode(descriptor.addr_mode_u).expect("descriptor judged"),
+        addr_v: address_mode(descriptor.addr_mode_v).expect("descriptor judged"),
+        lod_min: effective_lod_min(descriptor.lod_min, levels),
+        max_lod_bits: (levels.saturating_sub(1) as f32).to_bits(),
+        anisotropy: if anisotropy_eligible {
+            anisotropy_cap
+        } else {
+            1
+        },
+    }
+}
+
+/// The frame slot's texture staging ring, as
+/// bookkeeping: a head, a cap, and the placements and
+/// refusals it has judged. It rewinds whole, only after
+/// its slot's fence; the caller owns the bytes and
+/// writes each placement in place. Alignment padding
+/// before a piece is logical only: no copy names it, so
+/// nothing writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagingRing {
+    head: u64,
+    capacity: u64,
+    placements: u64,
+    refused: u64,
+    pad: u64,
+}
+
+impl Default for StagingRing {
+    fn default() -> Self {
+        Self::new(STAGING_CAP)
+    }
+}
+
+impl StagingRing {
+    pub fn new(capacity: u64) -> Self {
+        Self {
+            head: 0,
+            capacity,
+            placements: 0,
+            refused: 0,
+            pad: 0,
+        }
+    }
+
+    pub fn head(&self) -> u64 {
+        self.head
+    }
+
+    pub fn placements(&self) -> u64 {
+        self.placements
+    }
+
+    pub fn refused(&self) -> u64 {
+        self.refused
+    }
+
+    pub fn pad(&self) -> u64 {
+        self.pad
+    }
+
+    /// Place one staging piece of `len` bytes at
+    /// `align`, answering its offset. Judged whole
+    /// before the head moves: a piece past the cap
+    /// refuses by name and leaves the ring as it stood.
+    pub fn place(&mut self, len: usize, align: usize) -> Result<u64, Refusal> {
+        let align = (align.max(1)) as u64;
+        let offset = self.head.checked_next_multiple_of(align);
+        let end = offset.and_then(|offset| offset.checked_add(len as u64));
+        match (offset, end) {
+            (Some(offset), Some(end)) if end <= self.capacity => {
+                self.pad += offset - self.head;
+                self.head = end;
+                self.placements += 1;
+                Ok(offset)
+            }
+            _ => {
+                self.refused += 1;
+                Err(refuse(IneligibleReason::ResourceLimit, len as u64))
+            }
+        }
+    }
+
+    /// Rewind the ring whole. The caller calls this only
+    /// after the owning slot's fence completed; rewinding
+    /// earlier would recycle staging the GPU may still
+    /// copy from.
+    pub fn rewind(&mut self) {
+        self.head = 0;
+    }
+}
+
+/// One staging-to-image copy of a planned upload: one
+/// mip level of one array layer, at its staging offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Copy {
+    pub offset: u64,
+    pub width: u32,
+    pub height: u32,
+    pub level: u32,
+    pub layer: u32,
+}
+
+/// What one staging piece carries, so the writer fills
+/// every byte from its named source and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PieceSource {
+    /// One built face's level 0, copied from the decode,
+    /// converted lane for lane where the shape respells.
+    Level0 { face: u32 },
+    /// One built face's guest-authored level, copied
+    /// from the guest chain, converted likewise.
+    GuestLevel { face: u32, level: u32 },
+    /// Every built face's whole chain, built on the CPU
+    /// layer-major in one piece.
+    CpuChain,
+}
+
+/// One placed staging piece: where it lands, how long
+/// it stands, and what fills it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub offset: u64,
+    pub len: usize,
+    pub source: PieceSource,
+}
+
+/// One texture upload as judged: the staging pieces in
+/// placement order, the copies recording spells, and
+/// one face's chain bytes, which the retained cache
+/// accounts whole over every layer however staging
+/// carried it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadPlan {
+    pub pieces: Vec<Piece>,
+    pub copies: Vec<Copy>,
+    pub chain_bytes: usize,
+}
+
+/// Extent of one mip level, halving with a floor of one.
+fn level_extent(width: u32, height: u32, level: u32) -> (u32, u32) {
+    ((width >> level).max(1), (height >> level).max(1))
+}
+
+/// One face's chain bytes at the staging texel width,
+/// the whole chain however it is produced.
+fn chain_bytes(descriptor: &Descriptor, shape: &Shape) -> usize {
+    (0..shape.levels)
+        .map(|level| {
+            let (w, h) = level_extent(descriptor.width, descriptor.height, level);
+            w as usize * h as usize * shape.staging_bytes_per_texel()
+        })
+        .sum()
+}
+
+/// Judge one texture miss's upload whole against the
+/// staging ring: the guest chain level for level per
+/// built face where the guest authored it, the CPU
+/// chain in one piece where nobody did and the device
+/// does not generate, level 0 alone per built face
+/// otherwise, generation included. Every layer's copy
+/// reads its face's one staging, a replicated flat face
+/// included. `guest_texels_len` is the held guest
+/// chain's decoded length where one stands, judged
+/// against its declaration before anything places: a
+/// short chain refuses whole, the ring as it stood.
+/// Past the ring's cap the upload refuses by name; a
+/// piece already placed stands, as the proven staging
+/// leaves it, and the scene refuses whole either way.
+pub fn plan_upload(
+    ring: &mut StagingRing,
+    descriptor: &Descriptor,
+    shape: &Shape,
+    verdict: MipVerdict,
+    guest_texels_len: Option<usize>,
+) -> Result<UploadPlan, Refusal> {
+    let built_faces = shape.built_faces();
+    let staging_bpt = shape.staging_bytes_per_texel();
+    let face_bytes = shape.expected_bytes / shape.faces as usize;
+    let mut pieces = Vec::new();
+    let mut copies = Vec::with_capacity((shape.levels * shape.layers) as usize);
+    if verdict.guest_chain && shape.levels > 1 {
+        let declared = descriptor.guest_mips.map(|(_, bytes)| bytes);
+        if guest_texels_len != declared {
+            return Err(refuse(
+                IneligibleReason::Texture,
+                guest_texels_len.unwrap_or(0) as u64,
+            ));
+        }
+        // Level 0 from the decode, the rest from the
+        // guest chain, each piece at the staging texel
+        // alignment, converted where the half respelling
+        // asks.
+        let mut offsets = Vec::with_capacity((built_faces * shape.levels) as usize);
+        for face in 0..built_faces {
+            for level in 0..shape.levels {
+                let (w, h) = level_extent(descriptor.width, descriptor.height, level);
+                let decoded = w as usize * h as usize * shape.bytes_per_texel;
+                let len = decoded / shape.bytes_per_texel * staging_bpt;
+                let offset = ring.place(len, staging_bpt)?;
+                pieces.push(Piece {
+                    offset,
+                    len,
+                    source: if level == 0 {
+                        PieceSource::Level0 { face }
+                    } else {
+                        PieceSource::GuestLevel { face, level }
+                    },
+                });
+                offsets.push(offset);
+            }
+        }
+        for layer in 0..shape.layers {
+            let face = (layer % shape.faces) as usize;
+            for level in 0..shape.levels {
+                let (w, h) = level_extent(descriptor.width, descriptor.height, level);
+                copies.push(Copy {
+                    offset: offsets[face * shape.levels as usize + level as usize],
+                    width: w,
+                    height: h,
+                    level,
+                    layer,
+                });
+            }
+        }
+    } else if verdict.cpu_chain(shape.levels) {
+        debug_assert_eq!(
+            descriptor.seam,
+            TexelSeam::Rgba8,
+            "float seams keep one level"
+        );
+        // The chain builds straight into staging at the
+        // alignment its first level's copy would have
+        // taken: every level is a whole number of texels,
+        // so the levels sit back to back at the same
+        // offsets separate pieces would have taken, and
+        // the budget refuses at the same size.
+        // Layer-major: every level of one face, then the
+        // next face.
+        let face_chain = chain_bytes(descriptor, shape);
+        let offset = ring.place(face_chain * built_faces as usize, shape.bytes_per_texel)?;
+        pieces.push(Piece {
+            offset,
+            len: face_chain * built_faces as usize,
+            source: PieceSource::CpuChain,
+        });
+        for layer in 0..shape.layers {
+            let mut cursor = offset + (layer % shape.faces) as u64 * face_chain as u64;
+            for level in 0..shape.levels {
+                let (w, h) = level_extent(descriptor.width, descriptor.height, level);
+                copies.push(Copy {
+                    offset: cursor,
+                    width: w,
+                    height: h,
+                    level,
+                    layer,
+                });
+                cursor += w as u64 * h as u64 * shape.bytes_per_texel as u64;
+            }
+        }
+    } else {
+        // Level 0 alone, staged per built face: a
+        // replicated flat face stages once and every
+        // layer's copy reads that staging. A plain copy
+        // aligns at the decoded texel width, a converted
+        // piece at the staging width it writes.
+        let staging_face = face_bytes / shape.bytes_per_texel * staging_bpt;
+        let align = if shape.half_convert {
+            staging_bpt
+        } else {
+            shape.bytes_per_texel
+        };
+        let mut offsets = Vec::with_capacity(built_faces as usize);
+        for face in 0..built_faces {
+            let offset = ring.place(staging_face, align)?;
+            pieces.push(Piece {
+                offset,
+                len: staging_face,
+                source: PieceSource::Level0 { face },
+            });
+            offsets.push(offset);
+        }
+        for layer in 0..shape.layers {
+            copies.push(Copy {
+                offset: offsets[(layer % shape.faces) as usize],
+                width: descriptor.width,
+                height: descriptor.height,
+                level: 0,
+                layer,
+            });
+        }
+    }
+    Ok(UploadPlan {
+        pieces,
+        copies,
+        chain_bytes: chain_bytes(descriptor, shape),
+    })
+}
+
+/// One f32 lane as IEEE half bits, round-to-nearest
+/// even, overflow and NaN saturating to infinity: the
+/// respelling's own conversion, spelled here so the
+/// staging bytes are this file's to answer for.
+fn f32_to_half(v: f32) -> u16 {
+    let x = v.to_bits();
+    let sign = ((x >> 16) & 0x8000) as u16;
+    let mut mant = (x & 0x007f_ffff) as i32;
+    let exp = ((x >> 23) & 0xff) as i32 - 127 + 15;
+    if exp >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        mant |= 0x0080_0000;
+        let shift = 14 - exp;
+        let half = (mant >> shift) as u16;
+        let rem = mant & ((1 << shift) - 1);
+        let tie = 1 << (shift - 1);
+        let round = u16::from(rem > tie || (rem == tie && half & 1 == 1));
+        return sign | (half + round);
+    }
+    let half = ((exp as u16) << 10) | ((mant >> 13) as u16);
+    let rem = mant & 0x1fff;
+    let round = u16::from(rem > 0x1000 || (rem == 0x1000 && (mant >> 13) & 1 == 1));
+    sign | (half + round)
+}
+
+/// Convert decoded RG32F lanes into half-float staging
+/// bytes, lane for lane: `dst` is half `src`'s length,
+/// every byte written whole.
+pub fn rg32_to_half_into(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len() * 2, src.len());
+    for (dst, src) in dst.chunks_exact_mut(2).zip(src.chunks_exact(4)) {
+        let lane = f32::from_le_bytes(src.try_into().expect("four bytes"));
+        dst.copy_from_slice(&f32_to_half(lane).to_le_bytes());
+    }
+}
+
+/// Write one upload plan's pieces into the staging bytes
+/// at their offsets, every byte whole: level 0 and guest
+/// levels copied from their decode, converted lane for
+/// lane where the shape respells, the CPU chain built
+/// in place. Padding between pieces is no copy's and
+/// stays as it stood.
+pub fn stage_into(
+    staging: &mut [u8],
+    level0: &[u8],
+    guest_mips: Option<&[u8]>,
+    descriptor: &Descriptor,
+    shape: &Shape,
+    plan: &UploadPlan,
+) {
+    let face_bytes = shape.expected_bytes / shape.faces as usize;
+    let guest_face = descriptor
+        .guest_mips
+        .map(|(_, bytes)| bytes / shape.faces as usize)
+        .unwrap_or(0);
+    for piece in &plan.pieces {
+        let dst = &mut staging[piece.offset as usize..piece.offset as usize + piece.len];
+        match piece.source {
+            PieceSource::Level0 { face } => {
+                let src = &level0[face as usize * face_bytes..(face as usize + 1) * face_bytes];
+                if shape.half_convert {
+                    rg32_to_half_into(dst, src);
+                } else {
+                    dst.copy_from_slice(src);
+                }
+            }
+            PieceSource::GuestLevel { face, level } => {
+                let (w, h) = level_extent(descriptor.width, descriptor.height, level);
+                let decoded = w as usize * h as usize * shape.bytes_per_texel;
+                // The level's place in its face's chain:
+                // every level below it, from level 1.
+                let before: usize = (1..level)
+                    .map(|below| {
+                        let (bw, bh) = level_extent(descriptor.width, descriptor.height, below);
+                        bw as usize * bh as usize * shape.bytes_per_texel
+                    })
+                    .sum();
+                let at = face as usize * guest_face + before;
+                let src = &guest_mips.expect("guest chain judged")[at..at + decoded];
+                if shape.half_convert {
+                    rg32_to_half_into(dst, src);
+                } else {
+                    dst.copy_from_slice(src);
+                }
+            }
+            PieceSource::CpuChain => {
+                build_mip_chain_into(
+                    dst,
+                    descriptor.width,
+                    descriptor.height,
+                    shape.built_faces(),
+                    &level0[..face_bytes * shape.built_faces() as usize],
+                    descriptor.gamma,
+                    shape.levels,
+                );
+            }
+        }
+    }
+}
+
+/// The source texels one destination texel covers on an
+/// axis halved from `src` to `dst`, with exact rational
+/// weights: destination `i` covers `[i*src/dst,
+/// (i+1)*src/dst)`, so a source texel's weight is its
+/// overlap in units of `1/dst` and the weights sum to
+/// `src`. An even axis gives two texels of equal weight;
+/// an odd one spreads the last row or column over the
+/// texels it actually falls in instead of dropping it.
+/// At most three texels, since `src` is `2*dst` or
+/// `2*dst + 1` (or both 1). Weights reduce by the axis
+/// gcd, so an even axis weights 1 and 1 and its mean is
+/// the plain four-texel arithmetic exactly, gamma
+/// rounding included.
+fn axis_spans(src: u32, dst: u32, i: u32) -> [(u32, u32); 3] {
+    let (src, dst, i) = (u64::from(src), u64::from(dst), u64::from(i));
+    let (lo, hi) = (i * src, (i + 1) * src);
+    let first = lo / dst;
+    let gcd = axis_gcd(src, dst);
+    std::array::from_fn(|k| {
+        let j = first + k as u64;
+        if j >= src {
+            return (0, 0);
+        }
+        let weight = hi.min((j + 1) * dst).saturating_sub(lo.max(j * dst));
+        (j as u32, (weight / gcd) as u32)
+    })
+}
+
+fn axis_gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// What one axis's reduced span weights sum to.
+fn axis_total(src: u32, dst: u32) -> u32 {
+    (u64::from(src) / axis_gcd(u64::from(src), u64::from(dst))) as u32
+}
+
+/// The rounded weighted mean of RGBA8 texels, weights
+/// summing to `total`. Where the bytes are sRGB, the
+/// colour channels average in linear space and
+/// re-encode, as the hardware sampler filtering an sRGB
+/// image does; alpha is never gamma coded and averages
+/// plain either way. Decode and encode thresholds are
+/// tabled once: a chain averages a whole texture, so a
+/// `powf` a channel a texel is not affordable there.
+fn weighted_average(texels: &[([u8; 4], u32)], total: u32, srgb: bool) -> [u8; 4] {
+    if texels.iter().all(|(texel, _)| *texel == texels[0].0) {
+        return texels[0].0;
+    }
+    let plain = |c: usize| {
+        let sum: u64 = texels
+            .iter()
+            .map(|(texel, weight)| u64::from(texel[c]) * u64::from(*weight))
+            .sum();
+        ((sum + u64::from(total) / 2) / u64::from(total)) as u8
+    };
+    if !srgb {
+        return [plain(0), plain(1), plain(2), plain(3)];
+    }
+    struct Tables {
+        decode: [f32; 256],
+        /// Linear value at the half-byte between `b` and
+        /// `b + 1`: a mean past it rounds up to `b + 1`.
+        encode_from: [f32; 255],
+    }
+    static TABLES: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        let decode_at = |encoded: f32| {
+            if encoded <= 0.04045 {
+                encoded / 12.92
+            } else {
+                ((encoded + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        Tables {
+            decode: std::array::from_fn(|b| decode_at(b as f32 / 255.0)),
+            encode_from: std::array::from_fn(|b| decode_at((b as f32 + 0.5) / 255.0)),
+        }
+    });
+    let linear = |c: usize| {
+        let mean = texels
+            .iter()
+            .map(|(texel, weight)| tables.decode[texel[c] as usize] * *weight as f32)
+            .sum::<f32>()
+            / total as f32;
+        tables.encode_from.partition_point(|&from| mean >= from) as u8
+    };
+    [linear(0), linear(1), linear(2), plain(3)]
+}
+
+/// Box-filter a mip chain down from one RGBA8 image into
+/// `dst`, laid out layer-major (every level of face 0,
+/// then every level of face 1), and answer the levels
+/// built: the whole chain to 1x1, capped at
+/// `max_levels`, the guest's declared count where the
+/// caller names it. `dst` holds exactly the chain's
+/// bytes and every byte is written whole. The guest's
+/// textures carry their own mip levels and the hardware
+/// samples them; where only level 0 decoded, a minified
+/// surface point-sampled from the full-size image reads
+/// as dense speckle over the whole distant road rather
+/// than as a road, which is what the chain prevents.
+pub fn build_mip_chain_into(
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    faces: u32,
+    level0: &[u8],
+    srgb: bool,
+    max_levels: u32,
+) -> u32 {
+    let levels = full_chain_levels(width, height).min(max_levels.max(1));
+    let face_texels = width as usize * height as usize;
+    let mut face_at = 0usize;
+    for face in 0..faces as usize {
+        let base = face * face_texels * 4;
+        dst[face_at..face_at + face_texels * 4]
+            .copy_from_slice(&level0[base..base + face_texels * 4]);
+        // Each level filters straight from the level
+        // before it in the destination: no per-level
+        // source or destination copy.
+        let mut src_at = face_at;
+        let mut dst_at = face_at + face_texels * 4;
+        let (mut sw, mut sh) = (width, height);
+        for _ in 1..levels {
+            let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
+            let (head, tail) = dst.split_at_mut(dst_at);
+            let src = &head[src_at..];
+            let out = &mut tail[..dw as usize * dh as usize * 4];
+            let cols: Vec<_> = (0..dw).map(|x| axis_spans(sw, dw, x)).collect();
+            let total = axis_total(sw, dw) * axis_total(sh, dh);
+            for y in 0..dh {
+                let rows = axis_spans(sh, dh, y);
+                for x in 0..dw {
+                    // Area-weighted average of the source
+                    // texels this one covers, last row and
+                    // column of an odd level included at
+                    // their true weight.
+                    let mut texels = [([0u8; 4], 0u32); 9];
+                    let mut n = 0;
+                    for (yy, wy) in rows {
+                        if wy == 0 {
+                            continue;
+                        }
+                        for (xx, wx) in cols[x as usize] {
+                            if wx == 0 {
+                                continue;
+                            }
+                            let at = (yy as usize * sw as usize + xx as usize) * 4;
+                            texels[n] = ([src[at], src[at + 1], src[at + 2], src[at + 3]], wx * wy);
+                            n += 1;
+                        }
+                    }
+                    let mean = weighted_average(&texels[..n], total, srgb);
+                    let at = (y as usize * dw as usize + x as usize) * 4;
+                    out[at..at + 4].copy_from_slice(&mean);
+                }
+            }
+            src_at = dst_at;
+            dst_at += dw as usize * dh as usize * 4;
+            sw = dw;
+            sh = dh;
+        }
+        face_at = dst_at;
+    }
+    debug_assert_eq!(face_at, dst.len());
+    levels
+}
+
+#[cfg(test)]
+#[path = "texture_dual_run_test.rs"]
+mod dual_run_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn descriptor() -> Descriptor {
+        Descriptor {
+            width: 64,
+            height: 64,
+            faces: 1,
+            seam: TexelSeam::Rgba8,
+            gamma: false,
+            base_format: 0x0c,
+            min_filter_linear: true,
+            mag_filter_linear: true,
+            addr_mode_u: 0,
+            addr_mode_v: 0,
+            lod_min: 0,
+            levels: 1,
+            mip_filter: 1,
+            guest_bytes_unwritten: false,
+            guest_mips: None,
+        }
+    }
+
+    fn limits() -> TextureLimits {
+        TextureLimits {
+            max_dimension_2d: 4096,
+            max_dimension_cube: 4096,
+            max_array_layers: 256,
+        }
+    }
+
+    #[test]
+    fn the_format_table_spells_gamma_for_the_byte_seam_alone() {
+        assert_eq!(
+            upload_format(TexelSeam::Rgba8, true),
+            UploadFormat::Rgba8Srgb
+        );
+        assert_eq!(
+            upload_format(TexelSeam::Rgba8, false),
+            UploadFormat::Rgba8Unorm
+        );
+        for gamma in [false, true] {
+            assert_eq!(
+                upload_format(TexelSeam::Rgba16Float, gamma),
+                UploadFormat::Rgba16Float
+            );
+            assert_eq!(
+                upload_format(TexelSeam::Rg32Float, gamma),
+                UploadFormat::Rg32Float
+            );
+        }
+        for mode in 0..8 {
+            assert!(address_mode(mode).is_some(), "mode {mode}");
+        }
+        assert_eq!(address_mode(8), None);
+        assert_eq!(address_mode(5), Some(AddressMode::ClampToBorder));
+        assert_eq!(address_mode(3), Some(AddressMode::MirrorClampToEdge));
+    }
+
+    #[test]
+    fn descriptor_refusals_name_their_family_in_order() {
+        let knobs = MipKnobs::default();
+        // A face count no sampler names refuses first,
+        // before the address modes are read.
+        let mut bad = descriptor();
+        bad.faces = 3;
+        bad.addr_mode_u = 9;
+        assert_eq!(
+            judge_descriptor(&bad, false, limits(), Claims::default(), knobs)
+                .expect_err("faces")
+                .reason,
+            IneligibleReason::Texture
+        );
+        // A non-square cube, and a cube past the layers.
+        let mut cube = descriptor();
+        cube.faces = 6;
+        cube.height = 32;
+        assert_eq!(
+            judge_descriptor(&cube, true, limits(), Claims::default(), knobs)
+                .expect_err("non-square cube")
+                .reason,
+            IneligibleReason::Texture
+        );
+        // The retained claim stands before the address
+        // modes, and keep-earlier stands both down.
+        let mut claimed = descriptor();
+        claimed.guest_bytes_unwritten = true;
+        claimed.addr_mode_v = 12;
+        let claims = Claims {
+            retained_claim: true,
+            ..Claims::default()
+        };
+        assert_eq!(
+            judge_descriptor(&claimed, false, limits(), claims, knobs)
+                .expect_err("retained claim")
+                .reason,
+            IneligibleReason::Texture
+        );
+        let kept = Claims {
+            keep_earlier: true,
+            ..claims
+        };
+        assert_eq!(
+            judge_descriptor(&claimed, false, limits(), kept, knobs)
+                .expect_err("address mode")
+                .reason,
+            IneligibleReason::SamplerState
+        );
+        claimed.addr_mode_v = 2;
+        assert!(judge_descriptor(&claimed, false, limits(), kept, knobs).is_ok());
+        // One flat face replicates over a cube sampler;
+        // a cube on a 2D sampler binds face 0.
+        let shape = judge_descriptor(&descriptor(), true, limits(), Claims::default(), knobs)
+            .expect("replicated face");
+        assert_eq!((shape.layers, shape.faces, shape.built_faces()), (6, 1, 1));
+        let mut six = descriptor();
+        six.faces = 6;
+        let shape =
+            judge_descriptor(&six, false, limits(), Claims::default(), knobs).expect("face 0");
+        assert_eq!((shape.layers, shape.faces, shape.built_faces()), (1, 6, 1));
+        assert_eq!(shape.expected_bytes, 64 * 64 * 4 * 6);
+    }
+
+    #[test]
+    fn mip_verdicts_read_the_guest_declaration() {
+        let knobs = MipKnobs::default();
+        // One declared level: no invented chain. Declared
+        // levels stop the chain at the declaration.
+        assert_eq!(chain_levels(&descriptor(), knobs), 1);
+        let mut declared = descriptor();
+        declared.levels = 4;
+        assert_eq!(chain_levels(&declared, knobs), 4);
+        declared.levels = 99;
+        assert_eq!(chain_levels(&declared, knobs), 7);
+        // The diagnostic arm restores the invented chain.
+        let invented = MipKnobs {
+            guest_levels: false,
+            generated: true,
+        };
+        assert_eq!(chain_levels(&descriptor(), invented), 7);
+        // A video frame never, whatever it declares.
+        let mut video = descriptor();
+        video.base_format = 0x90;
+        video.levels = 4;
+        assert_eq!(chain_levels(&video, knobs), 1);
+        // A float seam declares its candidate; generated
+        // chains off keeps one level.
+        let mut float = descriptor();
+        float.seam = TexelSeam::Rgba16Float;
+        float.levels = 3;
+        assert_eq!(chain_levels(&float, knobs), 3);
+        let off = MipKnobs {
+            guest_levels: true,
+            generated: false,
+        };
+        assert_eq!(chain_levels(&float, off), 1);
+        assert_eq!(chain_levels(&declared, off), 1);
+    }
+
+    #[test]
+    fn the_sampler_downgrades_only_what_cannot_filter() {
+        let mut desc = descriptor();
+        desc.lod_min = 9;
+        desc.addr_mode_u = 5;
+        let state = judge_sampler(&desc, 4, true, 8);
+        assert!(state.min_linear && state.mag_linear && state.mip_linear);
+        assert_eq!(state.addr_u, AddressMode::ClampToBorder);
+        assert_eq!(state.lod_min, 3, "clamped inside the chain");
+        assert_eq!(f32::from_bits(state.max_lod_bits), 3.0);
+        assert_eq!(state.anisotropy, 8);
+        // No linear filtering on the device: every leg
+        // nearest, anisotropy withheld, never a refusal.
+        let state = judge_sampler(&desc, 4, false, 8);
+        assert!(!state.min_linear && !state.mag_linear && !state.mip_linear);
+        assert_eq!(state.anisotropy, 1);
+        // Nearest magnification does not withhold
+        // anisotropy; a disabled mip filter does.
+        desc.mag_filter_linear = false;
+        assert_eq!(judge_sampler(&desc, 4, true, 8).anisotropy, 8);
+        desc.mip_filter = 0;
+        let state = judge_sampler(&desc, 4, true, 8);
+        assert!(!state.mip_linear);
+        assert_eq!(state.anisotropy, 1);
+        assert_eq!(anisotropy_ceiling(false, 16.0), 1.0);
+        assert_eq!(anisotropy_ceiling(true, 0.5), 1.0);
+        assert_eq!(anisotropy_cap(16, 7.5), 7);
+        assert_eq!(effective_lod_min(20, 4), 3);
+    }
+
+    #[test]
+    fn the_staging_ring_places_whole_or_refuses_whole() {
+        let mut ring = StagingRing::new(64);
+        assert_eq!(ring.place(10, 4).expect("first"), 0);
+        assert_eq!(ring.place(8, 8).expect("aligned"), 16);
+        assert_eq!(ring.pad(), 6);
+        assert_eq!(
+            ring.place(48, 4).expect_err("past the cap").reason,
+            IneligibleReason::ResourceLimit
+        );
+        assert_eq!(ring.head(), 24, "the ring as it stood");
+        assert_eq!(ring.refused(), 1);
+        ring.rewind();
+        assert_eq!(ring.place(10, 4).expect("after rewind"), 0);
+    }
+}

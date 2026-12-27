@@ -67,7 +67,9 @@ pub const REMAINING: &[&str] = &[
     "vertex attributes and index buffers in guest draws (fetch, packing, \
      clamp and ring placement dual-run exact and pixel-proven on spelled \
      shapes; guest draws do not record through them yet)",
-    "textures, samplers and cube maps through the new recording",
+    "textures, samplers and cube maps in guest draws (descriptor, format, \
+     sampler, mip and staging dual-run exact and pixel-proven on spelled \
+     shapes; guest draws do not record through them yet)",
     "depth, stencil and blend state through the new recording (viewport, \
      scissor, clip sense and orientation are judged in transform and \
      pixel-proven on spelled shapes; guest draws do not record yet)",
