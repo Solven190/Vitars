@@ -62,6 +62,7 @@ use vitars_platform::gpu::{
 use vitars_platform::knobs::MsaaMode;
 
 use super::eligibility::SceneFacts;
+use super::msaa::{Setting, StoredGrid, TargetGrid, sample_count};
 use crate::vulkan::refusal::IneligibleReason;
 
 /// Settings and caller state the descriptor does not carry,
@@ -223,10 +224,13 @@ fn extract_target_msaa(
     if !draws_anything || depth_only || raw64_color_format(target.format) {
         return;
     }
-    let Some(samples) = context
-        .msaa_mode
-        .samples(target.multisample, target.msaa_downscale)
-    else {
+    let setting = match context.msaa_mode {
+        MsaaMode::Native => Setting::Native,
+        MsaaMode::Off => Setting::Off,
+        MsaaMode::Force2 => Setting::Force2,
+        MsaaMode::Force4 => Setting::Force4,
+    };
+    let Some(samples) = sample_count(target.multisample, target.msaa_downscale, setting) else {
         out.facts.target_msaa = Some(u64::from(target.multisample));
         return;
     };
@@ -236,17 +240,19 @@ fn extract_target_msaa(
         // grid in guest memory: past the surface cap that
         // grid is an extent no attachment spells.
         if !target.msaa_downscale {
-            let (scale_x, scale_y) = match target.multisample {
-                1 => (2, 1),
-                2 => (2, 2),
-                _ => (1, 1),
-            };
-            let stored = (
-                target.width.saturating_mul(scale_x),
-                target.height.saturating_mul(scale_y),
+            let stored = StoredGrid::assemble(
+                TargetGrid {
+                    width: target.width,
+                    height: target.height,
+                    guest_mode: target.multisample,
+                    downscale: target.msaa_downscale,
+                    raw64: false,
+                    setting,
+                },
+                draws_anything,
             );
-            if stored.0 > MAX_SURFACE_EXTENT || stored.1 > MAX_SURFACE_EXTENT {
-                out.facts.target_msaa = Some(u64::from(stored.0.max(stored.1)));
+            if let Err(refusal) = stored.judge_cap(MAX_SURFACE_EXTENT) {
+                out.facts.target_msaa = Some(refusal.detail);
             }
         }
     }

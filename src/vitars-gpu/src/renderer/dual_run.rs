@@ -74,7 +74,10 @@ pub const REMAINING: &[&str] = &[
      two-sided stencil, destination and dual-source blend, depth \
      clamp and load/store verdicts dual-run exact and pixel-proven \
      on spelled shapes; guest draws do not record through them yet)",
-    "MSAA targets and the MSAA grid through the new recording",
+    "MSAA targets and the MSAA grid in guest draws (sample count, \
+     stored grid expand and contract, resolve and depth writeback \
+     dual-run exact and pixel-proven on spelled shapes; guest \
+     draws do not record through them yet)",
     "retained surfaces, chains and substitution through the new recording",
     "destination blend and guest-memory windows through the new recording",
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \

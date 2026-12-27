@@ -71,7 +71,13 @@
 //! clamp spelled once with the shader arm, the canonical
 //! state creation reads, and the depth format, load and
 //! store verdicts with their attachment operations),
-//! and `dual_run` (the gate-4 comparison harness: refusal
+//! `msaa` (the sample count judgement with the setting
+//! and the raw grid's guest count kept, the stored
+//! grid expand and contract with their refusals, the
+//! framebuffer and resolve verdicts, and the depth
+//! MSAA writeback shape with its per-sample expansion
+//! planes and guest encoding), and `dual_run` (the
+//! gate-4 comparison harness: refusal
 //! name and count scene by scene over extracted facts,
 //! precedence differences and extraction-undecided shapes
 //! reported by shape apart from agreements, exact pixel
@@ -91,6 +97,7 @@ pub mod dual_run;
 pub mod eligibility;
 pub mod facts;
 pub mod frame_ring;
+pub mod msaa;
 pub mod pipeline_key;
 pub mod scene;
 pub mod shader;
