@@ -86,7 +86,14 @@
 //! dedup by captured allocation and range, the uniform
 //! upload ring placement, and the shared uniform sets
 //! with their dynamic offsets, tail pad and fallback
-//! judged whole), and `dual_run` (the
+//! judged whole), `pipeline` (canonical identity as
+//! creation reads it, the creation spelling whole with
+//! its refusals in creation order, the cache soft and
+//! hard caps with coldest-quarter eviction only where
+//! no chain flies, layout sharing by shape, and the
+//! driver pipeline cache persistence judgement: header
+//! naming this device, retry empty then null, saves
+//! earned by count or wait), and `dual_run` (the
 //! gate-4 comparison harness: refusal
 //! name and count scene by scene over extracted facts,
 //! precedence differences and extraction-undecided shapes
@@ -108,6 +115,7 @@ pub mod eligibility;
 pub mod facts;
 pub mod frame_ring;
 pub mod msaa;
+pub mod pipeline;
 pub mod pipeline_key;
 pub mod retained;
 pub mod scene;
