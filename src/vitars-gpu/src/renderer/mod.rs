@@ -93,7 +93,15 @@
 //! no chain flies, layout sharing by shape, and the
 //! driver pipeline cache persistence judgement: header
 //! naming this device, retry empty then null, saves
-//! earned by count or wait), and `dual_run` (the
+//! earned by count or wait), `input` (the destination
+//! input-attachment gate judged in seam order, the
+//! pass spelling whole: general layout both
+//! references, the self-dependency and the reader
+//! barrier, and the SPIR-V rewrite that redeclares
+//! the destination as a subpass input and turns its
+//! fetches into reads at the fragment's coordinate,
+//! refusing an unrecognised module whole), and
+//! `dual_run` (the
 //! gate-4 comparison harness: refusal
 //! name and count scene by scene over extracted facts,
 //! precedence differences and extraction-undecided shapes
@@ -114,6 +122,7 @@ pub mod dual_run;
 pub mod eligibility;
 pub mod facts;
 pub mod frame_ring;
+pub mod input;
 pub mod msaa;
 pub mod pipeline;
 pub mod pipeline_key;

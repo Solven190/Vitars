@@ -38,9 +38,8 @@
 //!
 //! What this file does not do yet, named: guest draws do
 //! not record through it (attributes, textures, state,
-//! MSAA and retained surfaces are their own slices), the
-//! destination input-attachment rewrite refuses by name
-//! until its slice, and the clip-w verdict measurement
+//! MSAA and retained surfaces are their own slices), and
+//! the clip-w verdict measurement
 //! (interpreting vertex programs over a pass) stays with
 //! the measurement code that feeds [`ClipWMode`] its
 //! measured answer. No Vulkan handles live here; the
@@ -528,9 +527,14 @@ pub enum ShaderRefusal {
     /// The module enables f16 where SPIR-V 1.3 is not
     /// allowed on this device.
     F16WithoutSpirv13,
-    /// The destination input-attachment rewrite has not
-    /// landed in the foundation yet.
-    DestInputNotYet { dest: DestInput },
+    /// The destination declaration is not the shape
+    /// the input-attachment rewrite judges, so the
+    /// module refuses whole rather than binding a
+    /// guessed shader.
+    DestInputUnrecognised {
+        dest: DestInput,
+        refusal: super::input::RewriteRefusal,
+    },
     /// Naga refused the module, with its reason.
     Translate(String),
 }
@@ -558,8 +562,11 @@ impl ShaderRefusal {
             }
             Self::F16WithoutFeature => "linked module enables f16".to_string(),
             Self::F16WithoutSpirv13 => "linked module enables f16 without SPIR-V 1.3".to_string(),
-            Self::DestInputNotYet { dest } => {
-                format!("destination input rewrite not in the foundation: {dest:?}")
+            Self::DestInputUnrecognised { dest, refusal } => {
+                format!(
+                    "destination input rewrite refused ({dest:?}): {}",
+                    refusal.detail()
+                )
             }
             Self::Translate(why) => why.clone(),
         }
@@ -700,16 +707,7 @@ pub const TRIVIAL_FRAGMENT_WGSL: &str = "@fragment fn fs_main() {}";
 /// The gates a guest module must pass before its words
 /// may bind, judged before translation and before a
 /// cache lookup alike.
-fn judge_gates(
-    wgsl: &str,
-    spelling: Spelling,
-    device: ShaderDevice,
-) -> Result<(), ShaderRefusal> {
-    if spelling.dest != DestInput::None {
-        return Err(ShaderRefusal::DestInputNotYet {
-            dest: spelling.dest,
-        });
-    }
+fn judge_gates(wgsl: &str, device: ShaderDevice) -> Result<(), ShaderRefusal> {
     if enables_f16(wgsl) {
         if !device.shader_float16 {
             return Err(ShaderRefusal::F16WithoutFeature);
@@ -725,16 +723,18 @@ fn judge_gates(
 /// fragment elision cut at the fragment interface the
 /// linker spells after the vertex entry, clip fixup,
 /// diagnostics hoisted over the helper, then the named
-/// rules. The destination rewrite refuses by name until
-/// its slice; binding the sampled spelling where an
-/// input attachment was judged would read the wrong
-/// surface silently.
+/// rules. Where the destination read stands in place,
+/// `input` rewrites the sampled declaration into the
+/// subpass input the pass names; a module it does not
+/// recognise refuses whole, because binding the
+/// sampled spelling where an input attachment was
+/// judged would read the wrong surface silently.
 pub fn translate_guest(
     wgsl: &str,
     spelling: Spelling,
     device: ShaderDevice,
 ) -> Result<Vec<u32>, ShaderRefusal> {
-    judge_gates(wgsl, spelling, device)?;
+    judge_gates(wgsl, device)?;
     let source = if spelling.fragment_elided {
         match wgsl.find("\nstruct FsIn {") {
             Some(at) => &wgsl[..at],
@@ -745,12 +745,17 @@ pub fn translate_guest(
     };
     let patched = inject_clip_fixup(source, spelling)?;
     let hoisted = vitars_shader::wgsl::hoist_diagnostics(&patched);
-    translate(
+    let words = translate(
         &hoisted,
-        spelling
-            .fragment_elided
-            .then_some(Entry::Vertex("vs_main")),
-    )
+        spelling.fragment_elided.then_some(Entry::Vertex("vs_main")),
+    )?;
+    match spelling.dest {
+        DestInput::None => Ok(words),
+        dest @ (DestInput::Single | DestInput::Multisample) => {
+            super::input::rewrite_destination(&words, dest == DestInput::Multisample)
+                .map_err(|refusal| ShaderRefusal::DestInputUnrecognised { dest, refusal })
+        }
+    }
 }
 
 /// One program pair's identity: the content hashes of
@@ -878,7 +883,7 @@ impl ModuleCache {
         // The gates judge before the lookup: words cached
         // under one device must not bind on a device whose
         // f16 answer differs.
-        if let Err(refusal) = judge_gates(source, spelling, device) {
+        if let Err(refusal) = judge_gates(source, device) {
             self.refusals += 1;
             return Err(refusal);
         }
@@ -1293,7 +1298,7 @@ mod tests {
             },
             device(),
         ) {
-            Err(ShaderRefusal::DestInputNotYet { .. }) => {}
+            Err(ShaderRefusal::DestInputUnrecognised { .. }) => {}
             other => panic!("expected dest refusal, got {other:?}"),
         }
         assert!(translate(TRIVIAL_FRAGMENT_WGSL, None).is_ok());
@@ -1375,10 +1380,7 @@ mod tests {
         for n in 0..8 {
             cache
                 .words(
-                    ProgramIdentity {
-                        vertex_hash: n as u64,
-                        fragment_hash: 0,
-                    },
+                    ProgramIdentity { vertex_hash: n as u64, fragment_hash: 0 },
                     &source(n),
                     spelling(),
                     device(),

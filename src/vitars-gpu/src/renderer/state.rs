@@ -36,8 +36,7 @@
 //! (pipeline creation and retained surfaces are later
 //! slices) and no Vulkan handles live here; the caller
 //! spells [`JudgedState`] and [`DepthAttachment`] into
-//! its create infos. The input attachment and the
-//! multisample grid are their own slices.
+//! its create infos.
 
 use super::shader::DepthClamp;
 use super::vertex::Refusal;
@@ -1008,7 +1007,7 @@ pub fn judge_state(guest: &GuestState, scene: &SceneState) -> Result<JudgedState
 /// a colour format that samples and transfers both
 /// ways. An elided fragment reads nothing and refuses
 /// none of these. The input-attachment spelling that
-/// may serve the read instead is its own slice; this
+/// may serve the read instead stands in `input`; this
 /// verdict is the refusal shape alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DestVerdict {

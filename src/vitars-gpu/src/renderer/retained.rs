@@ -56,8 +56,7 @@
 //!   last and named, never taken silently.
 //!
 //! Not yet, named: no Vulkan handles live here and guest
-//! draws do not record through it (pipeline creation and
-//! the input-attachment spelling are later slices); the
+//! draws do not record through it; the
 //! caller spells these verdicts into its passes, binds
 //! and copies. The store's cap, ageing and graveyard
 //! stand in `surface_cache` and `surface_index`; this
