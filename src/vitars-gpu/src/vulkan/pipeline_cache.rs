@@ -51,7 +51,7 @@ use super::{Device, VulkanError};
 
 /// Why a pipeline could not be served: a named refusal
 /// the scene falls back whole for, or a Vulkan failure.
-/// The old renderer maps it into its plan error at the
+/// Scene judging maps it into its plan error at the
 /// seam, so refusal names and counts are unchanged.
 #[derive(Debug)]
 pub(crate) enum PipelineError {

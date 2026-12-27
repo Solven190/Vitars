@@ -18,11 +18,13 @@
 //! dual-run gate can prove it; what lands here is
 //! the pair's ownership and phase discipline, so
 //! the split, when it comes, changes this file and
-//! not every caller. What also stayed in the old
-//! tree: planning and judging a scene, the record
-//! sequencing inside each half, surface registration
-//! at submission, and the caches, which move with
-//! their own files.
+//! not every caller. Judging a scene stands in
+//! `scene_gates` and `scene_surface_gates`, recorded
+//! splits of this file. What stayed in the old tree:
+//! planning a scene whole, the record sequencing
+//! inside each half, and surface registration at
+//! submission, which move with the planned types
+//! they name.
 
 use std::cell::Cell;
 

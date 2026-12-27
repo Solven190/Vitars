@@ -111,7 +111,7 @@ use super::descriptors::{
 #[cfg(test)]
 use super::descriptors::take_cleared_map;
 use super::pipeline_cache::{
-    PIPELINE_CACHE_CAP, PipeStats, PipelineCache, PipelineError, eviction_count,
+    PIPELINE_CACHE_CAP, PipeStats, PipelineCache, eviction_count,
 };
 #[cfg(test)]
 use super::pipeline_cache::PIPELINE_CACHE_HARD_CAP;
@@ -218,67 +218,6 @@ pub enum GxmSceneOutcome {
     Drawn(Vec<u8>),
     /// The scene was refused whole; nothing was drawn.
     Ineligible(IneligibleReason),
-}
-
-#[derive(Debug)]
-enum PlanError {
-    Ineligible(IneligibleReason),
-    Vulkan(VulkanError),
-}
-
-impl From<IneligibleReason> for PlanError {
-    fn from(reason: IneligibleReason) -> Self {
-        Self::Ineligible(reason)
-    }
-}
-
-impl From<VulkanError> for PlanError {
-    fn from(error: VulkanError) -> Self {
-        Self::Vulkan(error)
-    }
-}
-
-impl From<PipelineError> for PlanError {
-    fn from(error: PipelineError) -> Self {
-        match error {
-            PipelineError::Refused(reason) => Self::Ineligible(reason),
-            PipelineError::Vulkan(error) => Self::Vulkan(error),
-        }
-    }
-}
-
-type PlanResult<T> = Result<T, PlanError>;
-
-/// Every refusal logs its site, so no family can reach the
-/// caller as a bare reason again; sites with the shape in hand
-/// use [`refuse_detail`] for the exact values instead.
-#[track_caller]
-fn refuse<T>(reason: IneligibleReason) -> PlanResult<T> {
-    let site = std::panic::Location::caller();
-    note_refusal(reason, refusal_site_detail(site.file(), site.line()));
-    Err(reason.into())
-}
-
-fn refuse_detail<T>(reason: IneligibleReason, detail: String) -> PlanResult<T> {
-    note_refusal(reason, detail);
-    Err(reason.into())
-}
-
-/// As [`refuse_detail`], deduped on the shape key.
-fn refuse_detail_keyed<T>(
-    reason: IneligibleReason,
-    key: String,
-    detail: impl FnOnce() -> String,
-) -> PlanResult<T> {
-    note_refusal_keyed(reason, key, detail);
-    Err(reason.into())
-}
-
-#[track_caller]
-fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
-    let site = std::panic::Location::caller();
-    note_refusal(reason, refusal_site_detail(site.file(), site.line()));
-    reason
 }
 
 mod alpha_fix_record;
@@ -418,7 +357,7 @@ mod window_fill_record;
 pub use chain_pending::{ChainSubmission, PendingChain};
 pub use ineligible_reason::IneligibleReason;
 use crate::vulkan::refusal::{
-    RefusalCounts, diagnostic_knob_set, record_refusal, refusal_counts, refusal_site_detail,
+    RefusalCounts, diagnostic_knob_set, record_refusal, refusal_counts,
 };
 use crate::vulkan::surface_cache::ranges_overlap;
 #[cfg(test)]
@@ -498,10 +437,14 @@ use retained_targets::*;
 use index_clamp::clamp_indices_into;
 use sample_plan::*;
 pub(super) use sample_plan::{anisotropy_cap, anisotropy_ceiling};
-use scene_gates::{
-    AdoptColourGate, ColourRequired, DepthHandoffGate, DepthSampleStoreGate, DepthUnusedGate,
-    DestInputGate, MsaaFramebufferGate, RawExpand, RawExpandGate, RawSeedGate, SampleCount,
-    SampleCountGate, ScaleGate, ScaleGateFacts, SceneLimitsGate, SelfWindowGate,
+use super::scene_gates::{
+    AdoptColourGate, ColourRequired, DepthUnusedGate, DestInputGate, PlanError, PlanResult,
+    ScaleGate, ScaleGateFacts, SelfWindowGate, refuse, refuse_detail, refuse_detail_keyed,
+    refuse_err,
+};
+use super::scene_surface_gates::{
+    DepthHandoffGate, DepthSampleStoreGate, MsaaFramebufferGate, RawExpand, RawExpandGate,
+    RawSeedGate, SampleCount, SampleCountGate, SceneLimitsGate,
 };
 use scene_resources::*;
 use scene_set_infos::*;

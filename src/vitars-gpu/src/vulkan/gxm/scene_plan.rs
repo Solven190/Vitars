@@ -44,7 +44,7 @@ impl GxmSceneRenderer {
         // The static limits this scene refuses past,
         // judged at the points below so refusal
         // precedence never moves. The gate's facts and
-        // their tests live in scene_gates.
+        // their tests live in scene_surface_gates.
         let scene_limits = SceneLimitsGate::standing();
         if scene_limits.extent_refuses(target.width, target.height) {
             return refuse(IneligibleReason::ResourceLimit);
@@ -68,7 +68,7 @@ impl GxmSceneRenderer {
         let colour = ColourKind::of(target);
         // The attachments' sample count, or the refusal
         // that decides it. The gate's assembly and its
-        // tests live in scene_gates.
+        // tests live in scene_surface_gates.
         let sample_count_gate =
             SampleCountGate::assemble(draws_anything, depth_only, colour);
         let samples = match sample_count_gate.verdict(diagnostic_knob_set, || {
@@ -130,7 +130,7 @@ impl GxmSceneRenderer {
         // The colour attachment and its resolve, at the
         // guest's count: the format's own sample counts and
         // the framebuffer limits must both carry it. The
-        // gate's assembly and its tests live in scene_gates.
+        // gate's assembly and its tests live in scene_surface_gates.
         let framebuffer_gate = MsaaFramebufferGate::assemble(samples, limits, depth_format);
         if framebuffer_gate.refuses(|| {
             device.image_sample_counts(colour.format(), vk::ImageUsageFlags::COLOR_ATTACHMENT)
@@ -177,7 +177,7 @@ impl GxmSceneRenderer {
         // multisampled attachment per sample, or refuses
         // by name where the format cannot sample it.
         // The gate's facts and their tests live in
-        // scene_gates.
+        // scene_surface_gates.
         let expand_gate = RawExpandGate {
             raw,
             retain_colour: pass_intent.retain_colour,
@@ -204,7 +204,7 @@ impl GxmSceneRenderer {
         // shading, or the load refuses by name; a raw
         // clear needs no seed and still draws. The
         // gate's facts and their tests live in
-        // scene_gates.
+        // scene_surface_gates.
         let seed_gate = RawSeedGate {
             raw,
             loads: start.loads(),
@@ -264,7 +264,7 @@ impl GxmSceneRenderer {
         // A surface a later pass samples is retained for
         // the chain unless the guest store already
         // retains it. The gate's facts and their tests
-        // live in scene_gates.
+        // live in scene_surface_gates.
         let depth_sample_store = DepthSampleStoreGate {
             retain_depth_sample: pass_intent.retain_depth_sample,
             guest_store: intent.store.is_some(),
@@ -280,7 +280,7 @@ impl GxmSceneRenderer {
         // attachments. The retained image carries transfer
         // and sampled usage at that count; a device whose
         // format cannot refuses by name. The gate's facts
-        // and their tests live in scene_gates.
+        // and their tests live in scene_surface_gates.
         let depth_handoff = DepthHandoffGate {
             samples,
             depth_store: intent.store.is_some(),
@@ -372,7 +372,8 @@ impl GxmSceneRenderer {
                 raw,
                 colour,
                 self_window: self_window_possible,
-                depth_intent: intent,
+                depth_load: intent.load.is_some(),
+                depth_store: intent.store.is_some(),
                 depth_sample_store: depth_sample_store.is_some(),
                 width: target.width,
                 height: target.height,

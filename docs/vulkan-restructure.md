@@ -751,8 +751,47 @@ or the swap deletes their old spelling. Gate 4 is
 therefore evidence and harness, not yet the old-against-
 new comparison its gate text describes; that comparison
 becomes possible only when a second spelling exists, and
-the harness scene list is what it will be held to. Next:
-gate 5's speed measurement, the ignored benches and the
-per-frame cost ledger, and moving the remaining
-single-spelling responsibilities named above; the swap
-stays gated on both.
+the harness scene list is what it will be held to.
+Scene judging landed next, as recorded splits of
+`scene.rs` so each file stays inside its budget:
+`scene_gates.rs` holds the pass-shape gates whole -
+depth unused, internal-resolution scale, destination
+input, adopted colour, self window, the colour
+format features required - with the plan refusal
+plumbing every judgement answers through (the plan
+error spelling a bare refusal, a pipeline refusal
+and a Vulkan failure once, and the refuse spellings
+that log their site or detail), and
+`scene_surface_gates.rs` holds the gates that refuse
+by name - raw grid expand and seed, sampled depth
+retention, depth hand-off transfer, framebuffer
+sample counts, the scene sample count with its
+diagnostic-knob and target-MSAA arms, and the static
+limits. The scale facts now spell depth load and
+store as the two booleans every other gate already
+took, instead of naming the depth store's intent
+type, so the judging names no old-tree type; the
+hand-off derivation itself stays in the gate. The
+old renderer calls both through its imports, so
+refusal precedence against the device queries and
+draw scans behind the gates, refusal names and
+counts, log spellings and bind order are unchanged,
+and the fifteen gate oracle tests moved whole,
+beside one pinning each plan-refusal source. No
+refusal family became dual-runnable: the gates are
+still one spelling, now in the target modules, and
+the DiagnosticKnob and DepthLoad arms they decide
+stay process-cached and device-dependent in the
+harness. Recorded as staying in the old tree:
+planning a scene whole - `plan_scene` sequencing its
+draws, textures, seed, depth and stores, the
+sub-plans it calls (draw, state, depth, seed,
+convert, sample) and the planned types they fill -
+the record sequencing inside each command half, and
+the overlay, mixed, self-window and dest-input
+sampled-surface cases, which move with the planned
+and sampled types they name. Next: gate 5's speed
+measurement, the ignored benches and the per-frame
+cost ledger, and moving that remaining planning,
+record-sequencing and sampled-surface work; the
+swap stays gated on both.

@@ -46,6 +46,12 @@ pub(crate) mod pipeline_spirv;
 mod gxm;
 pub(crate) mod refusal;
 pub(crate) mod scene;
+pub(crate) mod scene_gates;
+#[cfg(test)]
+mod scene_gates_tests;
+pub(crate) mod scene_surface_gates;
+#[cfg(test)]
+mod scene_surface_gates_tests;
 pub(crate) mod screen;
 #[cfg(test)]
 mod screen_filter_tests;
