@@ -57,6 +57,15 @@ pub(super) struct GuestSurfaceStore {
     pub(super) aux_passes: Vec<AuxPass>,
     pub(super) aux_pipelines: Vec<AuxPipeline>,
     sequence: u64,
+    /// Images a deferred chain's commit retired while
+    /// its submission may still name them: out of the
+    /// store at once, destroyed only at the finish
+    /// fence.
+    graveyard: Vec<GuestImage>,
+    /// A deferred commit is retiring: retirements go
+    /// to the graveyard instead of destroying under
+    /// the in-flight submission.
+    defer_retire: bool,
 }
 
 /// One scene's attachments as prepared whole: the pass
@@ -292,7 +301,7 @@ impl Recorder {
         indices.dedup();
         for at in indices.into_iter().rev() {
             let surface = self.guest_surfaces.colour.remove(at);
-            self.destroy_guest_image(surface.image);
+            self.retire_guest_image(surface.image);
         }
     }
 
@@ -302,8 +311,33 @@ impl Recorder {
         indices.dedup();
         for at in indices.into_iter().rev() {
             let surface = self.guest_surfaces.depth.remove(at);
-            self.destroy_guest_image(surface.image);
+            self.retire_guest_image(surface.image);
         }
+    }
+
+    /// One retired image: destroyed now, or held in
+    /// the graveyard where a deferred commit retired
+    /// it under its own in-flight submission.
+    fn retire_guest_image(&mut self, image: GuestImage) {
+        if self.guest_surfaces.defer_retire {
+            self.guest_surfaces.graveyard.push(image);
+        } else {
+            self.destroy_guest_image(image);
+        }
+    }
+
+    /// Destroy every graveyard image: the finish
+    /// fence completed, so nothing submitted names
+    /// them any more.
+    pub(super) fn flush_guest_graveyard(&mut self) {
+        for image in std::mem::take(&mut self.guest_surfaces.graveyard) {
+            self.destroy_guest_image(image);
+        }
+    }
+
+    /// Graveyard images awaiting the finish fence.
+    pub(crate) fn guest_graveyard_held(&self) -> usize {
+        self.guest_surfaces.graveyard.len()
     }
 
     /// A refused or failed non-empty scene names surfaces
@@ -729,14 +763,22 @@ impl Recorder {
         }
     }
 
-    /// Commit one drawn scene's retained surfaces after
-    /// its fence: record order and layouts stand, overlap
+    /// Commit one drawn scene's retained surfaces:
+    /// record order and layouts stand, overlap
     /// invalidation retires what this scene overwrote
     /// (sparing its own colour over its depth store and
     /// its depth store over its colour), and the cap and
     /// frame TTL retire the least recently used beyond
-    /// them, sparing this scene's own surfaces.
-    pub(super) fn commit_guest_surfaces(&mut self, plan: &GuestScenePlan) {
+    /// them, sparing this scene's own surfaces. A
+    /// synchronous scene commits after its fence and
+    /// retirements destroy at once; a deferred chain's
+    /// final pass commits at submission, so the next
+    /// present can sample its predicted final image at
+    /// the generation this commit records, and its
+    /// retirements wait in the graveyard for the finish
+    /// fence instead of dying under the submission.
+    pub(super) fn commit_guest_surfaces(&mut self, plan: &GuestScenePlan, defer_retire: bool) {
+        self.guest_surfaces.defer_retire = defer_retire;
         self.guest_surfaces.sequence += 1;
         let sequence = self.guest_surfaces.sequence;
         // A sampled retained source stands in the
@@ -840,6 +882,7 @@ impl Recorder {
             self.retire_colour(&at);
         }
         self.sweep_guest_surfaces(plan);
+        self.guest_surfaces.defer_retire = false;
     }
 
     fn sweep_guest_surfaces(&mut self, plan: &GuestScenePlan) {
@@ -970,6 +1013,7 @@ impl Recorder {
     /// Destroy every retained surface and auxiliary
     /// spelling, at recorder drop after the device idles.
     pub(super) fn destroy_guest_surfaces(&mut self) {
+        self.flush_guest_graveyard();
         self.destroy_aux();
         let colour = std::mem::take(&mut self.guest_surfaces.colour);
         for surface in colour {

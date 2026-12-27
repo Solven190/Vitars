@@ -430,6 +430,195 @@ fn inexact_and_own_target_samples_refuse_named() {
     let _ = device;
 }
 
+#[test]
+fn a_deferred_chain_presents_predicted_and_finishes_at_the_next_head() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // A small intermediate target names its writeback
+    // bytes beside a presentable final: the colour
+    // readback does not refuse the hold, because its
+    // copy queues in the pass that painted it.
+    let mut small = at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x14000);
+    {
+        let target = small.target.as_mut().expect("target");
+        target.width = 4;
+        target.height = 2;
+        target.stride_px = 4;
+    }
+    let chain = vec![
+        small,
+        at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x18000),
+    ];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    let pending = guest.submit_chain(&chain, clear, 16).expect("submit");
+    assert!(pending.deferrable(), "gate allows the hold");
+    assert_eq!(pending.defer_refusal_reason(), None);
+    assert!(pending.readback_owed(), "small writeback crosses at finish");
+    assert!(guest.chain_pending(), "one chain stands held");
+    assert_eq!(guest.frames_held(), 1, "final slot stands submitted");
+    let predicted = pending.predicted_final_image().expect("predicted image");
+
+    // The predicted image presents in place queued
+    // behind the unfinished chain, pixel-exact blue,
+    // before any fence drain.
+    let presented = guest
+        .present_final_offscreen(
+            clear,
+            predicted,
+            (8, 4),
+            Orientation::Identity,
+            Scaling::Fit,
+            PresentFilter::Nearest,
+        )
+        .expect("predicted presents");
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [0, 0, 255, 255]),
+        "predicted final image paints blue"
+    );
+
+    // One unfinished chain at a time: a second chain, a
+    // CPU picture and an invalidation each refuse by
+    // name while the hold stands, recording nothing.
+    assert!(matches!(
+        guest.execute_chain(&chain, clear, 16),
+        Err(GuestError::Unsupported(
+            "guest chain already pending its finish"
+        ))
+    ));
+    assert!(matches!(
+        guest.present_picture_offscreen(
+            clear,
+            (8, 4),
+            &[0u8; 8 * 4 * 4],
+            Some(1),
+            (8, 4),
+            Orientation::Identity,
+            Scaling::Fit,
+            PresentFilter::Nearest,
+        ),
+        Err(GuestError::Unsupported(
+            "guest chain already pending its finish"
+        ))
+    ));
+    assert!(matches!(
+        guest.invalidate_scenes(&chain),
+        Err(GuestError::Unsupported(
+            "guest chain already pending its finish"
+        ))
+    ));
+    assert!(guest.chain_pending(), "refusals leave the hold standing");
+
+    // The finish at the next head hands back the same
+    // targets the proven chain drew, intermediate
+    // writeback bytes included, and frees the slot.
+    let ours = guest.finish_chain(pending, true).expect("finish");
+    assert_same_targets(&ours, &proven, "deferred chain");
+    assert_eq!(
+        ours[0].rgba,
+        [0u8, 255, 0, 255].repeat(8),
+        "small writeback bytes harvest exact"
+    );
+    assert_eq!(
+        ours[1].final_image.expect("final image").generation,
+        predicted.generation,
+        "finish confirms the predicted identity"
+    );
+    assert!(!guest.chain_pending(), "finish drains the hold");
+    assert_eq!(guest.frames_held(), 0, "slot frees at the fence");
+    let summary = guest.summary();
+    assert!(summary.contains("pending=0"), "{summary}");
+    assert!(summary.contains("deferred=1"), "{summary}");
+    assert!(summary.contains("finished_deferred=1"), "{summary}");
+    assert!(summary.contains("deferred_readback=1"), "{summary}");
+    assert!(summary.contains("graveyard=0"), "{summary}");
+
+    // The next chain records over the same final
+    // surface: command pair, fence and slot recycled
+    // whole after the deferred finish.
+    let chain = vec![at_addr(
+        scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]),
+        0x18000,
+    )];
+    let ours = guest.execute_chain(&chain, clear, 0).expect("next chain");
+    let presented = final_pixels(&mut guest, &ours[0]);
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [255, 0, 0, 255]),
+        "next chain paints red over the held surface"
+    );
+    eprintln!("{}", guest.summary());
+}
+
+#[test]
+fn the_gate_refuses_small_final_and_depth_writeback_synchronously() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // A small final a writeback names crosses by
+    // bytes, so the hold refuses as not presentable
+    // and the chain finishes at submission, target
+    // for target with the proven chain.
+    let chain = vec![at_addr(
+        scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]),
+        0x1000,
+    )];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let pending = guest.submit_chain(&chain, clear, 64).expect("submit small");
+    assert!(!pending.deferrable(), "small final does not hold");
+    assert_eq!(
+        pending.defer_refusal(),
+        Some(super::super::chain_finish::DeferRefusal::NotPresentable)
+    );
+    assert!(pending.predicted_final_image().is_none());
+    assert!(!guest.chain_pending(), "synchronous finish leaves no hold");
+    let ours = guest.finish_chain(pending, false).expect("finish small");
+    assert_same_targets(&ours, &proven, "small final synchronous");
+
+    // A small depth store owes a depth writeback: its
+    // copy is not queued at submission, so the hold
+    // refuses by that family ahead of the cap, and
+    // the presentable final still finishes here.
+    let mut store = at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x4000);
+    store.depth_addr = 0x8000;
+    store.zls_control = 0x4;
+    let mut final_pass = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0xc000);
+    {
+        let target = final_pass.target.as_mut().expect("target");
+        target.width = 16;
+        target.height = 8;
+        target.stride_px = 16;
+        // The draw paints the whole larger target, so
+        // no small painted region names a writeback
+        // either: depth is the only refusal standing.
+        final_pass.draws[0].viewport = [8.0, 8.0, 4.0, -4.0, 0.5, 0.5];
+    }
+    let chain = vec![store, final_pass];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 32));
+    let pending = guest.submit_chain(&chain, clear, 32).expect("submit depth");
+    assert!(!pending.deferrable(), "depth writeback does not hold");
+    assert_eq!(
+        pending.defer_refusal(),
+        Some(super::super::chain_finish::DeferRefusal::DepthWriteback)
+    );
+    assert!(!guest.chain_pending(), "depth chain finished synchronously");
+    let ours = guest.finish_chain(pending, false).expect("finish depth");
+    assert_same_targets(&ours, &proven, "depth writeback synchronous");
+    let summary = guest.summary();
+    assert!(summary.contains("defer_refused=1/1/0"), "{summary}");
+    assert!(summary.contains("deferred=0"), "{summary}");
+    eprintln!("{summary}");
+}
+
 /// Speed shape, run explicitly: one two-pass chain -
 /// write a target, sample it exact into the final pass -
 /// through the refounded guest path and the proven
@@ -468,6 +657,21 @@ fn bench_guest_chain_against_proven() {
             .expect("bench guest");
     }
     let guest_elapsed = start.elapsed();
+    // The same chain held across a guest frame each
+    // round: submit without the fence drain, finish at
+    // the next head. The record segment is the serial
+    // cost the present head pays; the total prices the
+    // same work with the drain moved, on lavapipe
+    // where the GPU work itself runs on host threads.
+    let start = std::time::Instant::now();
+    let mut record_total = std::time::Duration::ZERO;
+    for _ in 0..rounds {
+        let pending = guest.submit_chain(&chain, [0.0; 4], 16).expect("bench submit");
+        assert!(pending.deferrable(), "bench chain holds");
+        record_total += pending.record_elapsed();
+        targets = guest.finish_chain(pending, true).expect("bench finish");
+    }
+    let deferred_elapsed = start.elapsed();
     // The final image presented in place, offscreen
     // with its readback: the swapchain cycle records
     // the same quad without that readback, so this is
@@ -501,10 +705,14 @@ fn bench_guest_chain_against_proven() {
     let proven_elapsed = start.elapsed();
     eprintln!(
         "guest chain x{rounds} (lavapipe only): refounded {:?} ({:?}/chain), \
+         deferred {:?} ({:?}/chain, record {:?}/chain), \
          present-final-offscreen {:?} ({:?}/present), \
          proven {:?} ({:?}/chain); {}",
         guest_elapsed,
         guest_elapsed / rounds,
+        deferred_elapsed,
+        deferred_elapsed / rounds,
+        record_total / rounds,
         present_elapsed,
         present_elapsed / rounds,
         proven_elapsed,

@@ -246,6 +246,7 @@ impl Recorder {
     /// swapchain and reports `false`; the caller
     /// retries when a real size arrives.
     pub fn resize_present(&mut self, width: u32, height: u32) -> Result<bool, RecorderError> {
+        self.refuse_while_guest_flight()?;
         if width == 0 || height == 0 {
             return Ok(false);
         }
@@ -319,6 +320,7 @@ impl Recorder {
         scaling: Scaling,
         filter: PresentFilter,
     ) -> Result<PresentOutcome, RecorderError> {
+        self.refuse_while_guest_flight()?;
         let Some((display_extent, orientation)) = self.present_display() else {
             // Inputs refuse before the missing swapchain
             // answers out of date, as on the proven path.
@@ -437,6 +439,7 @@ impl Recorder {
     /// Present one frame cleared to `colour`, through
     /// the same cycle a drawn picture uses.
     pub fn present_clear(&mut self, clear: [f32; 4]) -> Result<PresentOutcome, RecorderError> {
+        self.refuse_while_guest_flight()?;
         let clear = judge_clear(clear).map_err(RecorderError::PresentRefused)?;
         if self.present.is_none() {
             return Err(RecorderError::Present("no presentation is open"));

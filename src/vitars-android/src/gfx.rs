@@ -2,7 +2,8 @@
 //!
 //! Backends own the window one at a time, never both at once. Behind
 //! `VITARS_RENDERER=refounded` alone the refounded Vulkan renderer
-//! (`refounded_gfx`) attempts it first and presents synchronously,
+//! (`refounded_gfx`) attempts it first, holding a
+//! deferrable chain across the guest's next frame,
 //! wgpu its fallback on open or present failure. Otherwise the
 //! fallback is
 //! wgpu, mirroring the desktop window path: one surface, one device, the
@@ -688,8 +689,9 @@ pub(crate) enum Gfx {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     Vulkan(Box<VulkanGfx>),
     /// The refounded renderer, only behind
-    /// `VITARS_RENDERER=refounded`; synchronous, never
-    /// pipelined, wgpu its fallback.
+    /// `VITARS_RENDERER=refounded`; a deferrable chain
+    /// holds across the guest frame, never pipelined
+    /// onto the present worker, wgpu its fallback.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     Refounded(Box<crate::refounded_gfx::RefoundedGfx>),
 }
@@ -999,8 +1001,10 @@ impl Gfx {
                 colour: plan_writebacks(scenes, read_guest),
                 depth: plan_depth_writebacks(scenes, read_guest),
             },
-            // Synchronous backends hold no chain across
-            // presents, so nothing plans owed.
+            // Wgpu holds no chain across presents, and
+            // the refounded backend plans its own held
+            // writebacks at submission in its synchronous
+            // present, so nothing plans owed here.
             Gfx::Wgpu(_) | Gfx::Refounded(_) => HeldWritebacks::default(),
         }
     }
@@ -1206,6 +1210,16 @@ impl Gfx {
             target: "vitars::gxm",
             "refounded Vulkan present failed ({why}); falling back to wgpu on the same window"
         );
+        // A held chain finishes before its recorder and
+        // device go; its frame already presented, so the
+        // wgpu present below is this frame only, never a
+        // double present of the held one.
+        if let Err(why) = gfx.finish_before_fallback(read_guest, write_guest) {
+            tracing::warn!(
+                target: "vitars::gxm",
+                "held refounded chain finish failed before fallback ({why})"
+            );
+        }
         let renderer = gfx.renderer.clone();
         let (window, width, height, scaling) = gfx.hand_over_window();
         match WgpuGfx::from_window(window, width, height, renderer) {
@@ -2698,7 +2712,7 @@ pub(crate) enum FramePath {
 /// and finishes the held chain, so its fence, commit
 /// and writebacks cannot strand behind a shell loop
 /// that presents nothing new.
-fn retained_skip_allowed(held_age: Option<std::time::Duration>, owed: bool) -> bool {
+pub(crate) fn retained_skip_allowed(held_age: Option<std::time::Duration>, owed: bool) -> bool {
     !owed && held_age.is_none_or(|age| age <= std::time::Duration::from_millis(100))
 }
 
@@ -2955,7 +2969,7 @@ pub(crate) struct HeldWriteback {
 /// A writeback harvested and ready to land: guest
 /// address, extent, bytes, its surface, and the held
 /// baseline the region must still match.
-type OwedWriteback = (
+pub(crate) type OwedWriteback = (
     u32,
     u32,
     u32,
@@ -2989,7 +3003,7 @@ pub(crate) struct HeldDepthWriteback {
 /// baseline - unreadable at the head, or never planned -
 /// drops the whole writeback, so half a surface never lands
 /// fresh beside a stale other half.
-type OwedDepthWriteback = (
+pub(crate) type OwedDepthWriteback = (
     GxmDepthWriteback,
     Option<(u64, usize)>,
     Option<(u64, usize)>,
@@ -3004,6 +3018,18 @@ pub(crate) struct HeldWritebacks {
     depth: Vec<HeldDepthWriteback>,
 }
 
+impl HeldWritebacks {
+    /// Colour plans alone: the refounded backend owes
+    /// no depth planes yet, and its gate refuses a
+    /// hold that would owe one.
+    pub(crate) fn from_colour(colour: Vec<HeldWriteback>) -> Self {
+        Self {
+            colour,
+            depth: Vec::new(),
+        }
+    }
+}
+
 /// Plan the writebacks a held chain will owe, mirroring
 /// `select_writebacks` scene-side: the texel cap, the
 /// painted region, `skip=sampled`, and the surface the
@@ -3012,7 +3038,7 @@ pub(crate) struct HeldWritebacks {
 /// surface, readback shape - run at the finish in
 /// `held_writebacks`, against the targets the chain
 /// actually drew.
-fn plan_writebacks(
+pub(crate) fn plan_writebacks(
     scenes: &[Scene],
     read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
 ) -> Vec<HeldWriteback> {
@@ -3075,23 +3101,65 @@ fn plan_writebacks(
 /// The same bytes `select_writebacks` would have chosen
 /// synchronously, landed at a later head.
 fn held_writebacks(targets: &[GxmChainTarget], plans: &[HeldWriteback]) -> Vec<OwedWriteback> {
+    let named: Vec<(u32, u32, u32, bool, &[u8])> = targets
+        .iter()
+        .map(|target| {
+            (
+                target.data_addr,
+                target.width,
+                target.height,
+                target.raw_msaa,
+                &target.rgba[..],
+            )
+        })
+        .collect();
+    held_writebacks_named(&named, plans)
+}
+
+/// The same harvest over the refounded chain's
+/// targets, named by the same fields: one selection
+/// rule for both renderers' held chains, so a
+/// writeback lands or drops identically whichever
+/// backend drew the frame.
+pub(crate) fn held_writebacks_refounded(
+    targets: &[vitars_gpu::renderer::guest::GuestChainTarget],
+    plans: &HeldWritebacks,
+) -> Vec<OwedWriteback> {
+    let named: Vec<(u32, u32, u32, bool, &[u8])> = targets
+        .iter()
+        .map(|target| {
+            (
+                target.data_addr,
+                target.width,
+                target.height,
+                target.raw_msaa,
+                &target.rgba[..],
+            )
+        })
+        .collect();
+    held_writebacks_named(&named, &plans.colour)
+}
+
+fn held_writebacks_named(
+    targets: &[(u32, u32, u32, bool, &[u8])],
+    plans: &[HeldWriteback],
+) -> Vec<OwedWriteback> {
     let mut out = Vec::new();
-    for (index, target) in targets.iter().enumerate() {
-        if target.raw_msaa
+    for (index, &(data_addr, width, height, raw_msaa, rgba)) in targets.iter().enumerate() {
+        if raw_msaa
             || targets[index + 1..]
                 .iter()
-                .any(|later| later.data_addr == target.data_addr)
+                .any(|later| later.0 == data_addr)
         {
             continue;
         }
         let Some(plan) = plans.iter().find(|plan| {
-            plan.addr == target.data_addr
-                && plan.width == target.width
-                && plan.height == target.height
+            plan.addr == data_addr && plan.width == width && plan.height == height
         }) else {
             continue;
         };
-        if let Some((addr, width, height, rgba)) = crop_writeback(target.width, target.height, &target.rgba, plan.region) {
+        if let Some((addr, width, height, rgba)) = crop_writeback(width, height, rgba, plan.region)
+        {
             out.push((addr, width, height, rgba, plan.surface, plan.baseline));
         }
     }
@@ -3313,7 +3381,7 @@ fn stash_owed_writebacks(
 /// changed stride or an offset overlap, whose uncovered
 /// bytes the owed guard never checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LandedWriteback {
+pub(crate) struct LandedWriteback {
     addr: u32,
     width: u32,
     height: u32,
@@ -3459,7 +3527,7 @@ fn drain_owed_and_held(
 /// drop. Returns the colour landings that landed under a
 /// passing baseline guard; a dropped owed writeback is
 /// never among them and refreshes nothing.
-fn land_owed_writebacks(
+pub(crate) fn land_owed_writebacks(
     mut owed: Vec<OwedWriteback>,
     mut owed_depth: Vec<OwedDepthWriteback>,
     pending: &mut HeldWritebacks,

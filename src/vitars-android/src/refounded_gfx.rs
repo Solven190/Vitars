@@ -13,10 +13,17 @@
 //! image, its small targets write back to guest memory,
 //! and a refused chain, a raw final grid and every CPU
 //! or software picture present through the same
-//! swapchain quad. Presents are synchronous: holding a
-//! chain across a guest frame is the chain-finish
-//! slice, still owed, so this backend never enters the
-//! proven renderer's present pipe.
+//! swapchain quad. A deferrable chain holds across
+//! the guest's next frame: its predicted final image
+//! presents queued behind it, and the next present
+//! head finishes it - fence drain, fingerprint-guarded
+//! colour writebacks landing one frame late - before
+//! anything else records, invalidates or presents a
+//! CPU picture. A chain the gate refuses finishes
+//! synchronously, as every chain did before the hold.
+//! This backend still never enters the proven
+//! renderer's present pipe: the hold overlaps the
+//! guest frame, not a present worker.
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -24,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use vitars_core::capture::{DisplayFrame, Scene};
 use vitars_core::software_rasterizer::RenderSceneBuilder;
+use vitars_gpu::renderer::chain_finish::GuestPendingChain;
 use vitars_gpu::renderer::guest::{
     GuestChainTarget, GuestError, GuestFinalImage, GuestRecorder,
 };
@@ -36,8 +44,9 @@ use vitars_platform::gpu::RenderScene;
 use vitars_platform::knobs::MsaaMode;
 
 use crate::gfx::{
-    FramePath, Scaling, clear_colour, crop_writeback, drawn_picture, frame_path, release_window,
-    render_gxm_frame, sampled_addrs,
+    FramePath, HeldWritebacks, OwedWriteback, Scaling, clear_colour, crop_writeback,
+    drawn_picture, frame_path, held_writebacks_refounded, land_owed_writebacks, plan_writebacks,
+    release_window, render_gxm_frame, retained_skip_allowed, sampled_addrs,
 };
 
 /// Whether the refounded backend may attempt the
@@ -51,10 +60,28 @@ pub(crate) fn refounded_selected(knob_on: bool, value: Option<&str>) -> bool {
 }
 
 /// GPU state bound to the Kotlin surface on the
-/// refounded renderer. Declared recorder first so a
-/// drop destroys its swapchain and device before the
+/// refounded renderer. Declared pending first, then
+/// recorder, so a drop strands no held flight and
+/// destroys the swapchain and device before the
 /// window reference releases.
 pub(crate) struct RefoundedGfx {
+    /// A drawn chain held across the guest's next
+    /// frame: submitted whole, its picture already
+    /// presenting from the predicted final image, its
+    /// fence and writebacks owed at the next present.
+    /// Declared before the recorder so a drop strands
+    /// no flight over a dead device.
+    pending: Option<GuestPendingChain>,
+    /// The colour writebacks the held chain owes guest
+    /// memory, planned and fingerprinted from its
+    /// frame's scenes while the guest stood stopped,
+    /// landed at the finish head under that guard.
+    pending_writebacks: HeldWritebacks,
+    /// Writebacks harvested where no guest access was
+    /// at hand - a resize or release finishing the held
+    /// chain - owed to the next present that has it.
+    owed_writebacks: Vec<OwedWriteback>,
+    owed_logged: bool,
     recorder: Option<GuestRecorder>,
     window: *mut c_void,
     width: u32,
@@ -133,10 +160,15 @@ impl RefoundedGfx {
                 target: "vitars::gxm",
                 "refounded Vulkan renderer owns the window behind \
                  VITARS_RENDERER=refounded; eligible GXM frames draw on it \
-                 and present their final image in place, other frames \
-                 present through its swapchain quad, synchronously"
+                 and present their final image in place, a deferrable \
+                 chain holding across the next guest frame, other frames \
+                 present through its swapchain quad"
             );
             Ok(RefoundedGfx {
+                pending: None,
+                pending_writebacks: HeldWritebacks::default(),
+                owed_writebacks: Vec::new(),
+                owed_logged: false,
                 recorder: Some(recorder),
                 window,
                 width,
@@ -179,6 +211,14 @@ impl RefoundedGfx {
         }
         self.presented = None;
         self.panel_has_picture = false;
+        // A real resize recreates the swapchain: the
+        // held chain finishes first, its writebacks
+        // stashing owed to the next present with guest
+        // access, so nothing it named stands under the
+        // recreation.
+        if let Err(why) = self.finish_held_quiet() {
+            self.broken = Some(why);
+        }
         self.width = width;
         self.height = height;
         if let Some(recorder) = self.recorder.as_mut()
@@ -192,8 +232,25 @@ impl RefoundedGfx {
     pub(crate) fn release(&mut self) {
         self.presented = None;
         self.panel_has_picture = false;
+        if let Err(why) = self.finish_held_quiet() {
+            tracing::warn!(
+                target: "vitars::gxm",
+                "held refounded chain finish failed at release ({why})"
+            );
+        }
+        if !self.owed_writebacks.is_empty() {
+            // No guest access ever came back for these:
+            // name the loss instead of dropping silently.
+            tracing::warn!(
+                target: "vitars::gxm",
+                "dropping {} colour writeback(s) owed at refounded release",
+                self.owed_writebacks.len()
+            );
+            self.owed_writebacks.clear();
+        }
         // The recorder's swapchain and device go before
         // the window reference the caller took releases.
+        drop(self.pending.take());
         drop(self.recorder.take());
         release_window(std::mem::replace(&mut self.window, std::ptr::null_mut()));
     }
@@ -204,6 +261,10 @@ impl RefoundedGfx {
     /// on the window, and the reference itself is handed
     /// over, not released.
     pub(crate) fn hand_over_window(&mut self) -> (*mut c_void, u32, u32, Scaling) {
+        // The caller finished the held chain with guest
+        // access at hand; dropping any remainder here
+        // still idles through the recorder below.
+        drop(self.pending.take());
         drop(self.recorder.take());
         (
             std::mem::replace(&mut self.window, std::ptr::null_mut()),
@@ -236,10 +297,27 @@ impl RefoundedGfx {
         }
         let path = frame_path(scenes, fresh, cpu_frame.is_some());
         if path == FramePath::Retained
+            && retained_skip_allowed(
+                self.pending.as_ref().map(|pending| pending.held_elapsed()),
+                !self.owed_writebacks.is_empty(),
+            )
             && self.presented
                 == Some((self.picture_seq, self.width, self.height, self.scaling))
         {
+            // The held chain may skip only while young:
+            // an owed finish cannot strand behind a shell
+            // loop that presents nothing new.
             return Ok(true);
+        }
+        if path != FramePath::EligibleScenes {
+            // A retained, CPU or software present
+            // finishes the held chain first: its fence
+            // drain overlapped the guest frame, and its
+            // writebacks land before this frame's
+            // picture replaces the held one. An eligible
+            // frame finishes it inside the draw, after
+            // building the next scenes.
+            self.finish_held(read_guest, write_guest)?;
         }
         match path {
             FramePath::Cpu => {
@@ -277,7 +355,7 @@ impl RefoundedGfx {
         }
         let landed = self.present_quad()?;
         self.frames += 1;
-        if self.frames % 30 == 0
+        if self.frames.is_multiple_of(30)
             && let Some(recorder) = self.recorder.as_ref()
         {
             tracing::info!(target: "vitars::gxm", "{}", recorder.summary());
@@ -287,10 +365,17 @@ impl RefoundedGfx {
 
     /// Draw one fresh guest frame whole, or software
     /// render it whole: never part refounded and part
-    /// software. A drawn chain's final image stands in
-    /// `last_image` to present in place; its small
-    /// targets write back before the present, as the
-    /// synchronous proven path lands them.
+    /// software. The held chain finishes after building
+    /// this frame's scenes, so the builder work and the
+    /// guest frame behind it overlapped its GPU work,
+    /// and its writebacks land before this frame
+    /// submits. A deferrable chain then holds across
+    /// the next guest frame, its predicted final image
+    /// in `last_image` presenting queued behind it and
+    /// its small targets writing back at the next head;
+    /// a chain the gate refuses finishes here and its
+    /// small targets write back before the present, as
+    /// the synchronous proven path lands them.
     fn draw_chain(
         &mut self,
         scenes: &[Scene],
@@ -300,6 +385,7 @@ impl RefoundedGfx {
     ) -> Result<(), String> {
         let render_scenes: Vec<RenderScene> =
             scenes.iter().map(|scene| self.scene_builder.build(scene)).collect();
+        self.finish_held(read_guest, write_guest)?;
         let Some(recorder) = self.recorder.as_mut() else {
             return Err("refounded renderer was released".to_string());
         };
@@ -320,11 +406,52 @@ impl RefoundedGfx {
             self.last_picture = Some(render_gxm_frame(scenes, display));
             return Ok(());
         }
-        match recorder.execute_chain(
+        let outcome = recorder.submit_chain(
             &render_scenes,
             clear_colour(),
             vitars_core::rtt_writeback::rtt_writeback_texels(),
-        ) {
+        );
+        // A deferrable chain holds across the guest's
+        // next frame: its predicted final image presents
+        // queued behind it on the same queue, and the
+        // fence, harvest and colour writebacks wait for
+        // the next present head, the writebacks landing
+        // one frame late under their fingerprint guard.
+        // Anything else finishes synchronously here.
+        let outcome = match outcome {
+            Ok(pending) if pending.deferrable() => {
+                let image = pending
+                    .predicted_final_image()
+                    .expect("a deferrable chain predicts its final image");
+                if !self.drawn_logged {
+                    self.drawn_logged = true;
+                    tracing::info!(
+                        target: "vitars::gxm",
+                        "refounded Vulkan renderer drew an eligible \
+                         {}-scene GXM frame ({}x{}); presenting its \
+                         final image in place, chain held across \
+                         the next guest frame",
+                        scenes.len(),
+                        image.width,
+                        image.height
+                    );
+                }
+                self.pending_writebacks =
+                    HeldWritebacks::from_colour(plan_writebacks(scenes, read_guest));
+                self.pending = Some(pending);
+                self.last_image = Some(image);
+                self.last_picture = None;
+                return Ok(());
+            }
+            Ok(pending) => {
+                let Some(recorder) = self.recorder.as_mut() else {
+                    return Err("refounded renderer was released".to_string());
+                };
+                recorder.finish_chain(pending, false)
+            }
+            Err(why) => Err(why),
+        };
+        match outcome {
             Ok(targets) => {
                 let writebacks = select_writebacks(&targets, scenes);
                 if !writebacks.is_empty() {
@@ -387,6 +514,121 @@ impl RefoundedGfx {
         }
     }
 
+    /// Finish the held chain, if any, and land what it
+    /// owed: owed writebacks from a quiet finish land
+    /// first, refreshing the held plans where a landing
+    /// covers them, then the held chain drains and its
+    /// colour writebacks land through the plans
+    /// fingerprinted at its submission, so guest memory
+    /// sees them in frame order and a region the guest
+    /// rewrote meanwhile drops its stale pixels. The
+    /// retained picture clears where the finish retired
+    /// the final image it named. True where a chain
+    /// finished.
+    fn finish_held(
+        &mut self,
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+        write_guest: &mut impl FnMut(u32, &[u8]),
+    ) -> Result<bool, String> {
+        let owed = std::mem::take(&mut self.owed_writebacks);
+        if !owed.is_empty() {
+            land_owed_writebacks(
+                owed,
+                Vec::new(),
+                &mut self.pending_writebacks,
+                read_guest,
+                write_guest,
+            );
+        }
+        let Some(pending) = self.pending.take() else {
+            return Ok(false);
+        };
+        let plans = std::mem::take(&mut self.pending_writebacks);
+        let targets = self.take_finished(pending)?;
+        let owed = held_writebacks_refounded(&targets, &plans);
+        if !owed.is_empty() {
+            land_owed_writebacks(
+                owed,
+                Vec::new(),
+                &mut HeldWritebacks::default(),
+                read_guest,
+                write_guest,
+            );
+        }
+        Ok(true)
+    }
+
+    /// Finish the held chain where no guest access is
+    /// at hand - resize, release, swapchain recreation.
+    /// Its colour writebacks stash owed to the next
+    /// present with guest access instead of dropping,
+    /// under the same fingerprint guard.
+    fn finish_held_quiet(&mut self) -> Result<bool, String> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(false);
+        };
+        let plans = std::mem::take(&mut self.pending_writebacks);
+        let targets = self.take_finished(pending)?;
+        let owed = held_writebacks_refounded(&targets, &plans);
+        if !owed.is_empty() {
+            if !self.owed_logged {
+                self.owed_logged = true;
+                tracing::info!(
+                    target: "vitars::gxm",
+                    "refounded present: writebacks harvested without guest \
+                     access land at the next present head, dropped where \
+                     the guest rewrote the region meanwhile"
+                );
+            }
+            self.owed_writebacks.extend(owed);
+        }
+        Ok(true)
+    }
+
+    /// Drain one held chain through the recorder and
+    /// hand back its targets. A failed finish
+    /// invalidated the chain's surfaces, so the
+    /// retained picture must not present again.
+    fn take_finished(
+        &mut self,
+        pending: GuestPendingChain,
+    ) -> Result<Vec<GuestChainTarget>, String> {
+        let Some(recorder) = self.recorder.as_mut() else {
+            self.last_image = None;
+            return Err("held refounded chain outlived its recorder".to_string());
+        };
+        let targets = match recorder.finish_chain(pending, true) {
+            Ok(targets) => targets,
+            Err(why) => {
+                self.last_image = None;
+                return Err(format!("held refounded chain finish failed: {why:?}"));
+            }
+        };
+        if self.last_image.is_some()
+            && targets
+                .last()
+                .and_then(|last| last.final_image)
+                .map(|image| image.generation)
+                != self.last_image.map(|image| image.generation)
+        {
+            self.last_image = None;
+        }
+        Ok(targets)
+    }
+
+    /// Finish the held chain and land everything owed
+    /// before the window hands over to wgpu: its frame
+    /// already presented, so the fallback present is
+    /// this frame only, never a double present.
+    pub(crate) fn finish_before_fallback(
+        &mut self,
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+        write_guest: &mut impl FnMut(u32, &[u8]),
+    ) -> Result<(), String> {
+        self.finish_held(read_guest, write_guest)?;
+        Ok(())
+    }
+
     fn note_refusal(&mut self, shape: &str, what: &str) {
         if self.refusal_logged.insert(shape.to_string()) {
             tracing::info!(
@@ -417,6 +659,13 @@ impl RefoundedGfx {
                 }
                 RefoundedOutcome::OutOfDate if attempt == 1 => break,
                 RefoundedOutcome::Suboptimal | RefoundedOutcome::OutOfDate => {
+                    // Recreating the swapchain under a
+                    // held chain would rewrite what its
+                    // present still names: finish it
+                    // first, writebacks stashing owed, and
+                    // present the same final image on the
+                    // recreated swapchain.
+                    self.finish_held_quiet()?;
                     let Some(recorder) = self.recorder.as_mut() else {
                         return Err("refounded renderer was released".to_string());
                     };

@@ -30,8 +30,11 @@
 //! on lavapipe. Present judgement, quad recording and
 //! Android surface and swapchain ownership stand behind
 //! the knob, unwired to the frame loop and without the
-//! guest final GPU image; chain finish, readback and
-//! writeback, and the graveyard still have no refounded
+//! guest final GPU image, and a deferrable chain held
+//! across the guest frame with its predicted image
+//! presenting queued behind it and its finish draining
+//! at the next head; readback and writeback planes and
+//! the graveyard pools still have no refounded
 //! spelling to wire to, and most guest shapes refuse by
 //! name at the shape boundary. What
 //! can wire honestly today is the verdict: behind the
@@ -196,8 +199,9 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    at a time",
         owed: "the rest of the guest shape, and the overlay, \
                mixed and self-window sampled servings; the \
-               Android frame loop wires the shape that stands, \
-               synchronously and behind the knob alone",
+               Android frame loop wires the shape that stands \
+               behind the knob alone, holding a deferrable \
+               chain across the guest frame",
     },
     SwapGate {
         name: "present",
@@ -233,14 +237,27 @@ pub const SWAP_GATES: &[SwapGate] = &[
     },
     SwapGate {
         name: "chain finish and deferral",
-        status: GateStatus::Blocked,
-        evidence: "no pending-chain type here; the proven path holds \
-                   one unfinished chain at a time, predicts its final \
-                   image for present, and finish_chain drains fences \
-                   then commits standing images and depth stores",
-        owed: "the pending chain with its deferral gate and refusal \
-               families, one-unfinished-chain exclusion, fence drain, \
-               commit and invalidation on error, chain timing line",
+        status: GateStatus::Partial,
+        evidence: "a pending chain holds a deferrable final pass \
+                   across the guest frame: intermediate passes fence \
+                   one at a time, the final submits without waiting \
+                   and commits at submission with retirements in the \
+                   graveyard, its predicted final image presents in \
+                   place queued behind it pixel-exact on lavapipe \
+                   before any drain, a small colour readback crosses \
+                   at the finish exact, one unfinished chain refuses \
+                   a second chain, a CPU picture and an invalidation \
+                   by name, and the gate refuses a small final and a \
+                   depth writeback synchronously under their families \
+                   target for target with the proven chain; the \
+                   Android loop holds, finishes at the next head \
+                   with fingerprint-guarded writebacks landing a \
+                   frame late, and finishes quiet at resize, \
+                   recreation, release and fallback",
+        owed: "phone proof of the hold, the present-worker pipeline \
+               beside it, depth writeback planes joining the gate \
+               as harvested copies instead of a refusal, and the \
+               chain timing line beyond the summary counts",
     },
     SwapGate {
         name: "readback and writeback",
@@ -251,9 +268,10 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    latest small target keep tight-row bytes, an \
                    unnamed intermediate reads nothing back, and \
                    the wired Android loop lands the small colour \
-                   writebacks synchronously under the proven \
-                   selection; a raw final hands back its stored \
-                   grid bytes",
+                   writebacks under the proven selection, a held \
+                   chain's landing a frame late under the \
+                   fingerprint guard; a raw final hands back its \
+                   stored grid bytes",
         owed: "depth and stencil plane readback in guest \
                encoding, colour readback by the other surface \
                kinds, materialisation where the CPU must read \
@@ -286,7 +304,8 @@ pub const SWAP_GATES: &[SwapGate] = &[
         name: "phone proof",
         status: GateStatus::Blocked,
         evidence: "nothing here is the Android default; the knob \
-                   wires the frame loop synchronously and no \
+                   wires the frame loop and holds a \
+                   deferrable chain across the guest frame, and no \
                    phone has run it, so no graphics or frame \
                    time on the Samsung A15 stands behind it",
         owed: "a swap build on the Samsung A15 with correct graphics \
@@ -463,7 +482,7 @@ mod tests {
                 "wgpu deletion",
             ]
         );
-        // Five partial gates, five blocked on wiring or
+        // Six partial gates, four blocked on wiring or
         // proof that does not exist yet, none
         // passed: the checklist cannot read greener.
         let count = |status| {
@@ -473,8 +492,8 @@ mod tests {
                 .count()
         };
         assert_eq!(count(GateStatus::Pass), 0);
-        assert_eq!(count(GateStatus::Partial), 5);
-        assert_eq!(count(GateStatus::Blocked), 5);
+        assert_eq!(count(GateStatus::Partial), 6);
+        assert_eq!(count(GateStatus::Blocked), 4);
         for gate in SWAP_GATES {
             assert!(gate.evidence.len() > 40, "{}", gate.name);
             assert!(gate.owed.len() > 40, "{}", gate.name);

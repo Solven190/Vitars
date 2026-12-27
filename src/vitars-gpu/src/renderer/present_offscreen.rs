@@ -85,6 +85,7 @@ impl Recorder {
         filter: PresentFilter,
         format: vk::Format,
     ) -> Result<Vec<u8>, RecorderError> {
+        self.refuse_while_guest_flight()?;
         let plan = judge_picture(
             clear,
             source,
@@ -162,6 +163,7 @@ impl Recorder {
         clear: [f32; 4],
         extent: (u32, u32),
     ) -> Result<Vec<u8>, RecorderError> {
+        self.refuse_while_guest_flight()?;
         let clear = judge_clear(clear).map_err(RecorderError::PresentRefused)?;
         if extent.0 == 0
             || extent.1 == 0
@@ -347,13 +349,42 @@ impl Recorder {
         })
     }
 
-    /// Record into the render command buffer, copy the
-    /// offscreen target out, submit behind the recorder
-    /// fence and read the bytes back exact.
+    /// Record into the offscreen present's own command
+    /// buffer, copy the target out, submit behind its
+    /// own fence and read the bytes back exact. Its
+    /// command and fence stand apart from the guest
+    /// pair, so a predicted final image presents queued
+    /// behind its deferred chain on the same queue
+    /// without resetting what that chain still owns.
     fn submit_present_offscreen(
         &mut self,
         record: impl FnOnce(&mut Self, vk::CommandBuffer) -> Result<(), RecorderError>,
     ) -> Result<Vec<u8>, RecorderError> {
+        if self.present_command.is_none() {
+            let command = unsafe {
+                self.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.render_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+            }?[0];
+            let fence = match unsafe {
+                self.device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+            } {
+                Ok(fence) => fence,
+                Err(why) => {
+                    unsafe {
+                        self.device
+                            .free_command_buffers(self.render_pool, &[command]);
+                    }
+                    return Err(why.into());
+                }
+            };
+            self.present_command = Some((command, fence));
+        }
+        let (command, fence) = self.present_command.expect("present command ensured");
         let target = self.present_offscreen.as_ref().expect("ensured");
         let (extent, image, readback, readback_memory) = (
             target.extent,
@@ -364,17 +395,17 @@ impl Recorder {
         let outcome = (|| -> Result<(), RecorderError> {
             unsafe {
                 self.device
-                    .reset_command_buffer(self.render, vk::CommandBufferResetFlags::empty())?;
+                    .reset_command_buffer(command, vk::CommandBufferResetFlags::empty())?;
                 self.device.begin_command_buffer(
-                    self.render,
+                    command,
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
             }
-            record(self, self.render)?;
+            record(self, command)?;
             unsafe {
                 self.device.cmd_copy_image_to_buffer(
-                    self.render,
+                    command,
                     image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     readback,
@@ -391,14 +422,14 @@ impl Recorder {
                             depth: 1,
                         })],
                 );
-                self.device.end_command_buffer(self.render)?;
-                self.device.reset_fences(&[self.fence])?;
+                self.device.end_command_buffer(command)?;
+                self.device.reset_fences(&[fence])?;
                 self.device.queue_submit(
                     self.queue,
-                    &[vk::SubmitInfo::default().command_buffers(&[self.render])],
-                    self.fence,
+                    &[vk::SubmitInfo::default().command_buffers(&[command])],
+                    fence,
                 )?;
-                self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+                self.device.wait_for_fences(&[fence], true, u64::MAX)?;
             }
             Ok(())
         })();
@@ -414,8 +445,8 @@ impl Recorder {
         unsafe {
             let _ = self
                 .device
-                .reset_command_buffer(self.render, vk::CommandBufferResetFlags::empty());
-            let _ = self.device.reset_fences(&[self.fence]);
+                .reset_command_buffer(command, vk::CommandBufferResetFlags::empty());
+            let _ = self.device.reset_fences(&[fence]);
         }
         outcome?;
         let size = (extent.0 * extent.1 * 4) as usize;
@@ -450,6 +481,13 @@ impl Recorder {
     pub(super) fn destroy_present_offscreen_state(&mut self) {
         if let Some(target) = self.present_offscreen.take() {
             self.destroy_present_offscreen(target);
+        }
+        if let Some((command, fence)) = self.present_command.take() {
+            unsafe {
+                self.device
+                    .free_command_buffers(self.render_pool, &[command]);
+                self.device.destroy_fence(fence, None);
+            }
         }
     }
 }

@@ -77,18 +77,27 @@
 //! intermediate image clears transparent black and the
 //! final drawn pass to the chain clear, and a refused
 //! chain hands nothing back and invalidates every
-//! surface it named. One scene in flight: present stands
-//! behind the knob over the recorder (CPU picture and
-//! clear through its own surface and swapchain), while
-//! frame-loop wiring, the guest final GPU image, chain
-//! finish and deferral, readback and writeback to guest
-//! memory, and guest speed remain owed, and `swap_gate`
-//! says so. Nothing here is reachable without
-//! the knob, and nothing a phone can see changes.
+//! surface it named. A deferrable chain's final pass
+//! submits without waiting and holds across the guest's
+//! next frame (`chain_finish`): its predicted final
+//! image presents queued behind it, the finish drains
+//! the fence and harvests the named readbacks at the
+//! next head, and one unfinished chain at a time
+//! refuses every other recording, invalidation and CPU
+//! present by name. Depth readback and writeback
+//! planes, the raw final resolved picture, graveyard
+//! pools beyond the deferred retirements, and guest
+//! speed on a workload and the phone remain owed, and
+//! `swap_gate` says so. Nothing here is reachable
+//! without the knob, and nothing a phone can see
+//! changes.
 
-use vitars_platform::gpu::{DrawSpace, GxmDraw, RenderScene, SCE_GXM_VIEWPORT_DISABLED, TexelSeam};
+use vitars_platform::gpu::{
+    DrawSpace, GxmDraw, RegionClip, RenderScene, SCE_GXM_VIEWPORT_DISABLED, TexelSeam,
+};
 use vitars_platform::knobs::MsaaMode;
 
+use super::chain_finish::{ChainSceneMeta, DeferRefusal, GuestPendingChain, judge_deferral};
 use super::clip::{ClipFeed, FeedDraw};
 use super::eligibility::judge_final;
 use super::facts::{ExtractionContext, extract};
@@ -99,8 +108,8 @@ use super::msaa::{
     SceneSampleFacts, Setting, TargetGrid, guest_spelling, judge_framebuffer, seed_refuses,
 };
 use super::recorder::{
-    GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan,
-    GuestWindowFill, MAX_GUEST_DRAWS, Recorder, RecorderError,
+    GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestFlight, GuestScenePlan,
+    GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, Recorder, RecorderError,
 };
 use super::retained::{ColourKey, DepthKey, DepthSource, TargetFacts, resolve_depth};
 use super::shader::{
@@ -112,6 +121,7 @@ use super::state::{
     depth_clear, depth_intent, draw_needs_depth, dual_source_asked, judge_destination, judge_state,
     stencil_needed,
 };
+use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
     Claims, Descriptor, MipKnobs, StagingRing, TextureLimits, judge_descriptor, judge_sampler,
 };
@@ -306,6 +316,68 @@ fn scene_skips_exact(scene: &RenderScene, drawn_addrs: &[u32]) -> bool {
     }
 }
 
+/// Whether the last draw into one target painted a
+/// region small enough for a writeback, though the
+/// target whole stands over the cap: the region clip
+/// rectangle where it bounds the paint, else the
+/// viewport span. Such a target's bytes are named
+/// for the writeback crop, and a final one keeps its
+/// readback instead of presenting in place, exactly
+/// as the proven chain names it.
+fn painted_region_small(scenes: &[RenderScene], data_addr: u32, cap_texels: u32) -> bool {
+    let Some(draw) = scenes
+        .iter()
+        .rev()
+        .find(|scene| {
+            scene
+                .target
+                .as_ref()
+                .is_some_and(|target| target.data_addr == data_addr)
+        })
+        .and_then(|scene| scene.draws.last())
+    else {
+        return false;
+    };
+    let small = |width: u64, height: u64| width.saturating_mul(height) <= u64::from(cap_texels);
+    if matches!(
+        draw.region_clip.mode,
+        RegionClip::OUTSIDE | RegionClip::INSIDE
+    ) {
+        let [x0, y0, x1, y1] = draw.region_clip.rect;
+        if small(
+            u64::from(x1.saturating_sub(x0)).saturating_add(1),
+            u64::from(y1.saturating_sub(y0)).saturating_add(1),
+        ) {
+            return true;
+        }
+    }
+    if draw.viewport_enable == SCE_GXM_VIEWPORT_DISABLED {
+        return false;
+    }
+    let [xo, xs, yo, ys, ..] = draw.viewport;
+    if ![xo, xs, yo, ys].iter().all(|value| value.is_finite()) {
+        return false;
+    }
+    let span = |offset: f32, scale: f32| {
+        let lo = (offset - scale.abs()).max(0.0);
+        let hi = (offset + scale.abs()).max(0.0).ceil();
+        (hi - lo).max(0.0) as u64
+    };
+    small(span(xo, xs), span(yo, ys))
+}
+
+/// One chain pass submitted: its readback bytes
+/// where it finished synchronously, or its flight,
+/// frame slot and fence generation where the final
+/// pass deferred its finish across the guest frame.
+struct SceneSubmission {
+    pixels: Vec<u8>,
+    flight: Option<GuestFlight>,
+    slot: Option<super::frame_ring::SlotId>,
+    fence_generation: Option<u64>,
+    draws: u64,
+}
+
 /// The guest recorder: the device-owning recorder beside
 /// the frame slots and the governed plan state one scene
 /// plans against. Constructed only behind the knob.
@@ -332,6 +404,16 @@ pub struct GuestRecorder {
     scenes_refused: u64,
     chains_recorded: u64,
     chains_refused: u64,
+    /// One submitted chain stands held across a guest
+    /// frame, unfinished: nothing else records,
+    /// invalidates or presents a CPU picture until its
+    /// finish drains it.
+    pending_chain: bool,
+    chains_deferred: u64,
+    chains_finished_deferred: u64,
+    chains_deferred_readback: u64,
+    defer_refused: [u64; 3],
+    finish_wait_total: std::time::Duration,
 }
 
 impl GuestRecorder {
@@ -378,6 +460,12 @@ impl GuestRecorder {
             scenes_refused: 0,
             chains_recorded: 0,
             chains_refused: 0,
+            pending_chain: false,
+            chains_deferred: 0,
+            chains_finished_deferred: 0,
+            chains_deferred_readback: 0,
+            defer_refused: [0; 3],
+            finish_wait_total: std::time::Duration::ZERO,
         }
     }
 
@@ -401,6 +489,20 @@ impl GuestRecorder {
         self.chains_refused
     }
 
+    /// Whether one submitted chain stands held across
+    /// a guest frame, its finish still owed.
+    pub fn chain_pending(&self) -> bool {
+        self.pending_chain
+    }
+
+    pub fn chains_deferred(&self) -> u64 {
+        self.chains_deferred
+    }
+
+    pub fn chains_finished_deferred(&self) -> u64 {
+        self.chains_finished_deferred
+    }
+
     pub fn frames_held(&self) -> usize {
         self.frames.held()
     }
@@ -422,6 +524,8 @@ impl GuestRecorder {
         let (presented, suboptimal, out_of_date) = self.recorder.present_outcomes();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
+             pending={} deferred={} finished_deferred={} deferred_readback={} \
+             defer_refused={}/{}/{} graveyard={} finish_wait_ms={:.1} \
              modules={} module_hits={} pipelines={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
@@ -431,6 +535,15 @@ impl GuestRecorder {
             self.scenes_refused,
             self.chains_recorded,
             self.chains_refused,
+            u8::from(self.pending_chain),
+            self.chains_deferred,
+            self.chains_finished_deferred,
+            self.chains_deferred_readback,
+            self.defer_refused[0],
+            self.defer_refused[1],
+            self.defer_refused[2],
+            self.recorder.guest_graveyard_held(),
+            self.finish_wait_total.as_secs_f64() * 1000.0,
             self.modules.len(),
             self.modules.hits(),
             self.recorder.guest_pipelines_cached(),
@@ -481,6 +594,7 @@ impl GuestRecorder {
         picture: Option<u64>,
         scaling: super::present::Scaling,
     ) -> Result<super::present::PresentOutcome, GuestError> {
+        self.refuse_while_pending()?;
         Ok(self
             .recorder
             .present_picture(clear, source, picture_rgba, picture, scaling)?)
@@ -544,6 +658,7 @@ impl GuestRecorder {
         scaling: super::present::Scaling,
         filter: vitars_platform::knobs::PresentFilter,
     ) -> Result<Vec<u8>, GuestError> {
+        self.refuse_while_pending()?;
         Ok(self.recorder.present_offscreen(
             clear,
             source,
@@ -561,12 +676,30 @@ impl GuestRecorder {
         &mut self,
         clear: [f32; 4],
     ) -> Result<super::present::PresentOutcome, GuestError> {
+        self.refuse_while_pending()?;
         Ok(self.recorder.present_clear(clear)?)
     }
 
     /// Recreate the swapchain for a new surface size.
     pub fn resize_present(&mut self, width: u32, height: u32) -> Result<bool, GuestError> {
+        self.refuse_while_pending()?;
         Ok(self.recorder.resize_present(width, height)?)
+    }
+
+    /// One unfinished chain at a time: while a chain
+    /// stands held across a guest frame, a second
+    /// submission, a scene, an invalidation, a CPU
+    /// picture or a resize would overwrite, retire or
+    /// rewrite what the held submission and its
+    /// present still name, so each refuses by name
+    /// until the finish drains the chain. Presenting
+    /// the held chain's predicted final image is the
+    /// one present allowed beside it.
+    fn refuse_while_pending(&self) -> Result<(), GuestError> {
+        if self.pending_chain {
+            return Err(unsupported("guest chain already pending its finish"));
+        }
+        Ok(())
     }
 
     /// Wait the last present's fence before evicting
@@ -592,6 +725,7 @@ impl GuestRecorder {
         scene: &RenderScene,
         clear: [f32; 4],
     ) -> Result<Vec<u8>, GuestError> {
+        self.refuse_while_pending()?;
         self.execute_scene_in(scene, clear, false, true)
     }
 
@@ -603,6 +737,7 @@ impl GuestRecorder {
     /// present's fence waits first, so no image it
     /// sampled dies under it.
     pub fn invalidate_scenes(&mut self, scenes: &[RenderScene]) -> Result<(), GuestError> {
+        self.refuse_while_pending()?;
         self.wait_presented()?;
         for scene in scenes {
             self.invalidate_scene(scene);
@@ -630,18 +765,29 @@ impl GuestRecorder {
     /// returns a drawn pass, bytes and final image named
     /// as [`GuestChainTarget`] spells: a plain final
     /// pass reads nothing back and hands back its final
-    /// GPU image to present in place. Passes record and
-    /// fence one at a time: holding a chain across a
-    /// guest frame, its predicted final image and the
-    /// finish drain are the chain-finish slice, still
-    /// owed, and nothing here is reachable without the
-    /// knob.
-    pub fn execute_chain(
+    /// GPU image to present in place. Intermediate
+    /// passes record and fence one at a time; the final
+    /// pass submits behind its fence without waiting
+    /// where the deferral gate allows, committing its
+    /// surfaces at submission with retirements in the
+    /// graveyard, so the caller presents the predicted
+    /// final image queued behind it and finishes the
+    /// chain at the next head, across the guest frame
+    /// between. A chain the gate refuses - final not
+    /// presentable, depth writeback owed, or the commit
+    /// could evict past the retained cap - finishes
+    /// synchronously at submission, and its pending
+    /// value names the family. One unfinished chain at
+    /// a time, and nothing here is reachable without
+    /// the knob.
+    pub fn submit_chain(
         &mut self,
         scenes: &[RenderScene],
         clear: [f32; 4],
         writeback_texels: u32,
-    ) -> Result<Vec<GuestChainTarget>, GuestError> {
+    ) -> Result<GuestPendingChain, GuestError> {
+        self.refuse_while_pending()?;
+        let submitted = std::time::Instant::now();
         // The previous present may still sample the
         // final image this chain overwrites, samples or
         // invalidates: its fence waits before any of
@@ -689,7 +835,45 @@ impl GuestRecorder {
             return Err(why);
         }
         let final_drawn = final_drawn.expect("drawn pass judged");
+        // A depth writeback owed anywhere in the chain
+        // refuses the hold whole: its copy is not queued
+        // at submission, so a deferred finish would
+        // serialise a fresh submission instead of
+        // overlapping the guest frame. The judgement is
+        // the small stored plane a CPU reader could
+        // name, at the same texel cap as colour.
+        let depth_writeback_owed = writeback_texels != 0
+            && scenes.iter().zip(&drawn).any(|(scene, drawn)| {
+                *drawn
+                    && scene.depth_addr != 0
+                    && scene.zls_control & 0x4 != 0
+                    && scene
+                        .target
+                        .as_ref()
+                        .map(|target| (target.width, target.height))
+                        .or(scene.depth_extent)
+                        .is_some_and(|(width, height)| {
+                            u64::from(width).saturating_mul(u64::from(height))
+                                <= u64::from(writeback_texels)
+                        })
+            });
+        let record_bytes: u64 = scenes
+            .iter()
+            .zip(&drawn)
+            .filter(|(_, drawn)| **drawn)
+            .filter_map(|(scene, _)| scene.target.as_ref())
+            .map(|target| {
+                u64::from(target.width)
+                    .saturating_mul(u64::from(target.height))
+                    .saturating_mul(4)
+            })
+            .fold(0u64, u64::saturating_add);
         let mut targets: Vec<GuestChainTarget> = Vec::new();
+        let mut flight: Option<GuestFlight> = None;
+        let mut flight_slot = None;
+        let mut flight_fence = None;
+        let mut flight_draws = 0u64;
+        let mut defer_refusal: Option<DeferRefusal> = None;
         for (at, scene) in scenes.iter().enumerate() {
             if !drawn[at] {
                 continue;
@@ -732,19 +916,46 @@ impl GuestRecorder {
                         }
                         .raw()
                 });
-            // A small final a writeback could name keeps
-            // its readback bytes and hands back no final
-            // image, as the proven chain does; a larger
-            // presentable final drops the readback and
-            // presents in place.
+            // A small final a writeback could name - the
+            // target whole, or the region its last draw
+            // painted - keeps its readback bytes and
+            // hands back no final image, as the proven
+            // chain does; a larger presentable final
+            // drops the readback and presents in place.
             let small_writeback = writeback_texels != 0
-                && texels <= u64::from(writeback_texels);
+                && (texels <= u64::from(writeback_texels)
+                    || target.is_some_and(|target| {
+                        painted_region_small(scenes, target.data_addr, writeback_texels)
+                    }));
             let presentable = presentable && !small_writeback;
             let named = !presentable
                 && (at == final_drawn
                     || (latest && !raw_msaa && small_writeback));
-            match self.execute_scene_in(scene, scene_clear, true, named) {
-                Ok(pixels) => {
+            // The hold is judged whole before the final
+            // pass records, against the retained store
+            // the intermediate passes left standing.
+            let defer = if at == final_drawn {
+                defer_refusal = judge_deferral(
+                    presentable,
+                    presentable,
+                    depth_writeback_owed,
+                    self.recorder.guest_surfaces_held().2,
+                    record_bytes,
+                    DEFAULT_CAP_BYTES,
+                );
+                defer_refusal.is_none()
+            } else {
+                false
+            };
+            match self.submit_scene_in(scene, scene_clear, true, named, defer) {
+                Ok(submission) => {
+                    let pixels = submission.pixels;
+                    if submission.flight.is_some() {
+                        flight = submission.flight;
+                        flight_slot = submission.slot;
+                        flight_fence = submission.fence_generation;
+                        flight_draws = submission.draws;
+                    }
                     let Some(target) = target else {
                         for scene in scenes {
                             self.invalidate_scene(scene);
@@ -768,6 +979,23 @@ impl GuestRecorder {
                                 ..image
                             }),
                             None => {
+                                // The predicted image does
+                                // not stand: drain the
+                                // flight before anything it
+                                // named retires, then refuse
+                                // whole as a refused chain.
+                                if let Some(flight) = flight.take() {
+                                    let _ = self.recorder.finish_guest(flight);
+                                    if let (Some(slot), Some(fence)) =
+                                        (flight_slot, flight_fence)
+                                    {
+                                        assert!(self.frames.complete(fence));
+                                        assert!(self.frames.may_rewind(slot));
+                                    }
+                                    self.geometry.rewind();
+                                    self.staging.rewind();
+                                    self.uniforms.rewind();
+                                }
                                 for scene in scenes {
                                     self.invalidate_scene(scene);
                                 }
@@ -807,8 +1035,134 @@ impl GuestRecorder {
                 }
             }
         }
-        self.chains_recorded += 1;
-        Ok(targets)
+        let readback_owed = targets.iter().any(|target| !target.rgba.is_empty());
+        let predicted = if flight.is_some() {
+            targets.last().and_then(|target| target.final_image)
+        } else {
+            None
+        };
+        match defer_refusal {
+            Some(refusal) => self.defer_refused[refusal.index()] += 1,
+            None => {
+                self.pending_chain = true;
+                self.chains_deferred += 1;
+                if readback_owed {
+                    self.chains_deferred_readback += 1;
+                }
+            }
+        }
+        Ok(GuestPendingChain {
+            targets,
+            flight,
+            refusal: defer_refusal,
+            predicted,
+            metas: scenes.iter().map(Self::scene_meta).collect(),
+            slot: flight_slot,
+            fence_generation: flight_fence,
+            draws: flight_draws,
+            readback_owed,
+            submitted,
+            record_elapsed: submitted.elapsed(),
+        })
+    }
+
+    /// Finish one submitted chain: drain its fence,
+    /// harvest the readback bytes its submission
+    /// queued, flush the graveyard and hand its
+    /// targets back whole. `deferred` states whether
+    /// the caller held the chain across a guest frame,
+    /// for the summary counts. A chain the gate
+    /// refused already finished at submission, so its
+    /// finish hands the targets back at once. A drain
+    /// failure invalidates the chain's surfaces whole,
+    /// as a synchronous failure always has: another
+    /// writer draws that frame instead, and no target
+    /// is handed back.
+    pub fn finish_chain(
+        &mut self,
+        mut pending: GuestPendingChain,
+        deferred: bool,
+    ) -> Result<Vec<GuestChainTarget>, GuestError> {
+        let Some(flight) = pending.flight.take() else {
+            self.chains_recorded += 1;
+            return Ok(pending.targets);
+        };
+        let outcome = self.recorder.finish_guest(flight);
+        self.pending_chain = false;
+        if let (Some(slot), Some(fence)) = (pending.slot, pending.fence_generation) {
+            assert!(self.frames.complete(fence), "fence completes its slot");
+            assert!(self.frames.may_rewind(slot), "completed slot rewinds");
+        }
+        self.geometry.rewind();
+        self.staging.rewind();
+        self.uniforms.rewind();
+        match outcome {
+            Ok((pixels, wait)) => {
+                self.finish_wait_total += wait;
+                self.scenes_recorded += 1;
+                self.draws_recorded += pending.draws;
+                if let Some(last) = pending.targets.last_mut() {
+                    // The final pass named no readback
+                    // where it presented in place, so
+                    // these bytes stand empty beside its
+                    // final image; where bytes were
+                    // named, they harvest here exact.
+                    if last.rgba.is_empty() {
+                        last.rgba = pixels;
+                    }
+                    if let Some(image) = last.final_image
+                        && self.recorder.guest_final_generation(image.key())
+                            != Some(image.generation)
+                    {
+                        // The surface moved under the
+                        // hold, which the exclusion
+                        // forbids: refuse whole rather
+                        // than hand back another
+                        // picture's identity.
+                        let _ = self.wait_presented();
+                        for meta in &pending.metas {
+                            self.invalidate_meta(*meta);
+                        }
+                        self.chains_refused += 1;
+                        return Err(GuestError::Recorder(RecorderError::PresentRefused(
+                            super::present::PresentRefusal::FinalImageGone,
+                        )));
+                    }
+                }
+                self.chains_recorded += 1;
+                if deferred {
+                    self.chains_finished_deferred += 1;
+                }
+                Ok(pending.targets)
+            }
+            Err(why) => {
+                // The present queued behind this chain
+                // may still sample its final image: its
+                // fence waits before the surfaces retire.
+                let _ = self.wait_presented();
+                for meta in &pending.metas {
+                    self.invalidate_meta(*meta);
+                }
+                self.chains_refused += 1;
+                Err(why.into())
+            }
+        }
+    }
+
+    /// One whole guest chain submitted and finished
+    /// synchronously: the submission and its finish in
+    /// one step, exactly the discipline a caller that
+    /// cannot hold the chain across a guest frame
+    /// takes. A deferrable chain's fence still drains
+    /// here before anything else records.
+    pub fn execute_chain(
+        &mut self,
+        scenes: &[RenderScene],
+        clear: [f32; 4],
+        writeback_texels: u32,
+    ) -> Result<Vec<GuestChainTarget>, GuestError> {
+        let pending = self.submit_chain(scenes, clear, writeback_texels)?;
+        self.finish_chain(pending, false)
     }
 
     fn execute_scene_in(
@@ -818,6 +1172,26 @@ impl GuestRecorder {
         in_chain: bool,
         readback: bool,
     ) -> Result<Vec<u8>, GuestError> {
+        Ok(self
+            .submit_scene_in(scene, clear, in_chain, readback, false)?
+            .pixels)
+    }
+
+    /// Plan one scene whole and submit it under a
+    /// frame slot. Synchronously, the fence drains
+    /// here, the slot completes and the rings rewind.
+    /// Deferred - a chain's final pass under the gate -
+    /// the flight, slot and ring placements stand
+    /// until the chain finish drains them, and the
+    /// scene counts then, not now.
+    fn submit_scene_in(
+        &mut self,
+        scene: &RenderScene,
+        clear: [f32; 4],
+        in_chain: bool,
+        readback: bool,
+        defer: bool,
+    ) -> Result<SceneSubmission, GuestError> {
         // A refused plan invalidates its ranges and a
         // recorded pass overwrites or samples retained
         // images: the previous present's fence waits
@@ -856,7 +1230,30 @@ impl GuestRecorder {
         for _ in &plan.draws {
             self.frames.note_allocation(slot);
         }
-        let outcome = self.recorder.execute_guest(&plan, readback);
+        let draws = plan.draws.len() as u64;
+        if defer {
+            return match self.recorder.submit_guest(plan, readback, true) {
+                Ok(flight) => {
+                    let fence = self.frames.submit(slot).expect("recording slot submits");
+                    Ok(SceneSubmission {
+                        pixels: Vec::new(),
+                        flight: Some(flight),
+                        slot: Some(slot),
+                        fence_generation: Some(fence),
+                        draws,
+                    })
+                }
+                Err(why) => {
+                    self.frames.abandon(slot);
+                    self.geometry.rewind();
+                    self.staging.rewind();
+                    self.uniforms.rewind();
+                    self.scenes_refused += 1;
+                    Err(why.into())
+                }
+            };
+        }
+        let outcome = self.recorder.execute_guest(plan, readback);
         match outcome {
             Ok(pixels) => {
                 // The recorder waited its fence, so the slot
@@ -869,8 +1266,14 @@ impl GuestRecorder {
                 self.staging.rewind();
                 self.uniforms.rewind();
                 self.scenes_recorded += 1;
-                self.draws_recorded += plan.draws.len() as u64;
-                Ok(pixels)
+                self.draws_recorded += draws;
+                Ok(SceneSubmission {
+                    pixels,
+                    flight: None,
+                    slot: None,
+                    fence_generation: None,
+                    draws,
+                })
             }
             Err(why) => {
                 self.frames.abandon(slot);
@@ -884,6 +1287,14 @@ impl GuestRecorder {
     }
 
     fn invalidate_scene(&mut self, scene: &RenderScene) {
+        let meta = Self::scene_meta(scene);
+        self.invalidate_meta(meta);
+    }
+
+    /// The slim ranges one scene names, carried by a
+    /// pending chain to its finish so a failed drain
+    /// invalidates exactly what a refused chain would.
+    fn scene_meta(scene: &RenderScene) -> ChainSceneMeta {
         let colour = scene.target.as_ref().map(|target| {
             let samples = match target.multisample {
                 1 => 2,
@@ -913,7 +1324,12 @@ impl GuestRecorder {
             (scene.depth_load_addr, plane),
             (scene.stencil_addr, plane),
         ];
-        self.recorder.invalidate_guest_ranges(colour, &depth);
+        ChainSceneMeta { colour, depth }
+    }
+
+    fn invalidate_meta(&mut self, meta: ChainSceneMeta) {
+        self.recorder
+            .invalidate_guest_ranges(meta.colour, &meta.depth);
     }
 
     /// One blob's destination answers, decoded once and

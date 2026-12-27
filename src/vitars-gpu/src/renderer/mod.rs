@@ -118,8 +118,8 @@
 //! pixels, and `dual_run::REMAINING` names what cannot be
 //! compared until recording wires to guest scenes), and
 //! `swap_gate` (the swap audit with each gate's counts:
-//! verdict and pixel dual-run, guest submission, present
-//! and readback partial, chain finish, graveyard, guest
+//! verdict and pixel dual-run, guest submission, present,
+//! chain finish and readback partial, graveyard, guest
 //! speed, phone proof and wgpu deletion blocked on
 //! wiring or proof that does not exist yet; and the
 //! shadow judge, the dual-run verdict tally over
@@ -155,15 +155,23 @@
 //! queue behind the knob, pixel-exact against the proven
 //! colour-only present on lavapipe, the guest final GPU
 //! image presenting in place at its recorded generation
-//! with no CPU roundtrip or upload).
+//! with no CPU roundtrip or upload), and `chain_finish`
+//! (the deferral gate judged whole in precedence order,
+//! the pending chain holding a deferrable final pass
+//! across the guest frame, its predicted image presenting
+//! queued behind it and the finish draining the fence,
+//! harvesting named readbacks and flushing the graveyard
+//! at the next head, one unfinished chain at a time).
 //! The shipped default is still the proven direct-Vulkan
 //! renderer, and this module changes nothing a phone can
 //! see without the knob: behind the exact
 //! `VITARS_RENDERER=refounded` value alone the Android
 //! frame loop wires the guest recorder and its present
-//! cycle synchronously, wgpu its fallback, until the
-//! gates above say otherwise.
+//! cycle, holding a deferrable chain across the guest
+//! frame, wgpu its fallback, until the gates above say
+//! otherwise.
 
+pub mod chain_finish;
 pub mod clip;
 pub mod core;
 pub mod device;

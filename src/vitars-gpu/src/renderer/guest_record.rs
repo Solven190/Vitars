@@ -45,9 +45,11 @@
 //! instead of rebuilding; descriptor sets, uniform buffers
 //! and geometry are per-scene and die after the fence, as
 //! the spelled-shape path's objects do. One scene in
-//! flight is still the honest shape: the frame slot in
-//! `guest` governs the submission, and pipelining joins
-//! when present and chain finish wire.
+//! flight is still the honest shape: a chain's final pass
+//! may stand submitted across a guest frame, its flight
+//! owning the command pair, fence and per-scene objects
+//! until the finish drains them, and the frame slot in
+//! `guest` governs that submission.
 
 use std::sync::Arc;
 
@@ -185,6 +187,25 @@ struct GuestTextureObjects {
     )>,
     view: vk::ImageView,
     sampler: vk::Sampler,
+}
+
+/// One guest scene submitted whole and not yet
+/// finished: its plan, attachments and per-draw
+/// objects stand until the finish fence, because the
+/// submission may still read every one of them. A
+/// deferred chain's final pass commits its retained
+/// surfaces at submission (retirements in the
+/// graveyard), so its predicted final image presents
+/// queued behind it; a synchronous scene commits at
+/// its finish, after the fence, as before. Dropping
+/// a flight unfinished strands the command pair, so
+/// the finish is owed on every path.
+pub struct GuestFlight {
+    plan: GuestScenePlan,
+    attachments: GuestAttachments,
+    objects: Vec<GuestObjects>,
+    pool: vk::DescriptorPool,
+    committed: bool,
 }
 
 fn address_mode(mode: AddressMode) -> vk::SamplerAddressMode {
@@ -575,23 +596,37 @@ impl Recorder {
         }
     }
 
-    /// Record one judged guest scene into the command pair
-    /// and submit it behind the fence. Where `readback`
-    /// stands, the stored picture reads back exact: the
-    /// retained resolve, the raw grid, or the clear an
-    /// empty scene returns. Where it does not, the
-    /// picture stays in its retained image alone and
-    /// empty bytes answer, so a final image presents in
-    /// place with no copy or map behind it. A refused
-    /// plan records and submits nothing; a failed scene
-    /// leaves no retained surface standing as its result.
-    pub fn execute_guest(
+    /// Record one judged guest scene into the command
+    /// pair and submit it behind the fence, without
+    /// waiting: the flight owns the plan, attachments
+    /// and per-draw objects until
+    /// [`Recorder::finish_guest`] drains the fence.
+    /// Where `readback` stands, the stored picture's
+    /// copy queues in the submission and its bytes
+    /// harvest at the finish; where it does not, the
+    /// picture stays in its retained image alone, so a
+    /// final image presents in place with no copy or
+    /// map behind it. Where `defer_commit` stands, the
+    /// retained surfaces commit at submission with
+    /// retirements in the graveyard, so the predicted
+    /// final image presents at its recorded generation
+    /// queued behind this submission. A refused plan
+    /// records and submits nothing; a failed scene
+    /// leaves no retained surface standing as its
+    /// result. One flight at a time: a second
+    /// submission while one stands unfinished refuses
+    /// as `ChainPending` before anything records.
+    pub fn submit_guest(
         &mut self,
-        plan: &GuestScenePlan,
+        plan: GuestScenePlan,
         readback: bool,
-    ) -> Result<Vec<u8>, RecorderError> {
-        judge_guest_plan(plan, self.max_image_dimension_2d).map_err(RecorderError::Refused)?;
-        let attachments = self.prepare_guest_attachments(plan, readback)?;
+        defer_commit: bool,
+    ) -> Result<GuestFlight, RecorderError> {
+        if self.guest_flight {
+            return Err(RecorderError::ChainPending);
+        }
+        judge_guest_plan(&plan, self.max_image_dimension_2d).map_err(RecorderError::Refused)?;
+        let attachments = self.prepare_guest_attachments(&plan, readback)?;
         let pass = attachments.pass;
 
         let draws = plan.draws.len() as u32;
@@ -640,7 +675,7 @@ impl Recorder {
         let pool = match pool {
             Ok(pool) => pool,
             Err(why) => {
-                self.fail_guest_surfaces(plan);
+                self.fail_guest_surfaces(&plan);
                 self.destroy_guest_attachments(attachments);
                 return Err(why.into());
             }
@@ -649,7 +684,7 @@ impl Recorder {
         let mut objects: Vec<GuestObjects> = Vec::new();
         let mut built = Ok(());
         for draw in &plan.draws {
-            match self.guest_objects(pool, plan, pass, &attachments, draw) {
+            match self.guest_objects(pool, &plan, pass, &attachments, draw) {
                 Ok(built_draw) => objects.push(built_draw),
                 Err(why) => {
                     built = Err(why);
@@ -657,18 +692,120 @@ impl Recorder {
                 }
             }
         }
-        let outcome = built.and_then(|()| self.record_guest(plan, &attachments, &objects));
-        if outcome.is_err() {
+        let outcome = built.and_then(|()| self.record_guest(&plan, &attachments, &objects));
+        if let Err(why) = outcome {
             unsafe {
                 let _ = self.device.device_wait_idle();
             }
-            self.fail_guest_surfaces(plan);
-        } else {
-            // The fence completed inside the recording, so
-            // retained order, layouts and invalidation
-            // commit now, before transient objects die.
-            self.commit_guest_surfaces(plan);
+            self.fail_guest_surfaces(&plan);
+            self.destroy_guest_objects(objects);
+            unsafe {
+                self.device.destroy_descriptor_pool(pool, None);
+            }
+            self.destroy_guest_attachments(attachments);
+            self.reset_guest_pair();
+            return Err(why);
         }
+        if defer_commit {
+            // Retained order, layouts and invalidation
+            // commit now, retirements held in the
+            // graveyard: the predicted final image
+            // presents at this generation queued behind
+            // the submission, and nothing it names dies
+            // before the finish fence.
+            self.commit_guest_surfaces(&plan, true);
+        }
+        self.guest_flight = true;
+        Ok(GuestFlight {
+            plan,
+            attachments,
+            objects,
+            pool,
+            committed: defer_commit,
+        })
+    }
+
+    /// Finish one submitted guest scene: wait its
+    /// fence, harvest the readback bytes its submission
+    /// queued, commit its retained surfaces where the
+    /// submission did not, flush the graveyard, and
+    /// only then destroy the per-scene objects and
+    /// reset the command pair. Answers the bytes and
+    /// how long the fence wait itself took, so a
+    /// deferred finish can prove the drain overlapped
+    /// the guest frame instead of stalling it. A wait
+    /// or harvest failure idles the device, leaves no
+    /// retained surface standing as the scene's result,
+    /// and still resets the pair for the next scene.
+    pub fn finish_guest(
+        &mut self,
+        flight: GuestFlight,
+    ) -> Result<(Vec<u8>, std::time::Duration), RecorderError> {
+        let GuestFlight {
+            plan,
+            attachments,
+            objects,
+            pool,
+            committed,
+        } = flight;
+        let wait_started = std::time::Instant::now();
+        let waited = unsafe { self.device.wait_for_fences(&[self.fence], true, u64::MAX) };
+        let wait = wait_started.elapsed();
+        let outcome = match waited {
+            Ok(()) => self.harvest_guest_readback(&attachments),
+            Err(why) => {
+                unsafe {
+                    let _ = self.device.device_wait_idle();
+                }
+                Err(why.into())
+            }
+        };
+        match &outcome {
+            Ok(_) => {
+                if !committed {
+                    // The fence completed, so retained
+                    // order, layouts and invalidation
+                    // commit now, before transient
+                    // objects die.
+                    self.commit_guest_surfaces(&plan, false);
+                }
+            }
+            Err(_) => self.fail_guest_surfaces(&plan),
+        }
+        self.flush_guest_graveyard();
+        self.destroy_guest_objects(objects);
+        unsafe {
+            self.device.destroy_descriptor_pool(pool, None);
+        }
+        self.destroy_guest_attachments(attachments);
+        self.reset_guest_pair();
+        self.guest_flight = false;
+        let pixels = outcome?;
+        self.scenes_executed += 1;
+        self.draws_executed += plan.draws.len() as u64;
+        Ok((pixels, wait))
+    }
+
+    /// One judged guest scene recorded, submitted and
+    /// finished synchronously: the submission and its
+    /// finish in one step, exactly the fence discipline
+    /// a non-deferrable chain pass takes.
+    pub fn execute_guest(
+        &mut self,
+        plan: GuestScenePlan,
+        readback: bool,
+    ) -> Result<Vec<u8>, RecorderError> {
+        let flight = self.submit_guest(plan, readback, false)?;
+        Ok(self.finish_guest(flight)?.0)
+    }
+
+    /// Whether a guest scene stands submitted and
+    /// unfinished, owning the command pair and fence.
+    pub fn guest_flight_pending(&self) -> bool {
+        self.guest_flight
+    }
+
+    fn destroy_guest_objects(&self, objects: Vec<GuestObjects>) {
         for object in objects {
             for texture in object.textures {
                 self.destroy_guest_texture(texture);
@@ -680,10 +817,12 @@ impl Recorder {
                 }
             }
         }
-        unsafe {
-            self.device.destroy_descriptor_pool(pool, None);
-        }
-        self.destroy_guest_attachments(attachments);
+    }
+
+    /// Reset the command pair and fence after their
+    /// fence completed or the device idled: never
+    /// under a submission still standing.
+    fn reset_guest_pair(&self) {
         unsafe {
             let _ = self
                 .device
@@ -693,9 +832,29 @@ impl Recorder {
                 .reset_command_buffer(self.render, vk::CommandBufferResetFlags::empty());
             let _ = self.device.reset_fences(&[self.fence]);
         }
-        let pixels = outcome?;
-        self.scenes_executed += 1;
-        self.draws_executed += plan.draws.len() as u64;
+    }
+
+    /// The readback bytes one finished scene queued,
+    /// mapped exact; empty where no bytes were named.
+    fn harvest_guest_readback(
+        &self,
+        attachments: &GuestAttachments,
+    ) -> Result<Vec<u8>, RecorderError> {
+        let Some((_, readback_memory)) = attachments.readback else {
+            return Ok(Vec::new());
+        };
+        let size = (attachments.picture_width * attachments.picture_height * 4) as usize;
+        let pixels = unsafe {
+            let mapped = self.device.map_memory(
+                readback_memory,
+                0,
+                size as u64,
+                vk::MemoryMapFlags::empty(),
+            )?;
+            let pixels = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
+            self.device.unmap_memory(readback_memory);
+            pixels
+        };
         Ok(pixels)
     }
 
@@ -1221,12 +1380,16 @@ impl Recorder {
         Ok(true)
     }
 
+    /// Record one guest scene into the command pair
+    /// and queue it behind the fence, without waiting:
+    /// the finish drains the fence and harvests any
+    /// readback copy this recording queued.
     fn record_guest(
         &mut self,
         plan: &GuestScenePlan,
         attachments: &GuestAttachments,
         objects: &[GuestObjects],
-    ) -> Result<Vec<u8>, RecorderError> {
+    ) -> Result<(), RecorderError> {
         let (width, height) = (plan.width, plan.height);
         let barrier = |image: vk::Image,
                        from: vk::ImageLayout,
@@ -1887,7 +2050,6 @@ impl Recorder {
                     &[vk::SubmitInfo::default().command_buffers(&[self.prerender, self.render])],
                     self.fence,
                 )?;
-                self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
             }
             self.scene.mark_submitted()?;
             Ok(())
@@ -1896,21 +2058,6 @@ impl Recorder {
             let _ = self.scene.abandon();
             return Err(why);
         }
-        let Some((_, readback_memory)) = attachments.readback else {
-            return Ok(Vec::new());
-        };
-        let size = (attachments.picture_width * attachments.picture_height * 4) as usize;
-        let pixels = unsafe {
-            let mapped = self.device.map_memory(
-                readback_memory,
-                0,
-                size as u64,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            let pixels = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
-            self.device.unmap_memory(readback_memory);
-            pixels
-        };
-        Ok(pixels)
+        Ok(())
     }
 }

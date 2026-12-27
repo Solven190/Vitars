@@ -2089,3 +2089,74 @@ picture, graveyard and pools, guest speed on a workload
 and the phone, phone proof, then the one swap commit;
 wgpu deletion separate after that. Speed gain zero on a
 phone, download no.
+
+Chain finish and deferral landed next, with
+`renderer/chain_finish.rs` for the gate and the
+pending chain (new file: the hold's judgement,
+identity and timing are one responsibility, and
+`guest.rs` keeps submission and finish). Intermediate
+passes record and fence one at a time, as before; a
+deferrable final pass submits behind its fence
+without waiting and commits its retained surfaces at
+submission, retirements held in the graveyard until
+the finish fence instead of dying under the
+submission, so its predicted final image presents in
+place at its committed generation queued behind it on
+the same queue. The gate judges whole before the
+final pass records, in precedence order: a final that
+does not present directly (a raw grid, a small final
+or small painted region a writeback names), a depth
+writeback owed, or a commit that could clear the
+retained store past its cap each refuse the hold by
+family and finish synchronously at submission; a
+small colour readback does not refuse, its copy
+queued in the pass that painted it and its bytes
+harvesting at the finish. One unfinished chain at a
+time: a second chain, a scene, an invalidation, a CPU
+picture or clear present and a swapchain resize each
+refuse by name while the hold stands, at the guest
+recorder and the recorder alike; presenting the
+predicted final image is the one present allowed
+beside it, through its own offscreen command and
+fence where no surface stands. The Android loop holds
+the chain across the guest's next frame, finishes it
+at the next head after building that frame's scenes
+with its colour writebacks landing a frame late under
+the fingerprint guard the proven path plans with, and
+finishes quiet - writebacks stashing owed - at
+resize, swapchain recreation, release and fallback;
+a retained skip may strand the finish only while the
+hold is young and nothing is owed. Pixel-exact on
+lavapipe: the predicted image presenting before any
+drain, the deferred targets target for target with
+the proven chain including the small writeback bytes,
+the exclusion refusals leaving the hold standing, the
+next chain painting over the held surface, and a
+small final and a depth writeback refusing the hold
+synchronously under their families; the gate's
+precedence and cap edge judge as plain values. The
+bench prices the write-and-sample chain old against
+new on lavapipe only, debug profile, a hundred
+rounds a run, four runs: refounded synchronous
+862.8-1325.4 us a chain, deferred 890.9-1262.9 us a
+chain with 700.5-943.6 us of it the record segment
+the present head pays before the drain moves to the
+next head, its final image presented offscreen with
+readback 186.4-260.0 us a present, proven
+872.4-1090.2 us a chain; the ranges overlap, so the
+bench proves no host speed order between them, and
+the deferred loop finishes at the next iteration
+with no guest frame between, so it prices the moved
+drain, never a phone frame time or an overlapped
+guest frame. Swap gate: 0
+pass, 6 partial, 4 blocked; chain finish is partial
+because no phone has run the hold, the present
+worker pipeline does not carry it, and depth
+writeback planes still refuse the gate instead of
+harvesting at the finish. Remaining, named: depth
+readback and writeback planes, the raw final resolved
+picture, graveyard and pools beyond the deferred
+retirements, guest speed on a workload and the
+phone, phone proof, then the one swap commit; wgpu
+deletion separate after that. Speed gain zero on a
+phone, download no.

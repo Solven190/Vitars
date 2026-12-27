@@ -141,6 +141,10 @@ pub enum RecorderError {
     PresentRefused(super::present::PresentRefusal),
     /// Present cannot run as asked, named.
     Present(&'static str),
+    /// A guest chain is submitted and unfinished: the
+    /// one command pair and fence it owns cannot record
+    /// another scene until its finish drains them.
+    ChainPending,
 }
 
 impl From<vk::Result> for RecorderError {
@@ -337,6 +341,16 @@ pub struct Recorder {
     present: Option<present_swapchain::PresentState>,
     present_quad: Option<present_quad::PresentQuad>,
     present_offscreen: Option<present_offscreen::PresentOffscreen>,
+    /// The offscreen present's own command buffer and
+    /// fence, apart from the guest pair: a predicted
+    /// final image presents queued behind its deferred
+    /// chain, so the present must not reset the command
+    /// buffer or fence that chain still owns.
+    present_command: Option<(vk::CommandBuffer, vk::Fence)>,
+    /// A guest scene stands submitted and unfinished,
+    /// owning the command pair and fence until its
+    /// finish drains them.
+    guest_flight: bool,
     scenes_executed: u64,
     draws_executed: u64,
 }
@@ -826,6 +840,8 @@ impl Recorder {
             present: None,
             present_quad: None,
             present_offscreen: None,
+            present_command: None,
+            guest_flight: false,
             scenes_executed: 0,
             draws_executed: 0,
         })
@@ -1240,10 +1256,26 @@ impl Recorder {
         }
     }
 
+    /// One unfinished guest chain at a time: while its
+    /// flight stands submitted, recording, a CPU
+    /// picture or clear present, and a swapchain resize
+    /// refuse by name, because each would rewrite or
+    /// retire what the held submission and its present
+    /// still name. Presenting the held chain's
+    /// predicted final image is the one present allowed
+    /// beside it, queued behind it on the same queue.
+    pub(super) fn refuse_while_guest_flight(&self) -> Result<(), RecorderError> {
+        if self.guest_flight {
+            return Err(RecorderError::ChainPending);
+        }
+        Ok(())
+    }
+
     /// Record one governed plan into the command pair,
     /// submit it behind the fence and read the picture back
     /// exact. A refused plan records and submits nothing.
     pub fn execute(&mut self, plan: &RecordPlan) -> Result<Vec<u8>, RecorderError> {
+        self.refuse_while_guest_flight()?;
         judge_plan(plan, self.max_image_dimension_2d).map_err(RecorderError::Refused)?;
         self.ensure_target(plan.width, plan.height)?;
 
@@ -1677,6 +1709,7 @@ pub use guest_pass::{
     GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan,
     GuestWindowFill, MAX_GUEST_DRAWS, judge_guest_plan,
 };
+pub use guest_record::GuestFlight;
 
 #[cfg(test)]
 #[path = "recorder_test.rs"]
