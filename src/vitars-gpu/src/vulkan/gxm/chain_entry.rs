@@ -23,14 +23,7 @@ impl GxmSceneRenderer {
         Self {
             state: GxmState {
                 device: device.handle().clone(),
-                pipelines: Vec::new(),
-                set_layouts: Vec::new(),
-                pipeline_layouts: Vec::new(),
-                pipeline_index:
-                    vitars_platform::fasthash::FxHashMap::with_capacity_and_hasher(
-                        128,
-                        Default::default(),
-                    ),
+                pipeline: PipelineCache::new(pipeline_cache, driver_cache),
                 samplers: Vec::new(),
                 sampler_index: vitars_platform::fasthash::FxHashMap::default(),
                 cache_tick: 0,
@@ -49,9 +42,6 @@ impl GxmSceneRenderer {
                 submit_split: SubmitSplit::default(),
                 set_plan_spares: SetPlanSpares::default(),
                 submit_spares: SubmitSpares::default(),
-                pipe_stats: PipeStats::default(),
-                spirv_cache: Vec::new(),
-                trivial_fragment: vk::ShaderModule::null(),
                 render_passes: Vec::new(),
                 seed_pipelines: Vec::new(),
                 alpha_fix: None,
@@ -71,8 +61,6 @@ impl GxmSceneRenderer {
                 vertices: VertexCache::new(),
                 spares: PlanSpares::default(),
                 readback: std::cell::RefCell::new(ReadbackPool::new()),
-                pipeline_cache,
-                driver_cache,
             },
             pooled: Vec::new(),
             colour_pool: Vec::new(),
@@ -104,7 +92,7 @@ impl GxmSceneRenderer {
     /// How many pipelines the cache holds; a second scene over the
     /// same pairs must not grow it.
     pub fn cached_pipelines(&self) -> usize {
-        self.state.pipelines.len()
+        self.state.pipeline.len()
     }
 
     /// Persisted driver-cache bytes loaded at creation;
@@ -112,10 +100,7 @@ impl GxmSceneRenderer {
     /// whose header named another device.
     #[cfg(test)]
     pub(crate) fn driver_cache_loaded_bytes(&self) -> usize {
-        self.state
-            .driver_cache
-            .as_ref()
-            .map_or(0, DriverCacheStore::loaded_bytes)
+        self.state.pipeline.driver_loaded_bytes()
     }
 
     /// Draw one scene into an offscreen target at its own extent,

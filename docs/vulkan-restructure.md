@@ -581,6 +581,49 @@ formats need stay in the texture folder with the
 types they name; the four emptied old files stay
 as re-export shells until the swap deletes the
 old tree, because push tooling cannot delete them
-in the same commit. `pipeline_cache.rs` is next,
-behind the existing seam with the old renderer
-still the default.
+in the same commit. `pipeline_cache.rs` landed
+ninth: the guest pipeline cache whole under one
+owner - pipelines by canonical key with the index
+bucket and exact equality, the shared set and
+pipeline layouts, the trivial fragment, lookup
+statistics, the soft and hard caps with coldest
+eviction at a chain begin, and creation spelling
+every baked state with viewport, scissor and
+stencil reference dynamic and excluded from the
+key. Recorded splits so each file stays inside
+its budget: the key, its canonicalisation and its
+index hash in `pipeline_key.rs`; the shared SPIR-V
+translations in `pipeline_spirv.rs`, now indexed
+by program spelling beside the entry list, the
+index rebuilt wherever eviction renumbers it, a
+hit still proving identity by pointer; the
+persisted driver pipeline cache file in
+`driver_cache.rs`, header validation and atomic
+saves unchanged, so the device slice's recorded
+debt is paid. The pure spellings creation reads
+moved to the files that own them: the colour
+surface kind, the blend-need judgement and the
+packed vertex row pricing to `translate.rs`, the
+destination input-attachment SPIR-V rewrite to
+`shader.rs` with its tests. The old renderer calls
+it through one wrapper that returns an unkept key
+to the plan spares exactly where it was absorbed
+before, so what hits, what compiles, what evicts
+and what refuses by name are unchanged, and oracle
+tests pin the dynamic-state exclusion, every
+baked field splitting the key, canonical
+spellings sharing one pipeline, lookup by bucket
+then equality, the caps and the destination-input
+spelling. Compilation stays synchronous on a
+miss, as it was; async compile and scene-begin
+pre-warming remain later measured work, not
+claimed here. Recorded as staying in the old
+tree: the auxiliary pipelines' shared objects,
+whose set layouts are descriptor work and move
+with `descriptors.rs`; the plan spares with the
+planned-draw types they recycle; the emptied
+driver-cache file stays as a shell until the swap
+deletes the old tree, because push tooling cannot
+delete it in the same commit. `descriptors.rs` is
+next, behind the existing seam with the old
+renderer still the default.

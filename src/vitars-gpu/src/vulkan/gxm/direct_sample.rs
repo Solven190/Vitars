@@ -4,7 +4,7 @@
 
 use vitars_platform::gpu::{GxmTexture, TexelSeam};
 
-use super::draw_state::ColourKind;
+use super::ColourKind;
 use super::target_encode::{
     decode_is_identity, encode_is_identity, raw_payload_is_identity,
 };

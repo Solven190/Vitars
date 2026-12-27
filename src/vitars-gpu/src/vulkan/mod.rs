@@ -25,11 +25,17 @@
 use ash::vk;
 
 mod device;
+pub(crate) mod driver_cache;
 mod device_formats;
 mod device_instance;
 mod draw;
 pub(crate) mod draw_sync;
 pub(crate) mod frame;
+pub(crate) mod pipeline_cache;
+#[cfg(test)]
+mod pipeline_cache_tests;
+pub(crate) mod pipeline_key;
+pub(crate) mod pipeline_spirv;
 mod gxm;
 pub(crate) mod refusal;
 pub(crate) mod scene;

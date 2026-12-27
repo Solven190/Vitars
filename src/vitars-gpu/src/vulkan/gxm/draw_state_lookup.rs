@@ -56,8 +56,8 @@ impl GxmSceneRenderer {
             // counted, and its eviction tick, exactly as
             // `pipeline` counts a hit.
             self.state.cache_tick += 1;
-            self.state.pipelines[entry.state.pipeline].last_used = self.state.cache_tick;
-            self.state.pipe_stats.hits += 1;
+            self.state.pipeline.pipelines[entry.state.pipeline].last_used = self.state.cache_tick;
+            self.state.pipeline.stats.hits += 1;
             let mut guest_attrs = std::mem::take(&mut self.state.spares.guest_attrs);
             guest_attrs.extend_from_slice(&entry.state.guest_attrs);
             let mut packed = std::mem::take(&mut self.state.spares.packed);

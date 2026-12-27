@@ -4,90 +4,9 @@
 
 use super::*;
 
-/// Everything baked into one Vulkan pipeline, compared exactly on a
-/// cache lookup: program contents, the link options this slice varies,
-/// the vertex layout it repacks to, the sampler units it declares, the
-/// SA extents and the guest fixed-function state.
-/// The attachment one guest colour surface rasterises into, as
-/// the wgpu chain holds it: ordinary and packed 32-bit-or-narrower
-/// surfaces as RGBA8 (sRGB when gamma writes are asked for),
-/// float surfaces as RGBA16F so values above one survive, and
-/// the 64-bit pair as raw register words. Readback bytes are
-/// this attachment's own, which is what a later reinterpreted
-/// sample names.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum ColourKind {
-    Unorm8,
-    Srgb8,
-    Float16,
-    Raw64,
-}
-
-impl ColourKind {
-    pub(super) fn of(target: &RttTarget) -> Self {
-        Self::of_format(target.format, target.gamma)
-    }
-    /// The kind a colour format and gamma spell alone,
-    /// for a holder of neither a target nor a surface:
-    /// a chain entry stands at the raster extent, so
-    /// spelling it as either identity only to ask its
-    /// kind would name a surface it is not.
-    pub(super) fn of_format(format: u32, gamma: bool) -> Self {
-        if vitars_platform::gpu::raw64_color_format(format) {
-            Self::Raw64
-        } else if vitars_platform::gpu::float_color_format(format) {
-            Self::Float16
-        } else if gamma {
-            Self::Srgb8
-        } else {
-            Self::Unorm8
-        }
-    }
-    pub(super) fn format(self) -> vk::Format {
-        colour_format(
-            self == Self::Raw64,
-            self == Self::Float16,
-            self == Self::Srgb8,
-        )
-    }
-    pub(super) fn bytes_per_texel(self) -> usize {
-        match self {
-            Self::Unorm8 | Self::Srgb8 => 4,
-            Self::Float16 | Self::Raw64 => 8,
-        }
-    }
-    /// Bytes the tight readback of a `width` x `height`
-    /// attachment of this kind occupies: eight a texel for
-    /// the float and raw64 kinds, four for the byte kinds.
-    pub(super) fn readback_size(self, width: u32, height: u32) -> u64 {
-        (width as u64)
-            .saturating_mul(height as u64)
-            .saturating_mul(self.bytes_per_texel() as u64)
-    }
-    /// The clear value as this kind's attachment must be
-    /// told it, from the colour the caller wants stored. A
-    /// clear into an sRGB attachment is encoded on store,
-    /// so a gamma target is handed the linear value whose
-    /// encoding is the wanted colour; alpha is never
-    /// gamma-coded. Other kinds store the value as given.
-    pub(super) fn clear_value(self, clear: [f32; 4]) -> [f32; 4] {
-        if self != Self::Srgb8 {
-            return clear;
-        }
-        let decode = |v: f32| {
-            let v = v.clamp(0.0, 1.0);
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        [decode(clear[0]), decode(clear[1]), decode(clear[2]), clear[3]]
-    }
-    pub(super) fn alpha_single(self, target: &RttTarget) -> bool {
-        self == Self::Unorm8 && crate::gpu_state::alpha_single_color_format(target.format)
-    }
-}
+// `ColourKind` lives in `crate::vulkan::translate` and is
+// re-exported by the parent module, so every old call site
+// spells it unchanged.
 
 /// The scene- and device-constant half of a draw-state
 /// key: every scene or device value `plan_draw` reads

@@ -11,7 +11,7 @@
 
 use vitars_platform::gpu::{GxmTexture, RttTarget, TexelSeam};
 
-use super::draw_state::ColourKind;
+use super::ColourKind;
 use super::msaa_raw::stored_extent;
 
 pub(super) fn selector(texture: &GxmTexture) -> u32 {

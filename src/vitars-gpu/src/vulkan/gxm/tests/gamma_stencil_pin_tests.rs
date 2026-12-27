@@ -46,7 +46,7 @@ fn gamma_destination_read_decodes_exactly_once() {
         // reads the attachment in place, multisampled keeps
         // its per-sample copy.
         assert!(
-            renderer.state.pipelines.iter().any(|p| {
+            renderer.state.pipeline.pipelines.iter().any(|p| {
                 p.key.needs_dest
                     && p.key.colour == ColourKind::Srgb8
                     && p.key.samples == samples

@@ -1473,13 +1473,13 @@ fn stencil_free_scene_draws_into_float_depth_alone() {
     assert!(
         renderer
             .state
-            .pipelines
+            .pipeline.pipelines
             .iter()
             .all(|p| p.key.depth_format == vk::Format::D32_SFLOAT),
         "stencil-free pipelines attach float depth alone: {:?}",
         renderer
             .state
-            .pipelines
+            .pipeline.pipelines
             .iter()
             .map(|p| p.key.depth_format)
             .collect::<Vec<_>>()
@@ -1532,7 +1532,7 @@ fn stencil_free_scene_draws_into_float_depth_alone() {
     assert!(
         renderer
             .state
-            .pipelines
+            .pipeline.pipelines
             .iter()
             .all(|p| has_stencil(p.key.depth_format)),
         "stencil pipelines keep a stencil attachment"
@@ -1556,7 +1556,7 @@ fn stencil_free_scene_draws_into_float_depth_alone() {
     assert!(
         renderer
             .state
-            .pipelines
+            .pipeline.pipelines
             .iter()
             .all(|p| has_stencil(p.key.depth_format)),
         "depth-store pipelines keep the retained spelling"
@@ -1633,7 +1633,7 @@ fn bench_stencil_free_depth_scene() {
     }
     let formats: Vec<_> = renderer
         .state
-        .pipelines
+        .pipeline.pipelines
         .iter()
         .map(|p| p.key.depth_format)
         .collect();

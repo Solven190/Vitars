@@ -9,6 +9,7 @@
 //! says there is no exact spelling.
 
 use ash::vk;
+use vitars_platform::gpu::RttTarget;
 use vitars_platform::knobs::MsaaMode;
 use vitars_shader::module::BlendFactor as DestBlendFactor;
 
@@ -445,6 +446,247 @@ pub(crate) fn sampler_mipmap_mode(linear: bool) -> vk::SamplerMipmapMode {
     } else {
         vk::SamplerMipmapMode::NEAREST
     }
+}
+
+// Colour surface kind, blend need and packed vertex rows
+
+/// The attachment one guest colour surface rasterises into, as
+/// the wgpu chain holds it: ordinary and packed 32-bit-or-narrower
+/// surfaces as RGBA8 (sRGB when gamma writes are asked for),
+/// float surfaces as RGBA16F so values above one survive, and
+/// the 64-bit pair as raw register words. Readback bytes are
+/// this attachment's own, which is what a later reinterpreted
+/// sample names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ColourKind {
+    Unorm8,
+    Srgb8,
+    Float16,
+    Raw64,
+}
+
+impl ColourKind {
+    pub(crate) fn of(target: &RttTarget) -> Self {
+        Self::of_format(target.format, target.gamma)
+    }
+    /// The kind a colour format and gamma spell alone,
+    /// for a holder of neither a target nor a surface:
+    /// a chain entry stands at the raster extent, so
+    /// spelling it as either identity only to ask its
+    /// kind would name a surface it is not.
+    pub(crate) fn of_format(format: u32, gamma: bool) -> Self {
+        if vitars_platform::gpu::raw64_color_format(format) {
+            Self::Raw64
+        } else if vitars_platform::gpu::float_color_format(format) {
+            Self::Float16
+        } else if gamma {
+            Self::Srgb8
+        } else {
+            Self::Unorm8
+        }
+    }
+    pub(crate) fn format(self) -> vk::Format {
+        colour_format(
+            self == Self::Raw64,
+            self == Self::Float16,
+            self == Self::Srgb8,
+        )
+    }
+    pub(crate) fn bytes_per_texel(self) -> usize {
+        match self {
+            Self::Unorm8 | Self::Srgb8 => 4,
+            Self::Float16 | Self::Raw64 => 8,
+        }
+    }
+    /// Bytes the tight readback of a `width` x `height`
+    /// attachment of this kind occupies: eight a texel for
+    /// the float and raw64 kinds, four for the byte kinds.
+    pub(crate) fn readback_size(self, width: u32, height: u32) -> u64 {
+        (width as u64)
+            .saturating_mul(height as u64)
+            .saturating_mul(self.bytes_per_texel() as u64)
+    }
+    /// The clear value as this kind's attachment must be
+    /// told it, from the colour the caller wants stored. A
+    /// clear into an sRGB attachment is encoded on store,
+    /// so a gamma target is handed the linear value whose
+    /// encoding is the wanted colour; alpha is never
+    /// gamma-coded. Other kinds store the value as given.
+    pub(crate) fn clear_value(self, clear: [f32; 4]) -> [f32; 4] {
+        if self != Self::Srgb8 {
+            return clear;
+        }
+        let decode = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        [
+            decode(clear[0]),
+            decode(clear[1]),
+            decode(clear[2]),
+            clear[3],
+        ]
+    }
+    pub(crate) fn alpha_single(self, target: &RttTarget) -> bool {
+        self == Self::Unorm8 && crate::gpu_state::alpha_single_color_format(target.format)
+    }
+}
+
+/// Whether the pipeline's blend unit does any work:
+/// a dual-source lowering blends `G + dst * F`, a
+/// recovered dest blend blends unless both its terms
+/// are replace, and a guest equation blends unless it
+/// is NONE or, on a target whose destination is
+/// finite, ADD or SUBTRACT one/zero spelling replace.
+/// Raw64 words never blend. Where nothing blends the
+/// pipeline disables the unit whole instead of
+/// reading the destination tile back through it for
+/// an identity equation, as most opaque draws ask.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn guest_blend_needed(
+    blend_state: [u8; 7],
+    fragment_enabled: bool,
+    colour: ColourKind,
+    alpha_single: bool,
+    dual_source: bool,
+    dest_blend: Option<vitars_shader::module::DestBlend>,
+) -> bool {
+    if colour == ColourKind::Raw64 {
+        return false;
+    }
+    let written = if alpha_single {
+        alpha_single_write_mask(blend_state[0], fragment_enabled)
+    } else {
+        colour_write_mask(blend_state[0], fragment_enabled)
+    };
+    if written.is_empty() {
+        return false;
+    }
+    if dual_source {
+        return true;
+    }
+    if let Some(blend) = dest_blend {
+        let replace = |term: vitars_shader::module::BlendTerm| {
+            term.src == vitars_shader::module::BlendFactor::One
+                && term.dst == vitars_shader::module::BlendFactor::Zero
+        };
+        return !(replace(blend.color) && replace(blend.alpha));
+    }
+    let (colour_used, alpha_used) = guest_blend_equations_used(
+        blend_state[0],
+        fragment_enabled,
+        false,
+        alpha_single,
+        false,
+        false,
+    );
+    let equation_needed = |used: bool, func: u8, src: u8, dst: u8, alpha: bool| {
+        if !used || func == 0 {
+            return false;
+        }
+        // A saturate factor's alpha component is one,
+        // so the alpha equation's replace spelling
+        // names it as source one.
+        let src = if alpha && matches!(src, 10 | 11) {
+            1
+        } else {
+            src
+        };
+        !(colour != ColourKind::Float16 && matches!(func, 1 | 2) && src == 1 && dst == 0)
+    };
+    equation_needed(
+        colour_used,
+        blend_state[1],
+        blend_state[3],
+        blend_state[4],
+        false,
+    ) || equation_needed(
+        alpha_used,
+        blend_state[2],
+        blend_state[5],
+        blend_state[6],
+        true,
+    )
+}
+
+/// whole where it fetches natively, the repacked lane
+/// otherwise. A function of the format alone, so pipeline
+/// creation derives the row stride from the key's layout
+/// exactly as planning packed it.
+pub(crate) fn packed_attr_bytes(format: vk::Format) -> u32 {
+    use vk::Format as F;
+    match format {
+        F::R8_USCALED | F::R8_SSCALED | F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT => 1,
+        F::R8G8_USCALED
+        | F::R8G8_SSCALED
+        | F::R8G8_UNORM
+        | F::R8G8_SNORM
+        | F::R16_USCALED
+        | F::R16_SSCALED
+        | F::R16_UNORM
+        | F::R16_SNORM
+        | F::R16_SFLOAT
+        | F::R8G8_UINT
+        | F::R8G8_SINT
+        | F::R16_UINT
+        | F::R16_SINT => 2,
+        F::R8G8B8_USCALED
+        | F::R8G8B8_SSCALED
+        | F::R8G8B8_UNORM
+        | F::R8G8B8_SNORM
+        | F::R8G8B8_UINT
+        | F::R8G8B8_SINT => 3,
+        F::R8G8B8A8_USCALED
+        | F::R8G8B8A8_SSCALED
+        | F::R8G8B8A8_UNORM
+        | F::R8G8B8A8_SNORM
+        | F::R16G16_USCALED
+        | F::R16G16_SSCALED
+        | F::R16G16_UNORM
+        | F::R16G16_SNORM
+        | F::R16G16_SFLOAT
+        | F::R32_SFLOAT
+        | F::R8G8B8A8_UINT
+        | F::R8G8B8A8_SINT
+        | F::R16G16_UINT
+        | F::R16G16_SINT => 4,
+        F::R16G16B16_USCALED
+        | F::R16G16B16_SSCALED
+        | F::R16G16B16_UNORM
+        | F::R16G16B16_SNORM
+        | F::R16G16B16_SFLOAT
+        | F::R16G16B16_UINT
+        | F::R16G16B16_SINT => 6,
+        F::R16G16B16A16_USCALED
+        | F::R16G16B16A16_SSCALED
+        | F::R16G16B16A16_UNORM
+        | F::R16G16B16A16_SNORM
+        | F::R16G16B16A16_SFLOAT
+        | F::R32G32_SFLOAT
+        | F::R16G16B16A16_UINT
+        | F::R16G16B16A16_SINT => 8,
+        F::R32G32B32_SFLOAT => 12,
+        // The repacked lane, and anything unlisted: a full
+        // vec4<f32> is the only other spelling packed.
+        _ => 16,
+    }
+}
+
+/// The packed row stride for a layout: each attribute at
+/// a four-aligned offset, the row four-aligned whole. No
+/// attribute keeps the zero vec4 row it always had.
+pub(crate) fn packed_stride_of(attrs: impl Iterator<Item = (u32, vk::Format)>) -> u32 {
+    let mut end = 0u32;
+    let mut any = false;
+    for (offset, format) in attrs {
+        any = true;
+        end = end.max(offset + packed_attr_bytes(format));
+    }
+    if any { end.next_multiple_of(4) } else { 16 }
 }
 
 #[cfg(test)]

@@ -77,12 +77,12 @@ use vitars_platform::gpu::{
 
 use crate::gpu_state::{self_window_sampling, self_window_scene_start};
 use crate::gxm::{
-    ClipStats, DEPTH_FIT_RECIP_W, NegW, ZFix, attr_fill, average_rgba8, build_mip_chain_into,
+    ClipStats, DEPTH_FIT_RECIP_W, NegW, attr_fill, average_rgba8, build_mip_chain_into,
     draw_dual_source, float_mips_declared, fragment_has_dual_plan, fragment_reads_dest,
     fragment_window_dependent,
     guest_chain_selected, guest_levels_rule, guest_mip_bytes, gxp_attr_interface_fold,
     gxp_guest_attr_spec, gxm_viewport_depth,
-    inject_clip_fixup, measure_clip, mip_chain_cap, mips_for_texture, read_attr_component,
+    measure_clip, mip_chain_cap, mips_for_texture, read_attr_component,
 };
 
 use super::draw::{
@@ -97,7 +97,20 @@ use super::frame::{
     reset_command, reset_fence, submit_locked, wait_fence,
 };
 use super::scene::{SceneCommands, SceneRing, submit_batch};
-use super::shader::{create_shader_module, wgsl_to_spirv, wgsl_to_spirv_entry};
+use super::driver_cache::create_driver_cache;
+use super::pipeline_cache::{
+    PIPELINE_CACHE_CAP, PipeStats, PipelineCache, PipelineError, descriptor_layout, eviction_count,
+};
+#[cfg(test)]
+use super::pipeline_cache::PIPELINE_CACHE_HARD_CAP;
+use super::pipeline_key::{PipelineKey, VertexLayoutAttr};
+#[cfg(test)]
+use super::pipeline_spirv::DestInput;
+use super::shader::{create_shader_module, wgsl_to_spirv};
+#[cfg(test)]
+use super::shader::dest_input_spirv;
+#[cfg(test)]
+use crate::gxm::{ZFix, inject_clip_fixup};
 use super::{Device, VulkanError};
 
 /// One chain target: its guest colour address and extent, with
@@ -210,6 +223,15 @@ impl From<IneligibleReason> for PlanError {
 impl From<VulkanError> for PlanError {
     fn from(error: VulkanError) -> Self {
         Self::Vulkan(error)
+    }
+}
+
+impl From<PipelineError> for PlanError {
+    fn from(error: PipelineError) -> Self {
+        match error {
+            PipelineError::Refused(reason) => Self::Ineligible(reason),
+            PipelineError::Vulkan(error) => Self::Vulkan(error),
+        }
     }
 }
 
@@ -437,7 +459,6 @@ use descriptor_grouping::*;
 use descriptor_pad::*;
 use descriptor_sets::*;
 use dest_input::*;
-use driver_cache::*;
 use draw_gate::*;
 use draw_loop::*;
 use draw_record::*;

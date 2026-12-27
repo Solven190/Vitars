@@ -197,7 +197,7 @@ impl GxmSceneRenderer {
                 &mat_seed,
             );
             let pipelines_created = std::cell::Cell::new(0u64);
-            let pipeline_cache = self.state.pipeline_cache;
+            let pipeline_cache = self.state.pipeline.driver;
             let mut convert_ready = convert_probe(
                 &mut self.state.colour_converts,
                 &self.state.aux,

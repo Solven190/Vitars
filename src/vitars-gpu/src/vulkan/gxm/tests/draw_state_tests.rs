@@ -604,6 +604,6 @@ fn bench_pipeline_variant_churn() {
         plan_ms[plan_ms.len() / 2],
         renderer.state.pipelines_created,
         plan_ms.len(),
-        renderer.state.pipelines.len(),
+        renderer.state.pipeline.len(),
     );
 }

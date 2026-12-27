@@ -7,34 +7,6 @@
 
 use super::*;
 
-pub(super) struct CachedPipeline {
-    pub(super) key: PipelineKey,
-    /// Cache tick of the last planning hit or creation:
-    /// the eviction order at a chain begin.
-    pub(super) last_used: u64,
-    /// Sets 0, 1 and 3 bind buffers dynamically, so draws
-    /// through this pipeline can share them per scene.
-    pub(super) dynamic: bool,
-    /// The shared set layouts and pipeline layout this
-    /// pipeline was created through, owned by the state's
-    /// shape caches, not by this entry: a state variant of
-    /// the same shape names the same handles.
-    pub(super) layouts: [vk::DescriptorSetLayout; 4],
-    pub(super) layout: vk::PipelineLayout,
-    pub(super) pipeline: vk::Pipeline,
-}
-
-impl CachedPipeline {
-    pub(super) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and the
-        // pipeline was created on it. The layouts and module
-        // are shared cache entries and outlive this pipeline.
-        unsafe {
-            device.destroy_pipeline(self.pipeline, None);
-        }
-    }
-}
-
 /// One cached composition-seed pipeline, by sample count and
 /// depth format: a fullscreen texel load that writes the
 /// retained colour into every sample of a multisampled pass
@@ -727,7 +699,7 @@ mod tests {
             TypeId::of::<T>()
         }
         assert_eq!(
-            hasher_type(|state| state.pipeline_index.hasher()),
+            hasher_type(|state| state.pipeline.index.hasher()),
             TypeId::of::<
                 std::hash::BuildHasherDefault<vitars_platform::fasthash::FxHasher>,
             >(),

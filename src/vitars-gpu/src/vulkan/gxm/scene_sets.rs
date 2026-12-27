@@ -56,11 +56,11 @@ impl GxmSceneRenderer {
     let mut layouts = take_cleared(&mut spares.layouts);
     layouts.reserve(set_plan.sets as usize + convert_count + 1);
     for group in &set_plan.groups {
-        let held = &self.state.pipelines[group.pipeline].layouts;
+        let held = &self.state.pipeline.pipelines[group.pipeline].layouts;
         layouts.extend_from_slice(&[held[0], held[1], held[3]]);
     }
     for &rep in &set_plan.texture_sets {
-        layouts.push(self.state.pipelines[planned.draws[rep].pipeline].layouts[2]);
+        layouts.push(self.state.pipeline.pipelines[planned.draws[rep].pipeline].layouts[2]);
     }
     for texture in &planned.textures {
         if let Some(sample) = &texture.depth_sample {

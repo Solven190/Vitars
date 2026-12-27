@@ -273,7 +273,7 @@ impl GxmSceneRenderer {
         let index = plane_patch_pipeline(
             &mut self.state.plane_patches,
             &self.state.aux,
-            self.state.pipeline_cache,
+            self.state.pipeline.driver,
             device,
             spec,
         )?;

@@ -229,7 +229,7 @@ pub(super) unsafe fn record_draws(
                 d.cmd_begin_render_pass(command, &resume_begin, vk::SubpassContents::INLINE);
                 dest_copied = true;
             }
-            let cached = &renderer.state.pipelines[draw.pipeline];
+            let cached = &renderer.state.pipeline.pipelines[draw.pipeline];
             sync.record(
                 d,
                 command,

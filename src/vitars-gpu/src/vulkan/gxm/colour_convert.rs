@@ -425,7 +425,7 @@ impl GxmSceneRenderer {
         let index = colour_convert_pipeline(
             &mut self.state.colour_converts,
             &self.state.aux,
-            self.state.pipeline_cache,
+            self.state.pipeline.driver,
             device,
             spec,
         )?;

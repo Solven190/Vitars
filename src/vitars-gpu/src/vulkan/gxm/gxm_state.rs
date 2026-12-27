@@ -12,30 +12,9 @@ pub(super) struct GxmState {
     /// not a borrow, so a renderer can be retained beside the
     /// presentation that owns the device.
     pub(super) device: ash::Device,
-    pub(super) pipelines: Vec<CachedPipeline>,
-    /// Descriptor set layouts by binding shape, shared by
-    /// every pipeline spelling that shape: the shape alone
-    /// decides the layout, so a state variant remaking it
-    /// paid a driver creation for a handle its sibling
-    /// already held, and pooled descriptor sets could
-    /// never reuse across variants. Shapes are bounded by
-    /// the binding spellings planning makes, so the cache
-    /// stands whole until drop; pipeline eviction destroys
-    /// no layout a held set names.
-    pub(super) set_layouts:
-        Vec<(Vec<(u32, vk::DescriptorType, vk::ShaderStageFlags)>, vk::DescriptorSetLayout)>,
-    /// Pipeline layouts by their four shared set layouts,
-    /// shared likewise: descriptor sets bound through one
-    /// stay bound across a pipeline change to another
-    /// variant of the same layout.
-    pub(super) pipeline_layouts: Vec<([vk::DescriptorSetLayout; 4], vk::PipelineLayout)>,
-    /// Pipeline indices by `PipelineKey::index_hash`
-    /// bucket, cleared with `pipelines` wherever it is.
-    /// Fx-hashed, as the window-block map is: every
-    /// pipe hit probes it once under the one integer
-    /// the key already mixed.
-    pub(super) pipeline_index:
-        vitars_platform::fasthash::FxHashMap<u64, Vec<usize>>,
+    /// Guest pipelines, shared translations and layouts
+    /// and the driver cache, see [`PipelineCache`].
+    pub(super) pipeline: PipelineCache,
     /// Samplers held, each with its key and the cache
     /// tick of its last planning hit or creation. The
     /// list stands beside its index as the pipelines
@@ -87,17 +66,6 @@ pub(super) struct GxmState {
     pub(super) set_plan_spares: SetPlanSpares,
     /// Recycled submit lists, see [`SubmitSpares`].
     pub(super) submit_spares: SubmitSpares,
-    /// Guest pipeline lookup outcomes and miss costs, see
-    /// [`PipeStats`].
-    pub(super) pipe_stats: PipeStats,
-    /// Shared SPIR-V words by program spelling, see
-    /// [`CachedSpirv`].
-    pub(super) spirv_cache: Vec<CachedSpirv>,
-    /// The shared trivial fragment module an elided
-    /// draw binds, null until one first names it.
-    /// Destroyed with the state, after the pipelines
-    /// naming it.
-    pub(super) trivial_fragment: vk::ShaderModule,
     pub(super) render_passes: Vec<RenderPasses>,
     pub(super) seed_pipelines: Vec<CachedSeed>,
     pub(super) alpha_fix: Option<CachedAlphaFix>,
@@ -131,12 +99,6 @@ pub(super) struct GxmState {
     /// materialisation closures borrow it shared beside
     /// the retained store they fill.
     pub(super) readback: std::cell::RefCell<ReadbackPool>,
-    /// Pipeline compilation cache shared by every pipeline
-    /// this state creates; null when its creation failed.
-    pub(super) pipeline_cache: vk::PipelineCache,
-    /// Persistence for that cache where a cache directory
-    /// was given; `None` keeps it in memory only.
-    pub(super) driver_cache: Option<DriverCacheStore>,
 }
 
 impl Drop for GxmState {
@@ -148,27 +110,7 @@ impl Drop for GxmState {
         // submitted through the caches still runs.
         let _ = unsafe { device.device_wait_idle() };
         self.readback.borrow_mut().destroy(device);
-        for pipeline in &self.pipelines {
-            pipeline.destroy(device);
-        }
-        // SAFETY: as above; the shared layouts and modules
-        // were created on this device, the pipelines naming
-        // them are destroyed, and nothing uses them after
-        // the idle.
-        unsafe {
-            for (_, layout) in &self.pipeline_layouts {
-                device.destroy_pipeline_layout(*layout, None);
-            }
-            for (_, layout) in &self.set_layouts {
-                device.destroy_descriptor_set_layout(*layout, None);
-            }
-            for entry in &self.spirv_cache {
-                entry.destroy_module(device);
-            }
-            if self.trivial_fragment != vk::ShaderModule::null() {
-                device.destroy_shader_module(self.trivial_fragment, None);
-            }
-        }
+        self.pipeline.destroy_pipelines(device);
         // SAFETY: as above; samplers and the passes were created on this
         // device and nothing uses them after the idle.
         unsafe {
@@ -211,13 +153,7 @@ impl Drop for GxmState {
             texture.destroy(device);
         }
         self.vertices.destroy_all(device);
-        if let Some(store) = &mut self.driver_cache {
-            store.save_final(device, self.pipeline_cache, self.pipelines_created);
-        }
-        if self.pipeline_cache != vk::PipelineCache::null() {
-            // SAFETY: created on this device and idled above.
-            unsafe { device.destroy_pipeline_cache(self.pipeline_cache, None) };
-        }
+        self.pipeline.destroy_driver(device, self.pipelines_created);
         self.retained.discard(&mut |image| image.destroy(device));
         self.depth.discard(&mut |image| image.destroy(device));
         self.pending_depth

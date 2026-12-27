@@ -2772,7 +2772,7 @@ fn pipeline_variants_share_one_spirv_translation() {
             .expect("blend variant scene"),
     );
     assert_eq!(texel(&pixels, 0, 0), [127, 128, 0, 191]);
-    let stats = renderer.state.pipe_stats;
+    let stats = renderer.state.pipeline.stats;
     assert_eq!((stats.hits, stats.misses), (0, 2));
     assert_eq!((stats.spirv_hits, stats.spirv_new), (1, 1));
     assert!(!stats.naga.is_zero() && !stats.driver_create.is_zero());
@@ -2787,7 +2787,7 @@ fn pipeline_variants_share_one_spirv_translation() {
             .expect("depth variant scene"),
     );
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
-    let stats = renderer.state.pipe_stats;
+    let stats = renderer.state.pipeline.stats;
     assert_eq!((stats.hits, stats.misses), (0, 3));
     assert_eq!((stats.spirv_hits, stats.spirv_new), (2, 1));
 
@@ -2799,7 +2799,7 @@ fn pipeline_variants_share_one_spirv_translation() {
             .expect("base variant again"),
     );
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
-    let stats = renderer.state.pipe_stats;
+    let stats = renderer.state.pipeline.stats;
     assert_eq!((stats.hits, stats.misses), (1, 3));
     assert_eq!((stats.spirv_hits, stats.spirv_new), (2, 1));
 
@@ -2826,35 +2826,56 @@ fn pipeline_variants_share_one_spirv_translation() {
         },
     )
     .expect("destination pair links");
-    let before = renderer.state.pipe_stats;
-    let plain = renderer
-        .state
-        .spirv_module(device.handle(), &dest_linked, false, DestInput::None, false)
+    let before = renderer.state.pipeline.stats;
+    let plain = renderer.state.pipeline.spirv_module(
+        device.handle(),
+        &mut renderer.state.cache_tick,
+        &dest_linked,
+        false,
+        DestInput::None,
+        false,
+    )
         .expect("plain module");
-    let single = renderer
-        .state
-        .spirv_module(device.handle(), &dest_linked, false, DestInput::Single, false)
+    let single = renderer.state.pipeline.spirv_module(
+        device.handle(),
+        &mut renderer.state.cache_tick,
+        &dest_linked,
+        false, DestInput::Single,
+        false,
+    )
         .expect("single destination module");
-    let multi = renderer
-        .state
-        .spirv_module(device.handle(), &dest_linked, false, DestInput::Multisample, false)
+    let multi = renderer.state.pipeline.spirv_module(
+        device.handle(),
+        &mut renderer.state.cache_tick,
+        &dest_linked,
+        false, DestInput::Multisample,
+        false,
+    )
         .expect("multisample destination module");
-    let clamped = renderer
-        .state
-        .spirv_module(device.handle(), &dest_linked, true, DestInput::Single, false)
+    let clamped = renderer.state.pipeline.spirv_module(
+        device.handle(),
+        &mut renderer.state.cache_tick,
+        &dest_linked,
+        true, DestInput::Single,
+        false,
+    )
         .expect("depth-clamp module");
-    let stats = renderer.state.pipe_stats;
+    let stats = renderer.state.pipeline.stats;
     assert_eq!(stats.spirv_new, before.spirv_new + 4);
     assert_eq!(stats.spirv_hits, before.spirv_hits);
     assert_ne!(plain, single);
     assert_ne!(single, multi);
     assert_ne!(single, clamped);
-    let again = renderer
-        .state
-        .spirv_module(device.handle(), &dest_linked, false, DestInput::Single, false)
+    let again = renderer.state.pipeline.spirv_module(
+        device.handle(),
+        &mut renderer.state.cache_tick,
+        &dest_linked,
+        false, DestInput::Single,
+        false,
+    )
         .expect("single destination module again");
     assert_eq!(single, again);
-    let stats = renderer.state.pipe_stats;
+    let stats = renderer.state.pipeline.stats;
     assert_eq!(stats.spirv_new, before.spirv_new + 4);
     assert_eq!(stats.spirv_hits, before.spirv_hits + 1);
 }

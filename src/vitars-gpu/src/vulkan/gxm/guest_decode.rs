@@ -545,7 +545,7 @@ impl GxmSceneRenderer {
         let index = guest_decode_pipeline(
             &mut self.state.guest_decodes,
             &self.state.aux,
-            self.state.pipeline_cache,
+            self.state.pipeline.driver,
             device,
             spec,
         )?;

@@ -275,7 +275,7 @@ impl GxmSceneRenderer {
             // SAFETY: pipeline_info and everything it borrows
             // outlive the call.
             let pipelines =
-                unsafe { d.create_graphics_pipelines(self.state.pipeline_cache, &[pipeline_info], None) }
+                unsafe { d.create_graphics_pipelines(self.state.pipeline.driver, &[pipeline_info], None) }
                     .map_err(|(_, e)| VulkanError::from(e))?;
             Ok(pipelines[0])
         })();

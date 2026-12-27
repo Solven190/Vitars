@@ -35,7 +35,7 @@ impl GxmSceneRenderer {
             .draws
             .iter()
             .map(|draw| {
-                let cached = &self.state.pipelines[draw.pipeline];
+                let cached = &self.state.pipeline.pipelines[draw.pipeline];
                 DrawBinding {
                     pipeline: draw.pipeline,
                     dynamic: cached.dynamic,

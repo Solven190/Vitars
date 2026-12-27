@@ -5508,7 +5508,7 @@ fn the_host_draws_destination_reads_through_the_input_attachment() {
     assert!(
         renderer
             .state
-            .pipelines
+            .pipeline.pipelines
             .iter()
             .any(|p| p.key.needs_dest && p.key.dest_input),
         "input-attachment pipeline built"
@@ -5575,11 +5575,11 @@ fn the_host_draws_destination_reads() {
     // one and no pipeline carries a destination copy.
     if device.dual_src_blend() {
         assert!(
-            renderer.state.pipelines.iter().any(|p| p.key.dual_source),
+            renderer.state.pipeline.pipelines.iter().any(|p| p.key.dual_source),
             "dual-source pipeline built"
         );
         assert!(
-            renderer.state.pipelines.iter().all(|p| !p.key.needs_dest),
+            renderer.state.pipeline.pipelines.iter().all(|p| !p.key.needs_dest),
             "no destination-copy pipeline built"
         );
     }
@@ -5667,7 +5667,7 @@ fn the_host_draws_unused_factor11_blend_state() {
         );
         assert!(pixels.chunks_exact(4).all(|t| t == [255, 255, 0, 255]));
         assert!(
-            renderer.state.pipelines.iter().any(|p| p.key.dual_source),
+            renderer.state.pipeline.pipelines.iter().any(|p| p.key.dual_source),
             "dual-source pipeline built"
         );
     }
@@ -5690,13 +5690,13 @@ fn the_host_draws_unused_factor11_blend_state() {
     assert!(
         renderer
             .state
-            .pipelines
+            .pipeline.pipelines
             .iter()
             .any(|p| p.key.dest_blend.is_some()),
         "dest-blend pipeline built: {:?}",
         renderer
             .state
-            .pipelines
+            .pipeline.pipelines
             .iter()
             .map(|p| (p.key.dual_source, p.key.dest_blend, p.key.needs_dest))
             .collect::<Vec<_>>()
@@ -5845,14 +5845,14 @@ fn the_host_blends_alpha_single_saturate_as_one() {
     );
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
     // The ONE spelling is the same canonical pipeline.
-    let pipelines = renderer.state.pipelines.len();
+    let pipelines = renderer.state.pipeline.len();
     let pixels = drawn(
         renderer
             .draw_scene(&device, &single(vec![alpha_blend([0.0, 0.0, 0.0, 1.0], 1, 0)]), clear)
             .expect("alpha-single one source scene"),
     );
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
-    assert_eq!(renderer.state.pipelines.len(), pipelines);
+    assert_eq!(renderer.state.pipeline.len(), pipelines);
 
     // Destination position: a seeded 128 under zero/
     // saturate is kept whole by a zero-alpha draw.
@@ -5913,12 +5913,12 @@ fn the_host_shares_one_pipeline_across_replace_spellings() {
     };
     let pixels = spelled(&mut renderer, [15, 0, 0, 0, 0, 0, 0]);
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 64]));
-    let pipelines = renderer.state.pipelines.len();
+    let pipelines = renderer.state.pipeline.len();
     for blend_state in [[15, 1, 1, 1, 0, 1, 0], [15, 2, 2, 1, 0, 1, 0]] {
         let pixels = spelled(&mut renderer, blend_state);
         assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 64]));
         assert_eq!(
-            renderer.state.pipelines.len(),
+            renderer.state.pipeline.len(),
             pipelines,
             "replace spelling {blend_state:?} built a second pipeline"
         );
@@ -5927,7 +5927,7 @@ fn the_host_shares_one_pipeline_across_replace_spellings() {
     // different equation and a different picture.
     let pixels = spelled(&mut renderer, [15, 1, 1, 4, 5, 1, 0]);
     assert!(pixels.chunks_exact(4).all(|t| t == [64, 0, 191, 64]));
-    assert_eq!(renderer.state.pipelines.len(), pipelines + 1);
+    assert_eq!(renderer.state.pipeline.len(), pipelines + 1);
 }
 
 /// State variants of one program share the objects their
@@ -5959,8 +5959,8 @@ fn the_host_shares_layouts_across_state_variants() {
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 64]));
     let pixels = spelled(&mut renderer, [15, 1, 1, 4, 5, 1, 0]);
     assert!(pixels.chunks_exact(4).all(|t| t == [64, 0, 191, 64]));
-    assert_eq!(renderer.state.pipelines.len(), 2);
-    let (first, second) = (&renderer.state.pipelines[0], &renderer.state.pipelines[1]);
+    assert_eq!(renderer.state.pipeline.len(), 2);
+    let (first, second) = (&renderer.state.pipeline.pipelines[0], &renderer.state.pipeline.pipelines[1]);
     assert_eq!(first.layouts, second.layouts, "set layouts remade per variant");
     assert_eq!(first.layout, second.layout, "pipeline layout remade per variant");
 }

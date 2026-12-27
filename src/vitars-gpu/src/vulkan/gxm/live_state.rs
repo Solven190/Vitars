@@ -20,39 +20,15 @@
 
 use super::*;
 
-/// Pipeline and sampler cache sizes a chain begins by
-/// evicting past, and the hard sizes creation refuses
-/// past. Eviction destroys objects in-flight submissions
-/// name, so it runs only where no chain is in flight; a
-/// chain crossing the soft size grows the cache until
-/// the next chain begins instead of draining for the
-/// cap. The hard sizes bound that growth: a single chain
-/// creating thousands of new pipelines or samplers
-/// refuses by name, as a full cache always could.
-///
-/// Each cache evicts only its own coldest entries, down
-/// to three quarters of its cap. The wholesale clear
-/// this replaces destroyed both caches when either
-/// filled: a title whose sampler spellings crossed 256
-/// while 96 pipelines stood held recreated every
-/// pipeline - shader translation included - on every
-/// chain, which was the whole record cost.
-pub(super) const PIPELINE_CACHE_CAP: usize = 512;
+/// Sampler cache size a chain begins by evicting
+/// past, and the hard size creation refuses past, as
+/// the pipeline cache's caps spell for pipelines (see
+/// `crate::vulkan::pipeline_cache`): eviction runs
+/// only where no chain is in flight, and each cache
+/// evicts only its own coldest entries, down to three
+/// quarters of its cap.
 pub(super) const SAMPLER_CACHE_CAP: usize = 256;
-pub(super) const PIPELINE_CACHE_HARD_CAP: usize = 4096;
 pub(super) const SAMPLER_CACHE_HARD_CAP: usize = 2048;
-
-/// How many of a cache's coldest entries a chain begin
-/// evicts: none under the soft cap, else down to three
-/// quarters of it, so eviction amortises instead of
-/// firing every chain at the boundary.
-pub(super) fn eviction_count(len: usize, cap: usize) -> usize {
-    if len >= cap {
-        len - (cap - cap / 4)
-    } else {
-        0
-    }
-}
 
 /// Images retired while submissions naming them may still
 /// be in flight: overlapped retained colour and depth, and
@@ -260,7 +236,7 @@ impl GxmSceneRenderer {
         device: &Device,
     ) -> Result<(), VulkanError> {
         let evict_pipelines =
-            eviction_count(self.state.pipelines.len(), PIPELINE_CACHE_CAP);
+            eviction_count(self.state.pipeline.len(), PIPELINE_CACHE_CAP);
         let evict_samplers =
             eviction_count(self.state.samplers.len(), SAMPLER_CACHE_CAP);
         if self.state.device.handle() != device.handle().handle()
@@ -271,32 +247,12 @@ impl GxmSceneRenderer {
         let _queue = device.lock_queue();
         device.wait_idle()?;
         if evict_pipelines > 0 {
-            let mut order: Vec<usize> = (0..self.state.pipelines.len()).collect();
-            order.sort_by_key(|&index| self.state.pipelines[index].last_used);
-            let evicted: std::collections::HashSet<usize> =
-                order[..evict_pipelines].iter().copied().collect();
-            let mut survivors = Vec::with_capacity(
-                self.state.pipelines.len() - evict_pipelines,
-            );
-            for (index, pipeline) in self.state.pipelines.drain(..).enumerate() {
-                if evicted.contains(&index) {
-                    pipeline.destroy(device.handle());
-                } else {
-                    survivors.push(pipeline);
-                }
-            }
-            self.state.pipelines = survivors;
+            self.state
+                .pipeline
+                .evict_coldest(device.handle(), evict_pipelines);
             // The survivors renumber, so every held draw
             // state's pipeline index is stale whole.
             self.state.draw_states.clear();
-            self.state.pipeline_index.clear();
-            for (index, pipeline) in self.state.pipelines.iter().enumerate() {
-                self.state
-                    .pipeline_index
-                    .entry(pipeline.key.index_hash())
-                    .or_default()
-                    .push(index);
-            }
         }
         if evict_samplers > 0 {
             let mut order: Vec<usize> = (0..self.state.samplers.len()).collect();

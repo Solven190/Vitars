@@ -844,25 +844,6 @@ pub(super) struct SubmitSplit {
     pub(super) record: std::time::Duration,
 }
 
-/// Guest pipeline lookups split by outcome and by where a
-/// miss spent its time: pipeline-cache hits against
-/// misses, SPIR-V words served from the shared cache
-/// against fresh translations, and the translation
-/// (clip fixup, hoist, naga, destination rewrite) against
-/// the driver's own layout, module and pipeline creation.
-/// Cumulative and differenced per chain for the timing
-/// line, so a chain whose pipe time stands up names
-/// whether it is lookup churn, translation or the driver.
-#[derive(Clone, Copy, Default)]
-pub(super) struct PipeStats {
-    pub(super) hits: u64,
-    pub(super) misses: u64,
-    pub(super) spirv_hits: u64,
-    pub(super) spirv_new: u64,
-    pub(super) naga: std::time::Duration,
-    pub(super) driver_create: std::time::Duration,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
