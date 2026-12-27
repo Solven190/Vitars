@@ -1,6 +1,8 @@
 //! Small shape judgements the chain planning shares: a
-//! surface's guest extent, guest range overlap, the
-//! sampler LOD clamp and one draw's viewport rectangle.
+//! surface's guest extent and its overlap with a guest
+//! range, the sampler LOD clamp and one draw's viewport
+//! rectangle. The range overlap itself is the surface
+//! cache's, where retained retirement judges by it.
 
 use super::*;
 
@@ -21,13 +23,6 @@ pub(super) fn colour_surface_overlaps(addr: u32, range: u64, surface: &TargetSur
     ranges_overlap(addr, range, surface.addr, surface_bytes(surface))
 }
 
-pub(super) fn ranges_overlap(a_addr: u32, a_bytes: u64, b_addr: u32, b_bytes: u64) -> bool {
-    if a_addr == 0 || b_addr == 0 {
-        return false;
-    }
-    let (a, b) = (a_addr as u64, b_addr as u64);
-    a < b.saturating_add(b_bytes) && b < a.saturating_add(a_bytes)
-}
 /// Effective sampler LOD clamp: Vulkan requires `minLod <= maxLod`, so
 /// a guest `lod_min` past the chain's last level clamps to it.
 pub(super) fn effective_lod_min(lod_min: u32, levels: u32) -> u32 {

@@ -520,7 +520,7 @@ mod tests {
             pass,
         );
         assert_eq!(depth_load(&pending, &committed, &depth), None);
-        assert!(retained.images.is_empty());
+        assert!(retained.entries.is_empty());
         assert_eq!(retired_depth, vec![5]);
         assert_eq!(retired_colour.len(), 1);
     }
@@ -565,7 +565,7 @@ mod tests {
         );
         assert_eq!(depth_load(&pending, &committed, &key), Some(&9));
         assert!(sampled.entries.is_empty());
-        assert!(retained.images.is_empty());
+        assert!(retained.entries.is_empty());
         assert_eq!(retired_depth, vec![3]);
         assert_eq!(retired_colour.len(), 1);
     }

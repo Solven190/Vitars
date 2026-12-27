@@ -56,7 +56,7 @@ pub(super) fn substitute_touches(
                             ByteWriter::Colour(_) => false,
                         })
                         || (bound.tex.guest_bytes_unwritten
-                            && retained.images.keys().any(|key| {
+                            && retained.entries.keys().any(|key| {
                                 colour_surface_overlaps(bound.tex.data_addr, range, key)
                             }))
                 })

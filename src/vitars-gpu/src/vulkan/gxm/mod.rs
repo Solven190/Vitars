@@ -386,6 +386,7 @@ pub use ineligible_reason::IneligibleReason;
 use crate::vulkan::refusal::{
     RefusalCounts, diagnostic_knob_set, record_refusal, refusal_counts, refusal_site_detail,
 };
+use crate::vulkan::surface_cache::ranges_overlap;
 #[cfg(test)]
 use pass_cache::pass_attachments;
 use alpha_fix_record::*;

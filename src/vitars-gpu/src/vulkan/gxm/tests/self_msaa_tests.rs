@@ -539,7 +539,7 @@ fn raw_distinct_samples_compose_expand_and_keep_identity() {
     let entry = renderer
         .state
         .retained
-        .images
+        .entries
         .get(&key)
         .expect("grid retained");
     assert!(

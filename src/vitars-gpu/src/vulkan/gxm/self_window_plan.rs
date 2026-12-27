@@ -50,7 +50,7 @@ impl GxmSceneRenderer {
                     if direct.is_none()
                         && source == SelfWindowSource::Start
                         && texture.guest_bytes_unwritten
-                        && self.state.retained.images.keys().any(|key| {
+                        && self.state.retained.entries.keys().any(|key| {
                             *key != retained_key(target)
                                 && colour_surface_overlaps(
                                     texture.data_addr,

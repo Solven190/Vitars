@@ -44,7 +44,7 @@ pub(super) fn substitute_retained(
         } else if let Some(gpu) =
             held.iter().enumerate().rev().find_map(|(at, key)| {
                 let surface = *key;
-                let gpu = retained.images.get(key)?.reference(*key)?;
+                let gpu = retained.entries.get(key)?.reference(*key)?;
                 (gpu.direct_view_ready()
                     && direct_sample(tex, &surface)
                     && !held[at + 1..].iter().any(|later| {
@@ -74,7 +74,7 @@ pub(super) fn substitute_retained(
                 .iter()
                 .map(|key| {
                     retained
-                        .images
+                        .entries
                         .get(key)
                         .and_then(|entry| entry.reference(*key))
                 })
@@ -115,16 +115,16 @@ pub(super) fn substitute_retained(
                         .iter()
                         .map(|&at| held[at])
                         .filter(|key| {
-                            retained.images[key].cpu.is_none()
-                                && retained.images[key].reference(*key).is_some()
+                            retained.entries[key].cpu.is_none()
+                                && retained.entries[key].reference(*key).is_some()
                         })
                         .collect();
                     if touching
                         .get(tex, &geometries)
                         .iter()
                         .any(|&at| {
-                            retained.images[&held[at]].cpu.is_none()
-                                && retained.images[&held[at]].gpu.is_some()
+                            retained.entries[&held[at]].cpu.is_none()
+                                && retained.entries[&held[at]].gpu.is_some()
                         })
                     {
                         let touching: Vec<TargetSurface> = touching
@@ -145,7 +145,7 @@ pub(super) fn substitute_retained(
                         let colours: Vec<ColourRef> = needed
                             .iter()
                             .map(|key| {
-                                retained.images[key]
+                                retained.entries[key]
                                     .reference(*key)
                                     .expect("filtered above")
                             })
@@ -154,7 +154,7 @@ pub(super) fn substitute_retained(
                             needed.iter().zip(materialize(&colours)?)
                         {
                             retained
-                                .images
+                                .entries
                                 .get_mut(key)
                                 .expect("key listed")
                                 .cpu = Some(bytes);
@@ -166,7 +166,7 @@ pub(super) fn substitute_retained(
                     .map(|key| {
                         (
                             *key,
-                            retained.images[key].cpu.as_deref().unwrap_or(&[]),
+                            retained.entries[key].cpu.as_deref().unwrap_or(&[]),
                         )
                     })
                     .collect();

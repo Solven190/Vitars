@@ -100,7 +100,7 @@ impl GxmSceneRenderer {
             if let Some(gpu) = self
                 .state
                 .retained
-                .images
+                .entries
                 .get(&key)
                 .and_then(|entry| entry.gpu.as_ref())
                 .filter(|gpu| gpu.present_view != vk::ImageView::null() && gpu.initialized)

@@ -516,5 +516,36 @@ destination-read copy and self-window refill that split
 the pass, and the seed, conversion and expansion records
 stay with the caches that own their types; the clip
 fixup judgement stays until the planned-draw types it
-names move. `surface_cache.rs` is next, behind the
-existing seam with the old renderer still the default.
+names move. `surface_cache.rs` landed seventh: the
+retained store colour and depth share, one spelling
+of the byte cap and its wholesale clear, the age
+horizon, the record sequence an overlay and a commit
+replay in, staging without the cap, and overlap
+retirement by guest address range, with the range
+overlap judgement itself. Retained colour and the
+three depth stores (committed, pending, sampled) are
+its instantiations under their old names, keyed as
+they were: colour by stored extent, the raw
+multisample sample grid included, overlapping colour
+identities kept for the overlay; depth by address,
+extent, format and sample count, a store retiring
+what either plane overlaps. The old renderer calls
+it through those names, so retention, the scan
+ledger and every destroy callback are unchanged, and
+oracle tests pin the range overlap, the cap, staging
+past it, ageing and touch, spared overlap retirement,
+record order and byte accounting. Recorded as
+staying in the old tree: the FORCE_LOAD and
+FORCE_STORE intent, load resolution and the
+cross-surface retirement between colour and depth
+stay in `depth_store.rs` calling the store, because
+they judge scenes and both kinds together; the
+casted views a sampled surface binds through (the
+present and sample views on the retained colour
+image, and its pool) stay in `retained_colour.rs`;
+the framebuffer cache stays in `pass_cache.rs` with
+the pass shapes it keys; sampled-surface cases and
+materialisation stay with the substitution and
+readback code that owns their types.
+`texture_cache.rs` is next, behind the existing seam
+with the old renderer still the default.

@@ -1,8 +1,15 @@
 //! Retained depth-stencil surfaces: their identity and intent,
 //! the store a scene loads from and leaves behind, writeback
-//! planning, sampling shape and the pooled depth images.
+//! planning, sampling shape and the pooled depth images. The
+//! store itself - cap, age, staging order, overlap
+//! retirement - is the surface cache's one spelling, shared
+//! with retained colour; what stands here is what depth
+//! alone judges, the FORCE_LOAD and FORCE_STORE hand-off
+//! first.
 
 use super::*;
+
+use crate::vulkan::surface_cache::{SURFACE_CAP, SurfaceEntry, SurfaceStore};
 
 /// One retained depth-stencil surface's identity: guest depth
 /// address, raster extent, the Vulkan depth format it was
@@ -50,10 +57,10 @@ pub(super) fn depth_bytes(width: u32, height: u32, samples: u32) -> usize {
         .saturating_mul(8)
 }
 
-/// Retained depth-stencil cap, as for colour: a display-sized
-/// surface is about 4 MiB at the estimate above, so this holds a
-/// deferred frame's hand-offs without growing without bound.
-pub(super) const DEPTH_RETAINED_CAP: usize = 64 << 20;
+/// Retained depth-stencil cap: the surface cache's
+/// cap, as for colour, spelled for the depth
+/// callers that price a store against it.
+pub(super) const DEPTH_RETAINED_CAP: usize = SURFACE_CAP;
 
 /// What one scene asks of depth retention: the surface a
 /// FORCE_LOAD scene starts from, and the surface a FORCE_STORE
@@ -120,27 +127,25 @@ pub(super) fn depth_intent(
 /// surfaces, because the software chain drew that frame instead.
 /// Bounded like the colour store: past the cap the store clears
 /// wholesale at commit, never under a live chain, and untouched
-/// surfaces age out on the same horizon.
-pub(super) struct DepthStore<T> {
-    pub(super) entries: vitars_platform::fasthash::FxHashMap<DepthKey, DepthEntry<T>>,
-    pub(super) bytes: usize,
-    pub(super) frame: u64,
-    /// Staging order, so a commit drains in pass order: cap
-    /// eviction and cross-surface invalidation then replay the
-    /// chain's writes in the order the guest made them.
-    pub(super) next_seq: u64,
+/// surfaces age out on the same horizon. The bound, the age
+/// and the staging order are the surface cache's; the
+/// overlap judgement below is depth's own, plane by plane.
+pub(super) type DepthStore<T> = SurfaceStore<DepthKey, DepthSurface<T>>;
+
+/// One retained depth-stencil surface: its image
+/// and the separate stencil plane's guest address,
+/// 0 when the surface has none. Invalidation and
+/// stencil sampling name the surface by the stencil
+/// address; the key names only the depth plane.
+pub(super) struct DepthSurface<T> {
+    pub(super) payload: T,
+    pub(super) stencil_addr: u32,
 }
 
-pub(super) struct DepthEntry<T> {
-    pub(super) payload: T,
-    /// The separate stencil plane's guest address, 0 when the
-    /// surface has none: invalidation and stencil sampling name
-    /// the surface by it, the key names only the depth plane.
-    pub(super) stencil_addr: u32,
-    pub(super) bytes: usize,
-    pub(super) touched: u64,
-    pub(super) seq: u64,
-}
+/// One retained depth surface with the store's
+/// bookkeeping beside it: bytes, age and staging
+/// order.
+pub(super) type DepthEntry<T> = SurfaceEntry<DepthSurface<T>>;
 
 /// A retained surface's guest byte extent, for overlap: the depth
 /// plane at four bytes a texel. Invalidation alone prices a
@@ -169,33 +174,15 @@ pub(super) fn surface_overlaps(key: DepthKey, stencil_addr: u32, addr: u32, rang
         || ranges_overlap(addr, range, stencil_addr, stencil_guest_bytes(key))
 }
 
-impl<T> DepthStore<T> {
+impl<T> SurfaceStore<DepthKey, DepthSurface<T>> {
     pub(super) fn new() -> Self {
-        Self {
-            entries: vitars_platform::fasthash::FxHashMap::default(),
-            bytes: 0,
-            frame: 0,
-            next_seq: 0,
-        }
+        Self::with_cap(DEPTH_RETAINED_CAP)
     }
 
     /// A new frame chain: age the store and drop surfaces
     /// nothing has touched past the reclaim horizon.
     pub(super) fn begin_frame(&mut self, destroy: &mut dyn FnMut(T)) {
-        self.frame += 1;
-        let frame = self.frame;
-        let expired: Vec<DepthKey> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| frame - entry.touched > RETAINED_TTL_FRAMES)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in expired {
-            if let Some(entry) = self.entries.remove(&key) {
-                self.bytes -= entry.bytes;
-                destroy(entry.payload);
-            }
-        }
+        self.age_frame(&mut |surface| destroy(surface.payload));
     }
 
     pub(super) fn peek(&self, key: &DepthKey) -> Option<&T> {
@@ -205,18 +192,13 @@ impl<T> DepthStore<T> {
     /// Mark a surface used this frame, so a hand-off a title
     /// makes every frame never ages out under it.
     pub(super) fn touch(&mut self, key: &DepthKey) {
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.touched = self.frame;
-        }
+        self.touch_entry(key);
     }
 
     /// Remove one surface whole, for an in-place load whose
     /// pass stores it back under the same key at finish.
     pub(super) fn take(&mut self, key: &DepthKey) -> Option<T> {
-        self.entries.remove(key).map(|entry| {
-            self.bytes -= entry.bytes;
-            entry.payload
-        })
+        self.take_entry(key).map(|entry| entry.value.payload)
     }
 
     /// Stage a store inside a chain: replace the same surface
@@ -232,22 +214,14 @@ impl<T> DepthStore<T> {
         destroy: &mut dyn FnMut(T),
     ) {
         self.invalidate_overlapping(key, stencil_addr, destroy);
-        if let Some(old) = self.entries.remove(&key) {
-            self.bytes -= old.bytes;
-            destroy(old.payload);
-        }
-        self.bytes += bytes;
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        self.entries.insert(
+        self.insert_uncapped(
             key,
-            DepthEntry {
+            DepthSurface {
                 payload,
                 stencil_addr,
-                bytes,
-                touched: self.frame,
-                seq,
             },
+            bytes,
+            &mut |surface| destroy(surface.payload),
         );
     }
 
@@ -264,33 +238,14 @@ impl<T> DepthStore<T> {
         destroy: &mut dyn FnMut(T),
     ) {
         self.invalidate_overlapping(key, stencil_addr, destroy);
-        if bytes > DEPTH_RETAINED_CAP {
-            if let Some(old) = self.entries.remove(&key) {
-                self.bytes -= old.bytes;
-                destroy(old.payload);
-            }
-            destroy(payload);
-            return;
-        }
-        let replaced = self.entries.get(&key).map_or(0, |entry| entry.bytes);
-        if self.bytes - replaced + bytes > DEPTH_RETAINED_CAP {
-            self.discard(destroy);
-        } else if let Some(old) = self.entries.remove(&key) {
-            self.bytes -= old.bytes;
-            destroy(old.payload);
-        }
-        self.bytes += bytes;
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        self.entries.insert(
+        self.insert_capped(
             key,
-            DepthEntry {
+            DepthSurface {
                 payload,
                 stencil_addr,
-                bytes,
-                touched: self.frame,
-                seq,
             },
+            bytes,
+            &mut |surface| destroy(surface.payload),
         );
     }
 
@@ -311,20 +266,12 @@ impl<T> DepthStore<T> {
         except: Option<DepthKey>,
         destroy: &mut dyn FnMut(T),
     ) {
-        let dropped: Vec<DepthKey> = self
-            .entries
-            .iter()
-            .filter(|(key, entry)| {
-                Some(**key) != except && surface_overlaps(**key, entry.stencil_addr, addr, range)
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        for key in dropped {
-            if let Some(entry) = self.entries.remove(&key) {
-                self.bytes -= entry.bytes;
-                destroy(entry.payload);
-            }
-        }
+        self.remove_where(
+            |key, entry| {
+                Some(*key) != except && surface_overlaps(*key, entry.stencil_addr, addr, range)
+            },
+            &mut |surface| destroy(surface.payload),
+        );
     }
 
     /// Drop the surfaces a new store at `key` overwrites: any
@@ -336,50 +283,36 @@ impl<T> DepthStore<T> {
         stencil_addr: u32,
         destroy: &mut dyn FnMut(T),
     ) {
-        let dropped: Vec<DepthKey> = self
-            .entries
-            .iter()
-            .filter(|(other, entry)| {
-                **other != key
+        self.remove_where(
+            |other, entry| {
+                *other != key
                     && (surface_overlaps(
-                        **other,
+                        *other,
                         entry.stencil_addr,
                         key.addr,
                         depth_guest_bytes(key),
                     ) || surface_overlaps(
-                        **other,
+                        *other,
                         entry.stencil_addr,
                         stencil_addr,
                         stencil_guest_bytes(key),
                     ))
-            })
-            .map(|(other, _)| *other)
-            .collect();
-        for other in dropped {
-            if let Some(entry) = self.entries.remove(&other) {
-                self.bytes -= entry.bytes;
-                destroy(entry.payload);
-            }
-        }
+            },
+            &mut |surface| destroy(surface.payload),
+        );
     }
 
     /// Empty the store, destroying every payload: a discarded
     /// pending store, or the wholesale clear past the cap.
     pub(super) fn discard(&mut self, destroy: &mut dyn FnMut(T)) {
-        self.bytes = 0;
-        for (_, entry) in self.entries.drain() {
-            destroy(entry.payload);
-        }
+        self.discard_all(&mut |surface| destroy(surface.payload));
     }
 
     /// Take every staged surface out for commit in staging
     /// order, so the commit replays the chain's stores in pass
     /// order rather than hash order.
     pub(super) fn drain(&mut self) -> Vec<(DepthKey, DepthEntry<T>)> {
-        self.bytes = 0;
-        let mut staged: Vec<(DepthKey, DepthEntry<T>)> = self.entries.drain().collect();
-        staged.sort_by_key(|(_, entry)| entry.seq);
-        staged
+        self.drain_in_order()
     }
 }
 
@@ -593,7 +526,7 @@ pub(super) fn commit_depth<T>(
             keep_colour_addr,
             destroy_colour,
         );
-        committed.record(key, entry.stencil_addr, entry.payload, entry.bytes, destroy);
+        committed.record(key, entry.stencil_addr, entry.value.payload, entry.bytes, destroy);
     }
 }
 

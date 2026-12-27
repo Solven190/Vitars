@@ -29,7 +29,7 @@ impl GxmSceneRenderer {
         };
         if !keep_earlier
             && texture.guest_bytes_unwritten
-            && self.state.retained.images.keys().any(|key| {
+            && self.state.retained.entries.keys().any(|key| {
                 colour_surface_overlaps(
                     texture.data_addr,
                     texture_guest_bytes(texture),

@@ -113,7 +113,7 @@ impl ChainTimingBaseline {
             plan_geometry: renderer.state.plan_split.geometry - self.plan_split.geometry,
             plan_texture: renderer.state.plan_split.texture - self.plan_split.texture,
             retained_scans: renderer.state.retained.scans - self.retained_scans,
-            retained_held: renderer.state.retained.images.len() as u64,
+            retained_held: renderer.state.retained.entries.len() as u64,
             submit: renderer.submit_time - self.submit,
             submit_set_plan: renderer.state.submit_split.set_plan - self.submit_split.set_plan,
             submit_alloc_update: renderer.state.submit_split.alloc_update

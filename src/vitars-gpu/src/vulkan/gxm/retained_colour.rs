@@ -490,6 +490,6 @@ mod tests {
         assert!(retained.take_gpu(vk::Image::null()).is_none());
         let _ = retained.start(key, [0.0; 4], true);
         assert_eq!(retained.scans, 5);
-        assert_eq!(retained.images.len(), 1);
+        assert_eq!(retained.entries.len(), 1);
     }
 }
