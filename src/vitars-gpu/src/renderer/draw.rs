@@ -465,6 +465,7 @@ mod tests {
                 depth_scale: 0.5,
                 depth_offset: 0.5,
                 depth_assumed: false,
+                w_sign: 1.0,
             },
         }
     }

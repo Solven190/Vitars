@@ -1456,3 +1456,56 @@ stand with the shader slice, and five verdict families
 still have no single-scene shape. None of it is wired
 into the Android loop yet, speed gain zero, download
 no. Next: shader recording wiring.
+
+Shader recording foundation landed next, written fresh:
+`shader.rs` spells the SPIR-V rules as named constants
+(no `ADJUST_COORDINATE_SPACE`, `force_loop_bounding`
+false, SPIR-V 1.3 exactly where f16 is enabled and the
+1.0 floor otherwise, each with its reason), the four-set
+binding layout as values (vertex and fragment SA and
+memory windows, sampler pairs with vertex pairs after
+fragment pairs, the clip block and destination in set 3,
+the refused store bindings named), and the clip fixup
+judgement whole: the clip-w sign correction as a
+per-draw uniform word judged from the mode and the
+measured verdict (1 uncorrected, -1 negate the whole
+vector, 2 flip `w` alone, the two corrections pinned as
+different renders), patched into the transform's clip
+factors so a changed sign rebinds exactly there; the
+guest depth mapping projectively; the depth clamp in
+the rasteriser per fragment where the device offers it
+and in the vertex stage per vertex only where it does
+not, never both; fragment elision cutting at the
+fragment interface and translating the vertex entry
+alone; and a clip assignment missing or repeated
+refusing under the clip-fixup family. Translated words
+cache by program identity (vertex and fragment program
+hashes, module spelling, source hash as bucket) with
+the linked source compared on a hit, so the same blobs
+linked under different options or a hash collision
+translate their own words; the f16 and destination
+gates judge before the lookup, a refusal caches
+nothing, and the coldest quarter evicts at the cap.
+Dual-run against the proven renderer: plain, f16, loop,
+dual-source and trivial-fragment module words exact;
+guest module words exact under both depth-clamp arms,
+elided and not; the binding layout exact against the
+proven guest set bindings over four shapes; and pixel
+shapes on lavapipe, exact bytes, for ordinary clip,
+flip-`w`, negate-whole (a different picture, pinned),
+window pixels, and depth past the far plane under both
+clamp arms landing on one picture. The module-cache
+bench is synthetic (a hit by program identity against
+retranslating one guest module, same host, debug build,
+no gain claimed), not renderer speed evidence.
+Residuals, named: guest draws still do not record
+through the foundation (attributes, textures,
+depth/stencil/blend state, MSAA, retained surfaces), SA
+uniform binding and pipeline creation are not wired,
+the destination input-attachment rewrite refuses by
+name until its slice, the clip-w verdict measurement
+stays with the measurement code feeding the mode, and
+five verdict families still have no single-scene shape.
+None of it is wired into the Android loop yet, speed
+gain zero, download no. Next: vertex attributes and
+index buffers through the new recording.

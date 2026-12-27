@@ -61,7 +61,9 @@ pub const REMAINING: &[&str] = &[
      linked attribute locations, device limits and features, retained surfaces",
     "refusal detail-word spelling against the proven log (its outcome carries \
      only the family; extracted details are pinned by extraction tests alone)",
-    "guest shader pipeline recording (link, clip fixup, SA uniforms)",
+    "guest draws recording through shader modules (translation, clip fixup, \
+     binding layout and module cache dual-run on spelled shapes; SA uniform \
+     binding, pipeline creation and the destination input rewrite not wired)",
     "vertex attributes and index buffers through the new recording",
     "textures, samplers and cube maps through the new recording",
     "depth, stencil and blend state through the new recording (viewport, \

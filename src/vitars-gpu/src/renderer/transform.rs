@@ -53,9 +53,10 @@
 //!   viewport's own min/max depth stay 0 and 1: the
 //!   mapping is applied in clip space, and handing it to
 //!   the viewport as well would apply it twice. The
-//!   per-fragment depth clamp and the clip-w sign
-//!   correction are shader-pipeline judgements and stand
-//!   with that slice, not here.
+//!   per-fragment depth clamp is a shader-pipeline
+//!   judgement in `shader`; the clip-w sign word rides
+//!   these factors, patched there once the pass verdict
+//!   is measured, so a changed sign rebinds here.
 //! - The region clip is the hardware scissor. Both enabled
 //!   modes keep the inside of the inclusive rectangle,
 //!   pixel-exact; clip-all scissors everything away and
@@ -222,17 +223,31 @@ pub struct ClipTransform {
     /// The identity depth mapping stands assumed, not
     /// read: no viewport set, or a degenerate zScale.
     pub depth_assumed: bool,
+    /// The clip-w sign word `shader` patches in once the
+    /// pass verdict is measured: 1 uncorrected, -1
+    /// negate the whole vector, 2 flip `w` alone. The
+    /// transform judgement leaves it uncorrected; the
+    /// measurement is shader work, not geometry.
+    pub w_sign: f32,
 }
 
 impl ClipTransform {
+    /// The same factors with the measured clip-w sign
+    /// word patched in, as `shader` judges it.
+    pub fn with_w_sign(self, w_sign: f32) -> Self {
+        Self { w_sign, ..self }
+    }
+
     /// The corrected clip position, spelled as the vertex
-    /// stage spells it: depth projectively, y negated
-    /// once against the positive-height viewport and
-    /// scaled by the guest sense, window pixels mapped
-    /// onto clip space where the viewport stands
-    /// disabled. The clip-w sign correction stands with
-    /// the shader slice and is not applied here.
-    pub fn apply(self, [x, y, z, w]: [f32; 4]) -> [f32; 4] {
+    /// stage spells it: the clip-w sign correction first,
+    /// because the depth mapping reads the corrected `w`,
+    /// then depth projectively, y negated once against
+    /// the positive-height viewport and scaled by the
+    /// guest sense, window pixels mapped onto clip space
+    /// where the viewport stands disabled.
+    pub fn apply(self, position: [f32; 4]) -> [f32; 4] {
+        let [x, y, z, w] =
+            super::shader::ClipW::from_sign_word(self.w_sign).apply(position);
         let mut out = [
             x,
             -y * self.y_sense,
@@ -254,6 +269,7 @@ impl ClipTransform {
             && self.window.map(|f| f.map(f32::to_bits)) == other.window.map(|f| f.map(f32::to_bits))
             && self.depth_scale.to_bits() == other.depth_scale.to_bits()
             && self.depth_offset.to_bits() == other.depth_offset.to_bits()
+            && self.w_sign.to_bits() == other.w_sign.to_bits()
         // `depth_assumed` is a diagnostic about the
         // factors, not a factor: equal factors bind equal
         // however they were arrived at.
@@ -460,6 +476,7 @@ pub fn judge(
         depth_scale,
         depth_offset,
         depth_assumed,
+        w_sign: 1.0,
     };
     Ok(DrawTransform {
         context,

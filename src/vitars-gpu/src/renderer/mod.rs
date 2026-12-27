@@ -49,6 +49,10 @@
 //! guest viewport rectangle, region-clip scissor, clip
 //! correction and presentation orientation decided once,
 //! wired into the scene context and the draw bind plan),
+//! `shader` (SPIR-V rules as named constants, the binding
+//! layout, clip fixup judgement with the clip-w sign and
+//! depth-clamp arms, and the module-words cache keyed by
+//! program hash with the source proved on a hit),
 //! and `dual_run` (the gate-4 comparison harness: refusal
 //! name and count scene by scene over extracted facts,
 //! precedence differences and extraction-undecided shapes
@@ -71,6 +75,7 @@ pub mod facts;
 pub mod frame_ring;
 pub mod pipeline_key;
 pub mod scene;
+pub mod shader;
 pub mod surface_cache;
 pub mod surface_index;
 pub mod texture_cache;
@@ -112,6 +117,7 @@ pub struct Foundation {
     pub eligibility: eligibility::EligibilityLedger,
     pub scene: scene::SceneRecorder,
     pub draw: draw::DrawRecorder,
+    pub shaders: shader::ModuleCache,
     /// The orientation the live presentation declares;
     /// identity until a swapchain judges otherwise.
     pub orientation: transform::Orientation,
@@ -145,6 +151,7 @@ mod tests {
         assert_eq!(foundation.eligibility.judged(), 0);
         assert_eq!(foundation.scene.phase(), scene::ScenePhase::Idle);
         assert_eq!(foundation.draw.draws(), 0);
+        assert!(foundation.shaders.is_empty());
         assert_eq!(foundation.orientation, transform::Orientation::Identity);
         assert_eq!(
             foundation.draw.pool().capacity(draw::SetRole::Draw),
