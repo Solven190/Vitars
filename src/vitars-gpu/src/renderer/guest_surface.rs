@@ -65,6 +65,16 @@ pub(super) struct GuestSurfaceStore {
 /// the scene; retained images stand in the store.
 pub(super) struct GuestAttachments {
     pub(super) pass: vk::RenderPass,
+    /// The continuation pass a copy-split reader resumes
+    /// in, loading colour and depth; `None` where no
+    /// reader splits.
+    pub(super) continuation_pass: Option<vk::RenderPass>,
+    /// The sampled image a copy-split reader reads: the
+    /// colour attachment copied whole at its sample
+    /// count before that draw. Transient, dies with the
+    /// scene after its fence.
+    pub(super) dest_copy_image: Option<vk::Image>,
+    pub(super) dest_copy_view: Option<vk::ImageView>,
     pub(super) framebuffer: vk::Framebuffer,
     pub(super) colour_image: vk::Image,
     pub(super) colour_view: vk::ImageView,
@@ -315,7 +325,7 @@ impl Recorder {
         &mut self,
         plan: &GuestScenePlan,
     ) -> Result<GuestAttachments, RecorderError> {
-        let pass = self.guest_pass(plan)?;
+        let pass = self.guest_pass(plan, false)?;
         let colour_before = self.guest_surfaces.colour.len();
         let depth_before = self.guest_surfaces.depth.len();
         match self.prepare_guest_attachments_inner(plan, pass) {
@@ -457,6 +467,27 @@ impl Recorder {
             }?;
             framebuffers.push(framebuffer);
 
+            let continuation_pass = if plan.dest_copy() {
+                Some(self.guest_pass(plan, true)?)
+            } else {
+                None
+            };
+            let (dest_copy_image, dest_copy_view) = if plan.dest_copy() {
+                let image = self.guest_image(
+                    super::FORMAT,
+                    plan.width,
+                    plan.height,
+                    plan.samples,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageAspectFlags::COLOR,
+                )?;
+                let named = (Some(image.0), Some(image.2));
+                transient.push(image);
+                named
+            } else {
+                (None, None)
+            };
+
             let needs_aux = (plan.load_colour && plan.samples > 1) || plan.raw;
             if needs_aux {
                 pool = Some(unsafe {
@@ -520,6 +551,9 @@ impl Recorder {
             )?;
             Ok(GuestAttachments {
                 pass,
+                continuation_pass,
+                dest_copy_image,
+                dest_copy_view,
                 framebuffer,
                 colour_image,
                 colour_view,

@@ -140,8 +140,9 @@
 //! colour composing and depth handing off between scenes,
 //! the raw sample grid seeding and expanding per
 //! sample, and destination reads in place as the colour
-//! attachment's own input attachment beside the
-//! dual-source and recovered-blend lowerings, guest
+//! attachment's own input attachment where the gate
+//! allows and by the copy split where it denies, beside
+//! the dual-source and recovered-blend lowerings, guest
 //! SPIR-V pipelines cached, whole-scene
 //! refusal by name outside the shape, pixel-exact on
 //! lavapipe).

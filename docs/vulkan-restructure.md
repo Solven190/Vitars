@@ -1707,8 +1707,50 @@ after a textured draw, both lowerings at 4x, and a
 reader composing onto the retained picture; the
 multisampled reader refuses whole named where the
 proven copy draws. Swap gate: 0 pass, 3 partial, 7
-blocked. Remaining, named: the destination copy split,
-memory and store windows, vertex samplers, more
+blocked. Remaining, named: memory and store windows,
+vertex samplers, more
+attribute formats and sampler units, scene chains,
+present, chain finish and deferral, readback and
+writeback to guest memory, graveyard and pools,
+Android frame-loop wiring, guest speed on a workload
+and the phone, phone proof, then the one swap commit;
+wgpu deletion separate after that. Speed gain zero on
+a phone, download no.
+
+Destination copy split landed next, over the recorder,
+no new file (the split is recording work in
+`guest_record` beside the reader barrier it replaces,
+the continuation pass spelling in `guest_pass` beside
+the pass it continues, and the copy image in
+`guest_surface` beside the attachments it copies): a
+reader the input gate denies (multisampled, the
+opt-out knob, a format or limit short of the in-place
+spelling) no longer refuses whole. Recording ends the
+segment before that draw, copies the colour attachment
+whole at its sample count into a sampled image the
+fragment binds at the destination binding, and resumes
+in a continuation pass loading colour and depth where
+the segment left them; every segment of a split scene
+stores colour and depth whole, the resolve is
+overwritten per segment with the last standing, and a
+reader first in the scene copies the clear or loaded
+picture. Where the device cannot copy the format whole
+at the scene's count, the destination family refuses
+by name. Pixel-exact on lavapipe against the proven
+renderer for the multisampled copy, two multisampled
+readers, a multisampled reader with depth and after a
+textured draw, composing onto the retained resolve
+through the copy, and the raw grid standing yellow at
+its grid extent (the proven single-scene entry returns
+the raster extent, asserted apart); the denied
+single-sample serving, forced as the opt-out knob
+forces it, pixel-exact against the proven in-place
+picture for the copy, two readers, a reader first, a
+textured reader, depth surviving the split under an
+equal test, stencil surviving under an equal test, and
+composing onto the retained picture through the copy.
+Swap gate: 0 pass, 3 partial, 7 blocked. Remaining,
+named: memory and store windows, vertex samplers, more
 attribute formats and sampler units, scene chains,
 present, chain finish and deferral, readback and
 writeback to guest memory, graveyard and pools,

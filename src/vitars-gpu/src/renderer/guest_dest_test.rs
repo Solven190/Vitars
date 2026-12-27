@@ -1,12 +1,15 @@
 //! Destination reads on a real device, written from zero
 //! for the refounded renderer: a fragment reading the
 //! colour the pass is writing, served in place as the
-//! attachment's own input attachment, beside the
-//! dual-source and recovered-blend lowerings that blend
-//! in the unit and read nothing. Compared byte for byte
-//! against the proven renderer's picture of the same
-//! scene on lavapipe. Skips where no Vulkan device
-//! opens, unless `VITARS_REQUIRE_VULKAN` requires one.
+//! attachment's own input attachment where the gate
+//! allows and by the copy split where it denies
+//! (multisampled, or the in-place spelling denied
+//! whole), beside the dual-source and recovered-blend
+//! lowerings that blend in the unit and read nothing.
+//! Compared byte for byte against the proven renderer's
+//! picture of the same scene on lavapipe. Skips where no
+//! Vulkan device opens, unless `VITARS_REQUIRE_VULKAN`
+//! requires one.
 
 use super::*;
 use crate::vulkan::oracle_fixtures::{
@@ -177,43 +180,268 @@ fn a_destination_reader_composes_onto_the_retained_picture() {
     assert_eq!(&recorded[0..4], &[255, 255, 0, 255], "composed pixel");
 }
 
+fn multisampled(mut shape: RenderScene, downscale: bool) -> RenderScene {
+    let target = shape.target.as_mut().expect("target");
+    target.multisample = 2;
+    target.msaa_downscale = downscale;
+    if !downscale {
+        // The raw grid stores at twice the raster width.
+        target.stride_px = target.width * 2;
+    }
+    shape
+}
+
+fn reader_draw() -> GxmDraw {
+    let mut over = eligible(draw([0.0, 1.0, 0.0, 0.0]));
+    over.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    over
+}
+
 #[test]
-fn a_multisampled_destination_reader_refuses_whole_by_name() {
+fn a_multisampled_destination_reader_copies_pixel_exact_against_the_proven() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    // The in-place spelling is single-sample only; a
-    // multisampled reader is served by the proven
-    // renderer's per-sample copy, which this shape does
-    // not record yet, so it refuses whole named and
-    // records nothing. Where the device cannot shade
-    // per sample, both renderers refuse it under
-    // DestinationBlend instead.
-    let mut shape = at_addr(over_red(dest_fragment()), 0x8000);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // The in-place spelling is single-sample only, so a
+    // multisampled reader splits: the segment before it
+    // stores its samples whole, copies them into the
+    // sampled image the fragment reads per sample, and
+    // the continuation loads colour and depth. Two
+    // readers split twice, the second copying what the
+    // first wrote; a reader beside depth and texture
+    // keeps both across the split; a raw grid expands
+    // the samples the reader left. Where the device
+    // cannot shade per sample, both renderers refuse
+    // the reader under DestinationBlend instead.
+    let mut depth_reader = draw([0.0, 1.0, 0.0, 0.0]);
+    depth_reader.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    let shapes: Vec<(&str, RenderScene)> = vec![
+        (
+            "multisampled destination copy",
+            multisampled(over_red(dest_fragment()), true),
+        ),
+        (
+            "two multisampled readers",
+            multisampled(
+                scene(vec![
+                    eligible(draw([1.0, 0.0, 0.0, 1.0])),
+                    reader_draw(),
+                    reader_draw(),
+                ]),
+                true,
+            ),
+        ),
+        (
+            "multisampled reader with depth",
+            multisampled(scene(vec![draw([1.0, 0.0, 0.0, 1.0]), depth_reader]), true),
+        ),
+        (
+            "textured then multisampled reader",
+            multisampled(
+                scene(vec![eligible(textured_draw(2, 0.0, 1.0)), reader_draw()]),
+                true,
+            ),
+        ),
+    ];
+    let shapes: Vec<(&str, RenderScene)> = shapes
+        .into_iter()
+        .enumerate()
+        .map(|(at, (name, shape))| (name, at_addr(shape, 0x1000 + at as u32 * 0x1000)))
+        .collect();
+    for (name, shape) in &shapes {
+        match guest.execute_scene(shape, clear) {
+            Ok(recorded) => {
+                assert_eq!(
+                    recorded,
+                    proven_pixels(&device, shape, clear),
+                    "{name} pixels"
+                );
+            }
+            Err(GuestError::Refused { reason, .. }) => {
+                assert_eq!(reason, IneligibleReason::DestinationBlend, "{name}");
+                let mut renderer = GxmSceneRenderer::new(&device);
+                assert!(
+                    matches!(
+                        renderer.draw_scene(&device, shape, clear),
+                        Ok(GxmSceneOutcome::Ineligible(
+                            IneligibleReason::DestinationBlend
+                        ))
+                    ),
+                    "{name} proven refusal"
+                );
+                return;
+            }
+            Err(why) => panic!("{name} records: {why:?}"),
+        }
+        assert_eq!(guest.frames_held(), 0, "{name} slot released");
+    }
+    // Composing onto the retained resolve through the
+    // copy: red retained at four samples, then a reader
+    // alone seeds its samples from it, copies them, and
+    // reads the copy per sample, standing yellow.
+    let first = at_addr(
+        multisampled(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), true),
+        0x8000,
+    );
+    guest.execute_scene(&first, clear).expect("retained msaa red");
+    let second = at_addr(multisampled(scene(vec![reader_draw()]), true), 0x8000);
+    let recorded = guest
+        .execute_scene(&second, clear)
+        .expect("msaa reader composes through the copy");
+    assert!(
+        recorded.chunks_exact(4).all(|px| px == [255, 255, 0, 255]),
+        "composed msaa copy picture stands yellow whole"
+    );
+
+    // The raw grid through the copy: the stored picture
+    // stands at the grid extent, every sample texel the
+    // reader's yellow; the proven single-scene entry
+    // returns the raster extent instead, also yellow
+    // whole, so the extents are asserted apart.
+    let raw = at_addr(multisampled(over_red(dest_fragment()), false), 0x9000);
+    let recorded = guest.execute_scene(&raw, clear).expect("raw copy records");
+    assert_eq!(recorded.len(), 16 * 8 * 4, "raw grid extent");
+    assert!(
+        recorded.chunks_exact(4).all(|px| px == [255, 255, 0, 255]),
+        "raw grid stands yellow whole"
+    );
+    assert!(
+        proven_pixels(&device, &raw, clear)
+            .chunks_exact(4)
+            .all(|px| px == [255, 255, 0, 255]),
+        "proven raw picture stands yellow whole"
+    );
+    assert_eq!(guest.scenes_recorded(), shapes.len() as u64 + 3);
+    assert_eq!(guest.scenes_refused(), 0);
+    eprintln!("{}", guest.summary());
+}
+
+#[test]
+fn a_denied_single_sample_reader_copies_and_depth_survives_the_split() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    // The opt-out knob's serving, forced: every reader
+    // splits and copies at one sample. The proven
+    // picture stands in place for the same scene; the
+    // guest semantics are one, so the bytes must match.
+    guest.force_dest_copy();
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // Depth survival, pinned by an equal test: the red
+    // draw writes its depth, the reader tests equal
+    // against it, so the reader paints only where the
+    // continuation loaded the depth the first segment
+    // stored; a cleared continuation would reject it
+    // whole and leave red.
+    let mut equal_reader = draw([0.0, 1.0, 0.0, 0.0]);
     {
-        let target = shape.target.as_mut().expect("target");
-        target.multisample = 2;
-        target.msaa_downscale = true;
+        let gxp = equal_reader.gxp.as_mut().expect("gxp");
+        gxp.fprog = dest_fragment().into();
+        gxp.depth_write = false;
+        gxp.depth_func = 2 << 22;
     }
-    match guest.execute_scene(&shape, [0.0; 4]) {
-        Err(GuestError::Unsupported("multisampled destination read copy is not recorded yet")) => {
-            let proven = proven_pixels(&device, &shape, [0.0; 4]);
-            assert_eq!(proven.len(), 8 * 4 * 4, "proven copy picture stands");
-        }
-        Err(GuestError::Refused { reason, .. }) => {
-            assert_eq!(reason, IneligibleReason::DestinationBlend);
-            let mut renderer = GxmSceneRenderer::new(&device);
-            assert!(matches!(
-                renderer.draw_scene(&device, &shape, [0.0; 4]),
-                Ok(GxmSceneOutcome::Ineligible(
-                    IneligibleReason::DestinationBlend
-                ))
-            ));
-        }
-        other => panic!("multisampled reader verdict: {other:?}"),
+    // Stencil survival likewise: a colour-masked mark
+    // replaces the stencil over the red, the reader
+    // tests equal against the mark, so it paints only
+    // where the continuation loaded the stencil too.
+    let mut mark = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    mark.gxp.as_mut().expect("gxp").blend_state[0] = 0;
+    mark.gxp.as_mut().expect("gxp").stencil =
+        [0, 2, 0, 0, 0xff, 0xff, 1, 0, 2, 0, 0, 0xff, 0xff, 1];
+    let mut stencil_reader = reader_draw();
+    stencil_reader.gxp.as_mut().expect("gxp").stencil = [
+        2 << 25,
+        0,
+        0,
+        0,
+        0xff,
+        0xff,
+        1,
+        2 << 25,
+        0,
+        0,
+        0,
+        0xff,
+        0xff,
+        1,
+    ];
+    let shapes: Vec<(&str, RenderScene)> = vec![
+        ("single-sample destination copy", over_red(dest_fragment())),
+        (
+            "stencil survives the split",
+            scene(vec![
+                eligible(draw([1.0, 0.0, 0.0, 1.0])),
+                mark,
+                stencil_reader,
+            ]),
+        ),
+        (
+            "two single-sample readers",
+            scene(vec![
+                eligible(draw([1.0, 0.0, 0.0, 1.0])),
+                reader_draw(),
+                reader_draw(),
+            ]),
+        ),
+        ("reader first over the clear", scene(vec![reader_draw()])),
+        (
+            "textured then single-sample reader",
+            scene(vec![eligible(textured_draw(2, 0.0, 1.0)), reader_draw()]),
+        ),
+        (
+            "depth survives the split",
+            scene(vec![draw([1.0, 0.0, 0.0, 1.0]), equal_reader]),
+        ),
+    ];
+    let shapes: Vec<(&str, RenderScene)> = shapes
+        .into_iter()
+        .enumerate()
+        .map(|(at, (name, shape))| (name, at_addr(shape, 0x1000 + at as u32 * 0x1000)))
+        .collect();
+    for (name, shape) in &shapes {
+        let recorded = guest
+            .execute_scene(shape, clear)
+            .unwrap_or_else(|why| panic!("{name} records: {why:?}"));
+        assert_eq!(
+            recorded,
+            proven_pixels(&device, shape, clear),
+            "{name} pixels"
+        );
+        assert_eq!(guest.frames_held(), 0, "{name} slot released");
     }
-    assert_eq!(guest.scenes_recorded(), 0);
-    assert_eq!(guest.frames_held(), 0);
+    // The depth shape's picture stands yellow whole, so
+    // the equal test passed against the loaded depth.
+    let depth_shape = shapes
+        .iter()
+        .find(|(name, _)| *name == "depth survives the split")
+        .expect("depth shape")
+        .1
+        .clone();
+    let recorded = guest
+        .execute_scene(&at_addr(depth_shape, 0x9000), clear)
+        .expect("depth shape again");
+    assert!(
+        recorded.chunks_exact(4).all(|px| px == [255, 255, 0, 255]),
+        "reader painted through the loaded depth"
+    );
+
+    // Composing onto the retained picture through the
+    // copy: red retained, then a reader alone loads it,
+    // copies it, and reads the copy, standing yellow.
+    let first = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0xa000);
+    guest.execute_scene(&first, clear).expect("retained red");
+    let second = at_addr(scene(vec![reader_draw()]), 0xa000);
+    let recorded = guest
+        .execute_scene(&second, clear)
+        .expect("reader composes through the copy");
+    assert!(
+        recorded.chunks_exact(4).all(|px| px == [255, 255, 0, 255]),
+        "composed copy picture stands yellow whole"
+    );
+    eprintln!("{}", guest.summary());
 }
 
 /// Speed shape, run explicitly: the destination-reader
@@ -244,6 +472,37 @@ fn bench_destination_scene_against_proven() {
     let proven_elapsed = start.elapsed();
     eprintln!(
         "guest destination scene x{rounds}: refounded {:?} ({:?}/scene), \
+         proven {:?} ({:?}/scene); {}",
+        guest_elapsed,
+        guest_elapsed / rounds,
+        proven_elapsed,
+        proven_elapsed / rounds,
+        guest.summary()
+    );
+
+    // The copy split at four samples, same host: the
+    // segment end, whole-attachment copy and
+    // continuation the in-place spelling avoids.
+    let shape = multisampled(over_red(dest_fragment()), true);
+    if guest.execute_scene(&shape, [0.0; 4]).is_err() {
+        eprintln!("guest destination copy bench: refused on this device");
+        return;
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest.execute_scene(&shape, [0.0; 4]).expect("bench guest copy");
+    }
+    let guest_elapsed = start.elapsed();
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        renderer
+            .draw_scene(&device, &shape, [0.0; 4])
+            .expect("bench proven copy");
+    }
+    let proven_elapsed = start.elapsed();
+    eprintln!(
+        "guest destination copy scene x{rounds}: refounded {:?} ({:?}/scene), \
          proven {:?} ({:?}/scene); {}",
         guest_elapsed,
         guest_elapsed / rounds,

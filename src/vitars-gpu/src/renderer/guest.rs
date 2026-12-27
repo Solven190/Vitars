@@ -20,7 +20,9 @@
 //! cull, two vec4-float attributes, no memory or store
 //! windows, a destination read served in place as the
 //! colour attachment's own input attachment where the
-//! `input` gate allows (single-sample; the dual-source
+//! `input` gate allows and by the copy split where it
+//! denies (multisampled, the opt-out knob, a format or
+//! limit short of the in-place spelling; the dual-source
 //! and recovered-blend lowerings blend in the unit and
 //! read nothing), and at most one fragment
 //! sampler bound to a single-level RGBA8 texture. The
@@ -177,6 +179,11 @@ pub struct GuestRecorder {
     uniforms: UniformRing,
     clip: ClipFeed,
     dest_memo: Vec<DestMemo>,
+    /// Test seam: deny the in-place spelling whole, as
+    /// the opt-out knob does, so the copy split records
+    /// at one sample beside the multisampled shapes.
+    #[cfg(test)]
+    force_dest_copy: bool,
     scenes_recorded: u64,
     draws_recorded: u64,
     scenes_refused: u64,
@@ -201,6 +208,13 @@ impl GuestRecorder {
         Ok(Self::over(Recorder::open()?))
     }
 
+    /// Deny the in-place destination spelling whole in
+    /// tests, as the opt-out knob does on a device.
+    #[cfg(test)]
+    pub(crate) fn force_dest_copy(&mut self) {
+        self.force_dest_copy = true;
+    }
+
     fn over(recorder: Recorder) -> Self {
         Self {
             recorder,
@@ -211,6 +225,8 @@ impl GuestRecorder {
             uniforms: UniformRing::default(),
             clip: ClipFeed::default(),
             dest_memo: Vec::new(),
+            #[cfg(test)]
+            force_dest_copy: false,
             scenes_recorded: 0,
             draws_recorded: 0,
             scenes_refused: 0,
@@ -514,6 +530,10 @@ impl GuestRecorder {
             || self.recorder.dest_input_format_offered(),
             || true,
         );
+        #[cfg(test)]
+        if self.force_dest_copy {
+            dest_input = false;
+        }
         if dest_input {
             dest_input = false;
             for draw in &scene.draws {
@@ -895,14 +915,13 @@ impl GuestRecorder {
         {
             return Err(unsupported("sampler is not a plain 2D unit 0"));
         }
-        // The destination verdicts by name, then this
-        // slice's boundary: a reader the gate denied
-        // (multisampled, the opt-out knob, a format or
-        // limit short of the in-place spelling) is
-        // served by a split-and-copy pass the proven
-        // renderer records and this shape does not yet,
-        // so it refuses whole named rather than reading
-        // a guessed surface.
+        // The destination verdicts by name. A reader the
+        // gate denied (multisampled, the opt-out knob, a
+        // format or limit short of the in-place spelling)
+        // takes the copy split, where the device serves
+        // the copy whole at this sample count; where it
+        // cannot, the destination family refuses by name
+        // rather than reading a guessed surface.
         let needs_dest = linked.reads_dest_color;
         judge_destination(&DestVerdict {
             depth_only: false,
@@ -919,12 +938,13 @@ impl GuestRecorder {
             reason: refusal.reason,
             detail: format!("destination detail {}", refusal.detail),
         })?;
-        if needs_dest && !dest_input {
-            return Err(unsupported(if samples > 1 {
-                "multisampled destination read copy is not recorded yet"
-            } else {
-                "destination read copy split is not recorded yet"
-            }));
+        if needs_dest && !dest_input && !self.recorder.dest_copy_offered(samples) {
+            return Err(GuestError::Refused {
+                reason: IneligibleReason::DestinationBlend,
+                detail: format!(
+                    "colour format does not copy a destination read at {samples} samples"
+                ),
+            });
         }
         let bindings = guest_bindings(&BindingShape {
             vertex_sa_lanes: linked.vertex_bindings.sa_lane_count,

@@ -25,8 +25,13 @@
 //! here; `guest_surface` owns the retained images and
 //! this file records the seed, expansion and copy work
 //! around the pass, the destination descriptor naming
-//! the colour view in the general layout and the
-//! by-region reader barrier before each reader draw.
+//! the colour view in the general layout with the
+//! by-region reader barrier before each in-place
+//! reader draw, and the copy split a denied reader
+//! takes: the segment ends, the colour attachment
+//! copies whole into its sampled image, and a
+//! continuation pass loads colour and depth for the
+//! reader and the draws after it.
 //! Depth load or store to guest memory is not spelled
 //! yet.
 //!
@@ -525,8 +530,10 @@ impl Recorder {
                 descriptor_count: (draws * 3).max(1),
             },
             vk::DescriptorPoolSize {
+                // A bound texture and a copied destination
+                // can stand in one draw.
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: draws.max(1),
+                descriptor_count: (draws * 2).max(1),
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -559,7 +566,7 @@ impl Recorder {
         let mut objects: Vec<GuestObjects> = Vec::new();
         let mut built = Ok(());
         for draw in &plan.draws {
-            match self.guest_objects(pool, plan, pass, attachments.colour_view, draw) {
+            match self.guest_objects(pool, plan, pass, &attachments, draw) {
                 Ok(built_draw) => objects.push(built_draw),
                 Err(why) => {
                     built = Err(why);
@@ -614,7 +621,7 @@ impl Recorder {
         pool: vk::DescriptorPool,
         plan: &GuestScenePlan,
         pass: vk::RenderPass,
-        colour_view: vk::ImageView,
+        attachments: &GuestAttachments,
         draw: &GuestDrawPlan,
     ) -> Result<GuestObjects, RecorderError> {
         let pipeline = self.guest_pipeline(plan, pass, draw)?;
@@ -658,20 +665,36 @@ impl Recorder {
         uniform(self, sets[1], &draw.frag_sa)?;
         uniform(self, sets[3], &draw.clip_block)?;
         if draw.needs_dest {
-            // The destination in place: the colour
-            // attachment's own view, in the general
-            // layout both references spell.
+            // The destination as the plan serves it: in
+            // place, the colour attachment's own view in
+            // the general layout both references spell;
+            // split, the sampled copy the segment before
+            // this draw lands in, read in the shader-read
+            // layout the copy barrier leaves it in.
+            let (view, layout, kind) = if plan.dest_input {
+                (
+                    attachments.colour_view,
+                    judged_layout(PassSpelling::judge(true).dest_descriptor_layout),
+                    vk::DescriptorType::INPUT_ATTACHMENT,
+                )
+            } else {
+                (
+                    attachments
+                        .dest_copy_view
+                        .expect("copy-split reader stands a copy image"),
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                )
+            };
             let image_info = [vk::DescriptorImageInfo::default()
-                .image_view(colour_view)
-                .image_layout(judged_layout(
-                    PassSpelling::judge(plan.dest_input).dest_descriptor_layout,
-                ))];
+                .image_view(view)
+                .image_layout(layout)];
             unsafe {
                 self.device.update_descriptor_sets(
                     &[vk::WriteDescriptorSet::default()
                         .dst_set(sets[3])
                         .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+                        .descriptor_type(kind)
                         .image_info(&image_info)],
                     &[],
                 );
@@ -727,6 +750,142 @@ impl Recorder {
             geometry,
             texture,
         })
+    }
+
+    /// Begin one guest pass segment: the first segment
+    /// clears or loads as the plan judged, a continuation
+    /// segment loads colour and depth where the segment
+    /// before the destination copy left them. The clear
+    /// values ride both spellings; a loading attachment
+    /// never reads its own.
+    fn begin_guest_segment(
+        &mut self,
+        pass: vk::RenderPass,
+        framebuffer: vk::Framebuffer,
+        width: u32,
+        height: u32,
+        clears: &[vk::ClearValue],
+    ) -> Result<(), RecorderError> {
+        unsafe {
+            self.device.cmd_begin_render_pass(
+                self.render,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(pass)
+                    .framebuffer(framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D { width, height },
+                    })
+                    .clear_values(clears),
+                vk::SubpassContents::INLINE,
+            );
+        }
+        self.scene.begin_pass()?;
+        Ok(())
+    }
+
+    /// The destination copy between segments: the colour
+    /// attachment whole, at its sample count, into the
+    /// sampled image the reader binds, then the
+    /// attachment back to its optimal layout for the
+    /// continuation pass to load. `copy_layout` is where
+    /// the copy image stands (undefined before its first
+    /// copy, shader-read after). Depth and resolve images
+    /// are untouched: depth keeps its attachment layout
+    /// across the split and the resolve is overwritten
+    /// by the next segment.
+    fn copy_destination(
+        &mut self,
+        plan: &GuestScenePlan,
+        attachments: &GuestAttachments,
+        copy_layout: vk::ImageLayout,
+    ) {
+        let copy_image = attachments
+            .dest_copy_image
+            .expect("copy-split reader stands a copy image");
+        let barrier = |image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(from)
+                .new_layout(to)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(colour_range())
+        };
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.render,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[
+                    barrier(
+                        attachments.colour_image,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    )
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+                    barrier(copy_image, copy_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+                ],
+            );
+            self.device.cmd_copy_image(
+                self.render,
+                attachments.colour_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                copy_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .dst_subresource(layers)
+                    .extent(vk::Extent3D {
+                        width: plan.width,
+                        height: plan.height,
+                        depth: 1,
+                    })],
+            );
+            self.device.cmd_pipeline_barrier(
+                self.render,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[
+                    barrier(
+                        copy_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    )
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                    barrier(
+                        attachments.colour_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    )
+                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .dst_access_mask(
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    ),
+                ],
+            );
+        }
     }
 
     fn record_guest(
@@ -1055,41 +1214,61 @@ impl Recorder {
             unsafe {
                 self.device
                     .begin_command_buffer(self.render, &vk::CommandBufferBeginInfo::default())?;
-                let mut clears = vec![vk::ClearValue {
-                    color: vk::ClearColorValue {
-                        float32: plan.clear,
-                    },
-                }];
-                if let Some(depth) = &plan.depth {
-                    clears.push(vk::ClearValue {
-                        depth_stencil: vk::ClearDepthStencilValue {
-                            depth: depth.clear_depth,
-                            stencil: depth.clear_stencil,
-                        },
-                    });
-                }
-                if plan.samples > 1 && !plan.raw {
-                    // The resolve overwrites every texel;
-                    // its clear value is never read.
-                    clears.push(vk::ClearValue {
-                        color: vk::ClearColorValue { float32: [0.0; 4] },
-                    });
-                }
-                self.device.cmd_begin_render_pass(
-                    self.render,
-                    &vk::RenderPassBeginInfo::default()
-                        .render_pass(attachments.pass)
-                        .framebuffer(attachments.framebuffer)
-                        .render_area(vk::Rect2D {
-                            offset: vk::Offset2D { x: 0, y: 0 },
-                            extent: vk::Extent2D { width, height },
-                        })
-                        .clear_values(&clears),
-                    vk::SubpassContents::INLINE,
-                );
             }
-            self.scene.begin_pass()?;
+            let mut clears = vec![vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: plan.clear,
+                },
+            }];
+            if let Some(depth) = &plan.depth {
+                clears.push(vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: depth.clear_depth,
+                        stencil: depth.clear_stencil,
+                    },
+                });
+            }
+            if plan.samples > 1 && !plan.raw {
+                // The resolve overwrites every texel;
+                // its clear value is never read.
+                clears.push(vk::ClearValue {
+                    color: vk::ClearColorValue { float32: [0.0; 4] },
+                });
+            }
+            self.begin_guest_segment(
+                attachments.pass,
+                attachments.framebuffer,
+                width,
+                height,
+                &clears,
+            )?;
+            let mut copy_layout = vk::ImageLayout::UNDEFINED;
             for (draw, object) in plan.draws.iter().zip(objects) {
+                if draw.needs_dest && !plan.dest_input {
+                    // The copy split: end the segment, copy
+                    // the colour the draws before this
+                    // reader wrote whole, and resume loading
+                    // colour and depth, so the reader reads
+                    // the copy while writing the attachment
+                    // it came from. A reader first in the
+                    // scene copies the clear or loaded
+                    // picture the empty first segment left.
+                    unsafe {
+                        self.device.cmd_end_render_pass(self.render);
+                    }
+                    self.scene.end_pass()?;
+                    self.copy_destination(plan, attachments, copy_layout);
+                    copy_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                    self.begin_guest_segment(
+                        attachments
+                            .continuation_pass
+                            .expect("copy-split reader stands a continuation pass"),
+                        attachments.framebuffer,
+                        width,
+                        height,
+                        &clears,
+                    )?;
+                }
                 if let Some(barrier) = reader_barrier(draw.needs_dest, plan.dest_input) {
                     // The colour earlier draws wrote, in
                     // tile memory, ordered before this

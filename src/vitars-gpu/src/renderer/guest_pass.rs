@@ -15,8 +15,12 @@
 //! stands in place where the plan names it: the colour
 //! attachment is its own input attachment in the
 //! general layout under the self-dependency `input`
-//! judges. Depth load or store to guest memory is not
-//! spelled here.
+//! judges. A reader the gate denies splits the pass
+//! instead: the colour attachment stores whole, copies
+//! into a sampled image at its own sample count, and a
+//! continuation pass loads colour and depth where the
+//! segment before it left them. Depth load or store to
+//! guest memory is not spelled here.
 
 use std::sync::Arc;
 
@@ -68,7 +72,8 @@ pub struct GuestDrawPlan {
     /// The fragment reads the destination colour the
     /// pass is writing, served in place as the colour
     /// attachment's own input attachment where the
-    /// scene's `dest_input` stands. A dual-source or
+    /// scene's `dest_input` stands, and by the copy
+    /// split where it does not. A dual-source or
     /// recovered-blend lowering reads nothing here: the
     /// blend unit serves it and this stands false.
     pub needs_dest: bool,
@@ -117,8 +122,8 @@ pub struct GuestScenePlan {
     /// attachment is its own input attachment in the
     /// general layout, with the self-dependency and
     /// reader barrier the `input` judgement spells.
-    /// Single-sample only; a reader the gate denies
-    /// refuses whole upstream rather than copying.
+    /// Single-sample only; a reader where this stands
+    /// false takes the copy split instead.
     pub dest_input: bool,
     pub depth: Option<GuestDepthPlan>,
     pub draws: Vec<GuestDrawPlan>,
@@ -130,6 +135,17 @@ impl GuestScenePlan {
     /// otherwise.
     pub fn stored_extent(&self) -> (u32, u32) {
         (self.colour_key.width, self.colour_key.height)
+    }
+
+    /// Whether a destination reader takes the copy
+    /// split: a draw reads the destination and the
+    /// in-place spelling does not stand, so recording
+    /// ends the segment before that draw, copies the
+    /// colour attachment whole into a sampled image at
+    /// the scene's sample count, and resumes in a
+    /// continuation pass loading colour and depth.
+    pub fn dest_copy(&self) -> bool {
+        !self.dest_input && self.draws.iter().any(|draw| draw.needs_dest)
     }
 }
 
@@ -227,7 +243,7 @@ pub fn judge_guest_plan(
                 !state.depth.test_enable && !state.depth.write_enable && !state.stencil.test_enable
             }
         };
-        if !depth_spelled || state.blend.is_none() || (draw.needs_dest && !plan.dest_input) {
+        if !depth_spelled || state.blend.is_none() {
             return Err(PlanRefusal::GuestShape);
         }
         if draw.words.is_empty()
@@ -274,6 +290,8 @@ pub(super) struct GuestPass {
     pub(super) load_depth: bool,
     pub(super) store_depth: bool,
     pub(super) dest_input: bool,
+    pub(super) dest_copy: bool,
+    pub(super) continuation: bool,
     pub(super) pass: vk::RenderPass,
 }
 
@@ -442,6 +460,22 @@ impl Recorder {
         )
     }
 
+    /// Whether the colour format serves the destination
+    /// copy at `samples` whole: the attachment the copy
+    /// reads carries colour-attachment and transfer-source
+    /// use at that count, and the sampled image it lands
+    /// in carries sampled and transfer-destination use at
+    /// that count, so a multisampled reader reads its own
+    /// sample and a single-sample reader the texel.
+    pub(crate) fn dest_copy_offered(&self, samples: u32) -> bool {
+        let offered = |usage: vk::ImageUsageFlags| {
+            self.image_sample_counts(super::FORMAT, usage)
+                .is_some_and(|mask| mask & (1 << samples) != 0)
+        };
+        offered(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+            && offered(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+    }
+
     /// Whether one depth format transfers both ways at
     /// `samples`, as a hand-off copy between retained and
     /// transient images needs.
@@ -488,26 +522,39 @@ impl Recorder {
     pub(super) fn guest_pass(
         &mut self,
         plan: &GuestScenePlan,
+        continuation: bool,
     ) -> Result<vk::RenderPass, RecorderError> {
         let depth_format = plan.depth.map(|depth| depth.format);
-        let load_depth = plan.depth.is_some_and(|depth| depth.load_served);
-        let store_depth = plan.depth.is_some_and(|depth| depth.store.is_some());
+        // A continuation segment loads colour and depth
+        // exactly where the segment before the copy left
+        // them, and every segment of a copy-split scene
+        // stores both whole, so the copy and the resume
+        // read what the draws before them wrote; the
+        // resolve still overwrites its picture each
+        // segment and the last segment's stands.
+        let load_colour = plan.load_colour || continuation;
+        let load_depth = (continuation && depth_format.is_some())
+            || plan.depth.is_some_and(|depth| depth.load_served);
+        let store_depth = (plan.dest_copy() && depth_format.is_some())
+            || plan.depth.is_some_and(|depth| depth.store.is_some());
         if let Some(held) = self.guest_passes.iter().find(|held| {
             held.samples == plan.samples
                 && held.depth_format == depth_format
                 && held.raw == plan.raw
-                && held.load_colour == plan.load_colour
+                && held.load_colour == load_colour
                 && held.load_depth == load_depth
                 && held.store_depth == store_depth
                 && held.dest_input == plan.dest_input
+                && held.dest_copy == plan.dest_copy()
+                && held.continuation == continuation
         }) {
             return Ok(held.pass);
         }
         let colour = colour_attachments(
             plan.samples,
-            plan.load_colour,
+            load_colour,
             true,
-            plan.raw,
+            plan.raw || plan.dest_copy(),
             false,
             depth_format.is_none(),
         )
@@ -643,10 +690,12 @@ impl Recorder {
             samples: plan.samples,
             depth_format,
             raw: plan.raw,
-            load_colour: plan.load_colour,
+            load_colour,
             load_depth,
             store_depth,
             dest_input: plan.dest_input,
+            dest_copy: plan.dest_copy(),
+            continuation,
             pass,
         });
         Ok(pass)
