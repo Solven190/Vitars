@@ -11,53 +11,80 @@
 //! a scene is judged whole, once, before anything records:
 //! eligible scenes record with no further refusal checks, and
 //! a refused scene falls back whole with its first reason
-//! named and counted, exactly as today. No partial scene is
-//! ever recorded, and no file downstream invents a reason.
+//! named and counted. No partial scene is ever recorded, and
+//! no file downstream invents a reason.
 //!
-//! The facts are gathered by the caller from guest state; this
-//! file only judges them, in contract order, so precedence is
-//! one readable list instead of an accident of call order.
-//! That order is this foundation's decision, not a claim about
-//! the old renderer's distributed judgement order: the
-//! dual-run gate compares the refusal name scene by scene,
-//! and any difference is a gate failure fixed by reordering
-//! this list, never silently accepted.
+//! Precedence is an explicit decision of this foundation, and
+//! it is not a claim that the proven renderer judges in this
+//! order: its judgement is distributed over call sites, where
+//! ResourceLimit can fire early and DiagnosticKnob fires
+//! before TargetMsaa, so a scene refusing under two families
+//! can be named differently there. This file judges in
+//! refusal-contract order, one readable list. The dual-run
+//! gate compares the refusal name scene by scene against the
+//! proven renderer; any difference is a gate failure, fixed by
+//! reordering this list to the proven precedence, never
+//! silently accepted and never claimed away.
+//!
+//! Facts carry their log detail. A fact is `None` when its
+//! family does not refuse, and `Some(detail)` when it does,
+//! where the detail word is the value the refusal log spells
+//! (the offending format, count, address or knob, as the
+//! family defines). Booleans would throw that spelling away
+//! and the log would lose the condition's values.
+//!
+//! Three facts are not knowable before planning: LinkFailed,
+//! ResourceLimit and ChainShape are decided by work planning
+//! itself does. They are named [`LATE_FACTS`], judged by
+//! [`judge_final`] after planning gathers them, and excluded
+//! from [`judge_early`], which answers only what is knowable
+//! before planning starts. A scene eligible early can still
+//! refuse late; a scene refused early never reaches planning.
 
-use crate::vulkan::refusal::{record_refusal, IneligibleReason, RefusalCounts};
+use crate::vulkan::refusal::{IneligibleReason, RefusalCounts, record_refusal};
 
 /// Everything the judgement reads, one fact per refusal
-/// family, gathered before recording begins. A fact is `true`
-/// when that family would refuse the scene.
+/// family. `Some(detail)` refuses under that family and
+/// carries the detail word its log record spells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SceneFacts {
-    pub no_target: bool,
-    pub target_msaa: bool,
-    pub depth_load: bool,
-    pub draw_without_gxp: bool,
-    pub primitive: bool,
-    pub memory_window: bool,
-    pub store_window: bool,
-    pub vertex_sampler: bool,
-    pub destination_blend: bool,
-    pub link_failed: bool,
-    pub clip_fixup: bool,
-    pub attribute: bool,
-    pub index: bool,
-    pub texture: bool,
-    pub sampler_state: bool,
-    pub blend_state: bool,
-    pub stencil_state: bool,
-    pub viewport: bool,
-    pub diagnostic_knob: bool,
-    pub resource_limit: bool,
-    pub chain_shape: bool,
+    pub no_target: Option<u64>,
+    pub target_msaa: Option<u64>,
+    pub depth_load: Option<u64>,
+    pub draw_without_gxp: Option<u64>,
+    pub primitive: Option<u64>,
+    pub memory_window: Option<u64>,
+    pub store_window: Option<u64>,
+    pub vertex_sampler: Option<u64>,
+    pub destination_blend: Option<u64>,
+    pub link_failed: Option<u64>,
+    pub clip_fixup: Option<u64>,
+    pub attribute: Option<u64>,
+    pub index: Option<u64>,
+    pub texture: Option<u64>,
+    pub sampler_state: Option<u64>,
+    pub blend_state: Option<u64>,
+    pub stencil_state: Option<u64>,
+    pub viewport: Option<u64>,
+    pub diagnostic_knob: Option<u64>,
+    pub resource_limit: Option<u64>,
+    pub chain_shape: Option<u64>,
 }
+
+/// The families whose facts planning itself decides. Early
+/// judgement cannot read them; final judgement must.
+pub const LATE_FACTS: [IneligibleReason; 3] = [
+    IneligibleReason::LinkFailed,
+    IneligibleReason::ResourceLimit,
+    IneligibleReason::ChainShape,
+];
 
 impl SceneFacts {
     /// The facts in refusal-contract order, paired with the
     /// family each one refuses under. This list is the
-    /// precedence: the first true fact is the scene's reason.
-    fn in_contract_order(&self) -> [(bool, IneligibleReason); 21] {
+    /// precedence decision the module documentation names:
+    /// the first refusing fact is the scene's reason.
+    fn in_contract_order(&self) -> [(Option<u64>, IneligibleReason); 21] {
         use IneligibleReason as R;
         [
             (self.no_target, R::NoTarget),
@@ -83,26 +110,54 @@ impl SceneFacts {
             (self.chain_shape, R::ChainShape),
         ]
     }
+
+    fn judge(&self, include_late: bool) -> Verdict {
+        for (fact, reason) in self.in_contract_order() {
+            if !include_late && LATE_FACTS.contains(&reason) {
+                continue;
+            }
+            if let Some(detail) = fact {
+                return Verdict::Refused { reason, detail };
+            }
+        }
+        Verdict::Eligible
+    }
 }
 
 /// The verdict for one scene. Eligible records; refused falls
-/// back whole under its first reason.
+/// back whole under its first reason, with the detail word
+/// the refusal log spells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Eligible,
-    Refused(IneligibleReason),
+    Refused {
+        reason: IneligibleReason,
+        detail: u64,
+    },
 }
 
-/// Judge one scene whole. Pure: counting is the caller's, so
-/// the same facts always answer the same verdict and a
-/// dual-run comparison can replay them.
-pub fn judge(facts: &SceneFacts) -> Verdict {
-    for (refuses, reason) in facts.in_contract_order() {
-        if refuses {
-            return Verdict::Refused(reason);
+impl Verdict {
+    pub fn reason(&self) -> Option<IneligibleReason> {
+        match self {
+            Verdict::Eligible => None,
+            Verdict::Refused { reason, .. } => Some(*reason),
         }
     }
-    Verdict::Eligible
+}
+
+/// Judge what is knowable before planning: every family
+/// except [`LATE_FACTS`]. Eligible here means planning may
+/// start, not that the scene will record.
+pub fn judge_early(facts: &SceneFacts) -> Verdict {
+    facts.judge(false)
+}
+
+/// Judge the whole scene once planning has gathered the late
+/// facts. Pure: counting is the caller's, so the same facts
+/// always answer the same verdict and a dual-run comparison
+/// can replay them.
+pub fn judge_final(facts: &SceneFacts) -> Verdict {
+    facts.judge(true)
 }
 
 /// The running tally a frame log reads: scenes judged,
@@ -119,12 +174,15 @@ impl EligibilityLedger {
         Self::default()
     }
 
+    /// Count one final verdict. Early verdicts are not
+    /// counted: a scene is counted once, under its final
+    /// reason, exactly as the refusal contract counts it.
     pub fn judge_and_count(&mut self, facts: &SceneFacts) -> Verdict {
         self.judged += 1;
-        let verdict = judge(facts);
+        let verdict = judge_final(facts);
         match verdict {
             Verdict::Eligible => self.eligible += 1,
-            Verdict::Refused(reason) => record_refusal(&mut self.refusals, reason),
+            Verdict::Refused { reason, .. } => record_refusal(&mut self.refusals, reason),
         }
         verdict
     }
@@ -147,80 +205,129 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_clean_scene_is_eligible() {
-        assert_eq!(judge(&SceneFacts::default()), Verdict::Eligible);
+    fn a_clean_scene_is_eligible_early_and_final() {
+        assert_eq!(judge_early(&SceneFacts::default()), Verdict::Eligible);
+        assert_eq!(judge_final(&SceneFacts::default()), Verdict::Eligible);
     }
 
     #[test]
-    fn the_first_family_in_contract_order_is_the_reason() {
+    fn the_first_family_in_contract_order_is_the_reason_with_its_detail() {
         let facts = SceneFacts {
-            texture: true,
-            store_window: true,
-            no_target: true,
+            texture: Some(0x44),
+            store_window: Some(0x1000),
+            no_target: Some(0),
             ..SceneFacts::default()
         };
         assert_eq!(
-            judge(&facts),
-            Verdict::Refused(IneligibleReason::NoTarget)
+            judge_final(&facts),
+            Verdict::Refused {
+                reason: IneligibleReason::NoTarget,
+                detail: 0
+            }
         );
         let facts = SceneFacts {
-            no_target: false,
+            no_target: None,
             ..facts
         };
         assert_eq!(
-            judge(&facts),
-            Verdict::Refused(IneligibleReason::StoreWindow)
+            judge_final(&facts),
+            Verdict::Refused {
+                reason: IneligibleReason::StoreWindow,
+                detail: 0x1000
+            }
+        );
+    }
+
+    #[test]
+    fn late_facts_refuse_only_at_final_judgement() {
+        // LinkFailed, ResourceLimit and ChainShape are decided
+        // by planning: early judgement must not read them, and
+        // final judgement must.
+        for facts in [
+            SceneFacts {
+                link_failed: Some(9),
+                ..SceneFacts::default()
+            },
+            SceneFacts {
+                resource_limit: Some(9),
+                ..SceneFacts::default()
+            },
+            SceneFacts {
+                chain_shape: Some(9),
+                ..SceneFacts::default()
+            },
+        ] {
+            assert_eq!(judge_early(&facts), Verdict::Eligible);
+            assert!(matches!(judge_final(&facts), Verdict::Refused { .. }));
+        }
+        // An early refusal still wins over a late fact in
+        // contract order, and early judgement names it.
+        let facts = SceneFacts {
+            texture: Some(1),
+            resource_limit: Some(2),
+            ..SceneFacts::default()
+        };
+        assert_eq!(
+            judge_early(&facts).reason(),
+            Some(IneligibleReason::Texture)
+        );
+        assert_eq!(
+            judge_final(&facts).reason(),
+            Some(IneligibleReason::Texture)
         );
     }
 
     #[test]
     fn every_family_refuses_under_its_own_name() {
-        // One scene per family, built by flipping one fact at a
+        // One scene per family, built by setting one fact at a
         // time in contract order: the list and the enum cannot
         // drift apart without this failing.
         let setters: [fn(&mut SceneFacts); 21] = [
-            |f| f.no_target = true,
-            |f| f.target_msaa = true,
-            |f| f.depth_load = true,
-            |f| f.draw_without_gxp = true,
-            |f| f.primitive = true,
-            |f| f.memory_window = true,
-            |f| f.store_window = true,
-            |f| f.vertex_sampler = true,
-            |f| f.destination_blend = true,
-            |f| f.link_failed = true,
-            |f| f.clip_fixup = true,
-            |f| f.attribute = true,
-            |f| f.index = true,
-            |f| f.texture = true,
-            |f| f.sampler_state = true,
-            |f| f.blend_state = true,
-            |f| f.stencil_state = true,
-            |f| f.viewport = true,
-            |f| f.diagnostic_knob = true,
-            |f| f.resource_limit = true,
-            |f| f.chain_shape = true,
+            |f| f.no_target = Some(1),
+            |f| f.target_msaa = Some(1),
+            |f| f.depth_load = Some(1),
+            |f| f.draw_without_gxp = Some(1),
+            |f| f.primitive = Some(1),
+            |f| f.memory_window = Some(1),
+            |f| f.store_window = Some(1),
+            |f| f.vertex_sampler = Some(1),
+            |f| f.destination_blend = Some(1),
+            |f| f.link_failed = Some(1),
+            |f| f.clip_fixup = Some(1),
+            |f| f.attribute = Some(1),
+            |f| f.index = Some(1),
+            |f| f.texture = Some(1),
+            |f| f.sampler_state = Some(1),
+            |f| f.blend_state = Some(1),
+            |f| f.stencil_state = Some(1),
+            |f| f.viewport = Some(1),
+            |f| f.diagnostic_knob = Some(1),
+            |f| f.resource_limit = Some(1),
+            |f| f.chain_shape = Some(1),
         ];
         for (slot, set) in setters.iter().enumerate() {
             let mut facts = SceneFacts::default();
             set(&mut facts);
             assert_eq!(
-                judge(&facts),
-                Verdict::Refused(IneligibleReason::ALL[slot]),
+                judge_final(&facts),
+                Verdict::Refused {
+                    reason: IneligibleReason::ALL[slot],
+                    detail: 1
+                },
                 "slot {slot}"
             );
         }
     }
 
     #[test]
-    fn the_ledger_counts_each_scene_once() {
+    fn the_ledger_counts_each_scene_once_under_its_final_reason() {
         let mut ledger = EligibilityLedger::new();
         assert_eq!(
             ledger.judge_and_count(&SceneFacts::default()),
             Verdict::Eligible
         );
         let refused = SceneFacts {
-            texture: true,
+            texture: Some(3),
             ..SceneFacts::default()
         };
         ledger.judge_and_count(&refused);

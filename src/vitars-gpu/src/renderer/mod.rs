@@ -15,37 +15,53 @@
 //!   identity, eligibility judged once, no per-draw
 //!   allocation. It is GPL and Vitars is MIT, so no code,
 //!   tables or assets come from it;
-//! - the old renderer stays the default and wgpu stays the
-//!   fallback until dual-run pixel and refusal comparison on
-//!   lavapipe, speed measurement old against new, and phone
-//!   proof on the Samsung A15 all pass. The swap that deletes
-//!   the old tree is one commit, after those gates;
+//! - the entry path today, stated correctly: direct Vulkan
+//!   is the Android default, wgpu is the first fallback tier
+//!   and the software path serves refused chains. The proven
+//!   direct-Vulkan renderer stays that default, and wgpu
+//!   stays fallback, until dual-run pixel and refusal
+//!   comparison on lavapipe, speed measurement old against
+//!   new, and phone proof on the Samsung A15 all pass. The
+//!   swap that deletes the old tree (the `vulkan/` and `gxm`
+//!   shell tree, the largest deletion at the swap, after its
+//!   tests are re-homed) is one commit, after those gates;
 //! - every file here owns one lifetime and stays inside the
 //!   size budget the design document sets. A file that wants
 //!   to grow past it is split by responsibility, never by
 //!   ladder step, and the file count is reported, not hidden.
 //!
-//! Landed so far, the foundation the rest stands on:
-//! `frame_ring` (slots in flight, fence-gated rewind,
-//! allocation counting), `surface_index` (retained surfaces by
-//! guest address range), `pipeline_key` (identity as a hash of
-//! truncated baked state) and `eligibility` (whole-scene
-//! judgement once, in refusal-contract order). None of it is
-//! wired into the Android frame loop yet: the shipped default
-//! is still the old renderer, and this module changes nothing
-//! a phone can see until the gates above say otherwise.
+//! Landed so far: `core` (ownership spine: device generation
+//! and chain phase as a state machine, replacing the pending
+//! boolean), `frame_ring` (slots in flight, fence-gated
+//! rewind, generation-carrying handles, abandon), `device`
+//! (candidate, queue and feature-gate judgement as pure
+//! decisions), `surface_index` (retained surfaces by guest
+//! address range, overflow-bounded), `surface_cache` and
+//! `texture_cache` (identity proof, cap, ageing and miss
+//! accounting), `pipeline_key` (identity as a hash of the
+//! full baked state) and `eligibility` (whole-scene judgement
+//! once, facts carrying their log detail, late facts named).
+//! None of it is wired into the Android frame loop yet: the
+//! shipped default is still the proven direct-Vulkan
+//! renderer, and this module changes nothing a phone can see
+//! until the gates above say otherwise.
 
+pub mod core;
+pub mod device;
 pub mod eligibility;
 pub mod frame_ring;
 pub mod pipeline_key;
+pub mod surface_cache;
 pub mod surface_index;
+pub mod texture_cache;
 
-/// Which renderer a run selects. The old renderer is the
-/// default until the swap gate; the refounded one is opt-in
-/// for dual-run comparison and is never selected silently.
+/// Which renderer a run selects. The proven direct-Vulkan
+/// renderer is the Android default until the swap gate; the
+/// refounded one is opt-in for dual-run comparison and is
+/// never selected silently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RendererChoice {
-    Old,
+    Proven,
     Refounded,
 }
 
@@ -55,18 +71,22 @@ pub enum RendererChoice {
 pub fn select_renderer(value: Option<&str>) -> RendererChoice {
     match value {
         Some("refounded") => RendererChoice::Refounded,
-        _ => RendererChoice::Old,
+        _ => RendererChoice::Proven,
     }
 }
 
-/// The foundation state one renderer instance owns: the frame
-/// ring, the surface index and the eligibility ledger. Device,
-/// caches and recording join it file by file; nothing outside
-/// this struct owns Vulkan objects in the finished renderer.
+/// The foundation state one renderer instance owns: the
+/// ownership spine, the decided device, the frame ring, the
+/// surface and texture caches and the eligibility ledger.
+/// Recording joins it file by file; nothing outside this
+/// struct owns Vulkan objects in the finished renderer.
 #[derive(Debug, Default)]
 pub struct Foundation {
+    pub core: core::Core,
+    pub device: Option<device::DeviceDecision>,
     pub frames: frame_ring::FrameRing,
-    pub surfaces: surface_index::SurfaceIndex,
+    pub surfaces: surface_cache::SurfaceCache,
+    pub textures: texture_cache::TextureCache,
     pub eligibility: eligibility::EligibilityLedger,
 }
 
@@ -76,10 +96,10 @@ mod tests {
 
     #[test]
     fn only_the_exact_opt_in_selects_the_refounded_renderer() {
-        assert_eq!(select_renderer(None), RendererChoice::Old);
-        assert_eq!(select_renderer(Some("")), RendererChoice::Old);
-        assert_eq!(select_renderer(Some("new")), RendererChoice::Old);
-        assert_eq!(select_renderer(Some("Refounded")), RendererChoice::Old);
+        assert_eq!(select_renderer(None), RendererChoice::Proven);
+        assert_eq!(select_renderer(Some("")), RendererChoice::Proven);
+        assert_eq!(select_renderer(Some("new")), RendererChoice::Proven);
+        assert_eq!(select_renderer(Some("Refounded")), RendererChoice::Proven);
         assert_eq!(
             select_renderer(Some("refounded")),
             RendererChoice::Refounded
@@ -87,10 +107,14 @@ mod tests {
     }
 
     #[test]
-    fn the_foundation_starts_empty_and_old_by_default() {
+    fn the_foundation_starts_empty_and_proven_by_default() {
         let foundation = Foundation::default();
+        assert_eq!(foundation.core.phase(), core::ChainPhase::Idle);
+        assert!(foundation.device.is_none());
         assert_eq!(foundation.frames.in_flight(), 0);
+        assert_eq!(foundation.frames.held(), 0);
         assert!(foundation.surfaces.is_empty());
+        assert!(foundation.textures.is_empty());
         assert_eq!(foundation.eligibility.judged(), 0);
     }
 }

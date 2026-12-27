@@ -5,6 +5,17 @@ This document is the binding plan for that work. Code follows it; where
 code and this document disagree, one of them is fixed in the same commit
 that notices.
 
+Superseded in part, 2026-12-27: the gate narrative below the
+restart section describes the rejected move-based restructure
+and the entry path as it was then understood. Where it says
+the old renderer is the default, it is stale: direct Vulkan
+is the Android default today, wgpu is the first fallback tier
+and the software path serves refused chains. The restart
+section at the end of this document is binding where the two
+disagree; the earlier sections stand as the record of how the
+work got here, and as the refusal, surface, texture, pipeline
+and SPIR-V contracts the refoundation must preserve.
+
 ## Decision
 
 The direct Vulkan renderer is rebuilt from zero, in one big commit,
@@ -1230,23 +1241,59 @@ The refoundation restarts from zero in
   against new on the same workload, workspace Clippy at CI
   scope, review more than once before pushing. A build that
   fails CI is not pushed past; the failure is fixed first.
-- The old renderer stays default and wgpu stays fallback
-  until the gates pass. The swap is one big commit deleting
-  the old tree and its excess files; phone proof on the
-  Samsung A15 follows before anything else is removed.
+- The proven direct-Vulkan renderer stays the Android
+  default (wgpu the first fallback tier, the software path
+  serving refused chains) until the gates pass. The swap is
+  one big commit deleting the old tree and its excess files:
+  the `vulkan/` and `gxm` shell tree, 168 files of which 149
+  are shells, is the largest deletion at the swap, after its
+  tests are re-homed. Phone proof on the Samsung A15 follows
+  before anything else is removed.
 - Ready work that is not part of the refoundation is pushed
   to another branch, not deleted.
 
 First foundation landed with this restart, all written
 fresh and none of it wired into the Android loop yet, so
 the shipped default is unchanged and speed gain is zero:
-`frame_ring.rs` (slots in flight, fence-gated rewind,
-per-slot allocation counting), `surface_index.rs` (retained
-surfaces ordered by guest address range, overlap and
-guest-write invalidation without whole-store walks, with a
-bench against the old walk), `pipeline_key.rs` (identity as
-a deterministic hash of truncated baked state, dynamic
-state excluded by construction) and `eligibility.rs`
-(whole-scene judgement once, in refusal-contract order,
-counted in one ledger). Next: device and caches on this
-foundation, then recording, then dual-run.
+`frame_ring.rs`, `surface_index.rs`, `pipeline_key.rs` and
+`eligibility.rs`. An independent review then corrected that
+foundation before anything was built on it, and the device
+and caches slice landed with the corrections: the surface
+index bounds bucketing (a huge or saturating extent stands
+in an overflow list instead of looping over its pages),
+zero-byte ranges overlap and invalidate nothing, emptied
+buckets are deleted, same-range surfaces at another format
+or sample count stay distinguishable by identity, insertion
+never replaces and replacement is said explicitly, and
+retired identities are graveyard work for the owner after
+its fence; frame slot handles carry their acquire
+generation so a stale handle acts on nothing, a recording
+slot can be abandoned, allocations count only while
+recording, and held and in-flight are different numbers;
+the pipeline key carries the full baked field list
+re-derived from the proven renderer (patched program,
+attribute interface, sampler units, memory-window bindings,
+SA lanes, colour masked off, fragment elided, depth clamp,
+two-sided stencil, destination and dual-source blend, the
+depthless shape, per-attribute location and offset, the
+full stencil words), blend constants are baked as in the
+proven renderer (dynamic state is viewport, scissor and
+stencil reference only), and the key buckets a cache lookup;
+eligibility facts carry their log detail, the three facts
+planning itself decides are named late facts judged only at
+final judgement, and precedence in contract order is an
+explicit decision of the foundation, not a claim about the
+proven renderer's distributed order, which the dual-run gate
+compares scene by scene. The surface bench is a synthetic
+best case (the probe shares a page with one entry, the flat
+vector is not the old walk), not old-against-new evidence.
+On that corrected foundation the same slice landed `core.rs`
+(the ownership spine: device generation and chain phase as
+a state machine replacing the pending boolean), `device.rs`
+(candidate, queue and feature-gate judgement as pure
+decisions, capability values read elsewhere), and
+`surface_cache.rs` and `texture_cache.rs` (identity proof
+verdicts, byte cap, ageing, record order and miss accounting
+over the index and descriptor keys), all written fresh, none
+wired into the Android loop, speed gain zero. Next:
+recording on this foundation, then dual-run.
