@@ -93,7 +93,6 @@ pub(super) struct GxmState {
     /// Shared SPIR-V words by program spelling, see
     /// [`CachedSpirv`].
     pub(super) spirv_cache: Vec<CachedSpirv>,
-    pub(super) spirv_index: vitars_platform::fasthash::FxHashMap<(usize, bool, DestInput, bool), usize>,
     /// The shared trivial fragment module an elided
     /// draw binds, null until one first names it.
     /// Destroyed with the state, after the pipelines

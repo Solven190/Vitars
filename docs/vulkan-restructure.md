@@ -547,5 +547,40 @@ the framebuffer cache stays in `pass_cache.rs` with
 the pass shapes it keys; sampled-surface cases and
 materialisation stay with the substitution and
 readback code that owns their types.
-`texture_cache.rs` is next, behind the existing seam
-with the old renderer still the default.
+`texture_cache.rs` landed eighth: the retained
+texture store whole where it was four spellings -
+the cache key, the uploaded image it owns, how an
+entry names the decode it uploaded (identity and a
+weak handle, or pinned bytes where no identity
+proves a later hit), the identity-first lookup that
+never forces a lazy decode the identity answers,
+the byte cap priced on the GPU image alone with
+its ceiling half again, least-recently-used
+eviction sparing the current chain under that
+ceiling, and the miss reasons with the evicted
+ring a miss charges once. The old renderer calls
+it through the texture folder's re-exports, so
+what hits, what uploads, what evicts and what a
+miss is charged to are unchanged, and oracle tests
+pin the cap and ring bound, every key field, the
+miss-reason difference and drain accounting, with
+the retention behaviour itself still pinned by the
+old renderer's texture cache tests. The same
+commit completes the half-landed fast-hash sync
+layer the remote head carried: the sampler index
+initialises as the fast-hash map its declaration
+names, and the texture indexes spell the same
+hasher, so the tree compiles whole again; the
+unused shared-SPIR-V index declaration that layer
+left behind is dropped rather than initialised
+dead, and wiring it is pipeline-cache work.
+Recorded as staying in the old tree: planning a
+texture, staging and recording its upload, the
+images it binds through and the texel spelling its
+formats need stay in the texture folder with the
+types they name; the four emptied old files stay
+as re-export shells until the swap deletes the
+old tree, because push tooling cannot delete them
+in the same commit. `pipeline_cache.rs` is next,
+behind the existing seam with the old renderer
+still the default.

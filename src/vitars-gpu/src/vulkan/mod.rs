@@ -35,6 +35,9 @@ pub(crate) mod refusal;
 pub(crate) mod scene;
 pub(crate) mod shader;
 pub(crate) mod surface_cache;
+pub(crate) mod texture_cache;
+#[cfg(test)]
+mod texture_cache_tests;
 pub(crate) mod translate;
 #[cfg(test)]
 pub(crate) mod oracle_fixtures;

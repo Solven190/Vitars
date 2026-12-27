@@ -72,7 +72,7 @@ use std::sync::Arc;
 use ash::vk;
 use vitars_platform::gpu::{
     DrawSpace, GxmDraw, GxmTexture, GxpAttr, GxpRecompile, GxpTex, RenderScene, RttTarget,
-    SCE_GXM_VIEWPORT_DISABLED, TexelSeam, Texels, TexelsWeak, TextureIdentityCounts,
+    SCE_GXM_VIEWPORT_DISABLED, TexelSeam, Texels, TextureIdentityCounts,
 };
 
 use crate::gpu_state::{self_window_sampling, self_window_scene_start};

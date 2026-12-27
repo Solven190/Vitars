@@ -31,12 +31,15 @@ mod texture_upload_record;
 
 pub(super) use texel_codec::*;
 pub(super) use texel_encode::*;
-pub(super) use texture_cache::*;
 pub(super) use texture_dedup::{TextureDedup, convert_dedup_hash, direct_bind_index};
-pub(super) use texture_entry::*;
 pub(super) use texture_format_gate::*;
 pub(super) use texture_mip_plan::*;
-pub(super) use texture_miss::*;
+pub(super) use crate::vulkan::texture_cache::{
+    CachedTextureImage, TEXTURE_CACHE_CAP_BYTES, TextureCache, TextureCacheKey,
+    TextureMissReasons,
+};
+#[cfg(test)]
+pub(super) use crate::vulkan::texture_cache::EVICTED_RING_CAP;
 pub(super) use texture_shape::*;
 pub(super) use texture_stage::*;
 pub(super) use texture_upload_record::*;

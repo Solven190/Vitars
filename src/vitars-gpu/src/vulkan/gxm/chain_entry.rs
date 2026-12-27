@@ -32,7 +32,7 @@ impl GxmSceneRenderer {
                         Default::default(),
                     ),
                 samplers: Vec::new(),
-                sampler_index: HashMap::new(),
+                sampler_index: vitars_platform::fasthash::FxHashMap::default(),
                 cache_tick: 0,
                 pipelines_created: 0,
                 samplers_created: 0,
