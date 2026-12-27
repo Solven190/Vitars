@@ -22,6 +22,9 @@ use super::super::retained::{
     ColourStart, DepthKey, HeldColour, HeldDepth,
 };
 use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
+use super::super::guest_window::{
+    FillCopy, FillSurface, Refusal as WindowRefusal, judge_window_fill,
+};
 use super::guest_pass::GuestScenePlan;
 use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline};
 use super::{Recorder, RecorderError};
@@ -138,36 +141,65 @@ impl Recorder {
             .collect()
     }
 
-    /// Whether a guest range meets a retained colour or
-    /// depth surface standing in the store. A memory
-    /// window meeting one reads pixels the GPU holds, not
-    /// the captured bytes; the fill from that surface's
-    /// image is a later slice, so planning refuses the
-    /// shape by name instead of binding stale bytes. The
-    /// scene's own surfaces are judged in `guest` first,
-    /// under the refusal family; this answers for earlier
-    /// surfaces only where the caller has ruled its own
-    /// out.
-    pub(crate) fn guest_range_meets_retained(&self, addr: u32, bytes: u64) -> bool {
-        let meets = |base: u32, extent: u64| {
-            let (lo, hi) = (u64::from(addr), u64::from(addr).saturating_add(bytes));
-            let (start, end) = (u64::from(base), u64::from(base).saturating_add(extent));
-            lo < hi && start < end && lo < end && start < hi
-        };
+    /// The copies filling one memory window from the
+    /// retained colour surfaces standing in the store, in
+    /// record order, each naming its surface by identity.
+    /// A window meeting no surface fills nothing; one
+    /// splitting a texel refuses by name in the window
+    /// judgement. The scene's own surfaces are judged in
+    /// `guest` first, under the refusal family; this
+    /// answers for earlier surfaces only where the caller
+    /// has ruled its own out.
+    pub(crate) fn guest_window_fills(
+        &self,
+        addr: u32,
+        bytes: u64,
+    ) -> Result<Vec<(ColourKey, FillCopy)>, WindowRefusal> {
+        if self.guest_surfaces.colour.is_empty() || bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let surfaces: Vec<FillSurface> = self
+            .guest_surfaces
+            .colour
+            .iter()
+            .map(|surface| FillSurface {
+                addr: surface.key.addr,
+                width: surface.key.width,
+                height: surface.key.height,
+                stride_px: surface.key.stride_px,
+            })
+            .collect();
+        Ok(judge_window_fill(addr, bytes, &surfaces)?
+            .into_iter()
+            .map(|copy| (self.guest_surfaces.colour[copy.surface].key, copy))
+            .collect())
+    }
+
+    /// Whether a guest range meets a retained depth or
+    /// stencil plane standing in the store, priced as the
+    /// held surface spells its planes. A memory window
+    /// meeting one reads pixels no colour copy spells, so
+    /// planning refuses it by name rather than binding
+    /// stale captured bytes.
+    pub(crate) fn guest_range_meets_retained_depth(&self, addr: u32, bytes: u64) -> bool {
+        self.held_depth()
+            .iter()
+            .any(|held| held.overlaps_range(addr, bytes))
+    }
+
+    /// The retained colour image one window fill copies
+    /// from, with the layout it stands in, by the identity
+    /// planning named. `None` where it no longer stands,
+    /// which recording refuses rather than guessing.
+    pub(super) fn guest_fill_source(
+        &self,
+        key: ColourKey,
+    ) -> Option<(vk::Image, vk::ImageLayout)> {
         self.guest_surfaces
             .colour
             .iter()
-            .any(|surface| meets(surface.key.addr, surface.key.bytes()))
-            || self.guest_surfaces.depth.iter().any(|surface| {
-                meets(surface.key.addr, surface.key.retained_bytes() as u64)
-                    || (surface.stencil_addr != 0
-                        && meets(
-                            surface.stencil_addr,
-                            u64::from(surface.key.width)
-                                .saturating_mul(u64::from(surface.key.height))
-                                .saturating_mul(u64::from(surface.key.samples)),
-                        ))
-            })
+            .find(|surface| surface.key == key)
+            .map(|surface| (surface.image.0, surface.layout))
     }
 
     /// Retained counts and accounted bytes, for the

@@ -31,7 +31,12 @@
 //! takes: the segment ends, the colour attachment
 //! copies whole into its sampled image, and a
 //! continuation pass loads colour and depth for the
-//! reader and the draws after it.
+//! reader and the draws after it. A memory window over
+//! an earlier retained colour surface fills in the
+//! prerender half: its tight rows copy from the retained
+//! image into the packed window block over the stale
+//! captured bytes, in record order, before any draw
+//! reads the block.
 //! Depth load or store to guest memory is not spelled
 //! yet.
 //!
@@ -57,7 +62,7 @@ use super::guest_pass::{
     judged_accesses, judged_layout, judged_stages,
 };
 use super::guest_surface::GuestAttachments;
-use super::{Recorder, RecorderError, colour_range};
+use super::{PlanRefusal, Recorder, RecorderError, colour_range};
 
 /// One cached guest pipeline with the set layouts it was
 /// created against. The words' `Arc` stands in the entry
@@ -154,6 +159,10 @@ struct GuestObjects {
     pipeline: usize,
     sets: [vk::DescriptorSet; 4],
     buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    /// The window block buffer each stage binds, where
+    /// one stands: the destination a retained-surface
+    /// fill copies into.
+    window_buffers: [Option<vk::Buffer>; 2],
     geometry: vk::Buffer,
     texture: Option<GuestTextureObjects>,
 }
@@ -684,21 +693,28 @@ impl Recorder {
         // spelled: uniform where the block fits the
         // uniform range, storage where the module
         // declared it so.
-        for (set, block) in [(sets[0], &draw.vert_window), (sets[1], &draw.frag_window)] {
+        let mut window_buffers = [None, None];
+        for (stage, (set, block)) in [(sets[0], &draw.vert_window), (sets[1], &draw.frag_window)]
+            .into_iter()
+            .enumerate()
+        {
             let Some(block) = block else { continue };
             let kind = if block.storage {
                 vk::DescriptorType::STORAGE_BUFFER
             } else {
                 vk::DescriptorType::UNIFORM_BUFFER
             };
+            // Transfer-destination beside the descriptor
+            // use: a retained-surface fill copies into
+            // this block in the prerender half.
             let usage = if block.storage {
                 vk::BufferUsageFlags::STORAGE_BUFFER
             } else {
                 vk::BufferUsageFlags::UNIFORM_BUFFER
-            };
-            let (buffer, memory) =
-                self.host_buffer(block.bytes.len() as u64, usage)?;
+            } | vk::BufferUsageFlags::TRANSFER_DST;
+            let (buffer, memory) = self.host_buffer(block.bytes.len() as u64, usage)?;
             buffers.push((buffer, memory));
+            window_buffers[stage] = Some(buffer);
             self.write_host(memory, &block.bytes)?;
             let info = [vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
@@ -798,6 +814,7 @@ impl Recorder {
             pipeline,
             sets,
             buffers,
+            window_buffers,
             geometry,
             texture,
         })
@@ -939,6 +956,197 @@ impl Recorder {
         }
     }
 
+    /// Record every retained-surface window fill into the
+    /// prerender half, before the pass: the host bytes the
+    /// fills overwrite already stand in the window blocks,
+    /// the sources rest in their retained layouts and
+    /// return to them, and the shaders read the filled
+    /// blocks through the same descriptors as every packed
+    /// window. Overlapping destinations keep plan order
+    /// at a barrier between them, so the latest writer
+    /// wins only where it covers.
+    fn record_window_fills(
+        &self,
+        plan: &GuestScenePlan,
+        objects: &[GuestObjects],
+    ) -> Result<bool, RecorderError> {
+        // Resolve every fill whole before recording any:
+        // a source or block that no longer stands refuses
+        // the plan rather than filling half a window.
+        let mut fills = Vec::new();
+        for (draw, object) in plan.draws.iter().zip(objects) {
+            for fill in &draw.window_fills {
+                let (image, layout) = self
+                    .guest_fill_source(fill.key)
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                let buffer = object.window_buffers[fill.stage as usize]
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                fills.push((*fill, image, layout, buffer));
+            }
+        }
+        if fills.is_empty() {
+            return Ok(false);
+        }
+        let image_barrier = |image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(from)
+                .new_layout(to)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(colour_range())
+        };
+        let buffer_barrier =
+            |buffer: vk::Buffer, src: vk::AccessFlags, dst: vk::AccessFlags| {
+                vk::BufferMemoryBarrier::default()
+                    .buffer(buffer)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .src_access_mask(src)
+                    .dst_access_mask(dst)
+            };
+        unsafe {
+            // Sources into transfer-source, each once, and
+            // the blocks' host writes ordered before the
+            // transfer writes that overwrite them.
+            let mut sources: Vec<(vk::Image, vk::ImageLayout)> = Vec::new();
+            let mut buffers: Vec<vk::Buffer> = Vec::new();
+            for &(_, image, layout, buffer) in &fills {
+                if !sources.iter().any(|&(held, _)| held == image) {
+                    sources.push((image, layout));
+                }
+                if !buffers.contains(&buffer) {
+                    buffers.push(buffer);
+                }
+            }
+            let transitions: Vec<vk::ImageMemoryBarrier> = sources
+                .iter()
+                .filter(|&&(_, layout)| layout != vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .map(|&(image, layout)| {
+                    image_barrier(image, layout, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .src_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                })
+                .collect();
+            let host_writes: Vec<vk::BufferMemoryBarrier> = buffers
+                .iter()
+                .map(|&buffer| {
+                    buffer_barrier(
+                        buffer,
+                        vk::AccessFlags::HOST_WRITE,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    )
+                })
+                .collect();
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &host_writes,
+                &transitions,
+            );
+            let mut written: Vec<(vk::Buffer, u64, u64)> = Vec::new();
+            for &(fill, image, _, buffer) in &fills {
+                let span = (
+                    buffer,
+                    fill.dst,
+                    fill.dst
+                        + u64::from(fill.rows - 1) * u64::from(fill.row_pitch_px) * 4
+                        + u64::from(fill.width) * 4,
+                );
+                if written
+                    .iter()
+                    .any(|&(held, start, end)| held == span.0 && start < span.2 && span.1 < end)
+                {
+                    self.device.cmd_pipeline_barrier(
+                        self.prerender,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[buffer_barrier(
+                            buffer,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                        )],
+                        &[],
+                    );
+                    written.clear();
+                }
+                written.push(span);
+                self.device.cmd_copy_image_to_buffer(
+                    self.prerender,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buffer,
+                    &[vk::BufferImageCopy::default()
+                        .buffer_offset(fill.dst)
+                        .buffer_row_length(fill.row_pitch_px)
+                        .buffer_image_height(fill.rows)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_offset(vk::Offset3D {
+                            x: fill.x as i32,
+                            y: fill.y as i32,
+                            z: 0,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: fill.width,
+                            height: fill.rows,
+                            depth: 1,
+                        })],
+                );
+            }
+            // The filled blocks ordered before the shader
+            // reads, and each source back to the layout it
+            // stood in, so no retained layout spelling
+            // moves under a later scene.
+            let shader_reads: Vec<vk::BufferMemoryBarrier> = buffers
+                .iter()
+                .map(|&buffer| {
+                    buffer_barrier(
+                        buffer,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    )
+                })
+                .collect();
+            let restores: Vec<vk::ImageMemoryBarrier> = sources
+                .iter()
+                .filter(|&&(_, layout)| layout != vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .map(|&(image, layout)| {
+                    image_barrier(image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, layout)
+                        .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .dst_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                })
+                .collect();
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::VERTEX_SHADER
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &shader_reads,
+                &restores,
+            );
+        }
+        Ok(true)
+    }
+
     fn record_guest(
         &mut self,
         plan: &GuestScenePlan,
@@ -1021,6 +1229,11 @@ impl Recorder {
             unsafe {
                 self.device
                     .begin_command_buffer(self.prerender, &vk::CommandBufferBeginInfo::default())?;
+            }
+            if self.record_window_fills(plan, objects)? {
+                self.scene.note_prerender_op()?;
+            }
+            unsafe {
                 for (draw, object) in plan.draws.iter().zip(objects) {
                     let (Some(texture_plan), Some(texture)) = (&draw.texture, &object.texture)
                     else {

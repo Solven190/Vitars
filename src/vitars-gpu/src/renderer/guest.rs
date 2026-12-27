@@ -21,9 +21,11 @@
 //! in either stage bound beside the SA banks (fixed, or
 //! per-draw storage sized from the draw's reach; a window
 //! over the scene's own surfaces refuses by name, a window
-//! over an earlier retained surface refuses as this
-//! slice's boundary until its fill lands, and store
-//! windows refuse whole by name as on the proven path), a
+//! over an earlier retained colour surface fills from
+//! that surface's image in record order, one over an
+//! earlier depth plane or splitting a texel refuses by
+//! name, and store windows refuse whole by name as on the
+//! proven path), a
 //! destination read served in place as the
 //! colour attachment's own input attachment where the
 //! `input` gate allows and by the copy split where it
@@ -74,8 +76,8 @@ use super::msaa::{
     SceneSampleFacts, Setting, TargetGrid, guest_spelling, judge_framebuffer, seed_refuses,
 };
 use super::recorder::{
-    GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_DRAWS, Recorder,
-    RecorderError,
+    GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, GuestWindowFill,
+    MAX_GUEST_DRAWS, Recorder, RecorderError,
 };
 use super::retained::{ColourKey, DepthKey, DepthSource, TargetFacts, resolve_depth};
 use super::shader::{
@@ -1002,19 +1004,34 @@ impl GuestRecorder {
         // surface reads pixels the GPU holds, not the
         // captured bytes, and no fill can supply a pass
         // still in flight, so it refuses by name; a window
-        // over an earlier retained surface needs the fill
-        // from that image, a later slice, and refuses as
-        // this slice's boundary rather than binding stale
-        // bytes. Then the block judges and packs beside
-        // the SA bank it binds with.
+        // over an earlier retained depth plane refuses the
+        // same way, no colour copy spelling those bytes;
+        // a window over an earlier retained colour surface
+        // fills from that image, the tight rows it meets
+        // copying into the packed block in record order
+        // where the captured bytes stand stale. A set
+        // naming a window off the word grid cannot promise
+        // a copy's destination alignment, so its windows
+        // keep the refusal whole where one meets a
+        // surface. Then the block judges and packs beside
+        // the SA bank it binds with, and each fill lands
+        // at its window's packed placement, clipped to
+        // the bytes packing landed.
         let mut windows: [Option<super::guest_window::WindowBlock>; 2] = [None, None];
+        let mut window_fills: Vec<GuestWindowFill> = Vec::new();
         for (stage, spec, captured) in [
             (0u32, &linked.vertex_bindings.mem_windows, &gxp.mem_windows),
-            (1, &linked.fragment_bindings.mem_windows, &gxp.frag_mem_windows),
+            (
+                1,
+                &linked.fragment_bindings.mem_windows,
+                &gxp.frag_mem_windows,
+            ),
         ] {
             if spec.is_empty() {
                 continue;
             }
+            let set_aligned = captured.iter().all(|window| window.0 % 4 == 0);
+            let mut fills = Vec::with_capacity(captured.len());
             for window in captured {
                 let own = window_meets(window, ranges.colour.0, ranges.colour.1)
                     || ranges
@@ -1037,12 +1054,33 @@ impl GuestRecorder {
                 }
                 if self
                     .recorder
-                    .guest_range_meets_retained(window.0, window.1.len() as u64)
+                    .guest_range_meets_retained_depth(window.0, window.1.len() as u64)
                 {
-                    return Err(unsupported(
-                        "memory window over a retained surface fill",
-                    ));
+                    return Err(GuestError::Refused {
+                        reason: IneligibleReason::MemoryWindow,
+                        detail: format!(
+                            "stage {stage} window {:#x}+{} overlaps earlier depth surface",
+                            window.0,
+                            window.1.len()
+                        ),
+                    });
                 }
+                let copies = self
+                    .recorder
+                    .guest_window_fills(window.0, window.1.len() as u64)
+                    .map_err(|refusal| GuestError::Refused {
+                        reason: refusal.reason,
+                        detail: format!("stage {stage} {}", refusal.detail),
+                    })?;
+                if !copies.is_empty() && !set_aligned {
+                    return Err(GuestError::Refused {
+                        reason: IneligibleReason::MemoryWindow,
+                        detail: format!(
+                            "stage {stage} window set names a window off the word grid                              over a retained surface"
+                        ),
+                    });
+                }
+                fills.push(copies);
             }
             let extents = vitars_shader::module::mem_window_per_draw(spec).then(|| {
                 let addrs: Vec<u32> = captured.iter().map(|(addr, _)| *addr).collect();
@@ -1054,7 +1092,7 @@ impl GuestRecorder {
                     ranges.extent,
                 )
             });
-            windows[stage as usize] = judge_windows(
+            let block = judge_windows(
                 stage,
                 spec,
                 captured,
@@ -1065,6 +1103,45 @@ impl GuestRecorder {
                 reason: refusal.reason,
                 detail: refusal.detail,
             })?;
+            if let Some(block) = &block {
+                for (copies, &(data, packed)) in fills.iter().zip(&block.data) {
+                    for (key, copy) in copies {
+                        // Only the bytes packing landed are
+                        // readable in this block: a capture
+                        // longer than its declared or
+                        // per-draw window clips here, row by
+                        // row, a clipped texel refusing.
+                        let pitch = u64::from(copy.row_pitch_px) * 4;
+                        for row in 0..copy.rows {
+                            let start = copy.dst + u64::from(row) * pitch;
+                            let end = (start + u64::from(copy.width) * 4).min(packed);
+                            if start >= end {
+                                continue;
+                            }
+                            if (end - start) % 4 != 0 || (data + start) % 4 != 0 {
+                                return Err(GuestError::Refused {
+                                    reason: IneligibleReason::MemoryWindow,
+                                    detail: format!(
+                                        "stage {stage} window fill clips a texel at                                          retained surface {:#x}",
+                                        key.addr
+                                    ),
+                                });
+                            }
+                            window_fills.push(GuestWindowFill {
+                                key: *key,
+                                stage,
+                                x: copy.x,
+                                y: copy.y + row,
+                                width: ((end - start) / 4) as u32,
+                                rows: 1,
+                                dst: data + start,
+                                row_pitch_px: copy.row_pitch_px,
+                            });
+                        }
+                    }
+                }
+            }
+            windows[stage as usize] = block;
         }
         let [vert_window, frag_window] = windows;
         let bindings = guest_bindings(&BindingShape {
@@ -1431,6 +1508,7 @@ impl GuestRecorder {
             frag_sa,
             vert_window,
             frag_window,
+            window_fills,
             clip_block,
             texture,
             viewport: transform.viewport,

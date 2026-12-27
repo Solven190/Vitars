@@ -23,13 +23,20 @@
 //! storage block on a device with no storage descriptor in
 //! the stage or the set. A window over the scene's own
 //! colour or depth surface refuses in `guest`, where the
-//! scene's ranges stand; a window over an earlier retained
-//! surface needs the fill from that surface's image, which
-//! is a later slice, and refuses as this slice's boundary
-//! there rather than reading stale captured bytes. Store
-//! windows never reach here: the eligibility judgement
-//! refuses them whole by name, as the proven renderer
-//! does, because no mirror exists on either path.
+//! scene's ranges stand. A window over an earlier retained
+//! colour surface fills from that surface's image instead
+//! of the stale captured bytes: the tight rows it meets
+//! copy into the packed block in record order, so the
+//! latest writer wins where it covers and pitch padding
+//! keeps the captured bytes, exactly the guest bytes the
+//! surface overwrote. A window splitting a texel of a
+//! surface it meets, or sitting off the texel grid, no
+//! image copy spells whole and refuses by name, as does a
+//! window over an earlier depth plane in `guest`, where
+//! the retained store stands. Store windows never reach
+//! here: the eligibility judgement refuses them whole by
+//! name, as the proven renderer does, because no mirror
+//! exists on either path.
 
 use std::sync::Arc;
 
@@ -58,6 +65,11 @@ pub struct WindowLimits {
 pub struct WindowBlock {
     pub bytes: Vec<u8>,
     pub storage: bool,
+    /// Where each window's data stands in the block, in
+    /// declaration order: `(offset, packed bytes)`, the
+    /// span a retained-surface fill may overwrite. Bytes
+    /// past the packed span are padding no load reads.
+    pub data: Vec<(u64, u64)>,
 }
 
 /// Why a stage's windows do not bind, in the refusal
@@ -152,6 +164,7 @@ pub fn judge_windows(
             return Err(past_range(len));
         }
         let mut bytes = vec![0u8; len as usize];
+        let mut placed_data = Vec::with_capacity(captured.len());
         for (at, ((base, data), &extent)) in captured.iter().zip(extents).enumerate() {
             let span = placed[span_of[at]];
             let first = span.2 + ((u64::from(*base) - span.0) / 4) as u32;
@@ -163,8 +176,13 @@ pub fn judge_windows(
             let take = data.len().min(words as usize * 4);
             let into = first as usize * 4;
             bytes[into..into + take].copy_from_slice(&data[..take]);
+            placed_data.push((u64::from(first) * 4, u64::from(words) * 4));
         }
-        return Ok(Some(WindowBlock { bytes, storage }));
+        return Ok(Some(WindowBlock {
+            bytes,
+            storage,
+            data: placed_data,
+        }));
     }
     let len = mem_window_bind_bytes(spec);
     if len > max_bytes {
@@ -174,12 +192,18 @@ pub fn judge_windows(
     for (at, (base, _)) in captured.iter().enumerate() {
         bytes[at * 16..at * 16 + 4].copy_from_slice(&base.to_le_bytes());
     }
+    let mut placed_data = Vec::with_capacity(captured.len());
     for ((_, data), place) in captured.iter().zip(mem_window_placements(spec)) {
         let into = place.first_word as usize * 4;
         let take = data.len().min(bytes.len().saturating_sub(into));
         bytes[into..into + take].copy_from_slice(&data[..take]);
+        placed_data.push((u64::from(place.first_word) * 4, u64::from(place.words) * 4));
     }
-    Ok(Some(WindowBlock { bytes, storage }))
+    Ok(Some(WindowBlock {
+        bytes,
+        storage,
+        data: placed_data,
+    }))
 }
 
 impl Refusal {
@@ -189,6 +213,130 @@ impl Refusal {
         self.detail = format!("{} ({bytes} bytes)", self.detail);
         self
     }
+}
+
+/// One retained colour surface as the fill judgement
+/// reads it: the guest range its tight rows occupy at
+/// four bytes a texel, the identity byte layout this
+/// shape retains (plain RGBA8, tight or pitched rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FillSurface {
+    pub addr: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride_px: u32,
+}
+
+/// One copy filling part of a window from a retained
+/// surface: the surface by its index in the list judged,
+/// the texel rectangle read, and where its first row
+/// lands relative to the window's own start, rows
+/// stepping by the surface's guest pitch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FillCopy {
+    pub surface: usize,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub rows: u32,
+    pub dst: u64,
+    pub row_pitch_px: u32,
+}
+
+/// The copies filling the part of one window the retained
+/// surfaces rendered, in the surfaces' record order, or a
+/// refusal by name where no image copy spells those guest
+/// bytes whole: a window off the texel grid, or one
+/// splitting a texel of a surface it meets. Tight rows
+/// alone copy; pitch padding and bytes past the last row
+/// keep the captured bytes. An empty list is a window
+/// meeting no surface, or only padding.
+pub fn judge_window_fill(
+    addr: u32,
+    len: u64,
+    surfaces: &[FillSurface],
+) -> Result<Vec<FillCopy>, Refusal> {
+    let (lo, hi) = (u64::from(addr), u64::from(addr).saturating_add(len));
+    let mut copies: Vec<FillCopy> = Vec::new();
+    for (at, surface) in surfaces.iter().enumerate() {
+        let pitch_px = surface.stride_px.max(surface.width);
+        let pitch = u64::from(pitch_px) * 4;
+        let tight = u64::from(surface.width) * 4;
+        let base = u64::from(surface.addr);
+        if pitch == 0
+            || tight == 0
+            || lo >= hi
+            || hi <= base
+            || lo >= base.saturating_add(pitch.saturating_mul(u64::from(surface.height)))
+        {
+            continue;
+        }
+        if !addr.is_multiple_of(4) {
+            return Err(refuse(
+                IneligibleReason::MemoryWindow,
+                format!(
+                    "window {addr:#x}+{len} sits off the texel grid of retained                      surface {:#x}",
+                    surface.addr
+                ),
+            ));
+        }
+        // Rows whose tight span can meet the window,
+        // bounded by the window itself; past the bound no
+        // copy list is enumerated on a guess.
+        let first = lo.saturating_sub(base).saturating_sub(tight) / pitch;
+        let last = ((hi - base) / pitch).min(u64::from(surface.height).saturating_sub(1));
+        if last.saturating_sub(first) > (1 << 20) {
+            return Err(refuse(
+                IneligibleReason::MemoryWindow,
+                format!(
+                    "window {addr:#x}+{len} meets retained surface {:#x} over                      more rows than one fill enumerates",
+                    surface.addr
+                ),
+            ));
+        }
+        for row in first..=last {
+            let row_start = base + row * pitch;
+            let (start, end) = (lo.max(row_start), hi.min(row_start + tight));
+            if start >= end {
+                continue;
+            }
+            if (start - row_start) % 4 != 0 || (end - start) % 4 != 0 {
+                return Err(refuse(
+                    IneligibleReason::MemoryWindow,
+                    format!(
+                        "window {addr:#x}+{len} splits a texel of retained                          surface {:#x}",
+                        surface.addr
+                    ),
+                ));
+            }
+            let copy = FillCopy {
+                surface: at,
+                x: ((start - row_start) / 4) as u32,
+                y: row as u32,
+                width: ((end - start) / 4) as u32,
+                rows: 1,
+                dst: start - lo,
+                row_pitch_px: pitch_px,
+            };
+            // Whole rows at one pitch merge into one copy:
+            // the destination row length is the guest
+            // pitch, so consecutive identical rows are one
+            // region.
+            match copies.last_mut() {
+                Some(held)
+                    if held.surface == copy.surface
+                        && held.x == copy.x
+                        && held.width == copy.width
+                        && held.y + held.rows == copy.y
+                        && held.dst + u64::from(held.rows) * pitch == copy.dst =>
+                {
+                    held.rows += 1;
+                }
+                _ => copies.push(copy),
+            }
+        }
+    }
+    Ok(copies)
 }
 
 /// Whether a captured window's guest range meets
@@ -258,6 +406,7 @@ mod tests {
         assert_eq!(block.bytes.len(), 80);
         assert_eq!(&block.bytes[0..4], &0x8000u32.to_le_bytes());
         assert_eq!(&block.bytes[16..80], &data[..]);
+        assert_eq!(block.data, vec![(16, 64)]);
         // A capture longer than the declared window clips
         // at the block, never past it.
         let long = vec![7u8; 256];
@@ -362,5 +511,110 @@ mod tests {
         assert!(!window_meets(&window, 0x7f00, 0x100));
         assert!(!window_meets(&window, 0x8000, 0));
         assert!(!window_meets(&captured(0x8000, &[]), 0x8000, 4));
+    }
+    #[test]
+    fn a_fill_copies_tight_rows_in_record_order_and_keeps_padding() {
+        // Two surfaces standing over one window: the
+        // first whole, the second a 1x1 over its first
+        // texel, so record order is what lets the latest
+        // writer win there alone. A pitched surface fills
+        // its tight rows and leaves the padding between
+        // them to the captured bytes.
+        let surfaces = [
+            FillSurface {
+                addr: 0x1000,
+                width: 8,
+                height: 8,
+                stride_px: 8,
+            },
+            FillSurface {
+                addr: 0x1000,
+                width: 1,
+                height: 1,
+                stride_px: 1,
+            },
+            FillSurface {
+                addr: 0x2000,
+                width: 4,
+                height: 2,
+                stride_px: 8,
+            },
+        ];
+        let copies = judge_window_fill(0x1000, 64, &surfaces).expect("fills");
+        assert_eq!(
+            copies,
+            vec![
+                FillCopy {
+                    surface: 0,
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    rows: 2,
+                    dst: 0,
+                    row_pitch_px: 8
+                },
+                FillCopy {
+                    surface: 1,
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    rows: 1,
+                    dst: 0,
+                    row_pitch_px: 1
+                },
+            ]
+        );
+        // A window starting in row 0's padding fills row
+        // 1 behind it and nothing of its own first texel.
+        let copies = judge_window_fill(0x2010, 64, &surfaces).expect("padding fills");
+        assert_eq!(
+            copies,
+            vec![FillCopy {
+                surface: 2,
+                x: 0,
+                y: 1,
+                width: 4,
+                rows: 1,
+                dst: 16,
+                row_pitch_px: 8,
+            }]
+        );
+        // A window meeting nothing, and one meeting only
+        // padding, fill nothing and refuse nothing.
+        assert!(
+            judge_window_fill(0x9000, 64, &surfaces)
+                .expect("apart")
+                .is_empty()
+        );
+        assert!(
+            judge_window_fill(0x2010, 16, &surfaces)
+                .expect("padding")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_fill_off_the_texel_grid_or_splitting_a_texel_refuses_by_name() {
+        let surfaces = [FillSurface {
+            addr: 0x1000,
+            width: 8,
+            height: 8,
+            stride_px: 8,
+        }];
+        for (addr, len) in [(0x1002, 64), (0x0ff8, 10), (0x1000, 62)] {
+            let refusal = judge_window_fill(addr, len, &surfaces).expect_err("refuses");
+            assert_eq!(
+                refusal.reason,
+                IneligibleReason::MemoryWindow,
+                "{addr:#x}+{len}"
+            );
+        }
+        // Off the grid apart from every surface is the
+        // captured bytes' own business, not a refusal.
+        assert!(
+            judge_window_fill(0x9002, 64, &surfaces)
+                .expect("apart")
+                .is_empty()
+        );
     }
 }

@@ -1479,8 +1479,8 @@ mod guest_surface;
 mod guest_surface_aux;
 
 pub use guest_pass::{
-    GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_DRAWS,
-    judge_guest_plan,
+    GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, GuestWindowFill,
+    MAX_GUEST_DRAWS, judge_guest_plan,
 };
 
 #[cfg(test)]

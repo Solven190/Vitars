@@ -1799,3 +1799,37 @@ frame-loop wiring, guest speed on a workload and the
 phone, phone proof, then the one swap commit; wgpu
 deletion separate after that. Speed gain zero on a
 phone, download no.
+
+Window fill from an earlier retained surface landed
+next, over the recorder, no new file (the fill
+judgement in `guest_window` beside the block it fills,
+the copies in `guest_record`'s prerender half beside
+the uploads, the source lookup in `guest_surface`
+beside the store it reads): a window naming an earlier
+retained colour surface no longer refuses as the named
+boundary. Its tight rows copy from the retained image
+into the packed window block over the stale captured
+bytes, in record order with a barrier between
+overlapping destinations, so the latest writer wins
+where it covers, pitch padding keeps the captured
+bytes, and a multisampled writer's resolve and a raw
+grid fill at their stored extents; each fill clips to
+the bytes packing landed, per-draw spans included. A
+window over an earlier retained depth or stencil
+plane, one splitting a texel of a surface it meets or
+sitting off the texel grid, and a set naming a window
+off the word grid over a surface refuse whole as
+`MemoryWindow`, family for family against the proven
+chain. Pixel-exact on lavapipe against the proven
+chain for vertex and fragment fills, a composite
+latest writer, and a multisampled writer read twice;
+the guest bench now also prices a writer-and-reader
+fill pair old against new on lavapipe only. Swap
+gate: 0 pass, 3 partial, 7 blocked. Remaining, named:
+vertex samplers, more attribute formats and sampler
+units, scene chains, present, chain finish and
+deferral, readback and writeback to guest memory,
+graveyard and pools, Android frame-loop wiring, guest
+speed on a workload and the phone, phone proof, then
+the one swap commit; wgpu deletion separate after
+that. Speed gain zero on a phone, download no.

@@ -70,6 +70,11 @@ pub struct GuestDrawPlan {
     /// judgement; `None` where the program declares none.
     pub vert_window: Option<WindowBlock>,
     pub frag_window: Option<WindowBlock>,
+    /// The retained-surface fills overwriting the packed
+    /// window bytes where a window names an earlier
+    /// surface, in record order; empty where every window
+    /// reads its captured bytes whole.
+    pub window_fills: Vec<GuestWindowFill>,
     pub clip_block: [u8; 112],
     pub texture: Option<GuestTexturePlan>,
     pub viewport: [f32; 4],
@@ -83,6 +88,26 @@ pub struct GuestDrawPlan {
     /// recovered-blend lowering reads nothing here: the
     /// blend unit serves it and this stands false.
     pub needs_dest: bool,
+}
+
+/// One retained colour surface copy into a packed window
+/// block: the surface by its retained identity, the stage
+/// whose block it fills (0 vertex, 1 fragment), the texel
+/// rectangle read, and where its first row lands in the
+/// block, rows stepping by the surface's guest pitch.
+/// Recording copies it in the prerender half, after the
+/// host bytes it overwrites, in plan order, so the latest
+/// writer wins where it covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestWindowFill {
+    pub key: ColourKey,
+    pub stage: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub rows: u32,
+    pub dst: u64,
+    pub row_pitch_px: u32,
 }
 
 /// The depth-stencil attachment one guest scene stands,
@@ -275,6 +300,38 @@ pub fn judge_guest_plan(
             if window
                 .as_ref()
                 .is_some_and(|block| block.bytes.is_empty() || block.bytes.len() % 16 != 0)
+            {
+                return Err(PlanRefusal::GuestShape);
+            }
+        }
+        // A window fill names a standing block and a
+        // rectangle inside its surface, landing whole
+        // inside the block at a texel boundary.
+        for fill in &draw.window_fills {
+            let block = match fill.stage {
+                0 => &draw.vert_window,
+                1 => &draw.frag_window,
+                _ => return Err(PlanRefusal::GuestShape),
+            };
+            let span = u64::from(fill.rows.saturating_sub(1))
+                .checked_mul(u64::from(fill.row_pitch_px) * 4)
+                .and_then(|rows| rows.checked_add(u64::from(fill.width) * 4));
+            if fill.width == 0
+                || fill.rows == 0
+                || fill.row_pitch_px < fill.width
+                || fill
+                    .x
+                    .checked_add(fill.width)
+                    .is_none_or(|end| end > fill.key.width)
+                || fill
+                    .y
+                    .checked_add(fill.rows)
+                    .is_none_or(|end| end > fill.key.height)
+                || fill.dst % 4 != 0
+                || block.as_ref().is_none_or(|block| {
+                    span.and_then(|span| fill.dst.checked_add(span))
+                        .is_none_or(|end| end > block.bytes.len() as u64)
+                })
             {
                 return Err(PlanRefusal::GuestShape);
             }

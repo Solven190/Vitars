@@ -110,7 +110,9 @@ pub const SWAP_GATES: &[SwapGate] = &[
                raw-grid and denied single-sample readers \
                copy whole and resume loading colour, \
                depth and stencil, pixel-exact, and \
-               guest-memory windows in either stage); \
+               guest-memory windows in either stage, filling \
+               from an earlier retained surface where one \
+               stands); \
                the rest \
                of the guest shape is not yet compared",
     },
@@ -149,13 +151,15 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    recovered-blend lowerings blending in the \
                    unit; guest-memory windows bind beside \
                    each SA bank, fixed or per-draw storage, \
-                   pixel-exact in either stage, own-surface \
-                   and missing-capture windows and store \
-                   windows refusing under the proven \
-                   families",
-        owed: "the rest of the guest shape: the window \
-               fill from an earlier retained surface, \
-               vertex samplers, \
+                   pixel-exact in either stage, filling from \
+                   an earlier retained colour surface in \
+                   record order where a window names one, \
+                   own-surface, retained-depth, \
+                   texel-splitting and missing-capture \
+                   windows and store windows refusing under \
+                   the proven families",
+        owed: "the rest of the guest shape: vertex \
+               samplers, \
                more attribute formats and sampler units, \
                chains of scenes, and wiring into the \
                Android frame loop",
