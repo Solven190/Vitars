@@ -3019,14 +3019,15 @@ pub(crate) struct HeldWritebacks {
 }
 
 impl HeldWritebacks {
-    /// Colour plans alone: the refounded backend owes
-    /// no depth planes yet, and its gate refuses a
-    /// hold that would owe one.
-    pub(crate) fn from_colour(colour: Vec<HeldWriteback>) -> Self {
-        Self {
-            colour,
-            depth: Vec::new(),
-        }
+    /// Colour and depth plans together, fingerprinted
+    /// at the head: the refounded backend's held chain
+    /// owes both, its depth copies queued in their
+    /// passes and harvesting at the finish.
+    pub(crate) fn planned(
+        colour: Vec<HeldWriteback>,
+        depth: Vec<HeldDepthWriteback>,
+    ) -> Self {
+        Self { colour, depth }
     }
 }
 
@@ -3124,7 +3125,7 @@ fn held_writebacks(targets: &[GxmChainTarget], plans: &[HeldWriteback]) -> Vec<O
 pub(crate) fn held_writebacks_refounded(
     targets: &[vitars_gpu::renderer::guest::GuestChainTarget],
     plans: &HeldWritebacks,
-) -> Vec<OwedWriteback> {
+) -> (Vec<OwedWriteback>, Vec<OwedDepthWriteback>) {
     let named: Vec<(u32, u32, u32, bool, &[u8])> = targets
         .iter()
         .map(|target| {
@@ -3137,7 +3138,27 @@ pub(crate) fn held_writebacks_refounded(
             )
         })
         .collect();
-    held_writebacks_named(&named, &plans.colour)
+    let colour = held_writebacks_named(&named, &plans.colour);
+    let depth: Vec<GxmDepthWriteback> = targets
+        .iter()
+        .flat_map(|target| target.depth_writeback.iter())
+        .map(|writeback| GxmDepthWriteback {
+            depth_addr: writeback.depth_addr,
+            stencil_addr: writeback.stencil_addr,
+            width: writeback.width,
+            height: writeback.height,
+            stride_samples: writeback.stride_samples,
+            depth_sample_bytes: writeback.depth_sample_bytes,
+            depth: writeback.depth.clone(),
+            stencil: writeback.stencil.clone(),
+        })
+        .collect();
+    let depth = if vitars_core::rtt_writeback::writeback_skips_write() {
+        Vec::new()
+    } else {
+        held_depth_writebacks(depth.iter(), &plans.depth)
+    };
+    (colour, depth)
 }
 
 fn held_writebacks_named(
@@ -3185,7 +3206,7 @@ fn held_writebacks_named(
 /// with its harvest. Baselines fingerprint the exact rows
 /// each plane would overwrite, padding excluded, with
 /// the guest stopped.
-fn plan_depth_writebacks(
+pub(crate) fn plan_depth_writebacks(
     scenes: &[Scene],
     read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
 ) -> Vec<HeldDepthWriteback> {
@@ -3309,13 +3330,13 @@ fn plan_depth_writebacks(
 /// per address: the head is the only place a baseline could
 /// have been taken with the guest stopped, so an unpaired
 /// plane has no proof the guest left it alone.
-fn held_depth_writebacks(
-    targets: &[GxmChainTarget],
+fn held_depth_writebacks<'a>(
+    writebacks: impl Iterator<Item = &'a GxmDepthWriteback>,
     plans: &[HeldDepthWriteback],
 ) -> Vec<OwedDepthWriteback> {
     let mut used = vec![false; plans.len()];
     let mut out = Vec::new();
-    for writeback in targets.iter().flat_map(|t| t.depth_writeback.iter()) {
+    for writeback in writebacks {
         let paired = plans.iter().enumerate().find(|(index, plan)| {
             !used[*index]
                 && plan.depth_addr == writeback.depth_addr
@@ -3364,7 +3385,10 @@ fn stash_owed_writebacks(
     let depth = if vitars_core::rtt_writeback::writeback_skips_write() {
         Vec::new()
     } else {
-        held_depth_writebacks(targets, &plans.depth)
+        held_depth_writebacks(
+            targets.iter().flat_map(|t| t.depth_writeback.iter()),
+            &plans.depth,
+        )
     };
     let count = colour.len() + depth.len();
     owed.extend(colour);
@@ -3500,12 +3524,14 @@ fn drain_owed_and_held(
         return Ok(false);
     };
     // Held depth lands through the same baseline guard as
-    // stashed depth: the gate keeps it out of a held chain
-    // today, but if it ever rides one, the guest ran a frame
-    // since the plan and unguarded landing is not an option.
+    // stashed depth: the guest ran a frame since the plan
+    // and unguarded landing is not an option.
     land_owed_writebacks(
         held_writebacks(&targets, &plans.colour),
-        held_depth_writebacks(&targets, &plans.depth),
+        held_depth_writebacks(
+            targets.iter().flat_map(|t| t.depth_writeback.iter()),
+            &plans.depth,
+        ),
         &mut HeldWritebacks::default(),
         read_guest,
         write_guest,
@@ -3774,6 +3800,32 @@ fn apply_depth_writebacks(
         .flat_map(|target| target.depth_writeback.iter())
         .collect();
     apply_depth_writeback_refs(&writebacks, write_guest);
+}
+
+/// The same landing over the refounded chain's targets:
+/// one plane spelling and one stride rule for both
+/// renderers, so a depth writeback lands identically
+/// whichever backend drew the frame.
+pub(crate) fn apply_depth_writebacks_refounded(
+    targets: &[vitars_gpu::renderer::guest::GuestChainTarget],
+    write_guest: &mut impl FnMut(u32, &[u8]),
+) {
+    let writebacks: Vec<GxmDepthWriteback> = targets
+        .iter()
+        .flat_map(|target| target.depth_writeback.iter())
+        .map(|writeback| GxmDepthWriteback {
+            depth_addr: writeback.depth_addr,
+            stencil_addr: writeback.stencil_addr,
+            width: writeback.width,
+            height: writeback.height,
+            stride_samples: writeback.stride_samples,
+            depth_sample_bytes: writeback.depth_sample_bytes,
+            depth: writeback.depth.clone(),
+            stencil: writeback.stencil.clone(),
+        })
+        .collect();
+    let refs: Vec<&GxmDepthWriteback> = writebacks.iter().collect();
+    apply_depth_writeback_refs(&refs, write_guest);
 }
 
 /// Land one depth writeback stashed owed by a pipelined
@@ -5451,7 +5503,10 @@ mod tests {
                 }],
                 final_image: None,
             }];
-            let owed = held_depth_writebacks(&targets, &plans);
+            let owed = held_depth_writebacks(
+                targets.iter().flat_map(|t| t.depth_writeback.iter()),
+                &plans,
+            );
             assert_eq!(owed.len(), 1, "grid writeback paired");
             let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
             land_owed_writebacks(
@@ -5494,6 +5549,98 @@ mod tests {
             vec![(2, 2), (4, 2)],
             "depth-only 2x extents planned, superset-only"
         );
+    }
+
+    #[test]
+    fn refounded_depth_harvest_lands_under_its_plan() {
+        use vitars_core::capture::{ColorSurface, DepthSurface};
+        use vitars_gpu::renderer::guest::{GuestChainTarget, GuestDepthWriteback};
+        // The refounded held chain plans its depth planes
+        // at the head and harvests them at the finish:
+        // the harvest pairs with the fingerprinted plan
+        // and lands whole where the guest left the plane
+        // alone, and drops whole where it wrote there
+        // across the held frame.
+        let run_case = |mutate: fn(&mut [u8])| {
+            let mut scene = Scene::default();
+            scene.color = Some(ColorSurface {
+                format: 0,
+                surface_type: 0,
+                width: 2,
+                height: 2,
+                stride_pixels: 2,
+                data_addr: 0x21000,
+                scale_mode: 1,
+                gamma: 0,
+            });
+            scene.depth = Some(DepthSurface {
+                zls_control: 0x0006_6004,
+                depth_addr: 0x24000,
+                stencil_addr: 0x25000,
+                ..DepthSurface::default()
+            });
+            let scenes = [scene];
+            let guest = std::rc::Rc::new(std::cell::RefCell::new(vec![0u8; 0x26000]));
+            let mut read = {
+                let guest = guest.clone();
+                move |addr: u32, len: usize| {
+                    let guest = guest.borrow();
+                    let at = addr as usize;
+                    guest[at..(at + len).min(guest.len())].to_vec()
+                }
+            };
+            let plans = HeldWritebacks::planned(
+                Vec::new(),
+                plan_depth_writebacks(&scenes, &mut read),
+            );
+            mutate(&mut guest.borrow_mut());
+            let targets = [GuestChainTarget {
+                data_addr: 0x21000,
+                width: 2,
+                height: 2,
+                stride_px: 2,
+                format: 0,
+                gamma: false,
+                raw_msaa: false,
+                rgba: Vec::new(),
+                depth_writeback: vec![GuestDepthWriteback {
+                    depth_addr: 0x24000,
+                    stencil_addr: 0x25000,
+                    width: 2,
+                    height: 2,
+                    stride_samples: 32,
+                    depth_sample_bytes: 4,
+                    depth: (0..16).collect(),
+                    stencil: (0..4).collect(),
+                }],
+                final_image: None,
+            }];
+            let (colour, depth) = held_writebacks_refounded(&targets, &plans);
+            assert!(colour.is_empty(), "no colour plan stood");
+            assert_eq!(depth.len(), 1, "depth harvest paired");
+            let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
+            land_owed_writebacks(
+                Vec::new(),
+                depth,
+                &mut HeldWritebacks::default(),
+                &mut read,
+                &mut |addr, bytes| writes.push((addr, bytes.to_vec())),
+            );
+            writes
+        };
+        let writes = run_case(|_| {});
+        assert_eq!(
+            writes,
+            vec![
+                (0x24000, (0..8).collect::<Vec<u8>>()),
+                (0x24080, (8..16).collect::<Vec<u8>>()),
+                (0x25000, vec![0, 1]),
+                (0x25020, vec![2, 3]),
+            ],
+            "depth and stencil rows land at the guest stride"
+        );
+        let writes = run_case(|guest| guest[0x24000] = 9);
+        assert!(writes.is_empty(), "guest plane write dropped the harvest");
     }
 
     #[test]

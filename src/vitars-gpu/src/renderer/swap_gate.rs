@@ -247,17 +247,21 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    before any drain, a small colour readback crosses \
                    at the finish exact, one unfinished chain refuses \
                    a second chain, a CPU picture and an invalidation \
-                   by name, and the gate refuses a small final and a \
-                   depth writeback synchronously under their families \
-                   target for target with the proven chain; the \
+                   by name, and the gate refuses a small final \
+                   synchronously under its family target for target \
+                   with the proven chain; a depth writeback owed \
+                   anywhere in the chain queues its plane copies in \
+                   the pass that painted them and harvests at the \
+                   finish, so the chain holds with the plane exact \
+                   against the proven chain instead of refusing; the \
                    Android loop holds, finishes at the next head \
-                   with fingerprint-guarded writebacks landing a \
-                   frame late, and finishes quiet at resize, \
-                   recreation, release and fallback",
+                   with fingerprint-guarded colour and depth \
+                   writebacks landing a frame late, and finishes \
+                   quiet at resize, recreation, release and \
+                   fallback",
         owed: "phone proof of the hold, the present-worker pipeline \
-               beside it, depth writeback planes joining the gate \
-               as harvested copies instead of a refusal, and the \
-               chain timing line beyond the summary counts",
+               beside it, and the chain timing line beyond the \
+               summary counts",
     },
     SwapGate {
         name: "readback and writeback",
@@ -270,13 +274,21 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    the wired Android loop lands the small colour \
                    writebacks under the proven selection, a held \
                    chain's landing a frame late under the \
-                   fingerprint guard; a raw final hands back its \
-                   stored grid bytes",
-        owed: "depth and stencil plane readback in guest \
-               encoding, colour readback by the other surface \
-               kinds, materialisation where the CPU must read \
-               a surface, and held and owed writeback landing \
-               with its fingerprints",
+                   fingerprint guard; depth and stencil planes a \
+                   FORCE_STORE pass owes queue their copies in that \
+                   pass - aspect copies at one sample, a per-sample \
+                   expansion at the stored grid - and harvest at \
+                   the finish in guest encoding, DF32, DF32_S8, \
+                   packed S8D24, D16 and S8 alone pixel-exact \
+                   against the proven chain on lavapipe, superseded \
+                   plans queueing no copy and a forced count held \
+                   back by name, the wired Android loop landing \
+                   them held and owed under the same fingerprint \
+                   guard; a raw final hands back its stored grid \
+                   bytes",
+        owed: "colour readback by the other surface kinds, \
+               materialisation where the CPU must read a \
+               surface, and the raw final resolved picture",
     },
     SwapGate {
         name: "graveyard, pools and drop",

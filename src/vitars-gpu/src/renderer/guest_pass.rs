@@ -28,7 +28,9 @@ use ash::vk;
 
 use super::super::guest_window::WindowBlock;
 use super::super::input::{Accesses, Layout, PassSpelling, Stages};
-use super::super::msaa::{colour_attachments, grid_scale, sample_flag_word};
+use super::super::msaa::{
+    DepthWriteback, colour_attachments, grid_scale, sample_flag_word,
+};
 use super::super::retained::{ColourKey, DepthKey};
 use super::super::state::{
     DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
@@ -140,8 +142,7 @@ pub struct GuestWindowFill {
 /// surfaces a FORCE_LOAD starts from and a FORCE_STORE
 /// leaves behind. `load_served` names a load an exact
 /// retained surface answers; a load with nothing retained
-/// starts cleared. No load or store to guest memory is
-/// spelled here.
+/// starts cleared.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GuestDepthPlan {
     pub format: DepthFormat,
@@ -181,6 +182,12 @@ pub struct GuestScenePlan {
     /// false takes the copy split instead.
     pub dest_input: bool,
     pub depth: Option<GuestDepthPlan>,
+    /// The depth planes this pass owes guest memory,
+    /// judged whole by the chain before recording
+    /// (`guest_depth`); `None` where it owes nothing or
+    /// a later pass superseded the plan, so no copy
+    /// queues behind it.
+    pub depth_writeback: Option<DepthWriteback>,
     pub draws: Vec<GuestDrawPlan>,
 }
 
@@ -289,6 +296,26 @@ pub fn judge_guest_plan(
         {
             return Err(PlanRefusal::GuestShape);
         }
+        // A named writeback stands on the store it reads:
+        // the stored extent is the raster extent at the
+        // plan's count, the stride covers it, and at
+        // least one plane writes.
+        if let Some(writeback) = &plan.depth_writeback {
+            let (scale_x, scale_y) = grid_scale(plan.samples);
+            if depth.store.is_none_or(|store| store.addr != writeback.depth_addr)
+                || writeback.samples != plan.samples
+                || writeback.width != plan.width.saturating_mul(scale_x)
+                || writeback.height != plan.height.saturating_mul(scale_y)
+                || writeback.stride_samples < writeback.width
+                || (!writeback.write_depth && !writeback.write_stencil)
+                || plan.draws.is_empty()
+            {
+                return Err(PlanRefusal::GuestShape);
+            }
+        }
+    }
+    if plan.depth_writeback.is_some() && plan.depth.is_none() {
+        return Err(PlanRefusal::GuestShape);
     }
     for draw in &plan.draws {
         let state = &draw.state;
@@ -701,7 +728,11 @@ impl Recorder {
                     .is_some_and(|mask| mask & (1 << samples) != 0))
     }
 
-    fn image_sample_counts(&self, format: vk::Format, usage: vk::ImageUsageFlags) -> Option<u32> {
+    pub(super) fn image_sample_counts(
+        &self,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Option<u32> {
         let properties = unsafe {
             self.instance.get_physical_device_image_format_properties(
                 self.physical,

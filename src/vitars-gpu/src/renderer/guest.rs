@@ -85,7 +85,9 @@
 //! next head, and one unfinished chain at a time
 //! refuses every other recording, invalidation and CPU
 //! present by name. Depth readback and writeback
-//! planes, the raw final resolved picture, graveyard
+//! planes queue in the pass that painted them and
+//! harvest at that finish, so owing one never refuses
+//! the hold. The raw final resolved picture, graveyard
 //! pools beyond the deferred retirements, and guest
 //! speed on a workload and the phone remain owed, and
 //! `swap_gate` says so. Nothing here is reachable
@@ -102,10 +104,13 @@ use super::clip::{ClipFeed, FeedDraw};
 use super::eligibility::judge_final;
 use super::facts::{ExtractionContext, extract};
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
+use super::guest_depth::judge_chain_depth;
+pub use super::guest_depth::GuestDepthWriteback;
 use super::guest_window::{judge_windows, window_meets};
 use super::input::{InputGate, OPT_OUT_KNOB, enabled as input_enabled};
 use super::msaa::{
-    SceneSampleFacts, Setting, TargetGrid, guest_spelling, judge_framebuffer, seed_refuses,
+    DepthWriteback, SceneSampleFacts, Setting, TargetGrid, guest_spelling, judge_framebuffer,
+    seed_refuses,
 };
 use super::recorder::{
     GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestFlight, GuestScenePlan,
@@ -205,8 +210,12 @@ impl GuestFinalImage {
 /// its final GPU image instead of bytes, as the proven
 /// chain does, and no readback stands behind it, unless
 /// a small writeback names the final target, where its
-/// bytes stand and no final image does. The depth
-/// writeback planes remain a later slice.
+/// bytes stand and no final image does. Its depth
+/// writeback planes ride the pass that stored them,
+/// harvested at the chain finish where the copy queued
+/// in that pass's submission; empty where the pass
+/// owed none, a later pass superseded it, or the
+/// device held it back whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestChainTarget {
     pub data_addr: u32,
@@ -217,6 +226,7 @@ pub struct GuestChainTarget {
     pub gamma: bool,
     pub raw_msaa: bool,
     pub rgba: Vec<u8>,
+    pub depth_writeback: Vec<GuestDepthWriteback>,
     /// The final pass's retained GPU image, set only on
     /// the chain's last target where it presents in
     /// place; `None` on every earlier pass and on a raw
@@ -372,6 +382,8 @@ fn painted_region_small(scenes: &[RenderScene], data_addr: u32, cap_texels: u32)
 /// pass deferred its finish across the guest frame.
 struct SceneSubmission {
     pixels: Vec<u8>,
+    depth_writeback: Option<GuestDepthWriteback>,
+    depth_named: bool,
     flight: Option<GuestFlight>,
     slot: Option<super::frame_ring::SlotId>,
     fence_generation: Option<u64>,
@@ -412,7 +424,9 @@ pub struct GuestRecorder {
     chains_deferred: u64,
     chains_finished_deferred: u64,
     chains_deferred_readback: u64,
-    defer_refused: [u64; 3],
+    defer_refused: [u64; 2],
+    depth_writebacks: u64,
+    depth_writeback_held: u64,
     finish_wait_total: std::time::Duration,
 }
 
@@ -464,7 +478,9 @@ impl GuestRecorder {
             chains_deferred: 0,
             chains_finished_deferred: 0,
             chains_deferred_readback: 0,
-            defer_refused: [0; 3],
+            defer_refused: [0; 2],
+            depth_writebacks: 0,
+            depth_writeback_held: 0,
             finish_wait_total: std::time::Duration::ZERO,
         }
     }
@@ -525,7 +541,8 @@ impl GuestRecorder {
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              pending={} deferred={} finished_deferred={} deferred_readback={} \
-             defer_refused={}/{}/{} graveyard={} finish_wait_ms={:.1} \
+             defer_refused={}/{} depth_writeback={} depth_held={} \
+             graveyard={} finish_wait_ms={:.1} \
              modules={} module_hits={} pipelines={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
@@ -541,7 +558,8 @@ impl GuestRecorder {
             self.chains_deferred_readback,
             self.defer_refused[0],
             self.defer_refused[1],
-            self.defer_refused[2],
+            self.depth_writebacks,
+            self.depth_writeback_held,
             self.recorder.guest_graveyard_held(),
             self.finish_wait_total.as_secs_f64() * 1000.0,
             self.modules.len(),
@@ -773,9 +791,12 @@ impl GuestRecorder {
     /// graveyard, so the caller presents the predicted
     /// final image queued behind it and finishes the
     /// chain at the next head, across the guest frame
-    /// between. A chain the gate refuses - final not
-    /// presentable, depth writeback owed, or the commit
-    /// could evict past the retained cap - finishes
+    /// between. Depth planes a pass owes queue their
+    /// copies in that pass and harvest at the finish,
+    /// so owing one never refuses the hold. A chain the
+    /// gate refuses - final not presentable, or the
+    /// commit could evict past the retained cap -
+    /// finishes
     /// synchronously at submission, and its pending
     /// value names the family. One unfinished chain at
     /// a time, and nothing here is reachable without
@@ -835,28 +856,18 @@ impl GuestRecorder {
             return Err(why);
         }
         let final_drawn = final_drawn.expect("drawn pass judged");
-        // A depth writeback owed anywhere in the chain
-        // refuses the hold whole: its copy is not queued
-        // at submission, so a deferred finish would
-        // serialise a fresh submission instead of
-        // overlapping the guest frame. The judgement is
-        // the small stored plane a CPU reader could
-        // name, at the same texel cap as colour.
-        let depth_writeback_owed = writeback_texels != 0
-            && scenes.iter().zip(&drawn).any(|(scene, drawn)| {
-                *drawn
-                    && scene.depth_addr != 0
-                    && scene.zls_control & 0x4 != 0
-                    && scene
-                        .target
-                        .as_ref()
-                        .map(|target| (target.width, target.height))
-                        .or(scene.depth_extent)
-                        .is_some_and(|(width, height)| {
-                            u64::from(width).saturating_mul(u64::from(height))
-                                <= u64::from(writeback_texels)
-                        })
-            });
+        // Depth writebacks judged whole before any pass
+        // records, superseded plans dropped: each
+        // standing plan's copy queues in its own pass,
+        // so the planes harvest at the finish - the
+        // deferred finish included - and owing one
+        // never refuses the hold.
+        let depth_plans = judge_chain_depth(
+            scenes,
+            writeback_texels,
+            crate::gpu_state::zls_on(),
+            self.msaa_setting(),
+        );
         let record_bytes: u64 = scenes
             .iter()
             .zip(&drawn)
@@ -938,7 +949,6 @@ impl GuestRecorder {
                 defer_refusal = judge_deferral(
                     presentable,
                     presentable,
-                    depth_writeback_owed,
                     self.recorder.guest_surfaces_held().2,
                     record_bytes,
                     DEFAULT_CAP_BYTES,
@@ -947,9 +957,28 @@ impl GuestRecorder {
             } else {
                 false
             };
-            match self.submit_scene_in(scene, scene_clear, true, named, defer) {
+            match self.submit_scene_in(
+                scene,
+                scene_clear,
+                true,
+                named,
+                defer,
+                depth_plans.plans[at],
+            ) {
                 Ok(submission) => {
                     let pixels = submission.pixels;
+                    let depth_writeback = submission.depth_writeback;
+                    if submission.flight.is_none() && submission.depth_named {
+                        // A synchronous pass harvested at
+                        // its own finish: counted here,
+                        // held back whole where the device
+                        // spelled no exact copy.
+                        if depth_writeback.is_some() {
+                            self.depth_writebacks += 1;
+                        } else {
+                            self.depth_writeback_held += 1;
+                        }
+                    }
                     if submission.flight.is_some() {
                         flight = submission.flight;
                         flight_slot = submission.slot;
@@ -1019,6 +1048,7 @@ impl GuestRecorder {
                         gamma: target.gamma,
                         raw_msaa,
                         rgba: pixels,
+                        depth_writeback: depth_writeback.into_iter().collect(),
                         final_image,
                     });
                 }
@@ -1035,7 +1065,12 @@ impl GuestRecorder {
                 }
             }
         }
-        let readback_owed = targets.iter().any(|target| !target.rgba.is_empty());
+        self.depth_writeback_held += depth_plans.held_back;
+        let depth_named = depth_plans.plans[final_drawn].is_some();
+        let readback_owed = targets
+            .iter()
+            .any(|target| !target.rgba.is_empty() || !target.depth_writeback.is_empty())
+            || (flight.is_some() && depth_named);
         let predicted = if flight.is_some() {
             targets.last().and_then(|target| target.final_image)
         } else {
@@ -1061,6 +1096,7 @@ impl GuestRecorder {
             fence_generation: flight_fence,
             draws: flight_draws,
             readback_owed,
+            depth_named,
             submitted,
             record_elapsed: submitted.elapsed(),
         })
@@ -1097,11 +1133,19 @@ impl GuestRecorder {
         self.staging.rewind();
         self.uniforms.rewind();
         match outcome {
-            Ok((pixels, wait)) => {
+            Ok((pixels, depth, wait)) => {
                 self.finish_wait_total += wait;
                 self.scenes_recorded += 1;
                 self.draws_recorded += pending.draws;
+                if pending.depth_named {
+                    if depth.is_some() {
+                        self.depth_writebacks += 1;
+                    } else {
+                        self.depth_writeback_held += 1;
+                    }
+                }
                 if let Some(last) = pending.targets.last_mut() {
+                    last.depth_writeback = depth.into_iter().collect();
                     // The final pass named no readback
                     // where it presented in place, so
                     // these bytes stand empty beside its
@@ -1173,7 +1217,7 @@ impl GuestRecorder {
         readback: bool,
     ) -> Result<Vec<u8>, GuestError> {
         Ok(self
-            .submit_scene_in(scene, clear, in_chain, readback, false)?
+            .submit_scene_in(scene, clear, in_chain, readback, false, None)?
             .pixels)
     }
 
@@ -1191,6 +1235,7 @@ impl GuestRecorder {
         in_chain: bool,
         readback: bool,
         defer: bool,
+        depth_writeback: Option<DepthWriteback>,
     ) -> Result<SceneSubmission, GuestError> {
         // A refused plan invalidates its ranges and a
         // recorded pass overwrites or samples retained
@@ -1198,7 +1243,7 @@ impl GuestRecorder {
         // before either, so nothing it sampled dies or
         // changes under it.
         self.wait_presented()?;
-        let plan = match self.plan_scene(scene, clear, in_chain) {
+        let plan = match self.plan_scene(scene, clear, in_chain, depth_writeback) {
             Ok(plan) => plan,
             Err(why) => {
                 // Placements a refused plan made rewind with
@@ -1237,6 +1282,8 @@ impl GuestRecorder {
                     let fence = self.frames.submit(slot).expect("recording slot submits");
                     Ok(SceneSubmission {
                         pixels: Vec::new(),
+                        depth_writeback: None,
+                        depth_named: depth_writeback.is_some(),
                         flight: Some(flight),
                         slot: Some(slot),
                         fence_generation: Some(fence),
@@ -1253,9 +1300,13 @@ impl GuestRecorder {
                 }
             };
         }
-        let outcome = self.recorder.execute_guest(plan, readback);
+        let outcome = self.recorder.submit_guest(plan, readback, false).and_then(|flight| {
+            self.recorder
+                .finish_guest(flight)
+                .map(|(pixels, depth, _wait)| (pixels, depth))
+        });
         match outcome {
-            Ok(pixels) => {
+            Ok((pixels, depth)) => {
                 // The recorder waited its fence, so the slot
                 // submits and completes in one step and the
                 // rings rewind only now.
@@ -1269,6 +1320,8 @@ impl GuestRecorder {
                 self.draws_recorded += draws;
                 Ok(SceneSubmission {
                     pixels,
+                    depth_writeback: depth,
+                    depth_named: depth_writeback.is_some(),
                     flight: None,
                     slot: None,
                     fence_generation: None,
@@ -1407,6 +1460,7 @@ impl GuestRecorder {
         scene: &RenderScene,
         clear: [f32; 4],
         in_chain: bool,
+        depth_writeback: Option<DepthWriteback>,
     ) -> Result<GuestScenePlan, GuestError> {
         let msaa_mode = vitars_platform::knobs::msaa_mode();
         let extracted = extract(
@@ -1818,6 +1872,7 @@ impl GuestRecorder {
                 load_served,
                 stencil_addr: scene.stencil_addr,
             }),
+            depth_writeback,
             draws,
         })
     }
@@ -2609,6 +2664,9 @@ mod retained_tests;
 #[cfg(test)]
 #[path = "guest_chain_test.rs"]
 mod chain_tests;
+#[cfg(test)]
+#[path = "guest_depth_test.rs"]
+mod depth_tests;
 #[cfg(test)]
 #[path = "guest_test.rs"]
 mod tests;

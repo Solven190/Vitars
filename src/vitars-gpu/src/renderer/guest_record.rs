@@ -36,9 +36,9 @@
 //! prerender half: its tight rows copy from the retained
 //! image into the packed window block over the stale
 //! captured bytes, in record order, before any draw
-//! reads the block.
-//! Depth load or store to guest memory is not spelled
-//! yet.
+//! reads the block. A named depth writeback's plane
+//! copies queue after the pass in the same submission
+//! (`guest_depth_record`), harvesting at the finish.
 //!
 //! Pipelines cache by the words' identity beside every
 //! state word creation bakes, so a repeated scene rebinds
@@ -60,6 +60,7 @@ use super::super::msaa::sample_flag_word;
 use super::super::shader::{BindingShape, DescriptorKind, Stage, guest_bindings};
 use super::super::texture::AddressMode;
 use super::super::vertex::FetchFormat;
+use super::super::guest_depth::GuestDepthWriteback;
 use super::guest_pass::{
     GuestAttributePlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_PIPELINES,
     judge_guest_plan, judged_accesses, judged_layout, judged_stages, vertex_format,
@@ -740,7 +741,14 @@ impl Recorder {
     pub fn finish_guest(
         &mut self,
         flight: GuestFlight,
-    ) -> Result<(Vec<u8>, std::time::Duration), RecorderError> {
+    ) -> Result<
+        (
+            Vec<u8>,
+            Option<GuestDepthWriteback>,
+            std::time::Duration,
+        ),
+        RecorderError,
+    > {
         let GuestFlight {
             plan,
             attachments,
@@ -752,7 +760,12 @@ impl Recorder {
         let waited = unsafe { self.device.wait_for_fences(&[self.fence], true, u64::MAX) };
         let wait = wait_started.elapsed();
         let outcome = match waited {
-            Ok(()) => self.harvest_guest_readback(&attachments),
+            Ok(()) => self
+                .harvest_guest_readback(&attachments)
+                .and_then(|pixels| {
+                    self.harvest_depth_readback(&attachments)
+                        .map(|depth| (pixels, depth))
+                }),
             Err(why) => {
                 unsafe {
                     let _ = self.device.device_wait_idle();
@@ -780,10 +793,10 @@ impl Recorder {
         self.destroy_guest_attachments(attachments);
         self.reset_guest_pair();
         self.guest_flight = false;
-        let pixels = outcome?;
+        let (pixels, depth) = outcome?;
         self.scenes_executed += 1;
         self.draws_executed += plan.draws.len() as u64;
-        Ok((pixels, wait))
+        Ok((pixels, depth, wait))
     }
 
     /// One judged guest scene recorded, submitted and
@@ -1952,6 +1965,11 @@ impl Recorder {
                     );
                     self.record_aux(self.render, expand);
                 }
+                // The named depth planes copy out whole
+                // in this submission, harvesting at the
+                // finish; the attachment returns to its
+                // layout for the hand-off after it.
+                self.record_depth_readback(self.render, plan, attachments);
                 // The depth hand-off out: the attachment
                 // copies into the retained store where the
                 // two stand apart.

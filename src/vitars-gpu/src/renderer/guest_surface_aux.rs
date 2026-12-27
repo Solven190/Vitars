@@ -14,7 +14,8 @@
 use ash::vk;
 
 use super::super::msaa::{
-    contract_spelling, contract_wgsl, expand_spelling, expand_wgsl, sample_flag_word,
+    MultisampleSpelling, contract_spelling, contract_wgsl, expand_spelling, expand_wgsl,
+    sample_flag_word,
 };
 use super::super::state::ColourKind;
 use super::{Recorder, RecorderError};
@@ -120,11 +121,45 @@ impl Recorder {
             AuxKind::Seed => contract_spelling(samples, raw),
             AuxKind::Expand => expand_spelling(),
         };
+        let (set_layout, layout, pipeline) =
+            self.build_aux_pipeline(&wgsl, spelling, pass, 0)?;
+        self.guest_surfaces.aux_pipelines.push(AuxPipeline {
+            kind,
+            samples,
+            raw,
+            set_layout,
+            layout,
+            pipeline,
+        });
+        Ok(self.guest_surfaces.aux_pipelines.len() - 1)
+    }
+
+    /// Build one auxiliary fullscreen pipeline whole:
+    /// one sampled image at `binding` in the fragment
+    /// stage, no vertex input, dynamic viewport and
+    /// scissor, the multisample spelling judged by the
+    /// caller. Shared by the colour seed and expansion
+    /// and the depth plane expansion, whose shaders
+    /// declare their plane at its own binding.
+    pub(super) fn build_aux_pipeline(
+        &self,
+        wgsl: &str,
+        spelling: MultisampleSpelling,
+        pass: vk::RenderPass,
+        binding: u32,
+    ) -> Result<
+        (
+            vk::DescriptorSetLayout,
+            vk::PipelineLayout,
+            vk::Pipeline,
+        ),
+        RecorderError,
+    > {
         let set_layout = unsafe {
             self.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
                     vk::DescriptorSetLayoutBinding::default()
-                        .binding(0)
+                        .binding(binding)
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                         .descriptor_count(1)
                         .stage_flags(vk::ShaderStageFlags::FRAGMENT),
@@ -150,7 +185,7 @@ impl Recorder {
                 (naga::ShaderStage::Vertex, "vs"),
                 (naga::ShaderStage::Fragment, "fs"),
             ] {
-                let words = super::spirv(&wgsl, stage, entry)?;
+                let words = super::spirv(wgsl, stage, entry)?;
                 modules.push(unsafe {
                     self.device.create_shader_module(
                         &vk::ShaderModuleCreateInfo::default().code(&words),
@@ -234,15 +269,7 @@ impl Recorder {
                 return Err(why);
             }
         };
-        self.guest_surfaces.aux_pipelines.push(AuxPipeline {
-            kind,
-            samples,
-            raw,
-            set_layout,
-            layout,
-            pipeline,
-        });
-        Ok(self.guest_surfaces.aux_pipelines.len() - 1)
+        Ok((set_layout, layout, pipeline))
     }
 
     /// Prepare one auxiliary draw: the cached pass and

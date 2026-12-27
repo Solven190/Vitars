@@ -17,8 +17,9 @@
 //! the guest's next frame: its predicted final image
 //! presents queued behind it, and the next present
 //! head finishes it - fence drain, fingerprint-guarded
-//! colour writebacks landing one frame late - before
-//! anything else records, invalidates or presents a
+//! colour and depth writebacks landing one frame late,
+//! their copies queued in the passes that painted them
+//! - before anything else records, invalidates or presents a
 //! CPU picture. A chain the gate refuses finishes
 //! synchronously, as every chain did before the hold.
 //! This backend still never enters the proven
@@ -44,8 +45,9 @@ use vitars_platform::gpu::RenderScene;
 use vitars_platform::knobs::MsaaMode;
 
 use crate::gfx::{
-    FramePath, HeldWritebacks, OwedWriteback, Scaling, clear_colour, crop_writeback,
-    drawn_picture, frame_path, held_writebacks_refounded, land_owed_writebacks, plan_writebacks,
+    FramePath, HeldWritebacks, OwedDepthWriteback, OwedWriteback, Scaling,
+    apply_depth_writebacks_refounded, clear_colour, crop_writeback, drawn_picture, frame_path,
+    held_writebacks_refounded, land_owed_writebacks, plan_depth_writebacks, plan_writebacks,
     release_window, render_gxm_frame, retained_skip_allowed, sampled_addrs,
 };
 
@@ -72,15 +74,17 @@ pub(crate) struct RefoundedGfx {
     /// Declared before the recorder so a drop strands
     /// no flight over a dead device.
     pending: Option<GuestPendingChain>,
-    /// The colour writebacks the held chain owes guest
-    /// memory, planned and fingerprinted from its
-    /// frame's scenes while the guest stood stopped,
-    /// landed at the finish head under that guard.
+    /// The colour and depth writebacks the held chain
+    /// owes guest memory, planned and fingerprinted
+    /// from its frame's scenes while the guest stood
+    /// stopped, landed at the finish head under that
+    /// guard.
     pending_writebacks: HeldWritebacks,
     /// Writebacks harvested where no guest access was
     /// at hand - a resize or release finishing the held
     /// chain - owed to the next present that has it.
     owed_writebacks: Vec<OwedWriteback>,
+    owed_depth_writebacks: Vec<OwedDepthWriteback>,
     owed_logged: bool,
     recorder: Option<GuestRecorder>,
     window: *mut c_void,
@@ -168,6 +172,7 @@ impl RefoundedGfx {
                 pending: None,
                 pending_writebacks: HeldWritebacks::default(),
                 owed_writebacks: Vec::new(),
+                owed_depth_writebacks: Vec::new(),
                 owed_logged: false,
                 recorder: Some(recorder),
                 window,
@@ -238,15 +243,17 @@ impl RefoundedGfx {
                 "held refounded chain finish failed at release ({why})"
             );
         }
-        if !self.owed_writebacks.is_empty() {
+        if !self.owed_writebacks.is_empty() || !self.owed_depth_writebacks.is_empty() {
             // No guest access ever came back for these:
             // name the loss instead of dropping silently.
             tracing::warn!(
                 target: "vitars::gxm",
-                "dropping {} colour writeback(s) owed at refounded release",
-                self.owed_writebacks.len()
+                "dropping {} colour and {} depth writeback(s) owed at refounded release",
+                self.owed_writebacks.len(),
+                self.owed_depth_writebacks.len()
             );
             self.owed_writebacks.clear();
+            self.owed_depth_writebacks.clear();
         }
         // The recorder's swapchain and device go before
         // the window reference the caller took releases.
@@ -299,7 +306,7 @@ impl RefoundedGfx {
         if path == FramePath::Retained
             && retained_skip_allowed(
                 self.pending.as_ref().map(|pending| pending.held_elapsed()),
-                !self.owed_writebacks.is_empty(),
+                !self.owed_writebacks.is_empty() || !self.owed_depth_writebacks.is_empty(),
             )
             && self.presented
                 == Some((self.picture_seq, self.width, self.height, self.scaling))
@@ -414,8 +421,8 @@ impl RefoundedGfx {
         // A deferrable chain holds across the guest's
         // next frame: its predicted final image presents
         // queued behind it on the same queue, and the
-        // fence, harvest and colour writebacks wait for
-        // the next present head, the writebacks landing
+        // fence, harvest and colour and depth writebacks
+        // wait for the next present head, the writebacks landing
         // one frame late under their fingerprint guard.
         // Anything else finishes synchronously here.
         let outcome = match outcome {
@@ -436,8 +443,10 @@ impl RefoundedGfx {
                         image.height
                     );
                 }
-                self.pending_writebacks =
-                    HeldWritebacks::from_colour(plan_writebacks(scenes, read_guest));
+                self.pending_writebacks = HeldWritebacks::planned(
+                    plan_writebacks(scenes, read_guest),
+                    plan_depth_writebacks(scenes, read_guest),
+                );
                 self.pending = Some(pending);
                 self.last_image = Some(image);
                 self.last_picture = None;
@@ -455,7 +464,10 @@ impl RefoundedGfx {
             Ok(targets) => {
                 let writebacks = select_writebacks(&targets, scenes);
                 if !writebacks.is_empty() {
-                    apply_rtt_writebacks(&writebacks, scenes, read_guest, write_guest);
+                    apply_rtt_writebacks(&writebacks, scenes, read_guest, &mut *write_guest);
+                }
+                if !vitars_core::rtt_writeback::writeback_skips_write() {
+                    apply_depth_writebacks_refounded(&targets, write_guest);
                 }
                 let Some(last) = targets.last() else {
                     return Err("refounded chain drew no targets".to_string());
@@ -518,8 +530,8 @@ impl RefoundedGfx {
     /// owed: owed writebacks from a quiet finish land
     /// first, refreshing the held plans where a landing
     /// covers them, then the held chain drains and its
-    /// colour writebacks land through the plans
-    /// fingerprinted at its submission, so guest memory
+    /// colour and depth writebacks land through the
+    /// plans fingerprinted at its submission, so guest memory
     /// sees them in frame order and a region the guest
     /// rewrote meanwhile drops its stale pixels. The
     /// retained picture clears where the finish retired
@@ -531,10 +543,11 @@ impl RefoundedGfx {
         write_guest: &mut impl FnMut(u32, &[u8]),
     ) -> Result<bool, String> {
         let owed = std::mem::take(&mut self.owed_writebacks);
-        if !owed.is_empty() {
+        let owed_depth = std::mem::take(&mut self.owed_depth_writebacks);
+        if !owed.is_empty() || !owed_depth.is_empty() {
             land_owed_writebacks(
                 owed,
-                Vec::new(),
+                owed_depth,
                 &mut self.pending_writebacks,
                 read_guest,
                 write_guest,
@@ -545,11 +558,11 @@ impl RefoundedGfx {
         };
         let plans = std::mem::take(&mut self.pending_writebacks);
         let targets = self.take_finished(pending)?;
-        let owed = held_writebacks_refounded(&targets, &plans);
-        if !owed.is_empty() {
+        let (owed, owed_depth) = held_writebacks_refounded(&targets, &plans);
+        if !owed.is_empty() || !owed_depth.is_empty() {
             land_owed_writebacks(
                 owed,
-                Vec::new(),
+                owed_depth,
                 &mut HeldWritebacks::default(),
                 read_guest,
                 write_guest,
@@ -560,8 +573,8 @@ impl RefoundedGfx {
 
     /// Finish the held chain where no guest access is
     /// at hand - resize, release, swapchain recreation.
-    /// Its colour writebacks stash owed to the next
-    /// present with guest access instead of dropping,
+    /// Its colour and depth writebacks stash owed to
+    /// the next present with guest access instead of dropping,
     /// under the same fingerprint guard.
     fn finish_held_quiet(&mut self) -> Result<bool, String> {
         let Some(pending) = self.pending.take() else {
@@ -569,8 +582,8 @@ impl RefoundedGfx {
         };
         let plans = std::mem::take(&mut self.pending_writebacks);
         let targets = self.take_finished(pending)?;
-        let owed = held_writebacks_refounded(&targets, &plans);
-        if !owed.is_empty() {
+        let (owed, owed_depth) = held_writebacks_refounded(&targets, &plans);
+        if !owed.is_empty() || !owed_depth.is_empty() {
             if !self.owed_logged {
                 self.owed_logged = true;
                 tracing::info!(
@@ -581,6 +594,7 @@ impl RefoundedGfx {
                 );
             }
             self.owed_writebacks.extend(owed);
+            self.owed_depth_writebacks.extend(owed_depth);
         }
         Ok(true)
     }

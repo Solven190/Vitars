@@ -1696,6 +1696,8 @@ mod guest_record;
 mod guest_surface;
 #[path = "guest_surface_aux.rs"]
 mod guest_surface_aux;
+#[path = "guest_depth_record.rs"]
+mod guest_depth_record;
 #[path = "present_offscreen.rs"]
 mod present_offscreen;
 #[path = "present_final.rs"]

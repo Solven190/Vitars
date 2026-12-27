@@ -40,16 +40,15 @@
 //! grid, a small final a writeback names and every
 //! other readback picture cross by bytes at the
 //! fence, so holding them would stall the present on
-//! the harvest anyway), no depth writeback is owed
-//! (its copy is not queued at submission, so a
-//! deferred finish would serialise a fresh submission
-//! and fence instead of overlapping anything), and
-//! the commit cannot clear the retained store past
-//! its cap under the final image being presented. A
-//! colour readback does not refuse the hold: its copy
-//! queues in the pass that painted it, so the bytes
-//! harvest at the deferred finish with no extra
-//! fence. Nothing here is reachable without the knob:
+//! the harvest anyway), and the commit cannot clear
+//! the retained store past its cap under the final
+//! image being presented. A colour or depth readback
+//! does not refuse the hold: each copy queues in the
+//! pass that painted it (`guest_depth` plans the
+//! depth planes whole before the chain records), so
+//! the bytes harvest at the deferred finish with no
+//! extra submission or fence. Nothing here is
+//! reachable without the knob:
 //! the proven renderer stays the Android default,
 //! wgpu stays fallback, and Dynarmic is untouched.
 
@@ -65,8 +64,6 @@ pub enum DeferRefusal {
     /// The final image does not present directly, so
     /// the picture crosses by readback at the fence.
     NotPresentable,
-    /// A depth writeback is owed to guest memory.
-    DepthWriteback,
     /// The commit could clear the retained store past
     /// its cap and evict the final image presenting.
     CommitCap,
@@ -76,7 +73,6 @@ impl DeferRefusal {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NotPresentable => "final not presentable",
-            Self::DepthWriteback => "depth writeback owed",
             Self::CommitCap => "commit could evict past the retained cap",
         }
     }
@@ -86,15 +82,16 @@ impl DeferRefusal {
     pub fn index(self) -> usize {
         match self {
             Self::NotPresentable => 0,
-            Self::DepthWriteback => 1,
-            Self::CommitCap => 2,
+            Self::CommitCap => 1,
         }
     }
 }
 
 /// The deferral gate, judged whole before the final
 /// pass records, in precedence order: presentable
-/// first, then depth, then the cap. The cap check is
+/// first, then the cap. A depth writeback owed does
+/// not refuse: its copy queues in its own pass and
+/// harvests at the finish. The cap check is
 /// conservative: retained bytes plus every record the
 /// chain's commit makes must stay under the cap, so
 /// no record can clear the store wholesale under the
@@ -102,15 +99,12 @@ impl DeferRefusal {
 pub fn judge_deferral(
     presentable: bool,
     predicted: bool,
-    depth_writeback_owed: bool,
     retained_bytes: u64,
     record_bytes: u64,
     cap_bytes: u64,
 ) -> Option<DeferRefusal> {
     if !presentable || !predicted {
         Some(DeferRefusal::NotPresentable)
-    } else if depth_writeback_owed {
-        Some(DeferRefusal::DepthWriteback)
     } else if retained_bytes.saturating_add(record_bytes) > cap_bytes {
         Some(DeferRefusal::CommitCap)
     } else {
@@ -151,6 +145,11 @@ pub struct GuestPendingChain {
     pub(super) fence_generation: Option<u64>,
     pub(super) draws: u64,
     pub(super) readback_owed: bool,
+    /// The final pass named a depth writeback whose
+    /// copy queued in its submission: harvested and
+    /// counted at the finish, held back whole where
+    /// the device spelled no exact copy.
+    pub(super) depth_named: bool,
     pub(super) submitted: std::time::Instant,
     pub(super) record_elapsed: std::time::Duration,
 }
@@ -184,9 +183,10 @@ impl GuestPendingChain {
         self.predicted
     }
 
-    /// A small target's colour readback crosses at
-    /// the finish: counted where the chain was held,
-    /// so the summary proves the hold carried it.
+    /// A small target's colour readback or a depth
+    /// plane crosses at the finish: counted where the
+    /// chain was held, so the summary proves the hold
+    /// carried it.
     pub fn readback_owed(&self) -> bool {
         self.readback_owed
     }
@@ -216,39 +216,36 @@ mod tests {
     fn the_gate_refuses_in_precedence_order_at_the_cap_edge() {
         // Presentable and predicted, nothing owed, room
         // under the cap: the hold stands.
-        assert_eq!(judge_deferral(true, true, false, 0, 1024, CAP), None);
+        assert_eq!(judge_deferral(true, true, 0, 1024, CAP), None);
         // Not presentable, or presentable with no
         // predicted image standing: the picture crosses
         // by bytes, so the hold refuses first whatever
         // else stands.
         assert_eq!(
-            judge_deferral(false, false, true, CAP, 1, CAP),
+            judge_deferral(false, false, CAP, 1, CAP),
             Some(DeferRefusal::NotPresentable)
         );
         assert_eq!(
-            judge_deferral(true, false, true, CAP, 1, CAP),
+            judge_deferral(true, false, CAP, 1, CAP),
             Some(DeferRefusal::NotPresentable)
         );
-        // A depth writeback owed refuses next, ahead of
-        // the cap: its copy is not queued at submission.
-        assert_eq!(
-            judge_deferral(true, true, true, CAP, 1, CAP),
-            Some(DeferRefusal::DepthWriteback)
-        );
+        // A depth writeback owed is no gate input at
+        // all: its copy queues in its pass and harvests
+        // at the finish, so only the cap can refuse a
+        // presentable predicted final.
         // The cap edge exact: retained plus records at
         // the cap holds, one byte past it refuses, and
         // a chain recording nothing holds at the cap.
-        assert_eq!(judge_deferral(true, true, false, CAP - 1, 1, CAP), None);
+        assert_eq!(judge_deferral(true, true, CAP - 1, 1, CAP), None);
         assert_eq!(
-            judge_deferral(true, true, false, CAP, 1, CAP),
+            judge_deferral(true, true, CAP, 1, CAP),
             Some(DeferRefusal::CommitCap)
         );
-        assert_eq!(judge_deferral(true, true, false, CAP, 0, CAP), None);
+        assert_eq!(judge_deferral(true, true, CAP, 0, CAP), None);
         // The families name themselves and count in
         // precedence order.
         assert_eq!(DeferRefusal::NotPresentable.index(), 0);
-        assert_eq!(DeferRefusal::DepthWriteback.index(), 1);
-        assert_eq!(DeferRefusal::CommitCap.index(), 2);
+        assert_eq!(DeferRefusal::CommitCap.index(), 1);
         assert!(DeferRefusal::NotPresentable.as_str().contains("presentable"));
     }
 }

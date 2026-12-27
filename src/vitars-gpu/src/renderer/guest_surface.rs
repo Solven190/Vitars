@@ -25,6 +25,7 @@ use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::super::guest_window::{
     FillCopy, FillSurface, Refusal as WindowRefusal, judge_window_fill,
 };
+use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
 use super::guest_pass::GuestScenePlan;
 use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline};
 use super::{Recorder, RecorderError};
@@ -44,6 +45,10 @@ struct RetainedDepth {
     image: GuestImage,
     layout: vk::ImageLayout,
     last_used: u64,
+    /// Created with sampled usage, so a multisample
+    /// depth expansion may read it per sample; an image
+    /// without it holds that expansion back whole.
+    sampleable: bool,
 }
 
 /// Every retained guest surface the recorder holds, in
@@ -56,6 +61,8 @@ pub(super) struct GuestSurfaceStore {
     depth: Vec<RetainedDepth>,
     pub(super) aux_passes: Vec<AuxPass>,
     pub(super) aux_pipelines: Vec<AuxPipeline>,
+    pub(super) depth_aux_passes: Vec<DepthAuxPass>,
+    pub(super) depth_aux_pipelines: Vec<DepthAuxPipeline>,
     sequence: u64,
     /// Images a deferred chain's commit retired while
     /// its submission may still name them: out of the
@@ -108,7 +115,13 @@ pub(super) struct GuestAttachments {
     /// picture stays in its retained image alone, so
     /// no buffer, copy or map stands behind it.
     pub(super) readback: Option<(vk::Buffer, vk::DeviceMemory)>,
+    /// The depth planes this scene owes guest memory,
+    /// prepared whole where the device spells them
+    /// exact; `None` where none was named or the device
+    /// held it back, counted by the caller.
+    pub(super) depth_readback: Option<DepthReadback>,
     transient: Vec<GuestImage>,
+    extra_views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
     pool: Option<vk::DescriptorPool>,
 }
@@ -432,6 +445,7 @@ impl Recorder {
             self.guest_surfaces.depth[at].stencil_addr = depth.stencil_addr;
             return Ok(Some(at));
         }
+        let sampled = self.depth_sampled_usage(depth.format, plan.samples);
         let image = self.guest_image(
             vk::Format::from_raw(depth.format.word() as i32),
             plan.width,
@@ -439,7 +453,8 @@ impl Recorder {
             plan.samples,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST,
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | sampled,
             vk::ImageAspectFlags::from_raw(depth.format.aspect_word()),
         )?;
         self.guest_surfaces.depth.push(RetainedDepth {
@@ -448,6 +463,7 @@ impl Recorder {
             image,
             layout: vk::ImageLayout::UNDEFINED,
             last_used: self.guest_surfaces.sequence,
+            sampleable: !sampled.is_empty(),
         });
         Ok(Some(self.guest_surfaces.depth.len() - 1))
     }
@@ -488,6 +504,7 @@ impl Recorder {
     ) -> Result<GuestAttachments, RecorderError> {
         let mut transient: Vec<GuestImage> = Vec::new();
         let mut framebuffers: Vec<vk::Framebuffer> = Vec::new();
+        let mut extra_views: Vec<vk::ImageView> = Vec::new();
         let mut pool: Option<vk::DescriptorPool> = None;
         let built = (|| -> Result<GuestAttachments, RecorderError> {
             let colour_at = self.retained_colour_at(plan)?;
@@ -537,17 +554,19 @@ impl Recorder {
             let adopt = plan.depth.is_some_and(|depth| {
                 depth.store.is_some() && (depth.load.is_none() || depth.load == depth.store)
             });
-            let (depth_image, depth_view, depth_layout) = match plan.depth {
-                None => (None, None, vk::ImageLayout::UNDEFINED),
+            let (depth_image, depth_view, depth_layout, depth_sampleable) = match plan.depth {
+                None => (None, None, vk::ImageLayout::UNDEFINED, false),
                 Some(_) if adopt => {
                     let surface = &self.guest_surfaces.depth[depth_at.expect("retained depth")];
                     (
                         Some(surface.image.0),
                         Some(surface.image.2),
                         surface.layout,
+                        surface.sampleable,
                     )
                 }
                 Some(depth) => {
+                    let sampled = self.depth_sampled_usage(depth.format, plan.samples);
                     let image = self.guest_image(
                         vk::Format::from_raw(depth.format.word() as i32),
                         plan.width,
@@ -555,10 +574,16 @@ impl Recorder {
                         plan.samples,
                         vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                             | vk::ImageUsageFlags::TRANSFER_SRC
-                            | vk::ImageUsageFlags::TRANSFER_DST,
+                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | sampled,
                         vk::ImageAspectFlags::from_raw(depth.format.aspect_word()),
                     )?;
-                    let named = (Some(image.0), Some(image.2), vk::ImageLayout::UNDEFINED);
+                    let named = (
+                        Some(image.0),
+                        Some(image.2),
+                        vk::ImageLayout::UNDEFINED,
+                        !sampled.is_empty(),
+                    );
                     transient.push(image);
                     named
                 }
@@ -625,15 +650,25 @@ impl Recorder {
                 (None, None)
             };
 
-            let needs_aux = (plan.load_colour && plan.samples > 1) || plan.raw;
-            if needs_aux {
+            // The auxiliary pool sizes whole: seed and
+            // colour expansion where they stand, beside a
+            // set a depth plane where a multisample
+            // writeback expands.
+            let aux_sets = u32::from((plan.load_colour && plan.samples > 1) || plan.raw) * 2
+                + plan
+                    .depth_writeback
+                    .filter(|_| plan.samples > 1)
+                    .map_or(0, |writeback| {
+                        u32::from(writeback.write_depth) + u32::from(writeback.write_stencil)
+                    });
+            if aux_sets > 0 {
                 pool = Some(unsafe {
                     self.device.create_descriptor_pool(
                         &vk::DescriptorPoolCreateInfo::default()
-                            .max_sets(2)
+                            .max_sets(aux_sets)
                             .pool_sizes(&[vk::DescriptorPoolSize {
                                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                                descriptor_count: 2,
+                                descriptor_count: aux_sets,
                             }]),
                         None,
                     )
@@ -690,6 +725,18 @@ impl Recorder {
             } else {
                 None
             };
+            let depth_readback = match depth_image {
+                Some(image) => self.prepare_depth_readback(
+                    plan,
+                    image,
+                    depth_sampleable,
+                    pool,
+                    &mut transient,
+                    &mut framebuffers,
+                    &mut extra_views,
+                )?,
+                None => None,
+            };
             Ok(GuestAttachments {
                 pass,
                 continuation_pass,
@@ -712,7 +759,9 @@ impl Recorder {
                 depth_store_image,
                 depth_store_layout,
                 readback,
+                depth_readback,
                 transient: Vec::new(),
+                extra_views: Vec::new(),
                 framebuffers: Vec::new(),
                 pool: None,
             })
@@ -720,12 +769,16 @@ impl Recorder {
         match built {
             Ok(mut attachments) => {
                 attachments.transient = transient;
+                attachments.extra_views = extra_views;
                 attachments.framebuffers = framebuffers;
                 attachments.pool = pool;
                 Ok(attachments)
             }
             Err(why) => {
                 unsafe {
+                    for view in extra_views {
+                        self.device.destroy_image_view(view, None);
+                    }
                     for framebuffer in framebuffers {
                         self.device.destroy_framebuffer(framebuffer, None);
                     }
@@ -746,7 +799,13 @@ impl Recorder {
     /// images and the readback buffer. Retained images
     /// stand.
     pub(super) fn destroy_guest_attachments(&self, attachments: GuestAttachments) {
+        if let Some(depth_readback) = attachments.depth_readback {
+            self.destroy_depth_readback(depth_readback);
+        }
         unsafe {
+            for view in attachments.extra_views {
+                self.device.destroy_image_view(view, None);
+            }
             for framebuffer in attachments.framebuffers {
                 self.device.destroy_framebuffer(framebuffer, None);
             }
@@ -1015,6 +1074,7 @@ impl Recorder {
     pub(super) fn destroy_guest_surfaces(&mut self) {
         self.flush_guest_graveyard();
         self.destroy_aux();
+        self.destroy_depth_aux();
         let colour = std::mem::take(&mut self.guest_surfaces.colour);
         for surface in colour {
             self.destroy_guest_image(surface.image);

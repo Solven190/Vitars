@@ -52,9 +52,9 @@ fn proven_chain(
 }
 
 /// The refounded targets against the proven ones whole:
-/// every named field and byte, and the final GPU image
-/// standing at both ends; depth writeback planes aside,
-/// which are a later slice.
+/// every named field and byte, the depth writeback
+/// planes harvested at the finish included, and the
+/// final GPU image standing at both ends.
 fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], what: &str) {
     assert_eq!(ours.len(), proven.len(), "{what} target count");
     let count = ours.len();
@@ -70,6 +70,39 @@ fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], wha
             (proven.format, proven.gamma, proven.raw_msaa),
             "{what} kind"
         );
+        assert_eq!(
+            ours.depth_writeback.len(),
+            proven.depth_writeback.len(),
+            "{what} depth writeback count"
+        );
+        for (ours_depth, proven_depth) in
+            ours.depth_writeback.iter().zip(&proven.depth_writeback)
+        {
+            assert_eq!(
+                (
+                    ours_depth.depth_addr,
+                    ours_depth.stencil_addr,
+                    ours_depth.width,
+                    ours_depth.height,
+                    ours_depth.stride_samples,
+                    ours_depth.depth_sample_bytes,
+                ),
+                (
+                    proven_depth.depth_addr,
+                    proven_depth.stencil_addr,
+                    proven_depth.width,
+                    proven_depth.height,
+                    proven_depth.stride_samples,
+                    proven_depth.depth_sample_bytes,
+                ),
+                "{what} depth writeback shape"
+            );
+            assert_eq!(ours_depth.depth, proven_depth.depth, "{what} depth bytes");
+            assert_eq!(
+                ours_depth.stencil, proven_depth.stencil,
+                "{what} stencil bytes"
+            );
+        }
         if at + 1 < count {
             assert!(ours.final_image.is_none(), "{what} intermediate final image");
         }
@@ -557,7 +590,7 @@ fn a_deferred_chain_presents_predicted_and_finishes_at_the_next_head() {
 }
 
 #[test]
-fn the_gate_refuses_small_final_and_depth_writeback_synchronously() {
+fn the_gate_refuses_a_small_final_and_holds_a_depth_writeback() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
@@ -585,12 +618,14 @@ fn the_gate_refuses_small_final_and_depth_writeback_synchronously() {
     assert_same_targets(&ours, &proven, "small final synchronous");
 
     // A small depth store owes a depth writeback: its
-    // copy is not queued at submission, so the hold
-    // refuses by that family ahead of the cap, and
-    // the presentable final still finishes here.
+    // copy queues in the pass that painted it, so the
+    // hold stands, the predicted final presents behind
+    // it, and the plane harvests at the finish exact
+    // against the proven chain.
     let mut store = at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x4000);
     store.depth_addr = 0x8000;
-    store.zls_control = 0x4;
+    // DF32, linear, stride 32 samples, FORCE_STORE.
+    store.zls_control = 0x0004_4000 | 0x4;
     let mut final_pass = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0xc000);
     {
         let target = final_pass.target.as_mut().expect("target");
@@ -599,23 +634,24 @@ fn the_gate_refuses_small_final_and_depth_writeback_synchronously() {
         target.stride_px = 16;
         // The draw paints the whole larger target, so
         // no small painted region names a writeback
-        // either: depth is the only refusal standing.
+        // either: depth is the only writeback standing.
         final_pass.draws[0].viewport = [8.0, 8.0, 4.0, -4.0, 0.5, 0.5];
     }
     let chain = vec![store, final_pass];
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 32));
     let pending = guest.submit_chain(&chain, clear, 32).expect("submit depth");
-    assert!(!pending.deferrable(), "depth writeback does not hold");
-    assert_eq!(
-        pending.defer_refusal(),
-        Some(super::super::chain_finish::DeferRefusal::DepthWriteback)
-    );
-    assert!(!guest.chain_pending(), "depth chain finished synchronously");
-    let ours = guest.finish_chain(pending, false).expect("finish depth");
-    assert_same_targets(&ours, &proven, "depth writeback synchronous");
+    assert!(pending.deferrable(), "depth writeback holds");
+    assert_eq!(pending.defer_refusal(), None);
+    assert!(pending.predicted_final_image().is_some());
+    assert!(guest.chain_pending(), "depth chain held across the frame");
+    let ours = guest.finish_chain(pending, true).expect("finish depth");
+    assert_same_targets(&ours, &proven, "depth writeback harvested at finish");
+    assert_eq!(ours[0].depth_writeback.len(), 1, "depth plane harvested");
     let summary = guest.summary();
-    assert!(summary.contains("defer_refused=1/1/0"), "{summary}");
-    assert!(summary.contains("deferred=0"), "{summary}");
+    assert!(summary.contains("defer_refused=1/0"), "{summary}");
+    assert!(summary.contains("deferred=1"), "{summary}");
+    assert!(summary.contains("depth_writeback=1"), "{summary}");
+    assert!(summary.contains("depth_held=0"), "{summary}");
     eprintln!("{summary}");
 }
 

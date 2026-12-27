@@ -2160,3 +2160,54 @@ retirements, guest speed on a workload and the
 phone, phone proof, then the one swap commit; wgpu
 deletion separate after that. Speed gain zero on a
 phone, download no.
+
+Depth planes harvested at the finish landed next,
+behind the same knob. The chain's depth writebacks
+judge whole before any pass records (`guest_depth`,
+new: a FORCE_STOREd linear known-format surface
+within the caller's texel cap at the guest count or
+one sample, a forced count held back by name, a plan
+a later colour or depth store overwrites dropped
+whole), and each standing plan's copies queue in the
+submission of the pass that painted it
+(`guest_depth_record`, new: aspect copies at one
+sample, a per-sample expansion through the governed
+spelling at the stored grid, the attachment returning
+to its layout for the hand-off after it), so the
+planes harvest at the finish the chain already owes
+and owing one no longer refuses the deferral gate -
+the gate's depth family is gone, a small final and
+the commit cap its only refusals. What the device
+cannot spell exact - a stencil plane its depth format
+does not carry, an expansion it cannot sample or
+attach - holds back whole and counts, never
+half-written. The Android loop plans and fingerprints
+the held chain's depth planes at the head beside its
+colour, lands them held and owed under the same
+guard, and lands a synchronous chain's planes direct.
+Pixel-exact on lavapipe against the proven chain:
+DF32, DF32_S8, packed S8D24, D16 and S8 alone, 4x
+downscale and raw at the stored grid, superseded by
+a later depth store and by a later colour overwrite,
+over-cap, no-store, unknown-format and tiled owing
+nothing, a final depth store harvesting at its
+synchronous finish, and a chain owing depth in an
+intermediate pass holding across the frame with its
+predicted final presenting and the plane exact at
+the finish; dropping the stencil harvest fails the
+format test, as it must. The bench prices a chain
+owing depth in its first pass old against new on
+lavapipe only, debug profile, two hundred rounds:
+refounded deferred 1.298 ms a chain, refounded
+synchronous 1.010 ms, proven 1.008 ms; the deferred
+loop finishes with no guest frame between, so it
+prices the moved drain, never an overlapped frame or
+a phone frame time. Swap gate: 0 pass, 6 partial, 4
+blocked; chain finish and readback stay partial
+because no phone has run the hold and the present
+worker does not carry it. Remaining, named: the raw
+final resolved picture, graveyard and pools beyond
+the deferred retirements, guest speed on a workload
+and the phone, phone proof, then the one swap
+commit; wgpu deletion separate after that. Speed
+gain zero on a phone, download no.

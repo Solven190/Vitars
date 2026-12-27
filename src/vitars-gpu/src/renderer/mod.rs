@@ -145,8 +145,11 @@
 //! refusal by name outside the shape, whole chains in
 //! submission order composing, sampling an earlier
 //! target exact, handing depth off, skipping exact
-//! empty passes and refusing strict whole, pixel-exact
-//! on lavapipe), and `present` (swapchain terms, scaling,
+//! empty passes and refusing strict whole, depth and
+//! stencil planes a pass owes queueing their copies in
+//! that pass and harvesting at the chain finish in
+//! guest encoding, pixel-exact on lavapipe), and
+//! `present` (swapchain terms, scaling,
 //! orientation, filter words, retained picture identity
 //! and acquire and present outcomes judged whole as plain
 //! values; the recorder records the scaled filtered quad
@@ -160,8 +163,12 @@
 //! the pending chain holding a deferrable final pass
 //! across the guest frame, its predicted image presenting
 //! queued behind it and the finish draining the fence,
-//! harvesting named readbacks and flushing the graveyard
-//! at the next head, one unfinished chain at a time).
+//! harvesting named colour and depth readbacks and
+//! flushing the graveyard at the next head, one
+//! unfinished chain at a time), and `guest_depth` (the
+//! chain's depth writeback plans judged whole before
+//! any pass records, superseded plans dropped, a forced
+//! count held back by name).
 //! The shipped default is still the proven direct-Vulkan
 //! renderer, and this module changes nothing a phone can
 //! see without the knob: behind the exact
@@ -181,6 +188,7 @@ pub mod eligibility;
 pub mod facts;
 pub mod frame_ring;
 pub mod guest;
+pub mod guest_depth;
 pub mod guest_window;
 pub mod input;
 pub mod msaa;
