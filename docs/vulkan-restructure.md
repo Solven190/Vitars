@@ -1092,8 +1092,41 @@ cache, readback and materialisation, the live
 state and graveyard, the dry run and the surface
 diagnostics. Each host method leaves its seam as
 its owner moves, and the seams themselves go at
-the swap. Next: gate 5's speed measurement, the
-ignored benches and the per-frame cost ledger,
-and moving that remaining ownership and chain
-work; the swap stays gated on both, and on gates
-2 to 5 green on the exact tree being committed.
+the swap. Gate 5's speed measurement ran next,
+old against new on the same host: the 55 ignored
+benches at the pre-restructure tree and at the
+record-and-sampled-surface tree, lavapipe, debug
+profile as the test plan spells, one test thread
+so the benches do not contend. All 55 passed on
+both. The 268 comparable millisecond points the
+benches print have a median change of +1.6
+percent new against old; 225 land within ten
+percent, 29 above and 14 below, and the largest
+outliers did not repeat: arena geometry fill and
+replicated cube upload, +36 and +55 percent in
+the full runs, measured equal on a reversed-order
+repeat of the ledger benches. The per-frame
+ledger on the measured chain, full run then
+repeat: plan 3.828 then 3.947ms old against
+4.105 then 4.120ms new, substitute scan 0.589
+then 0.580 against 0.620 then 0.628, descriptor
+reuse submit 1.957 then 1.625 against 1.710 then
+1.984 (the sign flips between runs), scene-sets
+wall 17.062 then 16.404 against 18.646 then
+17.248, and the 561-draw record 89.163 then
+90.952 against 95.562 then 98.844. Read honestly:
+no measured gain, and no large regression; plan,
+substitute, wall and record sit a consistent few
+percent above old in this debug lavapipe setup,
+inside a host noise band that moves other points
+by ten percent and more between runs, so gate 5
+records no regression claim in either direction
+and no speed claim at all. These are host
+numbers; they say nothing about Mali-G57 or
+phone frame times, and the swap's speed verdict
+still belongs to the phone at gate 7. Next:
+moving the remaining ownership and chain work
+named above; the swap stays gated on that, and
+on gates 2 to 5 green on the exact tree being
+committed, with this measurement re-run on that
+tree.
