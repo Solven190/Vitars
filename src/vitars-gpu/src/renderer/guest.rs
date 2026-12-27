@@ -17,8 +17,14 @@
 //! stencil on either face over a depth-stencil attachment
 //! where any draw needs one or a retained hand-off stands
 //! (no attachment where neither does), judged blend and
-//! cull, two vec4-float attributes, no memory or store
-//! windows, a destination read served in place as the
+//! cull, two vec4-float attributes, guest-memory windows
+//! in either stage bound beside the SA banks (fixed, or
+//! per-draw storage sized from the draw's reach; a window
+//! over the scene's own surfaces refuses by name, a window
+//! over an earlier retained surface refuses as this
+//! slice's boundary until its fill lands, and store
+//! windows refuse whole by name as on the proven path), a
+//! destination read served in place as the
 //! colour attachment's own input attachment where the
 //! `input` gate allows and by the copy split where it
 //! denies (multisampled, the opt-out knob, a format or
@@ -62,6 +68,7 @@ use super::clip::{ClipFeed, FeedDraw};
 use super::eligibility::judge_final;
 use super::facts::{ExtractionContext, extract};
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
+use super::guest_window::{judge_windows, window_meets};
 use super::input::{InputGate, OPT_OUT_KNOB, enabled as input_enabled};
 use super::msaa::{
     SceneSampleFacts, Setting, TargetGrid, guest_spelling, judge_framebuffer, seed_refuses,
@@ -113,6 +120,16 @@ impl From<RecorderError> for GuestError {
     fn from(why: RecorderError) -> Self {
         GuestError::Recorder(why)
     }
+}
+
+/// The guest ranges one scene's memory windows judge
+/// against: its own colour surface and depth planes, and
+/// the raster extent a per-draw window's reach reads.
+#[derive(Clone, Copy)]
+struct WindowRanges {
+    colour: (u32, u64),
+    depth: [(u32, u64); 2],
+    extent: (u32, u32),
 }
 
 fn unsupported(what: &'static str) -> GuestError {
@@ -784,6 +801,43 @@ impl GuestRecorder {
             guest_extent: (target.width, target.height),
             scale: 1,
         };
+        // The guest ranges a memory window may not read
+        // captured bytes over: this scene's own colour
+        // surface at its stored extent, and its depth and
+        // stencil planes priced as the guest format lays
+        // them out (stride from the depth control word,
+        // sample rows where multisampled, the sample size
+        // the format field spells).
+        let (scale_x, scale_y): (u32, u32) = match samples {
+            2 => (2, 1),
+            4 => (2, 2),
+            _ => (1, 1),
+        };
+        let plane_stride = ((((scene.zls_control >> 3) & 0xff) + 1) * 32)
+            .max(target.width.saturating_mul(scale_x));
+        let plane_rows = |sample: u64| {
+            u64::from(plane_stride)
+                .saturating_mul(sample)
+                .saturating_mul(u64::from(target.height) * u64::from(scale_y))
+        };
+        let (depth_sample, stencil_plane) = match scene.zls_control & 0x07EE_E000 {
+            0x0002_2000 => (0, true),
+            0x0126_6000 => (4, false),
+            0x0244_4000 => (2, false),
+            0x0004_4000 | 0x000C_C000 => (4, false),
+            _ => (4, true),
+        };
+        let ranges = WindowRanges {
+            colour: (target.data_addr, colour_key.bytes()),
+            depth: [
+                (scene.depth_addr, plane_rows(depth_sample)),
+                (
+                    if stencil_plane { scene.stencil_addr } else { 0 },
+                    if stencil_plane { plane_rows(1) } else { 0 },
+                ),
+            ],
+            extent: (target.width, target.height),
+        };
         let mut draws = Vec::with_capacity(scene.draws.len());
         for draw in &scene.draws {
             draws.push(self.plan_draw(
@@ -794,6 +848,7 @@ impl GuestRecorder {
                 depth_format,
                 samples,
                 dest_input,
+                ranges,
             )?);
         }
         // The gate judged a reader standing; where the
@@ -834,6 +889,7 @@ impl GuestRecorder {
         depth_format: DepthFormat,
         samples: u32,
         dest_input: bool,
+        ranges: WindowRanges,
     ) -> Result<GuestDrawPlan, GuestError> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return Err(unsupported("draw has no guest shader pair"));
@@ -850,12 +906,9 @@ impl GuestRecorder {
         if gxp.primitive != 0 {
             return Err(unsupported("primitive is not a triangle list"));
         }
-        if !gxp.mem_windows.is_empty()
-            || !gxp.frag_mem_windows.is_empty()
-            || !gxp.frag_store_windows.is_empty()
-        {
-            return Err(unsupported("program carries memory or store windows"));
-        }
+        // Store windows refuse whole in the eligibility
+        // judgement before planning, by name, as on the
+        // proven path; nothing here binds a mirror.
         if !gxp.vertex_textures.is_empty() {
             return Err(unsupported("vertex program samples a texture"));
         }
@@ -902,10 +955,8 @@ impl GuestRecorder {
             reason: IneligibleReason::LinkFailed,
             detail: format!("{why:?}"),
         })?;
-        if !linked.vertex_bindings.samplers.is_empty()
-            || !linked.vertex_bindings.mem_windows.is_empty()
-        {
-            return Err(unsupported("vertex program declares samplers or windows"));
+        if !linked.vertex_bindings.samplers.is_empty() {
+            return Err(unsupported("vertex program declares samplers"));
         }
         if linked.fragment_bindings.samplers.len() != gxp.textures.len() {
             return Err(unsupported("declared samplers do not match bound textures"));
@@ -946,10 +997,83 @@ impl GuestRecorder {
                 ),
             });
         }
+        // Memory windows whole, per stage in bind order:
+        // a window over this scene's own colour or depth
+        // surface reads pixels the GPU holds, not the
+        // captured bytes, and no fill can supply a pass
+        // still in flight, so it refuses by name; a window
+        // over an earlier retained surface needs the fill
+        // from that image, a later slice, and refuses as
+        // this slice's boundary rather than binding stale
+        // bytes. Then the block judges and packs beside
+        // the SA bank it binds with.
+        let mut windows: [Option<super::guest_window::WindowBlock>; 2] = [None, None];
+        for (stage, spec, captured) in [
+            (0u32, &linked.vertex_bindings.mem_windows, &gxp.mem_windows),
+            (1, &linked.fragment_bindings.mem_windows, &gxp.frag_mem_windows),
+        ] {
+            if spec.is_empty() {
+                continue;
+            }
+            for window in captured {
+                let own = window_meets(window, ranges.colour.0, ranges.colour.1)
+                    || ranges
+                        .depth
+                        .iter()
+                        .any(|&(addr, bytes)| window_meets(window, addr, bytes));
+                if own {
+                    return Err(GuestError::Refused {
+                        reason: IneligibleReason::MemoryWindow,
+                        detail: format!(
+                            "stage {stage} window {:#x}+{} overlaps own target {:#x} \
+                             depth {:#x} stencil {:#x}",
+                            window.0,
+                            window.1.len(),
+                            ranges.colour.0,
+                            ranges.depth[0].0,
+                            ranges.depth[1].0
+                        ),
+                    });
+                }
+                if self
+                    .recorder
+                    .guest_range_meets_retained(window.0, window.1.len() as u64)
+                {
+                    return Err(unsupported(
+                        "memory window over a retained surface fill",
+                    ));
+                }
+            }
+            let extents = vitars_shader::module::mem_window_per_draw(spec).then(|| {
+                let addrs: Vec<u32> = captured.iter().map(|(addr, _)| *addr).collect();
+                vitars_shader::reach::per_draw_extents(
+                    &gxp.fprog,
+                    spec,
+                    &gxp.frag_sa,
+                    &addrs,
+                    ranges.extent,
+                )
+            });
+            windows[stage as usize] = judge_windows(
+                stage,
+                spec,
+                captured,
+                extents.as_deref(),
+                self.recorder.window_limits(),
+            )
+            .map_err(|refusal| GuestError::Refused {
+                reason: refusal.reason,
+                detail: refusal.detail,
+            })?;
+        }
+        let [vert_window, frag_window] = windows;
         let bindings = guest_bindings(&BindingShape {
             vertex_sa_lanes: linked.vertex_bindings.sa_lane_count,
             fragment_sa_lanes: linked.fragment_bindings.sa_lane_count,
-            mem_windows: [None, None],
+            mem_windows: [
+                vert_window.as_ref().map(|block| block.storage),
+                frag_window.as_ref().map(|block| block.storage),
+            ],
             fragment_samplers: linked.fragment_bindings.samplers.len(),
             vertex_samplers: 0,
             needs_dest,
@@ -1238,6 +1362,14 @@ impl GuestRecorder {
             &gxp.frag_sa,
             &mut self.uniforms,
         )?;
+        for block in [&vert_window, &frag_window].into_iter().flatten() {
+            self.uniforms
+                .place(block.bytes.len() as u64, uniform_limits.uniform_align())
+                .map_err(|refusal| GuestError::Refused {
+                    reason: refusal.reason,
+                    detail: format!("window ring detail {}", refusal.detail),
+                })?;
+        }
         self.uniforms
             .place(112, uniform_limits.uniform_align())
             .map_err(|refusal| GuestError::Refused {
@@ -1297,6 +1429,8 @@ impl GuestRecorder {
             indices,
             vert_sa,
             frag_sa,
+            vert_window,
+            frag_window,
             clip_block,
             texture,
             viewport: transform.viewport,
@@ -1306,6 +1440,10 @@ impl GuestRecorder {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "guest_window_test.rs"]
+mod window_tests;
 
 #[cfg(test)]
 #[path = "guest_dest_test.rs"]

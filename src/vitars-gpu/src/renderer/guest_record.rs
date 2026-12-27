@@ -76,6 +76,8 @@ struct GuestPipelineKey {
     words_len: usize,
     vert_sa: bool,
     frag_sa: bool,
+    vert_window: Option<bool>,
+    frag_window: Option<bool>,
     textured: bool,
     stride: u32,
     attributes: Vec<(u32, u32)>,
@@ -113,6 +115,8 @@ impl GuestPipelineKey {
             words_len: draw.words.len(),
             vert_sa: !draw.vert_sa.is_empty(),
             frag_sa: !draw.frag_sa.is_empty(),
+            vert_window: draw.vert_window.as_ref().map(|block| block.storage),
+            frag_window: draw.frag_window.as_ref().map(|block| block.storage),
             textured: draw.texture.is_some(),
             stride: draw.stride,
             attributes: draw.attributes.clone(),
@@ -209,13 +213,18 @@ impl Recorder {
             return Ok(at);
         }
         // The binding layout the shader plan spells: SA
-        // sets where lanes stand, one sampler pair where a
-        // texture binds, the clip set always. Plain (not
-        // dynamic) descriptors: sets are per-scene here.
+        // sets where lanes stand, a memory window beside
+        // its SA bank where the program loads guest
+        // memory, one sampler pair where a texture binds,
+        // the clip set always. Plain (not dynamic)
+        // descriptors: sets are per-scene here.
         let bindings = guest_bindings(&BindingShape {
             vertex_sa_lanes: u32::from(!draw.vert_sa.is_empty()),
             fragment_sa_lanes: u32::from(!draw.frag_sa.is_empty()),
-            mem_windows: [None, None],
+            mem_windows: [
+                draw.vert_window.as_ref().map(|block| block.storage),
+                draw.frag_window.as_ref().map(|block| block.storage),
+            ],
             fragment_samplers: usize::from(draw.texture.is_some()),
             vertex_samplers: 0,
             needs_dest: draw.needs_dest,
@@ -526,8 +535,14 @@ impl Recorder {
         let draws = plan.draws.len() as u32;
         let mut pool_sizes = vec![
             vk::DescriptorPoolSize {
+                // Three SA and clip blocks, and a uniform
+                // window beside each SA bank, a draw.
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: (draws * 3).max(1),
+                descriptor_count: (draws * 5).max(1),
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: (draws * 2).max(1),
             },
             vk::DescriptorPoolSize {
                 // A bound texture and a copied destination
@@ -664,6 +679,42 @@ impl Recorder {
         uniform(self, sets[0], &draw.vert_sa)?;
         uniform(self, sets[1], &draw.frag_sa)?;
         uniform(self, sets[3], &draw.clip_block)?;
+        // The memory window beside each SA bank, at
+        // binding 1, in the kind the window judgement
+        // spelled: uniform where the block fits the
+        // uniform range, storage where the module
+        // declared it so.
+        for (set, block) in [(sets[0], &draw.vert_window), (sets[1], &draw.frag_window)] {
+            let Some(block) = block else { continue };
+            let kind = if block.storage {
+                vk::DescriptorType::STORAGE_BUFFER
+            } else {
+                vk::DescriptorType::UNIFORM_BUFFER
+            };
+            let usage = if block.storage {
+                vk::BufferUsageFlags::STORAGE_BUFFER
+            } else {
+                vk::BufferUsageFlags::UNIFORM_BUFFER
+            };
+            let (buffer, memory) =
+                self.host_buffer(block.bytes.len() as u64, usage)?;
+            buffers.push((buffer, memory));
+            self.write_host(memory, &block.bytes)?;
+            let info = [vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .offset(0)
+                .range(block.bytes.len() as u64)];
+            unsafe {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(1)
+                        .descriptor_type(kind)
+                        .buffer_info(&info)],
+                    &[],
+                );
+            }
+        }
         if draw.needs_dest {
             // The destination as the plan serves it: in
             // place, the colour attachment's own view in

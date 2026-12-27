@@ -1758,3 +1758,44 @@ Android frame-loop wiring, guest speed on a workload
 and the phone, phone proof, then the one swap commit;
 wgpu deletion separate after that. Speed gain zero on
 a phone, download no.
+
+Memory and store windows landed next, over the recorder,
+with `renderer/guest_window.rs` written fresh and
+`renderer/guest_window_test.rs` beside the guest tests
+(new files: judging and packing one stage's window block
+whole is one responsibility beside `uniforms`, whose
+budget is spent, and the window shapes are one
+responsibility in the tests): a program loading guest
+memory binds its window block beside each SA bank at
+binding 1 of sets 0 and 1, fixed blocks packed header
+vec4 per window then bytes at the placements the shader
+crate spells, per-draw fragment sets sized from this
+draw's reach with overlapping windows sharing one union
+copy and headers naming extent and placement, uniform
+where the block fits the uniform range and storage where
+the module declared it, judged against the device's
+binding ranges and storage descriptor counts read at
+opening. A window over the scene's own colour or depth
+surface refuses whole as `MemoryWindow`, a declared
+window the capture did not carry refuses under the same
+family, and a captured store window refuses whole as
+`StoreWindow`, each family for family against the proven
+renderer; no mirror is faked on either path. A window
+over an earlier retained surface still refuses as this
+slice's named boundary, where the proven fill draws:
+binding the stale captured bytes would read what the
+surface overwrote, so the fill from the retained image
+is the named remainder of this slice, pinned by a test
+stating exactly that divergence. Pixel-exact on lavapipe
+for vertex, fragment, both-stage and two-draw windows;
+the guest bench now also prices a both-stage window
+scene old against new on lavapipe only. Swap gate: 0
+pass, 3 partial, 7 blocked. Remaining, named: the window
+fill from an earlier retained surface, vertex samplers,
+more attribute formats and sampler units, scene chains,
+present, chain finish and deferral, readback and
+writeback to guest memory, graveyard and pools, Android
+frame-loop wiring, guest speed on a workload and the
+phone, phone proof, then the one swap commit; wgpu
+deletion separate after that. Speed gain zero on a
+phone, download no.

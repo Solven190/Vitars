@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use ash::vk;
 
+use super::super::guest_window::WindowBlock;
 use super::super::input::{Accesses, Layout, PassSpelling, Stages};
 use super::super::msaa::{colour_attachments, grid_scale, sample_flag_word};
 use super::super::retained::{ColourKey, DepthKey};
@@ -64,6 +65,11 @@ pub struct GuestDrawPlan {
     pub indices: Vec<u32>,
     pub vert_sa: Vec<u8>,
     pub frag_sa: Vec<u8>,
+    /// The guest-memory window block each stage binds
+    /// beside its SA bank, packed whole by the window
+    /// judgement; `None` where the program declares none.
+    pub vert_window: Option<WindowBlock>,
+    pub frag_window: Option<WindowBlock>,
     pub clip_block: [u8; 112],
     pub texture: Option<GuestTexturePlan>,
     pub viewport: [f32; 4],
@@ -262,6 +268,17 @@ pub fn judge_guest_plan(
         {
             return Err(PlanRefusal::GuestShape);
         }
+        // A window block stands whole vec4s or not at
+        // all: headers and placements are vec4-spelled,
+        // so another length is a plan no binding spells.
+        for window in [&draw.vert_window, &draw.frag_window] {
+            if window
+                .as_ref()
+                .is_some_and(|block| block.bytes.is_empty() || block.bytes.len() % 16 != 0)
+            {
+                return Err(PlanRefusal::GuestShape);
+            }
+        }
         if let Some(texture) = &draw.texture {
             let wanted = u64::from(texture.width)
                 .checked_mul(u64::from(texture.height))
@@ -418,6 +435,12 @@ impl Recorder {
     /// them.
     pub(crate) fn input_attachment_limits(&self) -> (u32, u32) {
         self.input_attachment_limits
+    }
+
+    /// The device limits a guest-memory window block
+    /// judges against, read once at opening.
+    pub(crate) fn window_limits(&self) -> super::super::guest_window::WindowLimits {
+        self.window_limits
     }
 
     /// Whether the colour format carries input-attachment

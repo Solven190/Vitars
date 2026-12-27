@@ -10,7 +10,8 @@
 
 use super::*;
 use crate::vulkan::oracle_fixtures::{
-    draw, knob_read_lock, open_device, scene, textured_draw, vertices_at,
+    draw, knob_read_lock, mem_fragment_program, mem_vertex_program, open_device, scene,
+    textured_draw, vertices_at,
 };
 use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
 use vitars_platform::gpu::{GxmDraw, RegionClip, SCE_GXM_VIEWPORT_DISABLED};
@@ -528,6 +529,55 @@ fn bench_guest_scene_against_proven() {
     let proven_elapsed = start.elapsed();
     eprintln!(
         "guest depth+msaa scene x{rounds}: refounded {:?} ({:?}/scene),          proven {:?} ({:?}/scene); {}",
+        guest_elapsed,
+        guest_elapsed / rounds,
+        proven_elapsed,
+        proven_elapsed / rounds,
+        guest.summary()
+    );
+}
+
+/// The window bench beside the guest bench above: one
+/// draw loading guest memory in both stages, old against
+/// new on lavapipe only, labelled as such.
+#[test]
+#[ignore = "bench: run with --ignored"]
+fn bench_guest_window_scene_against_proven() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut bytes = vec![0u8; 64];
+    for (at, value) in [0.0f32, 1.0, 0.0, 1.0].into_iter().enumerate() {
+        bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let window: std::sync::Arc<[u8]> = bytes.into();
+    let mut shape_draw = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    {
+        let gxp = shape_draw.gxp.as_mut().expect("gxp");
+        gxp.vprog = mem_vertex_program().into();
+        gxp.fprog = mem_fragment_program().into();
+        gxp.mem_windows = vec![(0x8000, window.clone())];
+        gxp.frag_mem_windows = vec![(0x9000, window)];
+    }
+    let shape = scene(vec![shape_draw]);
+    guest.execute_scene(&shape, [0.0; 4]).expect("warmup window");
+    let rounds = 100;
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest.execute_scene(&shape, [0.0; 4]).expect("bench window");
+    }
+    let guest_elapsed = start.elapsed();
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        renderer
+            .draw_scene(&device, &shape, [0.0; 4])
+            .expect("bench proven window");
+    }
+    let proven_elapsed = start.elapsed();
+    eprintln!(
+        "guest window scene x{rounds} (lavapipe only): refounded {:?} ({:?}/scene), \
+         proven {:?} ({:?}/scene); {}",
         guest_elapsed,
         guest_elapsed / rounds,
         proven_elapsed,

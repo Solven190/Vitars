@@ -161,6 +161,7 @@ pub mod eligibility;
 pub mod facts;
 pub mod frame_ring;
 pub mod guest;
+pub mod guest_window;
 pub mod input;
 pub mod msaa;
 pub mod pipeline;

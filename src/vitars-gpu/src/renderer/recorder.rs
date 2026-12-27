@@ -55,6 +55,7 @@ use ash::vk;
 use super::device::{
     Candidate, DeviceDecision, DeviceKind, DeviceLimits, FeatureBits, QueueFamily, select_device,
 };
+use super::guest_window::WindowLimits;
 use super::scene::SceneRecorder;
 use super::{RendererChoice, select_renderer};
 
@@ -282,6 +283,7 @@ pub struct Recorder {
     physical: vk::PhysicalDevice,
     framebuffer_counts: (u32, u32, u32),
     input_attachment_limits: (u32, u32),
+    window_limits: WindowLimits,
     device: ash::Device,
     queue: vk::Queue,
     decision: DeviceDecision,
@@ -427,6 +429,12 @@ impl Recorder {
             limits.max_per_stage_descriptor_input_attachments,
             limits.max_descriptor_set_input_attachments,
         );
+        let window_limits = WindowLimits {
+            max_uniform_range: u64::from(limits.max_uniform_buffer_range),
+            max_storage_range: u64::from(limits.max_storage_buffer_range),
+            per_stage_storage: limits.max_per_stage_descriptor_storage_buffers,
+            set_storage: limits.max_descriptor_set_storage_buffers,
+        };
         let max_image_dimension_2d = candidates[decision.candidate_index]
             .limits
             .max_image_dimension_2d;
@@ -460,6 +468,7 @@ impl Recorder {
             physical,
             framebuffer_counts,
             input_attachment_limits,
+            window_limits,
             device.clone(),
             queue,
             decision,
@@ -487,6 +496,7 @@ impl Recorder {
         physical: vk::PhysicalDevice,
         framebuffer_counts: (u32, u32, u32),
         input_attachment_limits: (u32, u32),
+        window_limits: WindowLimits,
         device: ash::Device,
         queue: vk::Queue,
         decision: DeviceDecision,
@@ -605,6 +615,7 @@ impl Recorder {
             physical,
             framebuffer_counts,
             input_attachment_limits,
+            window_limits,
             device,
             queue,
             decision,

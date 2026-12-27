@@ -138,6 +138,38 @@ impl Recorder {
             .collect()
     }
 
+    /// Whether a guest range meets a retained colour or
+    /// depth surface standing in the store. A memory
+    /// window meeting one reads pixels the GPU holds, not
+    /// the captured bytes; the fill from that surface's
+    /// image is a later slice, so planning refuses the
+    /// shape by name instead of binding stale bytes. The
+    /// scene's own surfaces are judged in `guest` first,
+    /// under the refusal family; this answers for earlier
+    /// surfaces only where the caller has ruled its own
+    /// out.
+    pub(crate) fn guest_range_meets_retained(&self, addr: u32, bytes: u64) -> bool {
+        let meets = |base: u32, extent: u64| {
+            let (lo, hi) = (u64::from(addr), u64::from(addr).saturating_add(bytes));
+            let (start, end) = (u64::from(base), u64::from(base).saturating_add(extent));
+            lo < hi && start < end && lo < end && start < hi
+        };
+        self.guest_surfaces
+            .colour
+            .iter()
+            .any(|surface| meets(surface.key.addr, surface.key.bytes()))
+            || self.guest_surfaces.depth.iter().any(|surface| {
+                meets(surface.key.addr, surface.key.retained_bytes() as u64)
+                    || (surface.stencil_addr != 0
+                        && meets(
+                            surface.stencil_addr,
+                            u64::from(surface.key.width)
+                                .saturating_mul(u64::from(surface.key.height))
+                                .saturating_mul(u64::from(surface.key.samples)),
+                        ))
+            })
+    }
+
     /// Retained counts and accounted bytes, for the
     /// recorder summary line.
     pub(crate) fn guest_surface_summary(&self) -> (usize, usize, u64) {
