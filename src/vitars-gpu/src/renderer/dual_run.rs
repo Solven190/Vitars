@@ -12,39 +12,43 @@
 //! difference (one side draws, the other refuses) are
 //! different failures and are tallied apart.
 //!
-//! What is comparable today, stated plainly. The refounded
-//! recording is not wired to guest scenes yet: nothing
-//! extracts [`SceneFacts`] from a guest descriptor, and no
-//! guest shader, attribute, texture or state records through
-//! the new lifecycle. So the first comparable shapes are the
-//! ones both sides can spell now, and the harness is built
-//! so each later wiring slice adds shapes without changing
-//! the comparison:
-//!
-//! - verdict shapes: a guest descriptor the proven renderer
-//!   judges whole, against the same shape's facts spelled by
-//!   hand in the fixture and judged by
-//!   [`eligibility::judge_final`]. This proves the refusal
-//!   names and counting agree and measures where precedence
-//!   does not; it does
-//!   not prove fact extraction, because the fixture spells
-//!   the facts the extractor will one day derive. The detail
-//!   word is not compared either: the proven outcome carries
-//!   only the family, so detail spelling stays unproven
-//!   until an outcome carries it;
-//! - pixel shapes: clear-only and one triangle, recorded
-//!   through the new scene lifecycle on a real device and
-//!   compared byte for byte against the proven renderer's
-//!   picture of the equivalent guest scene.
+//! What is comparable today, stated plainly. Recording is
+//! not wired to guest scenes yet: no guest shader,
+//! attribute, texture or state records through the new
+//! lifecycle, so pixels compare only on the clear and
+//! triangle shapes the new lifecycle spells. Verdicts
+//! compare whole: a guest descriptor the proven renderer
+//! judges, against the facts [`super::facts::extract`]
+//! derives from the same descriptor, judged by
+//! [`eligibility::judge_final`]. Extraction proves a fact
+//! only where the descriptor decides it and names the
+//! families it cannot decide beside the facts, so a shape
+//! can stand undecided by extraction: the proven family
+//! is one extraction left open, ahead of any fact it did
+//! prove in precedence order, and the shape is tallied
+//! apart from agreements and from precedence differences,
+//! named by shape either way. A precedence difference is
+//! the graver naming failure the matrix exists to find:
+//! both sides refuse, extraction proved its family, and
+//! the proven renderer named another its order should
+//! have reached later or decided. An eligibility
+//! difference is graver still: extraction proved a
+//! refusal the proven renderer drew through, or missed a
+//! family it claims to decide. The detail word is not
+//! compared: the proven outcome carries only the family,
+//! so extracted details are pinned by the extraction
+//! tests and stay unproven against the proven log until
+//! an outcome carries them.
 //!
 //! [`REMAINING`] names exactly what is not yet comparable.
 //! No raw logged-descriptor files live in this repository,
 //! so fixtures reuse the oracle scene spellings, which are
 //! the descriptor shapes the proven renderer's own tests
 //! pin; when a phone log names a new shape, it lands here
-//! as a fixture with its facts spelled beside it.
+//! as a fixture.
 
-use super::eligibility::{SceneFacts, Verdict, judge_final};
+use super::eligibility::{SceneFacts, Verdict, judge_final, precedence_rank};
+use super::facts::ExtractedFacts;
 use crate::vulkan::refusal::{IneligibleReason, RefusalCounts, record_refusal, refusal_counts};
 
 /// What dual-run cannot compare yet, named so the gate
@@ -53,8 +57,10 @@ use crate::vulkan::refusal::{IneligibleReason, RefusalCounts, record_refusal, re
 /// fixtures; until then a zero tally covers only the
 /// shapes actually run.
 pub const REMAINING: &[&str] = &[
-    "fact extraction from a guest descriptor (fixtures spell facts by hand)",
-    "refusal detail-word spelling (the proven outcome carries only the family)",
+    "extraction undecided families: link, clip fixup, declared sampler units, \
+     linked attribute locations, device limits and features, retained surfaces",
+    "refusal detail-word spelling against the proven log (its outcome carries \
+     only the family; extracted details are pinned by extraction tests alone)",
     "guest shader pipeline recording (link, clip fixup, SA uniforms)",
     "vertex attributes and index buffers through the new recording",
     "textures, samplers and cube maps through the new recording",
@@ -62,12 +68,17 @@ pub const REMAINING: &[&str] = &[
     "MSAA targets and the MSAA grid through the new recording",
     "retained surfaces, chains and substitution through the new recording",
     "destination blend and guest-memory windows through the new recording",
-    "the DepthLoad, StoreWindow, ClipFixup, Texture, StencilState, \
-     DiagnosticKnob and ChainShape families as verdict shapes",
+    "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
+     families as verdict shapes (device, link, knob-cache and chain state a \
+     single scene on lavapipe cannot spell)",
     "the orientation and viewport transform (the centred-triangle shape \
      spells the Y flip by hand)",
-    "the full precedence pair matrix over 21 families (11 differences \
-     measured and pinned, reordering waits for the whole order)",
+    "precedence pairs no single descriptor spells together (a draw without \
+     a shader pair against per-draw families, depth-only against target \
+     families, one vertex program against two of its spellings) and the \
+     multi-site families no family order matches at every site",
+    "multi-draw precedence (the proven renderer names the first refusing \
+     draw in guest order, whole-scene facts the first family in list order)",
     "speed old against new on guest scenes (no guest scene records yet)",
 ];
 
@@ -162,24 +173,30 @@ fn pixel_at(pixels: &[u8], at: usize) -> [u8; 4] {
 pub enum Agreement {
     /// Both draw, or both refuse under the same family.
     Agree,
-    /// Both refuse, under different families: the
-    /// foundation's contract-order precedence and the proven
-    /// renderer's distributed order name this shape
-    /// differently. Reported, never hidden; the fix is
-    /// reordering the foundation's list to the proven
-    /// precedence, decided from these shapes.
+    /// Both refuse, under different families, and the
+    /// proven family is not one extraction left undecided
+    /// ahead of the extracted one: the foundation's
+    /// precedence list and the proven renderer's
+    /// distributed sites name this shape differently.
+    /// Reported, never hidden.
     PrecedenceDifference,
     /// One side draws and the other refuses: the new
     /// renderer would refuse more, or less, than the proven
     /// one on this shape. The graver failure.
     EligibilityDifference,
+    /// Extraction left the proven family undecided, ahead
+    /// of any fact it proved in precedence order, or left
+    /// a family open on a shape the proven renderer drew:
+    /// the descriptor alone does not settle this shape, and
+    /// it counts as neither agreement nor difference.
+    UndecidedByExtraction,
 }
 
 /// One reported difference, by shape, with both families
 /// named (`None` is the side that drew).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Difference {
-    pub shape: &'static str,
+    pub shape: String,
     pub proven: Option<IneligibleReason>,
     pub refounded: Option<IneligibleReason>,
 }
@@ -194,6 +211,7 @@ pub struct DualRunReport {
     agreements: usize,
     precedence_differences: Vec<Difference>,
     eligibility_differences: Vec<Difference>,
+    undecided: Vec<Difference>,
     pixel_shapes: usize,
     differing_pixels: usize,
     differing_bytes: usize,
@@ -213,7 +231,7 @@ impl DualRunReport {
     /// difference shows in both tallies, not neither.
     pub fn record_verdict(
         &mut self,
-        shape: &'static str,
+        shape: &str,
         facts: &SceneFacts,
         proven: Option<IneligibleReason>,
     ) -> Agreement {
@@ -233,12 +251,77 @@ impl DualRunReport {
         match agreement {
             Agreement::Agree => self.agreements += 1,
             Agreement::PrecedenceDifference => self.precedence_differences.push(Difference {
-                shape,
+                shape: shape.to_string(),
                 proven,
                 refounded,
             }),
             Agreement::EligibilityDifference => self.eligibility_differences.push(Difference {
-                shape,
+                shape: shape.to_string(),
+                proven,
+                refounded,
+            }),
+            Agreement::UndecidedByExtraction => {
+                unreachable!("hand-spelled facts decide every family")
+            }
+        }
+        agreement
+    }
+
+    /// Record one shape judged from extracted facts: the
+    /// proven side's refusing family against the verdict
+    /// on the facts extraction proved, with the families
+    /// it left undecided deciding the classification where
+    /// the descriptor alone cannot settle the shape. An
+    /// undecided shape is named in the undecided list with
+    /// both families, never folded into agreement.
+    pub fn record_extracted(
+        &mut self,
+        shape: &str,
+        extracted: &ExtractedFacts,
+        proven: Option<IneligibleReason>,
+    ) -> Agreement {
+        self.shapes += 1;
+        let refounded = judge_final(&extracted.facts).reason();
+        if let Some(reason) = proven {
+            record_refusal(&mut self.proven_refusals, reason);
+        }
+        if let Some(reason) = refounded {
+            record_refusal(&mut self.refounded_refusals, reason);
+        }
+        let agreement = match (proven, refounded) {
+            (a, b) if a == b => {
+                if a.is_none() && !extracted.undecided.is_empty() {
+                    Agreement::UndecidedByExtraction
+                } else {
+                    Agreement::Agree
+                }
+            }
+            (Some(proven_family), Some(refounded_family))
+                if extracted.undecided.contains(proven_family)
+                    && precedence_rank(proven_family) < precedence_rank(refounded_family) =>
+            {
+                Agreement::UndecidedByExtraction
+            }
+            (Some(_), Some(_)) => Agreement::PrecedenceDifference,
+            (Some(proven_family), None) if extracted.undecided.contains(proven_family) => {
+                Agreement::UndecidedByExtraction
+            }
+            _ => Agreement::EligibilityDifference,
+        };
+        match agreement {
+            Agreement::Agree => self.agreements += 1,
+            Agreement::PrecedenceDifference => self.precedence_differences.push(Difference {
+                shape: shape.to_string(),
+                proven,
+                refounded,
+            }),
+            Agreement::EligibilityDifference => self.eligibility_differences.push(Difference {
+                shape: shape.to_string(),
+                proven,
+                refounded,
+            }),
+            Agreement::UndecidedByExtraction => self.undecided.push(Difference {
+                shape: shape.to_string(),
                 proven,
                 refounded,
             }),
@@ -279,6 +362,13 @@ impl DualRunReport {
         &self.eligibility_differences
     }
 
+    /// Shapes extraction could not decide, by shape, with
+    /// both families named (`None` is the side that drew,
+    /// or extraction proving no fact).
+    pub fn undecided(&self) -> &[Difference] {
+        &self.undecided
+    }
+
     pub fn pixel_shapes(&self) -> usize {
         self.pixel_shapes
     }
@@ -317,12 +407,14 @@ impl DualRunReport {
     pub fn summary(&self) -> String {
         format!(
             "dual-run: shapes={} agree={} precedence_differences={} \
-             eligibility_differences={} pixel_shapes={} differing_pixels={} \
-             differing_bytes={} proven_refusals={} refounded_refusals={}",
+             eligibility_differences={} undecided={} pixel_shapes={} \
+             differing_pixels={} differing_bytes={} proven_refusals={} \
+             refounded_refusals={}",
             self.shapes,
             self.agreements,
             self.precedence_differences.len(),
             self.eligibility_differences.len(),
+            self.undecided.len(),
             self.pixel_shapes,
             self.differing_pixels,
             self.differing_bytes,
@@ -394,34 +486,34 @@ mod tests {
         );
 
         // Both refuse, different families: precedence, and
-        // each side's count lands in its own slot.
+        // each side's count lands in its own slot. The
+        // blend equation site stands after the link in the
+        // proven renderer where the cull site stands before
+        // it, so this shape names the multi-site residual.
         let two_facts = SceneFacts {
-            primitive: Some(0x1800_0000),
-            resource_limit: Some(1_000_000),
+            blend_state: Some(11),
+            link_failed: Some(64),
             ..SceneFacts::default()
         };
         assert_eq!(
             report.record_verdict(
-                "primitive and resource limit",
+                "link failed and blend state",
                 &two_facts,
-                Some(IneligibleReason::ResourceLimit)
+                Some(IneligibleReason::LinkFailed)
             ),
             Agreement::PrecedenceDifference
         );
         assert_eq!(
             report.precedence_differences(),
             [Difference {
-                shape: "primitive and resource limit",
-                proven: Some(IneligibleReason::ResourceLimit),
-                refounded: Some(IneligibleReason::Primitive),
+                shape: "link failed and blend state".to_string(),
+                proven: Some(IneligibleReason::LinkFailed),
+                refounded: Some(IneligibleReason::BlendState),
             }]
         );
+        assert_eq!(report.proven_refusal_count(IneligibleReason::LinkFailed), 1);
         assert_eq!(
-            report.proven_refusal_count(IneligibleReason::ResourceLimit),
-            1
-        );
-        assert_eq!(
-            report.refounded_refusal_count(IneligibleReason::Primitive),
+            report.refounded_refusal_count(IneligibleReason::BlendState),
             1
         );
         assert!(!report.refusal_counts_match());
@@ -444,7 +536,54 @@ mod tests {
         assert!(summary.contains("shapes=4"), "{summary}");
         assert!(summary.contains("precedence_differences=1"), "{summary}");
         assert!(summary.contains("eligibility_differences=1"), "{summary}");
+        assert!(summary.contains("undecided=0"), "{summary}");
         assert!(summary.contains("texture:2"), "{summary}");
+    }
+
+    #[test]
+    fn extracted_shapes_separate_undecided_from_difference() {
+        use super::super::facts::{ExtractionContext, extract};
+        use crate::vulkan::oracle_fixtures::{draw, scene};
+
+        let context = ExtractionContext {
+            single_scene: true,
+            ..ExtractionContext::default()
+        };
+        let clean = extract(&scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), &context);
+        let mut report = DualRunReport::new();
+        // Proven drew, extraction proved no fact but left
+        // the link open: undecided, not agreement.
+        assert_eq!(
+            report.record_extracted("clean", &clean, None),
+            Agreement::UndecidedByExtraction
+        );
+        // Proven refused under a family extraction left
+        // undecided: undecided, named with both sides.
+        assert_eq!(
+            report.record_extracted("clean link", &clean, Some(IneligibleReason::LinkFailed)),
+            Agreement::UndecidedByExtraction
+        );
+        // Proven refused under a family extraction claims
+        // to decide and proved absent: eligibility.
+        assert_eq!(
+            report.record_extracted("clean primitive", &clean, Some(IneligibleReason::Primitive)),
+            Agreement::EligibilityDifference
+        );
+        assert_eq!(report.undecided().len(), 2);
+        assert_eq!(report.agreements(), 0);
+        assert_eq!(
+            report.undecided()[1],
+            Difference {
+                shape: "clean link".to_string(),
+                proven: Some(IneligibleReason::LinkFailed),
+                refounded: None,
+            }
+        );
+        assert!(
+            report.summary().contains("undecided=2"),
+            "{}",
+            report.summary()
+        );
     }
 
     #[test]
@@ -457,7 +596,7 @@ mod tests {
         assert!(
             REMAINING
                 .iter()
-                .any(|entry| entry.contains("fact extraction"))
+                .any(|entry| entry.contains("extraction undecided"))
         );
     }
 

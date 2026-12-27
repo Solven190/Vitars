@@ -14,17 +14,29 @@
 //! named and counted. No partial scene is ever recorded, and
 //! no file downstream invents a reason.
 //!
-//! Precedence is an explicit decision of this foundation, and
-//! it is not a claim that the proven renderer judges in this
-//! order: its judgement is distributed over call sites, where
-//! ResourceLimit can fire early and DiagnosticKnob fires
-//! before TargetMsaa, so a scene refusing under two families
-//! can be named differently there. This file judges in
-//! refusal-contract order, one readable list. The dual-run
-//! gate compares the refusal name scene by scene against the
-//! proven renderer; any difference is a gate failure, fixed by
-//! reordering this list to the proven precedence, never
-//! silently accepted and never claimed away.
+//! Precedence is one readable list, [`PRECEDENCE`], ordered
+//! by each family's first firing site in the proven
+//! renderer's distributed judgement, as the dual-run pair
+//! matrix over the sixteen families a single scene can spell
+//! measured it (2026-12-27): chain shape before scene gates,
+//! the extent resource limit and the diagnostic knob before
+//! target MSAA, per-draw gates before draw state, draw state
+//! before geometry, textures and viewport last. It is not a
+//! claim that one family order matches every proven site:
+//! several families fire at more than one site and their
+//! sites interleave (blend state at cull judgement before
+//! the link and at the blend equation after it, resource
+//! limit at the target extent before everything and at
+//! sampler counts after texture judgement, store window at
+//! the captured windows before draw state and at the linked
+//! windows inside it), so no family order names every
+//! two-family scene as the proven renderer does. The matrix
+//! pins the residual differences by shape; they change the
+//! refusal name and count only, never whether a scene
+//! draws. Multi-draw scenes are the same limit in another
+//! form: the proven renderer plans draws in guest order and
+//! names the first refusing draw, where whole-scene facts
+//! name the first family in this list.
 //!
 //! Facts carry their log detail. A fact is `None` when its
 //! family does not refuse, and `Some(detail)` when it does,
@@ -79,44 +91,81 @@ pub const LATE_FACTS: [IneligibleReason; 3] = [
     IneligibleReason::ChainShape,
 ];
 
+/// The precedence list: families in first-firing-site
+/// order, as the module documentation names. The first
+/// refusing fact in this order is the scene's reason.
+pub const PRECEDENCE: [IneligibleReason; 21] = [
+    IneligibleReason::ChainShape,
+    IneligibleReason::NoTarget,
+    IneligibleReason::ResourceLimit,
+    IneligibleReason::DiagnosticKnob,
+    IneligibleReason::TargetMsaa,
+    IneligibleReason::DepthLoad,
+    IneligibleReason::DrawWithoutGxp,
+    IneligibleReason::Primitive,
+    IneligibleReason::StoreWindow,
+    IneligibleReason::BlendState,
+    IneligibleReason::StencilState,
+    IneligibleReason::LinkFailed,
+    IneligibleReason::DestinationBlend,
+    IneligibleReason::MemoryWindow,
+    IneligibleReason::Attribute,
+    IneligibleReason::Texture,
+    IneligibleReason::VertexSampler,
+    IneligibleReason::ClipFixup,
+    IneligibleReason::Index,
+    IneligibleReason::SamplerState,
+    IneligibleReason::Viewport,
+];
+
+/// One family's place in [`PRECEDENCE`], for the dual-run
+/// gate to tell an order disagreement from a fact the
+/// extractor could not decide: a proven family ahead of the
+/// extracted one in this list, named by the proven renderer
+/// where extraction named the later family, is the order
+/// working and the fact missing, not a precedence failure.
+pub(crate) fn precedence_rank(reason: IneligibleReason) -> usize {
+    PRECEDENCE
+        .iter()
+        .position(|candidate| *candidate == reason)
+        .unwrap_or(PRECEDENCE.len())
+}
+
 impl SceneFacts {
-    /// The facts in refusal-contract order, paired with the
-    /// family each one refuses under. This list is the
-    /// precedence decision the module documentation names:
-    /// the first refusing fact is the scene's reason.
-    fn in_contract_order(&self) -> [(Option<u64>, IneligibleReason); 21] {
+    /// The fact refusing under `reason`, if it refuses.
+    pub fn fact(&self, reason: IneligibleReason) -> Option<u64> {
         use IneligibleReason as R;
-        [
-            (self.no_target, R::NoTarget),
-            (self.target_msaa, R::TargetMsaa),
-            (self.depth_load, R::DepthLoad),
-            (self.draw_without_gxp, R::DrawWithoutGxp),
-            (self.primitive, R::Primitive),
-            (self.memory_window, R::MemoryWindow),
-            (self.store_window, R::StoreWindow),
-            (self.vertex_sampler, R::VertexSampler),
-            (self.destination_blend, R::DestinationBlend),
-            (self.link_failed, R::LinkFailed),
-            (self.clip_fixup, R::ClipFixup),
-            (self.attribute, R::Attribute),
-            (self.index, R::Index),
-            (self.texture, R::Texture),
-            (self.sampler_state, R::SamplerState),
-            (self.blend_state, R::BlendState),
-            (self.stencil_state, R::StencilState),
-            (self.viewport, R::Viewport),
-            (self.diagnostic_knob, R::DiagnosticKnob),
-            (self.resource_limit, R::ResourceLimit),
-            (self.chain_shape, R::ChainShape),
-        ]
+        match reason {
+            R::NoTarget => self.no_target,
+            R::TargetMsaa => self.target_msaa,
+            R::DepthLoad => self.depth_load,
+            R::DrawWithoutGxp => self.draw_without_gxp,
+            R::Primitive => self.primitive,
+            R::MemoryWindow => self.memory_window,
+            R::StoreWindow => self.store_window,
+            R::VertexSampler => self.vertex_sampler,
+            R::DestinationBlend => self.destination_blend,
+            R::LinkFailed => self.link_failed,
+            R::ClipFixup => self.clip_fixup,
+            R::Attribute => self.attribute,
+            R::Index => self.index,
+            R::Texture => self.texture,
+            R::SamplerState => self.sampler_state,
+            R::BlendState => self.blend_state,
+            R::StencilState => self.stencil_state,
+            R::Viewport => self.viewport,
+            R::DiagnosticKnob => self.diagnostic_knob,
+            R::ResourceLimit => self.resource_limit,
+            R::ChainShape => self.chain_shape,
+        }
     }
 
     fn judge(&self, include_late: bool) -> Verdict {
-        for (fact, reason) in self.in_contract_order() {
+        for reason in PRECEDENCE {
             if !include_late && LATE_FACTS.contains(&reason) {
                 continue;
             }
-            if let Some(detail) = fact {
+            if let Some(detail) = self.fact(reason) {
                 return Verdict::Refused { reason, detail };
             }
         }
@@ -161,7 +210,7 @@ pub fn judge_final(facts: &SceneFacts) -> Verdict {
 }
 
 /// The running tally a frame log reads: scenes judged,
-/// scenes eligible, refusals by family in contract order.
+/// scenes eligible, refusals by family in refusal-contract order.
 #[derive(Debug, Default)]
 pub struct EligibilityLedger {
     judged: u64,
@@ -211,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_family_in_contract_order_is_the_reason_with_its_detail() {
+    fn the_first_family_in_precedence_order_is_the_reason_with_its_detail() {
         let facts = SceneFacts {
             texture: Some(0x44),
             store_window: Some(0x1000),
@@ -260,8 +309,10 @@ mod tests {
             assert_eq!(judge_early(&facts), Verdict::Eligible);
             assert!(matches!(judge_final(&facts), Verdict::Refused { .. }));
         }
-        // An early refusal still wins over a late fact in
-        // contract order, and early judgement names it.
+        // Early judgement excludes the late resource limit
+        // and names the texture; final judgement names the
+        // resource limit, whose extent site precedes every
+        // per-draw family in precedence order.
         let facts = SceneFacts {
             texture: Some(1),
             resource_limit: Some(2),
@@ -273,37 +324,38 @@ mod tests {
         );
         assert_eq!(
             judge_final(&facts).reason(),
-            Some(IneligibleReason::Texture)
+            Some(IneligibleReason::ResourceLimit)
         );
     }
 
     #[test]
     fn every_family_refuses_under_its_own_name() {
         // One scene per family, built by setting one fact at a
-        // time in contract order: the list and the enum cannot
-        // drift apart without this failing.
+        // time in precedence order: the list, the fact match
+        // and the enum cannot drift apart without this
+        // failing, and every family stands in the list once.
         let setters: [fn(&mut SceneFacts); 21] = [
+            |f| f.chain_shape = Some(1),
             |f| f.no_target = Some(1),
+            |f| f.resource_limit = Some(1),
+            |f| f.diagnostic_knob = Some(1),
             |f| f.target_msaa = Some(1),
             |f| f.depth_load = Some(1),
             |f| f.draw_without_gxp = Some(1),
             |f| f.primitive = Some(1),
-            |f| f.memory_window = Some(1),
             |f| f.store_window = Some(1),
-            |f| f.vertex_sampler = Some(1),
-            |f| f.destination_blend = Some(1),
-            |f| f.link_failed = Some(1),
-            |f| f.clip_fixup = Some(1),
-            |f| f.attribute = Some(1),
-            |f| f.index = Some(1),
-            |f| f.texture = Some(1),
-            |f| f.sampler_state = Some(1),
             |f| f.blend_state = Some(1),
             |f| f.stencil_state = Some(1),
+            |f| f.link_failed = Some(1),
+            |f| f.destination_blend = Some(1),
+            |f| f.memory_window = Some(1),
+            |f| f.attribute = Some(1),
+            |f| f.texture = Some(1),
+            |f| f.vertex_sampler = Some(1),
+            |f| f.clip_fixup = Some(1),
+            |f| f.index = Some(1),
+            |f| f.sampler_state = Some(1),
             |f| f.viewport = Some(1),
-            |f| f.diagnostic_knob = Some(1),
-            |f| f.resource_limit = Some(1),
-            |f| f.chain_shape = Some(1),
         ];
         for (slot, set) in setters.iter().enumerate() {
             let mut facts = SceneFacts::default();
@@ -311,11 +363,15 @@ mod tests {
             assert_eq!(
                 judge_final(&facts),
                 Verdict::Refused {
-                    reason: IneligibleReason::ALL[slot],
+                    reason: PRECEDENCE[slot],
                     detail: 1
                 },
                 "slot {slot}"
             );
+            assert_eq!(precedence_rank(PRECEDENCE[slot]), slot);
+        }
+        for reason in IneligibleReason::ALL {
+            assert!(PRECEDENCE.contains(&reason), "{reason:?} in precedence");
         }
     }
 

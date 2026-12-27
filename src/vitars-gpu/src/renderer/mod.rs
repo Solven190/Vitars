@@ -46,12 +46,13 @@
 //! binding judgement against bound state, pooled descriptor
 //! sets, zero per-draw allocation counted by the frame ring),
 //! and `dual_run` (the gate-4 comparison harness: refusal
-//! name and count scene by scene, precedence differences
-//! reported by shape, exact pixel comparison; the first
-//! comparable shapes are verdict shapes for fourteen
-//! families and clear/triangle pixels, and `dual_run::REMAINING`
-//! names what cannot be compared until recording wires to
-//! guest scenes).
+//! name and count scene by scene over extracted facts,
+//! precedence differences and extraction-undecided shapes
+//! reported by shape apart from agreements, exact pixel
+//! comparison; the verdict matrix covers sixteen families
+//! alone and in every feasible pair, beside clear/triangle
+//! pixels, and `dual_run::REMAINING` names what cannot be
+//! compared until recording wires to guest scenes).
 //! None of it is wired into the Android frame loop yet: the
 //! shipped default is still the proven direct-Vulkan
 //! renderer, and this module changes nothing a phone can see
@@ -62,6 +63,7 @@ pub mod device;
 pub mod draw;
 pub mod dual_run;
 pub mod eligibility;
+pub mod facts;
 pub mod frame_ring;
 pub mod pipeline_key;
 pub mod scene;

@@ -1363,3 +1363,48 @@ renderer speed evidence. None of it is wired into the
 Android loop yet, speed gain zero, download no. Next:
 wire recording to guest scenes, growing the dual-run
 shapes slice by slice.
+
+Fact extraction and the precedence matrix landed next,
+written fresh: `facts.rs` derives the eligibility facts
+and their detail words from a guest scene descriptor
+alone, accumulating every family the descriptor proves
+and naming the families it cannot decide (link, clip
+fixup, declared sampler units, linked attribute
+locations, device limits and features, retained surfaces,
+chain composition unstated) undecided beside the facts,
+so an absent fact never reads as eligibility. Settings
+the descriptor does not carry arrive stated in an
+extraction context, never read from globals. The dual-run
+verdict shapes no longer spell facts by hand: sixteen
+families stand alone and in every pair one descriptor can
+spell together (117 shapes with the two eligible, 21
+pairs named incompatible with their reasons, the five
+families a single scene on lavapipe cannot spell named in
+`dual_run::REMAINING`). Measured on lavapipe: 89 agree, 0
+eligibility differences, 27 undecided by extraction
+named by shape, and 1 precedence difference after
+`eligibility` reordered once to first-firing-site order
+(chain, no target, resource limit, diagnostic knob,
+target MSAA, depth load, draw without gxp, primitive,
+store window, blend state, stencil state, link failed,
+destination blend, memory window, attribute, texture,
+vertex sampler, clip fixup, index, sampler state,
+viewport). The residual is the multi-site limit no family
+order removes: blend state fires at cull judgement
+before the link and at the blend equation after it, so
+the equation-spelled link-and-blend shape names the
+other site; resource limit, store window, attribute and
+memory window interleave the same way at their later
+sites, and multi-draw scenes name the first refusing
+draw where whole-scene facts name the first family. The
+difference changes refusal name and count only, never
+whether a scene draws. Extracted detail words are pinned
+by the extraction tests; the proven outcome carries only
+the family, so detail spelling against its log stays
+unproven. The extraction bench is synthetic (one clean
+descriptor, blob window scans included), not renderer
+speed evidence. None of it is wired into the Android
+loop yet, speed gain zero, download no. Next: wire
+recording to guest scenes (orientation transform,
+shaders, attributes, textures, state, MSAA, retained
+surfaces), growing the dual-run shapes slice by slice.
