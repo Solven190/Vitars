@@ -18,9 +18,12 @@
 //! default, wgpu the first fallback tier, the software
 //! path serving refused chains.
 //!
-//! Against that path this tree is judgement, not yet a
-//! renderer: its non-test code names no `ash` handle and
-//! records no command buffer, so guest scene submission,
+//! Against that path this tree is judgement plus one
+//! device-owning recorder: `recorder` owns the ash device,
+//! queue and command pools and records governed clear,
+//! solid-triangle and textured-quad plans behind the knob,
+//! pixel-exact on spelled shapes, but no guest scene has
+//! recorded through it, so guest scene submission,
 //! present, chain finish, readback and writeback, and the
 //! graveyard have no refounded spelling to wire to. What
 //! can wire honestly today is the verdict: behind the
@@ -95,16 +98,18 @@ pub const SWAP_GATES: &[SwapGate] = &[
     },
     SwapGate {
         name: "guest scene submission and recording",
-        status: GateStatus::Blocked,
-        evidence: "24 non-test files, 21616 lines of judgement; no \
-                   ash handle named outside tests; the proven entry \
-                   is submit_chain over RenderScene chains",
-        owed: "a device-owning recorder: instance and device choice \
-               spelled as objects, command pools and frame slots, \
-               prerender uploads, pass and draw recording through \
-               the judged shader, vertex, texture, state, MSAA, \
-               retained, uniform, pipeline, input and clip plans, \
-               whole-scene refusal before anything records",
+        status: GateStatus::Partial,
+        evidence: "recorder owns ash device, queue, prerender and \
+                   render pools and the fence; governed clear, \
+                   solid-triangle and textured-quad plans record, \
+                   submit and read back pixel-exact against the \
+                   proven renderer on lavapipe, behind the knob; \
+                   0 guest scenes recorded",
+        owed: "guest wiring: frame slots, prerender uploads and \
+               pass and draw recording through the judged shader, \
+               vertex, texture, state, MSAA, retained, uniform, \
+               pipeline, input and clip plans over RenderScene \
+               chains, whole-scene refusal before anything records",
     },
     SwapGate {
         name: "present",
@@ -354,8 +359,8 @@ mod tests {
                 .count()
         };
         assert_eq!(count(GateStatus::Pass), 0);
-        assert_eq!(count(GateStatus::Partial), 2);
-        assert_eq!(count(GateStatus::Blocked), 8);
+        assert_eq!(count(GateStatus::Partial), 3);
+        assert_eq!(count(GateStatus::Blocked), 7);
         for gate in SWAP_GATES {
             assert!(gate.evidence.len() > 40, "{}", gate.name);
             assert!(gate.owed.len() > 40, "{}", gate.name);
