@@ -217,6 +217,11 @@ pub(crate) mod texture_cache;
 mod texture_cache_tests;
 pub(crate) mod translate;
 
+#[cfg(test)]
+pub(crate) use descriptor_plan::{
+    Binding as ProvenBufferBinding, DrawBinding as ProvenDrawBinding, SetPlanSpares,
+    plan_scene_sets,
+};
 pub use device::{Device, DeviceCandidate, ProbeReport, choose_device, probe};
 #[cfg(test)]
 pub(crate) use device::{open_device_or_skip, skip_without_device};

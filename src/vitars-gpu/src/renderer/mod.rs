@@ -81,7 +81,12 @@
 //! grid expand and contract with their refusals, the
 //! framebuffer and resolve verdicts, and the depth
 //! MSAA writeback shape with its per-sample expansion
-//! planes and guest encoding), and `dual_run` (the
+//! planes and guest encoding), `uniforms` (the SA bank
+//! binding judgement with its range refusal, the bank
+//! dedup by captured allocation and range, the uniform
+//! upload ring placement, and the shared uniform sets
+//! with their dynamic offsets, tail pad and fallback
+//! judged whole), and `dual_run` (the
 //! gate-4 comparison harness: refusal
 //! name and count scene by scene over extracted facts,
 //! precedence differences and extraction-undecided shapes
@@ -113,6 +118,7 @@ pub mod surface_index;
 pub mod texture;
 pub mod texture_cache;
 pub mod transform;
+pub mod uniforms;
 pub mod vertex;
 
 /// Which renderer a run selects. The proven direct-Vulkan
@@ -156,6 +162,8 @@ pub struct Foundation {
     pub geometry: vertex::GeometryRing,
     /// The texture staging ring uploads judge against.
     pub staging: texture::StagingRing,
+    /// The uniform upload ring SA banks place in.
+    pub uniforms: uniforms::UniformRing,
     /// The orientation the live presentation declares;
     /// identity until a swapchain judges otherwise.
     pub orientation: transform::Orientation,
@@ -192,6 +200,7 @@ mod tests {
         assert!(foundation.shaders.is_empty());
         assert_eq!(foundation.geometry.head(), 0);
         assert_eq!(foundation.staging.head(), 0);
+        assert_eq!(foundation.uniforms.head(), 0);
         assert_eq!(foundation.orientation, transform::Orientation::Identity);
         assert_eq!(
             foundation.draw.pool().capacity(draw::SetRole::Draw),

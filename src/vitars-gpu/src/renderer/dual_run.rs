@@ -62,8 +62,12 @@ pub const REMAINING: &[&str] = &[
     "refusal detail-word spelling against the proven log (its outcome carries \
      only the family; extracted details are pinned by extraction tests alone)",
     "guest draws recording through shader modules (translation, clip fixup, \
-     binding layout and module cache dual-run on spelled shapes; SA uniform \
-     binding, pipeline creation and the destination input rewrite not wired)",
+     binding layout and module cache dual-run on spelled shapes; pipeline \
+     creation and the destination input rewrite not wired)",
+    "SA uniforms and dynamic offsets in guest draws (bank binding, dedup, \
+     ring placement, shared sets, tail pad and fallback dual-run exact and \
+     pixel-proven on spelled shapes; guest draws do not record through \
+     them yet)",
     "vertex attributes and index buffers in guest draws (fetch, packing, \
      clamp and ring placement dual-run exact and pixel-proven on spelled \
      shapes; guest draws do not record through them yet)",
