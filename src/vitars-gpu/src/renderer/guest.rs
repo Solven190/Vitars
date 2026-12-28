@@ -1418,6 +1418,7 @@ impl GuestRecorder {
         ) = self.recorder.guest_texture_summary();
         let (pipelines, pipe_hits, pipe_misses, pipe_evicted, layouts) =
             self.recorder.guest_pipeline_summary();
+        let (dual_hits, dual_misses) = super::facts::dest_answers_counts();
         let (
             desc_pools_held,
             desc_pools_created,
@@ -1437,7 +1438,8 @@ impl GuestRecorder {
              tex_staged={} \
              modules={} module_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
-             desc_pools_reused={} desc_set_allocs={} desc_set_updates={} frames_held={} \
+             desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
+             dual_hits={} dual_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -1495,6 +1497,8 @@ impl GuestRecorder {
             desc_pools_reused,
             desc_set_allocs,
             desc_set_updates,
+            dual_hits,
+            dual_misses,
             self.frames.held(),
             colour_held,
             depth_held,

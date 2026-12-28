@@ -1792,7 +1792,9 @@ fn extract_resource_bound(
             // beside the priced pieces, generously.
             .saturating_add(4096);
         if !gxp.mem_windows.is_empty() || !gxp.frag_mem_windows.is_empty() {
-            let Ok(linked) = link_draw(scene, context, scene.target.is_none(), samples, gxp)
+            let asked = dual_asked(gxp);
+            let Ok(linked) =
+                link_draw(scene, context, scene.target.is_none(), samples, gxp, asked)
             else {
                 undecided(out);
                 return;
@@ -2229,11 +2231,90 @@ fn extract_target_msaa(
     samples
 }
 
+/// One fragment blob's destination answers, decoded
+/// once: whether it reads the destination colour and
+/// the dual-source gates its lowering names. Both are
+/// functions of the blob and the emission epoch alone,
+/// where the gates' zero test reads the draw's own
+/// data beside them. Extraction asked both per draw -
+/// the dual plan recompiles the fragment whole, twice
+/// a draw between the unknown-device judgement and
+/// the link options - where planning memoises the
+/// same answers by blob identity. The memo holds the
+/// blob weakly, so a pointer answer stands only while
+/// that allocation lives, and clears whole at its cap
+/// rather than growing with every program a run meets.
+struct DestAnswers {
+    blob: std::sync::Weak<[u8]>,
+    epoch: u64,
+    reads_dest: bool,
+    dual_gates: Option<Vec<(u32, u32, u8)>>,
+}
+
+const DEST_ANSWERS_CAP: usize = 256;
+
+static DEST_ANSWERS: std::sync::Mutex<Option<std::collections::HashMap<usize, DestAnswers>>> =
+    std::sync::Mutex::new(None);
+static DEST_ANSWERS_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEST_ANSWERS_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Destination-answer memo standing for the summary
+/// line: hits and misses whole.
+pub(crate) fn dest_answers_counts() -> (u64, u64) {
+    (
+        DEST_ANSWERS_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        DEST_ANSWERS_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn dest_answers(fprog: &std::sync::Arc<[u8]>) -> (bool, Option<Vec<(u32, u32, u8)>>) {
+    let epoch = vitars_shader::emission_epoch();
+    let key = std::sync::Arc::as_ptr(fprog) as *const u8 as usize;
+    {
+        let held = DEST_ANSWERS.lock().unwrap_or_else(|why| why.into_inner());
+        if let Some(entry) = held.as_ref().and_then(|held| held.get(&key)).filter(|entry| {
+            entry.epoch == epoch
+                && entry
+                    .blob
+                    .upgrade()
+                    .is_some_and(|blob| std::sync::Arc::ptr_eq(&blob, fprog))
+        }) {
+            DEST_ANSWERS_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return (entry.reads_dest, entry.dual_gates.clone());
+        }
+    }
+    DEST_ANSWERS_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let answers = (
+        vitars_shader::fragment_reads_dest_color(fprog),
+        vitars_shader::fragment_dual_source_plan(fprog).ok(),
+    );
+    // An arm flip under the decode mixes spellings: the
+    // answers stand for this draw alone, unmemoised.
+    if vitars_shader::emission_epoch() == epoch {
+        let mut held = DEST_ANSWERS.lock().unwrap_or_else(|why| why.into_inner());
+        let held = held.get_or_insert_with(Default::default);
+        if held.len() >= DEST_ANSWERS_CAP {
+            held.clear();
+        }
+        held.insert(
+            key,
+            DestAnswers {
+                blob: std::sync::Arc::downgrade(fprog),
+                epoch,
+                reads_dest: answers.0,
+                dual_gates: answers.1.clone(),
+            },
+        );
+    }
+    answers
+}
+
 /// Whether this draw's fragment takes the dual-source
 /// lowering: the blob has a plan and every gate it names
 /// stands zero in the draw's own data.
 fn dual_asked(gxp: &GxpRecompile) -> bool {
-    let Ok(gates) = vitars_shader::fragment_dual_source_plan(&gxp.fprog) else {
+    let (_, gates) = dest_answers(&gxp.fprog);
+    let Some(gates) = gates else {
         return false;
     };
     gates.iter().all(|&(source, byte, len)| {
@@ -2344,6 +2425,7 @@ fn link_draw(
     depth_only: bool,
     samples: u32,
     gxp: &GxpRecompile,
+    dual_asked: bool,
 ) -> Result<std::sync::Arc<vitars_shader::LinkedProgram>, vitars_shader::LinkError> {
     let device = context.device();
     let target = scene.target.as_ref();
@@ -2363,10 +2445,10 @@ fn link_draw(
         &gxp.vprog,
         &gxp.fprog,
         vitars_shader::LinkOptions {
-            dual_source: device.dual_source_blend == Some(true) && !raw64 && dual_asked(gxp),
+            dual_source: device.dual_source_blend == Some(true) && !raw64 && dual_asked,
             raw_units: 0,
             raw64_output: raw64 && !depth_only,
-            dest_multisampled: samples > 1 && vitars_shader::fragment_reads_dest_color(&gxp.fprog),
+            dest_multisampled: samples > 1 && dest_answers(&gxp.fprog).0,
             guest_attrs,
             colour_output_masked_off: colour_masked_off,
             alpha_to_red: alpha_single && !depth_only,
@@ -2433,8 +2515,9 @@ fn extract_draw(
 
     let target = scene.target.as_ref();
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
-    let dual_unknown = dual_asked(gxp) && device.dual_source_blend.is_none() && !raw64;
-    let linked = link_draw(scene, context, depth_only, samples, gxp);
+    let asked = dual_asked(gxp);
+    let dual_unknown = asked && device.dual_source_blend.is_none() && !raw64;
+    let linked = link_draw(scene, context, depth_only, samples, gxp, asked);
     match linked {
         Err(error) => {
             out.fact(

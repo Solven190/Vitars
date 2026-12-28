@@ -5668,3 +5668,57 @@ fn sampled_chain_spells_verdict_dummy_and_stored_grid_lines() {
         guest.summary()
     );
 }
+
+/// Per-draw planning shape, run explicitly: four
+/// passes of 64 textured draws sampling one plain
+/// texture through the refounded guest path and the
+/// proven chain on this host, reused instances.
+/// Prices per-draw planning and recording on lavapipe
+/// only; the phone decides the felt gain.
+#[test]
+#[ignore = "bench: run with --ignored"]
+fn bench_many_textured_draws_against_proven() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let one = eligible(textured_draw(2, 0.25, 0.75));
+    let draws: Vec<_> = (0..64).map(|_| one.clone()).collect();
+    let chain: Vec<_> = (0..4)
+        .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
+        .collect();
+    let proven = drawn(proven_chain(
+        &mut GxmSceneRenderer::new(&device),
+        &device,
+        &chain,
+        [0.0; 4],
+        64,
+    ));
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("warmup");
+    assert_same_targets(&ours, &proven, "many textured draws");
+    let rounds = 20;
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest.execute_chain(&chain, [0.0; 4], 64).expect("bench guest");
+    }
+    let guest_elapsed = start.elapsed();
+    let mut renderer = GxmSceneRenderer::new(&device);
+    renderer
+        .draw_chain(&device, &chain, [0.0; 4], 64)
+        .expect("warmup proven");
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        renderer
+            .draw_chain(&device, &chain, [0.0; 4], 64)
+            .expect("bench proven");
+    }
+    let proven_elapsed = start.elapsed();
+    eprintln!(
+        "many textured draws x{rounds} (lavapipe only): refounded {:?} ({:?}/chain), \
+         proven {:?} ({:?}/chain); {}",
+        guest_elapsed,
+        guest_elapsed / rounds,
+        proven_elapsed,
+        proven_elapsed / rounds,
+        guest.summary()
+    );
+}

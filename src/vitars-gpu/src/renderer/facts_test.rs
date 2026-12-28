@@ -1221,3 +1221,22 @@ fn a_declared_pre_chain_store_decides_a_shadow_chain_whole() {
     assert_eq!(chained.reason(), None);
     assert!(chained.undecided.contains(IneligibleReason::MemoryWindow));
 }
+
+#[test]
+fn destination_answers_decode_once_per_fragment_blob() {
+    // A fresh allocation no earlier test memoised: the
+    // first ask decodes, every later ask over the same
+    // allocation answers from the memo whole, where
+    // extraction recompiled the fragment per draw.
+    let fprog: Arc<[u8]> = dual_dest_fragment().into();
+    let (hits_before, _) = dest_answers_counts();
+    let first = dest_answers(&fprog);
+    let second = dest_answers(&fprog);
+    assert_eq!(first, second);
+    let (hits_after, _) = dest_answers_counts();
+    assert!(hits_after > hits_before, "second ask hits the memo");
+    // A distinct allocation of the same bytes answers
+    // the same whole, decoded on its own identity.
+    let twin: Arc<[u8]> = dual_dest_fragment().into();
+    assert_eq!(dest_answers(&twin), first);
+}

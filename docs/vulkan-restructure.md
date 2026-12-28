@@ -4305,3 +4305,47 @@ Boost setup. Organisation: no new file, no file
 deleted; the old tree and wgpu deletion stay gated
 on phone proof, Dynarmic untouched. Swap gate: 0
 pass, 8 partial, 2 blocked.
+
+Extraction now decodes a fragment blob's destination
+answers once whole. Profiling four passes of 64
+textured draws sampling one plain texture split the
+refounded chain (21 chains, lavapipe only) as
+planning 221.6 ms - extraction 150.3 of it, draw
+planning 68.9, the module words' source hash and
+compare 46.2 inside that - pass building 174.6,
+descriptor-set allocation 143.0 of that, objects
+20.3, recording 4.4, pipelines 2.8, and the finish
+fence wait 145.1 beside them. Inside extraction,
+the dual-source plan recompiled the fragment whole
+twice a draw, 137.6 ms between the unknown-device
+judgement and the link options, where planning
+memoises the same answers by blob identity and the
+proven planner never recompiles per draw. The
+answers - destination read and dual gates, functions
+of the blob and the emission epoch alone, the gates'
+zero test still reading each draw's own data - now
+memoise in extraction by allocation identity under
+the epoch, held weakly so a pointer answer stands
+only while that allocation lives, capped and
+clearing whole, an arm flip under the decode leaving
+the answers unmemoised; each draw asks once and the
+link options read that answer, and the multisampled
+destination read answers from the same memo. The
+summary counts dual_hits and dual_misses.
+Fail-before: no count stood and the steady chain
+recompiled its one fragment 512 times a chain.
+After: one miss and 5375 hits over the bench's 21
+chains, pixels exact against the proven chain on
+lavapipe. Bench, lavapipe only: the four passes of
+64 textured draws fell from 28.3-29.8 ms a chain to
+22.8-23.4 across runs, the proven chain 1.1-1.3
+across the same runs; descriptor-set allocation and
+the finish wait stand next in the ledger, and the
+phone decides the felt gain. Full vitars-gpu suite
+911 passed, 93 ignored, baseline 910 and 92; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic pin
+and Boost setup. Organisation: no new
+file, no file deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate: 0 pass, 8 partial, 2 blocked.
