@@ -640,9 +640,8 @@ fn inexact_and_own_target_samples_refuse_named() {
     let inexact = vec![at_addr(scene(vec![sample_at(0x4000, 4, 11)]), 0x8000)];
     assert!(matches!(
         guest.execute_chain(&inexact, clear, 64),
-        Err(GuestError::Unsupported(
-            "texture meets a retained surface inexactly"
-        ))
+        Err(GuestError::Refused { detail, .. })
+            if detail == "texture meets a retained surface inexactly"
     ));
     let own = vec![at_addr(scene(vec![sample_at(0x4000, 8, 4)]), 0x4000)];
     let targets = guest
@@ -3121,9 +3120,8 @@ fn a_self_window_samples_its_own_target() {
         assert!(
             matches!(
                 guest.execute_chain(&chain, clear, 64),
-                Err(GuestError::Unsupported(
-                    "texture samples the scene's own target"
-                ))
+                Err(GuestError::Refused { detail, .. })
+                    if detail == "texture samples the scene's own target"
             ),
             "{name} refounded refuses named"
         );
@@ -3203,9 +3201,8 @@ fn a_self_window_samples_its_own_target() {
         assert!(
             matches!(
                 guest.execute_chain(&chain, clear, 64),
-                Err(GuestError::Unsupported(
-                    "texture samples the scene's own target"
-                ))
+                Err(GuestError::Refused { detail, .. })
+                    if detail == "texture samples the scene's own target"
             ),
             "{name} refounded refuses named"
         );
@@ -4987,4 +4984,108 @@ fn internal_resolution_and_surface_stats_read_back_whole() {
             assert_same_targets(&ours, &proven, "stats depth-only and raw");
         }
     }
+}
+
+#[test]
+fn sampled_chain_spells_verdict_dummy_and_stored_grid_lines() {
+    use crate::vulkan::oracle_fixtures::{flip_knob, knob_write_lock};
+    let _knob = knob_write_lock();
+    let Some(device) = open_device() else { return };
+    let _stats = flip_knob("VITARS_SURFACE_STATS", "1", "0");
+    // A raw intermediate, then a final sampling guest
+    // bytes beside a declared unit nothing stands bound
+    // at: the sampled chain spells its substitution
+    // verdict, its dummy binds and the raw grid whole,
+    // and hands the targets back exact beside proven.
+    let mut raw = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x21000);
+    {
+        let target = raw.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.stride_px = 16;
+    }
+    let mut dummy = eligible(textured_draw(2, 0.25, 0.75));
+    dummy.gxp.as_mut().expect("gxp").textures = std::sync::Arc::from([]);
+    let chain = [
+        raw,
+        at_addr(
+            scene(vec![eligible(textured_draw(2, 0.25, 0.75)), dummy]),
+            0x22000,
+        ),
+    ];
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    for _ in 1..30 {
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+        let ours = guest.execute_chain(&chain, clear, 0).expect("warm chain");
+        assert_same_targets(&ours, &proven, "diagnostic warm chain");
+    }
+    // Capture the sampled chain's diagnostic lines whole.
+    use std::sync::{Arc as StdArc, Mutex};
+    struct Capture(StdArc<Mutex<Vec<String>>>);
+    struct Visitor(String);
+    impl tracing::field::Visit for Visitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = value.to_string();
+            }
+        }
+    }
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = Visitor(String::new());
+            event.record(&mut visitor);
+            if !visitor.0.is_empty() {
+                self.0.lock().expect("capture").push(visitor.0);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    let lines = StdArc::new(Mutex::new(Vec::new()));
+    let ours = tracing::subscriber::with_default(Capture(lines.clone()), || {
+        guest.execute_chain(&chain, clear, 0).expect("sampled chain")
+    });
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+    assert_same_targets(&ours, &proven, "diagnostic sampled chain");
+    assert!(ours[0].rgba.is_empty(), "forced raw bytes clear");
+    let lines = lines.lock().expect("capture").clone();
+    assert!(
+        lines.iter().any(|line| line.contains(
+            "surface diag chain 30 scene 1 substitution [d0f u0:leave d1f u0:dummy]"
+        )),
+        "verdict line in {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("surface diag chain 30 dummy-binds chain 1 total 30")),
+        "dummy line in {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| {
+            line.contains("surface diag chain 30 scene 0 stored-grid")
+                && line.contains("nonzero-rgb")
+                && !line.contains("nonzero-rgb 0 ")
+        }),
+        "stored grid line in {lines:?}"
+    );
+    assert!(
+        guest.summary().contains("dummy_binds=30"),
+        "{}",
+        guest.summary()
+    );
 }

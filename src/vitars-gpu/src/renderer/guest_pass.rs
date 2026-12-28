@@ -242,6 +242,12 @@ pub struct GuestTexturePlan {
     /// included, and beside every retained serving,
     /// which no cube spelling serves.
     pub cube: bool,
+    /// The declared sampler unit this plan binds, for
+    /// the sampled diagnostic's substitution verdict.
+    pub unit: u8,
+    /// No texture stood bound at the unit: the plan is
+    /// the transparent-black dummy, counted whole.
+    pub dummy: bool,
 }
 
 impl GuestTexturePlan {
@@ -600,6 +606,12 @@ pub struct GuestScenePlan {
     /// a later pass superseded the plan, so no copy
     /// queues behind it.
     pub depth_writeback: Option<DepthWriteback>,
+    /// The sampled diagnostic reads this pass's stored
+    /// grid whole beside its resolved picture: a raw
+    /// intermediate on a sampled chain, whose resolved
+    /// bytes alone would hide a black grid behind a
+    /// lit resolve or the reverse.
+    pub diag_grid: bool,
     pub draws: Vec<GuestDrawPlan>,
 }
 

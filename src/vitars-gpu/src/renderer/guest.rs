@@ -781,7 +781,7 @@ fn painted_region_small(scenes: &[RenderScene], data_addr: u32, cap_texels: u32)
 /// tight rows any other way, or past the crop cap,
 /// makes the overlay unspellable whole, never
 /// half-copied.
-fn overlay_crops(
+pub(super) fn overlay_crops(
     keys: &[ColourKey],
     addr: u32,
     width: u32,
@@ -923,7 +923,7 @@ fn overlay_crops(
 /// a form nothing here reads, or past the segment
 /// cap, makes the overlay unspellable whole, never
 /// half-painted.
-fn overlay_segments(
+pub(super) fn overlay_segments(
     keys: &[ColourKey],
     addr: u32,
     width: u32,
@@ -1082,6 +1082,60 @@ fn encode_clear_texel(format: u32, clear: [f32; 4]) -> [u8; 8] {
 /// innocent; the upstream scenes are where a zero
 /// surface is made, so their state logs beside the
 /// statistics that name it.
+/// One planned scene's substitution verdict in the
+/// proven spelling: each planned draw's declared units
+/// with the serving that answered them - direct where
+/// a retained surface binds exact, convert-byte where
+/// a reconstruction decodes its spelling, cpu-or-self
+/// where crops or the live self window paint it,
+/// leave where guest bytes upload or a depth plane
+/// converts, dummy where nothing stood bound. The
+/// first six draws and eight units a stage stand, as
+/// the proven line bounds itself.
+fn substitution_verdict_line(scene_index: usize, plan: &GuestScenePlan) -> String {
+    fn action(plan: &GuestTexturePlan) -> &'static str {
+        if plan.dummy {
+            "dummy"
+        } else if plan.source.is_some() {
+            "direct"
+        } else if plan.depth.is_some() {
+            "leave"
+        } else if matches!(
+            plan.retained,
+            Some(super::texture::RetainedSpelling::Convert { .. })
+        ) {
+            "convert-byte"
+        } else if plan.self_live
+            || !plan.crops.is_empty()
+            || !plan.overlay_bytes.is_empty()
+            || !plan.injections.is_empty()
+            || plan.zero_base
+        {
+            "cpu-or-self"
+        } else {
+            "leave"
+        }
+    }
+    let mut parts = Vec::new();
+    for (draw_index, draw) in plan.draws.iter().take(6).enumerate() {
+        for texture in draw.fragment_textures.iter().take(8) {
+            parts.push(format!(
+                "d{draw_index}f u{}:{}",
+                texture.unit,
+                action(texture)
+            ));
+        }
+        for texture in draw.vertex_textures.iter().take(8) {
+            parts.push(format!(
+                "d{draw_index}v u{}:{}",
+                texture.unit,
+                action(texture)
+            ));
+        }
+    }
+    format!("scene {scene_index} substitution [{}]", parts.join(" "))
+}
+
 fn surface_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
     let mut lines = Vec::new();
     let non_final = scenes.len().saturating_sub(1).min(16);
@@ -1178,6 +1232,12 @@ pub struct GuestRecorder {
     /// sampling count: every thirtieth under its knob
     /// forces its passes to read back.
     chains_submitted: u64,
+    /// Declared sampler units no texture stood bound
+    /// at, served the transparent-black dummy whole:
+    /// counted beside the proven chain's own counter,
+    /// so a phone log says whether a black picture
+    /// sampled nothing at all.
+    dummy_binds: u64,
     /// One submitted chain stands held across a guest
     /// frame, unfinished: nothing else records,
     /// invalidates or presents a CPU picture until its
@@ -1240,6 +1300,7 @@ impl GuestRecorder {
             refusals_unsupported: 0,
             refusals_recorder: 0,
             chains_submitted: 0,
+            dummy_binds: 0,
             pending_chain: false,
             chains_deferred: 0,
             chains_finished_deferred: 0,
@@ -1333,7 +1394,7 @@ impl GuestRecorder {
              pending={} deferred={} finished_deferred={} deferred_readback={} \
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
              graveyard={} pool={} pool_created={} pool_reused={} \
-             host_pool={} host_created={} host_reused={} finish_wait_ms={:.1} \
+             host_pool={} host_created={} host_reused={} dummy_binds={} finish_wait_ms={:.1} \
              modules={} module_hits={} pipelines={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
@@ -1362,6 +1423,7 @@ impl GuestRecorder {
             host_held,
             host_created,
             host_reused,
+            self.dummy_binds,
             self.finish_wait_total.as_secs_f64() * 1000.0,
             self.modules.len(),
             self.modules.hits(),
@@ -1743,10 +1805,14 @@ impl GuestRecorder {
         self.chains_submitted += 1;
         let surface_stats = vitars_platform::knobs::flag("VITARS_SURFACE_STATS")
             && self.chains_submitted.is_multiple_of(SURFACE_STATS_EVERY);
-        let surface_diag = surface_stats.then(|| SurfaceDiag {
+        let mut surface_diag = surface_stats.then(|| SurfaceDiag {
             chain: self.chains_submitted,
             named: Vec::new(),
             draw_lines: surface_draw_lines(scenes),
+            verdict_lines: Vec::new(),
+            dummy_start: self.dummy_binds,
+            dummy_end: self.dummy_binds,
+            grid_bytes: Vec::new(),
         });
         // One frame slot and one submission carry the
         // whole chain: the slot submits with it and
@@ -1973,11 +2039,21 @@ impl GuestRecorder {
             } else {
                 named
             };
-            let planned = planned.and_then(|plan| {
+            let planned = planned.and_then(|mut plan| {
                 for _ in &plan.draws {
                     self.frames.note_allocation(slot);
                 }
                 draws_total += plan.draws.len() as u64;
+                if let Some(diag) = &mut surface_diag {
+                    if at < 16 {
+                        diag.verdict_lines
+                            .push(substitution_verdict_line(at, &plan));
+                    }
+                    // A raw intermediate's stored grid
+                    // stands beside its resolved picture
+                    // whole on the sampled chain.
+                    plan.diag_grid = plan.raw && at != final_drawn;
+                }
                 self.recorder
                     .record_guest_chain_pass(&mut recording, plan, named)
                     .map_err(GuestError::from)
@@ -2213,12 +2289,17 @@ impl GuestRecorder {
                 self.finish_wait_total += wait;
                 self.scenes_recorded += pending.depth_named.len() as u64;
                 self.draws_recorded += pending.draws;
-                for ((named, at), (pixels, depth)) in pending
+                let mut grid_bytes: Vec<Vec<u8>> =
+                    vec![Vec::new(); pending.targets.len()];
+                for ((named, at), (pixels, depth, grid)) in pending
                     .depth_named
                     .iter()
                     .zip(&pending.target_at)
                     .zip(harvested)
                 {
+                    if !grid.is_empty() {
+                        grid_bytes[*at] = grid;
+                    }
                     if *named {
                         if depth.is_some() {
                             self.depth_writebacks += 1;
@@ -2240,7 +2321,9 @@ impl GuestRecorder {
                 // bytes and clears them whole, so the
                 // targets hand back exactly as an unsampled
                 // chain left them, final image included.
-                if let Some(diag) = &pending.surface_diag {
+                if let Some(diag) = &mut pending.surface_diag {
+                    diag.dummy_end = self.dummy_binds;
+                    diag.grid_bytes = grid_bytes;
                     log_surface_stats(&mut pending.targets, diag);
                 }
                 if let Some(image) = pending.targets.last().and_then(|target| target.final_image)
@@ -2364,7 +2447,7 @@ impl GuestRecorder {
                     .map(|(mut harvested, _wait)| harvested.remove(0))
             });
         match outcome {
-            Ok((pixels, _depth)) => {
+            Ok((pixels, _depth, _grid)) => {
                 // The recorder waited its fence, so the slot
                 // submits and completes in one step and the
                 // rings rewind only now.
@@ -2596,6 +2679,8 @@ impl GuestRecorder {
                 earlier_colour: Some(&store.earlier_colour),
                 chain_colour: Some(&store.chain_colour),
                 earlier_depth_ranges: Some(&store.earlier_depth_ranges),
+                earlier_depth_planes: Some(&store.earlier_depth_planes),
+                self_window_on: Some(crate::gpu_state::self_window_sampling()),
                 retained_depth: Some(&store.retained_depth),
                 disposition,
                 store_complete: true,
@@ -3300,6 +3385,7 @@ impl GuestRecorder {
                 ranges: ranges.depth,
             }),
             depth_writeback,
+            diag_grid: false,
             draws,
         })
     }
@@ -3402,6 +3488,8 @@ impl GuestRecorder {
             zero_base: false,
             layers: shape.layers,
             cube: shape.cube,
+            unit: 0,
+            dummy: false,
             depth: None,
         })
     }
@@ -3853,6 +3941,8 @@ impl GuestRecorder {
                     zero_base: false,
                     layers: 1,
                     cube: false,
+                    unit: 0,
+                    dummy: false,
                     depth: Some(GuestDepthSample {
                         key,
                         sample_only,
@@ -4587,6 +4677,8 @@ impl GuestRecorder {
             zero_base,
             layers: 1,
             cube: false,
+            unit: 0,
+            dummy: false,
             depth: None,
         })
     }
@@ -4718,6 +4810,8 @@ impl GuestRecorder {
             zero_base: false,
             layers: 1,
             cube: false,
+            unit: 0,
+            dummy: false,
             depth: None,
         })
     }
@@ -4762,6 +4856,8 @@ impl GuestRecorder {
             zero_base: false,
             layers,
             cube,
+            unit: 0,
+            dummy: false,
             depth: None,
         }
     }
@@ -4790,16 +4886,25 @@ impl GuestRecorder {
                 return Err(unsupported("sampler is not a plain 2D sampler"));
             }
             match bound.iter().find(|texture| texture.unit == sampler.unit) {
-                Some(texture) => plans.push(self.plan_texture(
-                    texture,
-                    sampler.cube,
-                    ranges,
-                    in_chain,
-                    self_read,
-                )?),
-                None => plans.push(Self::dummy_texture_plan(
-                    sampler.cube && sampler.coords >= 3,
-                )),
+                Some(texture) => {
+                    let mut plan = self.plan_texture(
+                        texture,
+                        sampler.cube,
+                        ranges,
+                        in_chain,
+                        self_read,
+                    )?;
+                    plan.unit = sampler.unit;
+                    plans.push(plan);
+                }
+                None => {
+                    self.dummy_binds += 1;
+                    let mut plan =
+                        Self::dummy_texture_plan(sampler.cube && sampler.coords >= 3);
+                    plan.unit = sampler.unit;
+                    plan.dummy = true;
+                    plans.push(plan);
+                }
             }
         }
         Ok(plans)

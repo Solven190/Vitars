@@ -593,6 +593,8 @@ fn earlier_surfaces_judge_a_window_whole() {
         format,
         gamma,
         standing,
+        chain_written: true,
+        claims: true,
     };
     // An identity-packed standing surface fills whole.
     let earlier = [surface(0, false, true)];
@@ -840,6 +842,8 @@ fn stated_entry(device: ExtractionDevice) -> ExtractionContext<'static> {
         earlier_colour: Some(&[]),
         chain_colour: Some(&[]),
         earlier_depth_ranges: Some(&[]),
+        earlier_depth_planes: Some(&[]),
+        self_window_on: Some(true),
         retained_depth: Some(&[]),
         disposition: None,
         store_complete: true,
@@ -1026,4 +1030,194 @@ fn the_depth_choice_decides_stencil_and_transfer() {
     load.zls_control = 0x4;
     let extracted = extract(&load, &context);
     assert_eq!(extracted.reason(), Some(IneligibleReason::DepthLoad));
+}
+
+#[test]
+fn own_target_and_reconstruction_decide_past_the_exact_answer() {
+    // A descriptor naming its own target at no window
+    // spelling refuses whole, an exact window decides
+    // where the knob stands stated, and the knob
+    // unstated leaves the exact window open.
+    let base = stated_entry(serving_device());
+    let textured_at = |addr: u32, row_bytes: u32| {
+        let mut d = textured_draw(2, 0.25, 0.75);
+        let tex = &mut Arc::make_mut(&mut d.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.base_format = 0x0c;
+        tex.row_bytes = row_bytes;
+        tex.guest_bytes_unwritten = true;
+        d
+    };
+    let extracted = extract(&scene(vec![textured_at(0x1000, 8)]), &base);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::Texture));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::Texture),
+        Some("texture samples the scene's own target")
+    );
+    assert!(!extracted.undecided.contains(IneligibleReason::Texture));
+    let extracted = extract(&scene(vec![textured_at(0x1000, 32)]), &base);
+    assert_eq!(
+        extracted.facts.texture, None,
+        "{:?}",
+        extracted.detail_words
+    );
+    assert!(!extracted.undecided.contains(IneligibleReason::Texture));
+    let unstated = ExtractionContext {
+        self_window_on: None,
+        ..base
+    };
+    let extracted = extract(&scene(vec![textured_at(0x1000, 32)]), &unstated);
+    assert_eq!(extracted.facts.texture, None);
+    assert!(extracted.undecided.contains(IneligibleReason::Texture));
+    let denied = ExtractionContext {
+        self_window_on: Some(false),
+        ..base
+    };
+    let extracted = extract(&scene(vec![textured_at(0x1000, 32)]), &denied);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::Texture));
+
+    // In a chain, a standing surface the descriptor
+    // meets inexactly reconstructs where the overlay
+    // covers it whole past the exact standing answer,
+    // and refuses inexact where it covers short.
+    let chain = ExtractionContext {
+        single_scene: false,
+        ..base
+    };
+    let surface = |width: u32, height: u32| EarlierColourSurface {
+        addr: 0x2000,
+        width,
+        height,
+        stride_px: width,
+        format: 0,
+        gamma: false,
+        standing: true,
+        chain_written: true,
+        claims: true,
+    };
+    let earlier = [surface(4, 4)];
+    let context = ExtractionContext {
+        earlier_colour: Some(&earlier),
+        ..chain
+    };
+    let extracted = extract(&scene(vec![textured_at(0x2000, 8)]), &context);
+    assert_eq!(extracted.facts.texture, None, "{:?}", extracted.detail_words);
+    assert!(!extracted.undecided.contains(IneligibleReason::Texture));
+    // A seam that does not spell its base format over
+    // the meeting surface refuses whole named, where
+    // the reconstruction judgement stood undecided.
+    let earlier = [surface(4, 4)];
+    let context = ExtractionContext {
+        earlier_colour: Some(&earlier),
+        ..chain
+    };
+    let mut wrong_seam = textured_at(0x2000, 8);
+    Arc::make_mut(&mut wrong_seam.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .base_format = 0x1b;
+    let extracted = extract(&scene(vec![wrong_seam]), &context);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::Texture));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::Texture),
+        Some("texture seam does not spell its base format over a retained surface")
+    );
+}
+
+#[test]
+fn a_chain_window_refusal_spells_its_plane_writer_whole() {
+    // The detail word past the class and claim counts:
+    // each claiming plane range with its delta and
+    // writer, each claiming colour surface with its
+    // standing and delta, as the proven chain logs it.
+    let base = stated_entry(serving_device());
+    let planes = [EarlierDepthPlane {
+        ranges: [(0x8000, 64), (0x9000, 16)],
+        depth_addr: 0x8000,
+        stencil_addr: 0x9000,
+        colour_addr: 0x7000,
+        width: 8,
+        height: 4,
+        scale_x: 2,
+        scale_y: 1,
+    }];
+    let earlier = [EarlierColourSurface {
+        addr: 0x8010,
+        width: 4,
+        height: 4,
+        stride_px: 4,
+        format: 0x2100_0000,
+        gamma: false,
+        standing: true,
+        chain_written: true,
+        claims: true,
+    }];
+    let context = ExtractionContext {
+        earlier_colour: Some(&earlier),
+        earlier_depth_planes: Some(&planes),
+        ..base
+    };
+    let extracted = extract(&window_scene(false, 0x8008), &context);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::MemoryWindow));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::MemoryWindow),
+        Some(
+            "chain window 0x8008+64 overlaps earlier depth surface \
+             depth-claims 1 [[range 0x8000+64 delta 8 depth 0x8000 \
+             stencil 0x9000 colour 0x7000 8x4 scale 2x1]] colour-claims 1 \
+             [[[0x8010 4x4 stride 4 format 0x21000000 gamma false] \
+             standing true delta -8]]"
+        )
+    );
+}
+
+#[test]
+fn a_declared_pre_chain_store_decides_a_shadow_chain_whole() {
+    // A window meeting only a pre-chain plane refuses
+    // whole where the store stands declared, and the
+    // same chain beside an empty declared store
+    // decides its absence; unstated, both stand open.
+    let base = ExtractionContext {
+        single_scene: false,
+        retain_depth_sample: Some(false),
+        zls_on: Some(true),
+        ..stated_entry(serving_device())
+    };
+    let reader = window_scene(false, 0x8000);
+    let planes = [EarlierDepthPlane {
+        ranges: [(0x8000, 64), (0, 0)],
+        depth_addr: 0x8000,
+        stencil_addr: 0,
+        colour_addr: 0x7000,
+        width: 8,
+        height: 4,
+        scale_x: 1,
+        scale_y: 1,
+    }];
+    let context = ExtractionContext {
+        earlier_depth_planes: Some(&planes),
+        ..base
+    };
+    let chained = extract_chain(std::slice::from_ref(&reader), &context);
+    assert_eq!(chained.reason(), Some(IneligibleReason::MemoryWindow));
+    assert!(
+        chained
+            .detail_word(IneligibleReason::MemoryWindow)
+            .is_some_and(|word| word.contains("depth 0x8000")),
+        "{:?}",
+        chained.detail_words
+    );
+    let chained = extract_chain(std::slice::from_ref(&reader), &base);
+    assert_eq!(chained.reason(), None, "{:?}", chained.detail_words);
+    assert!(!chained.undecided.contains(IneligibleReason::MemoryWindow));
+    let unstated = ExtractionContext {
+        earlier_colour: None,
+        earlier_depth_ranges: None,
+        earlier_depth_planes: None,
+        retained_depth: None,
+        store_complete: false,
+        ..base
+    };
+    let chained = extract_chain(std::slice::from_ref(&reader), &unstated);
+    assert_eq!(chained.reason(), None);
+    assert!(chained.undecided.contains(IneligibleReason::MemoryWindow));
 }

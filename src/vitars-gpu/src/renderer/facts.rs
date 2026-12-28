@@ -64,24 +64,30 @@
 //! judge the scene around it, as the proven renderer does.
 
 use vitars_platform::gpu::{
-    DrawSpace, GxmDraw, GxpRecompile, MAX_SURFACE_EXTENT, RegionClip, RenderScene,
+    DrawSpace, GxmDraw, GxpRecompile, MAX_SURFACE_EXTENT, RegionClip, RenderScene, TexelSeam,
     float_color_format, raw64_color_format,
 };
 use vitars_platform::knobs::MsaaMode;
 
 use super::eligibility::SceneFacts;
+use super::guest::{overlay_crops, overlay_segments};
 use super::guest_window::{FillSurface, judge_window_fill, window_meets};
 use super::msaa::{Setting, StoredGrid, TargetGrid, sample_count};
+use super::recorder::{byte_segments_cover, crops_cover};
 use super::retained::{
-    ColourKey, DepthKey, DepthSource, HeldDepth, SampleDescriptor, Seam, SeedNeed,
-    descriptor_bytes, guest_bytes_per_pixel, overlay_covers, overlay_shape, resolve_depth,
-    seed_need,
+    ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, HeldDepth, MAX_INTERVALS, SampleDescriptor,
+    Seam, SeedNeed, descriptor_bytes, guest_bytes_per_pixel, overlay_covers, overlay_shape,
+    resolve_depth, seed_need, self_window_may_convert, self_window_rect,
+    surface_tight_intersects_descriptor,
 };
 use super::state::{
     DepthFormat, DepthIntentFacts, alpha_single_write_mask, colour_write_mask, depth_intent,
     depth_sample_store_stands, judge_blend_spellable,
 };
-use super::texture::{Descriptor, UploadFormat, guest_span, retained_spelling, upload_format};
+use super::texture::{
+    Descriptor, RetainedSpelling, UploadFormat, convert_is_wide, depth_spelling, guest_span,
+    retained_spelling, upload_format,
+};
 use crate::vulkan::refusal::IneligibleReason;
 
 /// What one format's optimal tiling carries on the
@@ -352,6 +358,36 @@ pub struct EarlierColourSurface {
     pub format: u32,
     pub gamma: bool,
     pub standing: bool,
+    /// An earlier pass in this chain wrote it, so it
+    /// answers a descriptor whatever guest memory
+    /// holds; a surface only an earlier chain stored
+    /// answers where the guest bytes stand unwritten.
+    pub chain_written: bool,
+    /// A chain wrote it, so its bytes claim an
+    /// unwritten descriptor no substitution serves; a
+    /// surface a single scene wrote claims nothing, as
+    /// the proven store holds chain surfaces alone.
+    pub claims: bool,
+}
+
+/// One earlier pass's depth and stencil planes, as the
+/// caller states them at the extraction entry: the
+/// guest ranges a window or descriptor claim prices,
+/// and the writer behind them - depth, stencil and
+/// colour addresses, raster extent and stored-grid
+/// scale - so a chain-window refusal spells the full
+/// plane-writer detail the proven chain logs past its
+/// class and claim counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EarlierDepthPlane {
+    pub ranges: [(u32, u64); 2],
+    pub depth_addr: u32,
+    pub stencil_addr: u32,
+    pub colour_addr: u32,
+    pub width: u32,
+    pub height: u32,
+    pub scale_x: u32,
+    pub scale_y: u32,
 }
 
 impl EarlierColourSurface {
@@ -385,6 +421,23 @@ pub struct RetainedDepthSurface {
     pub samples: u32,
     pub stencil_addr: u32,
     pub pending: bool,
+}
+
+/// The retained store standing before a chain, as the
+/// caller states it whole at the extraction entry:
+/// colour surfaces standing, plane writers, and the
+/// retained depth store a load resolves against. A
+/// shadow judge beside the proven renderer declares
+/// the proven store it snapshots before submission,
+/// so a window or bound texture meeting only a
+/// pre-chain surface, and a depth load only that
+/// store answers, decide instead of standing
+/// undecided behind the chain's earlier passes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreChainStore {
+    pub earlier_colour: Vec<EarlierColourSurface>,
+    pub earlier_depth_planes: Vec<EarlierDepthPlane>,
+    pub retained_depth: Vec<RetainedDepthSurface>,
 }
 
 /// What one pass contributes to its chain, as the chain
@@ -524,6 +577,19 @@ pub struct ExtractionContext<'a> {
     /// them: a memory window meeting one refuses whole,
     /// no colour copy spelling those bytes.
     pub earlier_depth_ranges: Option<&'a [(u32, u64)]>,
+    /// The earlier plane writers whole, where the
+    /// caller holds them: a chain-window refusal
+    /// spells each claiming plane's writer in its
+    /// detail word, as the proven chain logs it.
+    /// Unstated, the ranges alone spell the claim and
+    /// the writer stands named unstated.
+    pub earlier_depth_planes: Option<&'a [EarlierDepthPlane]>,
+    /// Whether self-window sampling stands on, the
+    /// knob the proven planner reads beside the exact
+    /// window spelling: denied, a descriptor naming
+    /// its own target refuses whole however exact the
+    /// window; unstated, that arm stands undecided.
+    pub self_window_on: Option<bool>,
     /// The retained depth store whole, where the caller
     /// holds it: the hand-off arms and load mismatch
     /// derive from it beside the guest bits, instead of
@@ -2754,9 +2820,9 @@ fn extract_linked(
     // device, its retained claim where it states its
     // store, and an address mode past the guest's eight
     // refuses after the shape.
-    for (declared, bound_list) in [
-        (&linked.fragment_bindings.samplers, &gxp.textures),
-        (&linked.vertex_bindings.samplers, &gxp.vertex_textures),
+    for (vertex, declared, bound_list) in [
+        (false, &linked.fragment_bindings.samplers, &gxp.textures),
+        (true, &linked.vertex_bindings.samplers, &gxp.vertex_textures),
     ] {
         for binding in declared {
             let Some(bound) = bound_list.iter().find(|bound| bound.unit == binding.unit) else {
@@ -2768,6 +2834,8 @@ fn extract_linked(
                 &device,
                 base,
                 binding.cube && binding.coords >= 3,
+                vertex,
+                samples,
                 &bound.tex,
                 out,
             );
@@ -2859,15 +2927,25 @@ fn extract_windows(
         // other meeting refuses rather than binding stale
         // bytes. A superseded raw64 surface alone draws
         // the captured bytes, as the proven chain does.
-        let depth_claims = context
-            .earlier_depth_ranges
-            .map(|ranges| {
-                ranges
-                    .iter()
-                    .filter(|&&(addr, bytes)| window_meets(window, addr, bytes))
-                    .count()
-            })
-            .unwrap_or(0);
+        // The plane writers state the same ranges
+        // whole where they stand; counting both would
+        // double every claim.
+        let depth_claims = match context.earlier_depth_planes {
+            Some(planes) if !planes.is_empty() => planes
+                .iter()
+                .flat_map(|plane| plane.ranges)
+                .filter(|&(addr, bytes)| window_meets(window, addr, bytes))
+                .count(),
+            _ => context
+                .earlier_depth_ranges
+                .map(|ranges| {
+                    ranges
+                        .iter()
+                        .filter(|&&(addr, bytes)| window_meets(window, addr, bytes))
+                        .count()
+                })
+                .unwrap_or(0),
+        };
         let touching: Vec<&EarlierColourSurface> = context
             .earlier_colour
             .map(|earlier| {
@@ -2927,22 +3005,82 @@ fn extract_windows(
         }
         if depth_claims > 0 || colour_claims > 0 {
             let class = if depth_claims > 0 { "depth" } else { "colour" };
+            // The full plane-writer detail past the
+            // class and claim counts, as the proven
+            // chain logs it: each claiming plane range
+            // whole with its delta and writer, each
+            // claiming colour surface with its standing
+            // and delta, four apiece. A range stated
+            // without its writer names that instead of
+            // inventing one.
+            let mut planes: Vec<String> = Vec::new();
+            if let Some(stated) = context.earlier_depth_planes.filter(|planes| !planes.is_empty()) {
+                for plane in stated {
+                    for &(addr, bytes) in &plane.ranges {
+                        if window_meets(window, addr, bytes) && planes.len() < 4 {
+                            planes.push(format!(
+                                "[range {addr:#x}+{bytes} delta {} depth {:#x} \
+                                 stencil {:#x} colour {:#x} {}x{} scale {}x{}]",
+                                i64::from(window.0) - i64::from(addr),
+                                plane.depth_addr,
+                                plane.stencil_addr,
+                                plane.colour_addr,
+                                plane.width,
+                                plane.height,
+                                plane.scale_x,
+                                plane.scale_y
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(ranges) = context.earlier_depth_ranges {
+                for &(addr, bytes) in ranges {
+                    if window_meets(window, addr, bytes) && planes.len() < 4 {
+                        planes.push(format!(
+                            "[range {addr:#x}+{bytes} delta {} writer unstated]",
+                            i64::from(window.0) - i64::from(addr)
+                        ));
+                    }
+                }
+            }
+            let colour: Vec<String> = touching
+                .iter()
+                .filter(|surface| !raw64_color_format(surface.format))
+                .take(4)
+                .map(|surface| {
+                    format!(
+                        "[[{:#x} {}x{} stride {} format {:#x} gamma {}] \
+                         standing {} delta {}]",
+                        surface.addr,
+                        surface.width,
+                        surface.height,
+                        surface.stride_px,
+                        surface.format,
+                        surface.gamma,
+                        surface.standing,
+                        i64::from(window.0) - i64::from(surface.addr)
+                    )
+                })
+                .collect();
             out.fact(
                 base + 20,
                 IneligibleReason::MemoryWindow,
                 u64::from(window.0),
                 format!(
                     "chain window {:#x}+{} overlaps earlier {class} surface \
-                     depth-claims {depth_claims} colour-claims {colour_claims}",
+                     depth-claims {depth_claims} [{}] colour-claims {colour_claims} [{}]",
                     window.0,
-                    window.1.len()
+                    window.1.len(),
+                    planes.join(" "),
+                    colour.join(" ")
                 ),
             );
             continue;
         }
         if !context.store_complete
             || context.earlier_colour.is_none()
-            || context.earlier_depth_ranges.is_none()
+            || (context.earlier_depth_ranges.is_none()
+                && context.earlier_depth_planes.is_none())
         {
             undecided = true;
         }
@@ -3055,9 +3193,11 @@ fn fill_destination_aligns(
 /// wrote - colour standing for the seed and the window
 /// fill, depth plane ranges, the depth store a load
 /// resolves against - with its disposition judged from
-/// the chain whole and the store before the chain
-/// unstated, so a fact an earlier pass proves decides
-/// and an absence only the pre-chain store could prove
+/// the chain whole and the store before the chain as
+/// the caller states it in the context: stated whole
+/// (`store_complete`), a fact only a pre-chain surface
+/// proves decides and an absence decides beside it;
+/// unstated, an absence only that store could prove
 /// stands undecided. The first refusing pass in guest
 /// order answers, past the chain-shape facts the
 /// composition itself spells: a refusing disposition, no
@@ -3072,10 +3212,23 @@ pub fn extract_chain(scenes: &[RenderScene], context: &ExtractionContext) -> Ext
             chain_pass_disposition(scene, context.retain_depth_sample, reads[at], context.zls_on)
         })
         .collect();
-    let mut earlier_colour: Vec<EarlierColourSurface> = Vec::new();
+    let mut earlier_colour: Vec<EarlierColourSurface> =
+        context.earlier_colour.map_or_else(Vec::new, <[_]>::to_vec);
     let mut chain_colour: Vec<EarlierColourSurface> = Vec::new();
-    let mut earlier_depth_ranges: Vec<(u32, u64)> = Vec::new();
-    let mut retained_depth: Vec<RetainedDepthSurface> = Vec::new();
+    let mut earlier_depth_ranges: Vec<(u32, u64)> =
+        context.earlier_depth_ranges.map_or_else(Vec::new, <[_]>::to_vec);
+    let mut earlier_depth_planes: Vec<EarlierDepthPlane> = context
+        .earlier_depth_planes
+        .map_or_else(Vec::new, <[_]>::to_vec);
+    if earlier_depth_ranges.is_empty() {
+        earlier_depth_ranges = earlier_depth_planes
+            .iter()
+            .flat_map(|plane| plane.ranges)
+            .filter(|&(addr, bytes)| addr != 0 && bytes > 0)
+            .collect();
+    }
+    let mut retained_depth: Vec<RetainedDepthSurface> =
+        context.retained_depth.map_or_else(Vec::new, <[_]>::to_vec);
     let mut chain = ExtractedFacts::default();
     let mut refusing: Option<ExtractedFacts> = None;
     for (at, scene) in scenes.iter().enumerate() {
@@ -3083,9 +3236,10 @@ pub fn extract_chain(scenes: &[RenderScene], context: &ExtractionContext) -> Ext
             earlier_colour: Some(&earlier_colour),
             chain_colour: Some(&chain_colour),
             earlier_depth_ranges: Some(&earlier_depth_ranges),
+            earlier_depth_planes: Some(&earlier_depth_planes),
             retained_depth: Some(&retained_depth),
             disposition: dispositions[at],
-            store_complete: false,
+            store_complete: context.store_complete,
             ..*context
         };
         let extracted = extract(scene, &pass_context);
@@ -3110,6 +3264,8 @@ pub fn extract_chain(scenes: &[RenderScene], context: &ExtractionContext) -> Ext
                     format: key.format,
                     gamma: key.gamma,
                     standing: true,
+                    chain_written: true,
+                    claims: true,
                 };
                 earlier_colour.push(surface);
                 chain_colour.push(surface);
@@ -3127,7 +3283,31 @@ pub fn extract_chain(scenes: &[RenderScene], context: &ExtractionContext) -> Ext
                 },
                 _ => 1,
             };
-            earlier_depth_ranges.extend(own_plane_ranges(scene, extent, samples));
+            let plane_ranges = own_plane_ranges(scene, extent, samples);
+            earlier_depth_ranges.extend(plane_ranges);
+            if plane_ranges
+                .iter()
+                .any(|&(addr, bytes)| addr != 0 && bytes > 0)
+            {
+                let (scale_x, scale_y) = match samples {
+                    2 => (2, 1),
+                    4 => (2, 2),
+                    _ => (1, 1),
+                };
+                earlier_depth_planes.push(EarlierDepthPlane {
+                    ranges: plane_ranges,
+                    depth_addr: scene.depth_addr,
+                    stencil_addr: scene.stencil_addr,
+                    colour_addr: scene
+                        .target
+                        .as_ref()
+                        .map_or(0, |target| target.data_addr),
+                    width: extent.map_or(0, |(width, _)| width),
+                    height: extent.map_or(0, |(_, height)| height),
+                    scale_x,
+                    scale_y,
+                });
+            }
             if scene.depth_addr != 0
                 && let Some((width, height)) = extent
             {
@@ -3229,6 +3409,442 @@ pub fn extract_chain(scenes: &[RenderScene], context: &ExtractionContext) -> Ext
     chain
 }
 
+/// How one bound texture stands against its own
+/// target and the retained store, judged whole from
+/// the descriptor and the stated entry.
+enum BoundJudgement {
+    /// Draws, or no claim stands: the family decides
+    /// absent for this descriptor.
+    Decided,
+    /// An input the judgement reads stands unstated.
+    Undecided,
+    /// Refuses whole under Texture, word exact.
+    Refuses(String),
+}
+
+/// The own-target and reconstruction judgement past
+/// the exact standing answer, mirroring the guest
+/// chain's order: a cube naming claimed bytes or its
+/// own target, the exact self window where the knob
+/// stands stated, an unspellable own target refusing
+/// over any earlier answer, then the overlay crops,
+/// byte segments and zero grace reconstructing a
+/// standing meeting whole or refusing it inexact.
+/// A depth-plane exact sample and a mixed plane
+/// crossing stand undecided here: their families
+/// (depth load, stencil) are the plane judgement's
+/// to name, not this one's to guess.
+#[allow(clippy::too_many_arguments)]
+fn judge_bound_texture(
+    scene: &RenderScene,
+    context: &ExtractionContext,
+    cube_sampler: bool,
+    vertex: bool,
+    samples: u32,
+    tex: &vitars_platform::gpu::GxmTexture,
+    priced_span: u64,
+) -> BoundJudgement {
+    let in_chain = !context.single_scene;
+    let meet = |addr: u32, bytes: u64, other: u32, other_bytes: u64| {
+        addr != 0
+            && bytes > 0
+            && other != 0
+            && other_bytes > 0
+            && u64::from(addr) < u64::from(other).saturating_add(other_bytes)
+            && u64::from(other) < u64::from(addr).saturating_add(bytes)
+    };
+    let own = own_colour_key(scene);
+    let own_overlap = own.is_some_and(|key| meet(tex.data_addr, priced_span, key.addr, key.bytes()));
+    let spelling = retained_spelling(tex.base_format, tex.swizzle);
+    let desc_bpp = descriptor_bytes(tex.base_format).unwrap_or(4);
+    let tight_row = u64::from(tex.width).saturating_mul(desc_bpp as u64);
+    let raw_width = match spelling {
+        Some(RetainedSpelling::Convert { .. }) => {
+            u32::try_from(tight_row.div_ceil(4)).unwrap_or(u32::MAX).max(1)
+        }
+        _ => tex.width,
+    };
+    let wide_convert = matches!(
+        spelling,
+        Some(RetainedSpelling::Convert { base_format, .. })
+            if convert_is_wide(base_format)
+    );
+    let own_guest_bpp = own.map_or(4, |key| guest_bytes_per_pixel(key.format).unwrap_or(4));
+    let self_shape_base = scene.target.is_some()
+        && desc_bpp == own_guest_bpp
+        && (tex.texel == TexelSeam::Rgba8
+            || (wide_convert && tex.texel == TexelSeam::Rgba16Float))
+        && spelling.is_some()
+        && tex.compressed.is_none()
+        && tex.raw.is_none()
+        && tex.planar_yuv.is_none();
+    let rect_shape = own.and_then(|own| {
+        if !self_shape_base {
+            return None;
+        }
+        if own.format == 0 {
+            return self_window_rect(tex.data_addr, tex.width, tex.height, tex.row_bytes, &own);
+        }
+        let pitch = u64::from(own.pitch_px()) * own_guest_bpp as u64;
+        let seam_pitch = u64::from(own.pitch_px()) * desc_bpp.min(4) as u64;
+        if tex.width == 0 || tex.height == 0 || u64::from(tex.row_bytes) != seam_pitch {
+            return None;
+        }
+        let offset = u64::from(tex.data_addr.checked_sub(own.addr)?);
+        if !offset.is_multiple_of(own_guest_bpp as u64) {
+            return None;
+        }
+        let x = (offset % pitch) / own_guest_bpp as u64;
+        let y = offset / pitch;
+        (x + u64::from(tex.width) <= u64::from(own.width)
+            && y + u64::from(tex.height) <= u64::from(own.height))
+            .then_some((x as u32, y as u32))
+    });
+    let may_convert = own.is_some_and(|own| {
+        self_window_may_convert(true, samples, cube_sampler, own.kind())
+    });
+    let self_shape = self_shape_base && context.self_window_on == Some(true) && may_convert;
+    let self_rect = if self_shape && (tex.levels == 1 || tex.texel != TexelSeam::Rgba8) {
+        rect_shape
+    } else {
+        None
+    };
+    let self_mip = self_shape
+        && tex.levels > 1
+        && tex.texel == TexelSeam::Rgba8
+        && rect_shape.is_some();
+    let float_plane =
+        tex.texel == TexelSeam::Rgba16Float && matches!(tex.base_format, 0x12 | 0x13);
+    let plane_spelling = depth_spelling(tex.base_format, tex.swizzle);
+    let store_stated = context.store_complete && context.earlier_colour.is_some();
+    let plane_stated =
+        context.earlier_depth_planes.is_some() || context.earlier_depth_ranges.is_some();
+    let tight_span = if tex.height == 0 {
+        0
+    } else {
+        u64::from(tex.height - 1)
+            .saturating_mul(u64::from(tex.row_bytes))
+            .saturating_add(
+                u64::from(raw_width)
+                    * if matches!(spelling, Some(RetainedSpelling::Convert { .. })) {
+                        4
+                    } else {
+                        tex.texel.bytes_per_texel() as u64
+                    },
+            )
+    };
+    let earlier: &[EarlierColourSurface] = context.earlier_colour.unwrap_or(&[]);
+    let answers = |surface: &EarlierColourSurface| {
+        surface.standing && (tex.guest_bytes_unwritten || surface.chain_written)
+    };
+    let meeting: Vec<ColourKey> = if in_chain && store_stated {
+        earlier
+            .iter()
+            .filter(|surface| answers(surface) && meet(tex.data_addr, tight_span, surface.addr, surface.bytes()))
+            .map(|surface| surface.key())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let priced_touch = store_stated
+        && earlier
+            .iter()
+            .any(|surface| answers(surface) && meet(tex.data_addr, priced_span, surface.addr, surface.bytes()));
+    let sample_descriptor = SampleDescriptor {
+        addr: tex.data_addr,
+        width: tex.width,
+        height: tex.height,
+        faces: tex.faces,
+        compressed: tex.compressed.is_some(),
+        planar_yuv: tex.planar_yuv.is_some(),
+        raw_identity: tex.raw.is_none(),
+        supported: spelling.is_some(),
+        row_bytes: tex.row_bytes,
+        base_format: tex.base_format,
+        selector: tex.swizzle,
+        seam_bytes: tex.texel.bytes_per_texel(),
+        seam: match tex.texel {
+            TexelSeam::Rgba8 => Seam::Byte,
+            TexelSeam::Rgba16Float => Seam::Half,
+            TexelSeam::Rg32Float => Seam::FloatPair,
+        },
+        gamma: tex.gamma,
+        mips: tex.levels != 1,
+        float_chain: false,
+        guest_unwritten: tex.guest_bytes_unwritten,
+    };
+    let tight_touch = tex.height as usize <= MAX_INTERVALS
+        && meeting
+            .iter()
+            .any(|key| surface_tight_intersects_descriptor(&sample_descriptor, key));
+    let at_colour_base = meeting.iter().any(|key| key.addr == tex.data_addr);
+    let superseded_claim = in_chain
+        && store_stated
+        && earlier
+            .iter()
+            .any(|surface| !surface.standing && meet(tex.data_addr, priced_span, surface.addr, surface.bytes()));
+    let plane_meets = |bytes: u64| {
+        context.earlier_depth_planes.is_some_and(|planes| {
+            planes.iter().any(|plane| {
+                plane
+                    .ranges
+                    .iter()
+                    .any(|&(addr, range)| meet(tex.data_addr, bytes, addr, range))
+            })
+        }) || context.earlier_depth_ranges.is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|&(addr, range)| meet(tex.data_addr, bytes, addr, range))
+        })
+    };
+    let chain_plane_claim = in_chain && plane_meets(priced_span);
+
+    if cube_sampler || tex.faces == 6 {
+        if own_overlap {
+            return BoundJudgement::Refuses(
+                "cube texture samples a retained plane, surface or its own target".to_string(),
+            );
+        }
+        if !store_stated || (in_chain && !plane_stated) {
+            return BoundJudgement::Undecided;
+        }
+        if in_chain && (chain_plane_claim || priced_touch || superseded_claim) {
+            return BoundJudgement::Refuses(
+                "cube texture samples a retained plane, surface or its own target".to_string(),
+            );
+        }
+        if !in_chain
+            && tex.guest_bytes_unwritten
+            && earlier
+                .iter()
+                .any(|surface| {
+                        surface.standing
+                            && surface.claims
+                            && meet(tex.data_addr, priced_span, surface.addr, surface.bytes())
+                    })
+        {
+            return BoundJudgement::Refuses(
+                "cube texture samples a retained plane, surface or its own target".to_string(),
+            );
+        }
+        return BoundJudgement::Decided;
+    }
+
+    // A retained depth or stencil plane named exact is
+    // the plane judgement's: it may convert whole or
+    // refuse under depth load or stencil state.
+    let depth_exact_possible = in_chain
+        && !tex.gamma
+        && tex.levels == 1
+        && tex.compressed.is_none()
+        && tex.raw.is_none()
+        && tex.planar_yuv.is_none()
+        && plane_spelling.is_some()
+        && (context
+            .retained_depth
+            .is_some_and(|held| held.iter().any(|surface| surface.addr == tex.data_addr))
+            || context.earlier_depth_planes.is_some_and(|planes| {
+                planes.iter().any(|plane| {
+                    plane.depth_addr == tex.data_addr || plane.stencil_addr == tex.data_addr
+                })
+            }));
+    if depth_exact_possible && !own_overlap {
+        return BoundJudgement::Undecided;
+    }
+
+    if own_overlap && self_rect.is_none() && !(self_mip && !meeting.is_empty()) {
+        if rect_shape.is_some()
+            && self_shape_base
+            && may_convert
+            && context.self_window_on.is_none()
+            && (tex.levels == 1 || tex.texel != TexelSeam::Rgba8)
+        {
+            return BoundJudgement::Undecided;
+        }
+        if self_mip && !store_stated {
+            return BoundJudgement::Undecided;
+        }
+        if plane_spelling.is_some() && !at_colour_base && tight_touch {
+            return BoundJudgement::Refuses(
+                "texture samples a retained depth plane away from a colour base".to_string(),
+            );
+        }
+        if self_mip {
+            return BoundJudgement::Refuses(
+                "mip-chained texture samples a window of its own target".to_string(),
+            );
+        }
+        if own.is_some_and(|own| own.format != 0) {
+            return BoundJudgement::Refuses(
+                "texture samples its own non-plain target in no window spelling".to_string(),
+            );
+        }
+        return BoundJudgement::Refuses("texture samples the scene's own target".to_string());
+    }
+    if own_overlap && self_rect.is_some() {
+        // The exact window converts live, under the
+        // reader, or as the pass found it, and an
+        // earlier answer stands where it did neither:
+        // every arm draws. A vertex-stage window over
+        // an earlier surface stands undecided here.
+        return if vertex && !meeting.is_empty() {
+            BoundJudgement::Undecided
+        } else {
+            BoundJudgement::Decided
+        };
+    }
+    if !in_chain {
+        return BoundJudgement::Decided;
+    }
+    if !store_stated {
+        return BoundJudgement::Undecided;
+    }
+    if float_plane && !at_colour_base {
+        if chain_plane_claim || tight_touch || (superseded_claim && !priced_touch) {
+            return BoundJudgement::Refuses(
+                "texture samples a retained depth plane away from a colour base".to_string(),
+            );
+        }
+        return BoundJudgement::Decided;
+    }
+    if plane_spelling.is_some() && !at_colour_base && tight_touch {
+        return BoundJudgement::Refuses(
+            "texture samples a retained depth plane away from a colour base".to_string(),
+        );
+    }
+    let grace = {
+        let anchored = earlier.iter().any(|surface| {
+            answers(surface)
+                && surface.addr <= tex.data_addr
+                && tex.data_addr - surface.addr <= ANCHOR_SLACK
+        });
+        anchored && {
+            let standing: Vec<ColourKey> = earlier
+                .iter()
+                .filter(|surface| {
+                    answers(surface)
+                        && meet(
+                            1,
+                            u64::from(tex.data_addr)
+                                .saturating_add(tight_span)
+                                .saturating_sub(1),
+                            surface.addr,
+                            surface.bytes(),
+                        )
+                })
+                .map(|surface| surface.key())
+                .collect();
+            overlay_shape(&sample_descriptor, &standing)
+                .is_some_and(|shape| overlay_covers(&shape, &standing, &[]))
+        }
+    };
+    if meeting.is_empty() {
+        if grace {
+            return BoundJudgement::Decided;
+        }
+        if superseded_claim && !priced_touch {
+            if !plane_stated {
+                return BoundJudgement::Undecided;
+            }
+            if chain_plane_claim {
+                return BoundJudgement::Undecided;
+            }
+            return BoundJudgement::Refuses(
+                "texture samples a superseded retained surface".to_string(),
+            );
+        }
+        return BoundJudgement::Decided;
+    }
+    let seam_supported = match tex.base_format {
+        0x1b => tex.texel == TexelSeam::Rgba16Float,
+        0x1e => tex.texel == TexelSeam::Rg32Float && (tex.swizzle >> 12) & 0x7 == 0,
+        base if vitars_platform::gpu::wide_base_format(base) => {
+            matches!(tex.texel, TexelSeam::Rgba8 | TexelSeam::Rgba16Float)
+        }
+        _ => tex.texel == TexelSeam::Rgba8,
+    };
+    if spelling.is_some() && !seam_supported {
+        return BoundJudgement::Refuses(
+            "texture seam does not spell its base format over a retained surface".to_string(),
+        );
+    }
+    if spelling.is_none() {
+        return BoundJudgement::Undecided;
+    }
+    let routed = matches!(spelling, Some(RetainedSpelling::Routed(_)));
+    let exact_shape = routed
+        && meeting.len() == 1
+        && meeting.iter().any(|key| {
+            key.addr == tex.data_addr
+                && key.width == tex.width
+                && key.height == tex.height
+                && key.stride_px == tex.width
+                && tex.row_bytes == key.stride_px * 4
+                && key.format == 0
+        });
+    if exact_shape && tex.levels > 1 {
+        if tex.guest_mips.is_none() {
+            return BoundJudgement::Refuses(
+                "mip descriptor over an exact retained surface without a guest chain"
+                    .to_string(),
+            );
+        }
+        return BoundJudgement::Undecided;
+    }
+    if !plane_stated || plane_meets(tight_span) {
+        // A mixed plane crossing may inject whole or
+        // refuse under a plane family; unstated plane
+        // writers leave that open beside the colour
+        // reconstruction.
+        return BoundJudgement::Undecided;
+    }
+    let exact = exact_shape && tex.levels == 1;
+    let crops = if exact {
+        Some(Vec::new())
+    } else {
+        overlay_crops(&meeting, tex.data_addr, raw_width, tex.height, tex.row_bytes)
+    };
+    let tight_row_bytes = match spelling {
+        Some(RetainedSpelling::Convert { .. }) => tex.width.saturating_mul(desc_bpp as u32),
+        _ => tex.width.saturating_mul(4),
+    };
+    let byte_groups = if crops.is_none() {
+        overlay_segments(
+            &meeting,
+            tex.data_addr,
+            tex.width,
+            tex.height,
+            tex.row_bytes,
+            match spelling {
+                Some(RetainedSpelling::Convert { .. }) => desc_bpp,
+                _ => 4,
+            },
+            raw_width * 4,
+        )
+    } else {
+        None
+    };
+    let covered = exact
+        || crops
+            .as_ref()
+            .is_some_and(|crops| crops_cover(raw_width, tex.height, crops))
+        || byte_groups
+            .as_ref()
+            .is_some_and(|groups| byte_segments_cover(tight_row_bytes, raw_width * 4, tex.height, groups));
+    if covered {
+        return BoundJudgement::Decided;
+    }
+    if grace && (crops.is_some() || byte_groups.is_some()) {
+        return BoundJudgement::Decided;
+    }
+    if meeting.iter().any(|key| key.format != 0) {
+        return BoundJudgement::Refuses(
+            "texture meets a retained non-plain surface inexactly".to_string(),
+        );
+    }
+    BoundJudgement::Refuses("texture meets a retained surface inexactly".to_string())
+}
+
 /// One bound texture's facts at its proven sites: the
 /// shape gate, the retained claim, the address modes,
 /// then the format gate the dedup hit stands in front
@@ -3243,6 +3859,8 @@ fn extract_bound_texture(
     device: &ExtractionDevice,
     base: u32,
     cube_sampler: bool,
+    vertex: bool,
+    samples: u32,
     tex: &vitars_platform::gpu::GxmTexture,
     out: &mut ExtractedFacts,
 ) {
@@ -3355,13 +3973,10 @@ fn extract_bound_texture(
                 .retained_colour
                 .is_some_and(|ranges| ranges.iter().any(|&(addr, bytes)| overlaps(addr, bytes)))
                 || context.earlier_colour.is_some_and(|earlier| {
-                    earlier
-                        .iter()
-                        .any(|surface| overlaps(surface.addr, surface.bytes()))
+                    earlier.iter().any(|surface| {
+                        surface.claims && overlaps(surface.addr, surface.bytes())
+                    })
                 }));
-        if reconstructs && !answered {
-            out.undecided_at(base + 22, IneligibleReason::Texture);
-        }
         if claimed {
             out.fact(
                 base + 22,
@@ -3378,13 +3993,32 @@ fn extract_bound_texture(
             out.undecided_at(base + 22, IneligibleReason::Texture);
         }
     }
-    if let Some(target) = scene.target.as_ref() {
-        let target_bytes = u64::from(target.stride_px.max(target.width))
-            .saturating_mul(u64::from(target.height))
-            .saturating_mul(8);
-        if overlaps(target.data_addr, target_bytes) {
-            out.undecided_at(base + 22, IneligibleReason::Texture);
+    // The own-target and reconstruction judgements
+    // whole, past the exact standing answer above: a
+    // descriptor naming its own target at no window
+    // spelling refuses however whole an earlier answer
+    // stands, an exact window decides where the knob
+    // is stated, and a standing surface meeting the
+    // descriptor reconstructs, graces or refuses
+    // inexact as the guest chain judges it. Where an
+    // input the judgement reads stands unstated - the
+    // pre-chain store, the plane writers, the knob -
+    // the family stands undecided, never guessed.
+    match judge_bound_texture(scene, context, cube_sampler, vertex, samples, tex, span) {
+        BoundJudgement::Refuses(word) => {
+            out.fact(
+                base + 22,
+                IneligibleReason::Texture,
+                u64::from(tex.data_addr),
+                word,
+            );
         }
+        BoundJudgement::Undecided => {
+            if out.facts.texture.is_none() {
+                out.undecided_at(base + 22, IneligibleReason::Texture);
+            }
+        }
+        BoundJudgement::Decided => {}
     }
     if tex.addr_mode_u > 7 || tex.addr_mode_v > 7 {
         out.fact(

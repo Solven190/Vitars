@@ -184,6 +184,19 @@ pub(super) struct SurfaceDiag {
     pub(super) chain: u64,
     pub(super) named: Vec<bool>,
     pub(super) draw_lines: Vec<String>,
+    /// One substitution verdict line a planned scene,
+    /// captured at submission in the proven spelling.
+    pub(super) verdict_lines: Vec<String>,
+    /// The dummy-bind total standing before the chain
+    /// planned, and at its finish: their difference is
+    /// the chain's own dummy binds.
+    pub(super) dummy_start: u64,
+    pub(super) dummy_end: u64,
+    /// Each target entry's stored-grid bytes where the
+    /// diagnostic read a raw intermediate's grid whole,
+    /// empty elsewhere; logged and dropped, never
+    /// handed back.
+    pub(super) grid_bytes: Vec<Vec<u8>>,
 }
 
 /// One surface's sampled channel statistics: how many
@@ -298,6 +311,16 @@ pub(super) fn log_surface_stats(targets: &mut [GuestChainTarget], diag: &Surface
     for line in &diag.draw_lines {
         tracing::info!(target: "vitars::gxm", "gxm vulkan: surface diag chain {} {line}", diag.chain);
     }
+    for line in &diag.verdict_lines {
+        tracing::info!(target: "vitars::gxm", "gxm vulkan: surface diag chain {} {line}", diag.chain);
+    }
+    tracing::info!(
+        target: "vitars::gxm",
+        "gxm vulkan: surface diag chain {} dummy-binds chain {} total {}",
+        diag.chain,
+        diag.dummy_end.saturating_sub(diag.dummy_start),
+        diag.dummy_end,
+    );
     let total = targets.len();
     for (index, target) in targets.iter_mut().enumerate() {
         if index < MAX_LOGGED_SCENES {
@@ -329,6 +352,44 @@ pub(super) fn log_surface_stats(targets: &mut [GuestChainTarget], diag: &Surface
                 stats.nonzero_alpha,
                 stats.min[0], stats.min[1], stats.min[2], stats.min[3],
                 stats.max[0], stats.max[1], stats.max[2], stats.max[3],
+                stats.mean[0], stats.mean[1], stats.mean[2], stats.mean[3],
+                stats.non_finite,
+            );
+        }
+        // A raw intermediate's stored grid whole,
+        // sampled at its stored extent: the resolved
+        // picture above can stand lit over a black grid
+        // where a later pass wrote only the resolve's
+        // extent, and the grid is what a retained
+        // reader actually samples.
+        if index < MAX_LOGGED_SCENES
+            && let Some(grid) = diag.grid_bytes.get(index).filter(|grid| !grid.is_empty())
+        {
+            let kind = ColourKey {
+                addr: target.data_addr,
+                width: target.width,
+                height: target.height,
+                stride_px: target.stride_px,
+                format: target.format,
+                gamma: target.gamma,
+            }
+            .kind();
+            let bpt = kind.bytes().max(1) as usize;
+            let texels = (grid.len() / bpt) as u64;
+            let grid_width = target.width.max(1);
+            let grid_height = (texels / u64::from(grid_width)).max(1) as u32;
+            let stats = surface_stats(grid, kind, grid_width, grid_height);
+            tracing::info!(
+                target: "vitars::gxm",
+                "gxm vulkan: surface diag chain {} scene {index} stored-grid target {:#x} grid {}x{} kind {kind:?} texels {} sampled {} nonzero-rgb {} nonzero-alpha {} mean [{:.4} {:.4} {:.4} {:.4}] non-finite {}",
+                diag.chain,
+                target.data_addr,
+                grid_width,
+                grid_height,
+                stats.texels,
+                stats.sampled,
+                stats.nonzero_rgb,
+                stats.nonzero_alpha,
                 stats.mean[0], stats.mean[1], stats.mean[2], stats.mean[3],
                 stats.non_finite,
             );

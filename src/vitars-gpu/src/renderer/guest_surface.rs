@@ -28,7 +28,10 @@ use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
 use super::guest_pass::GuestScenePlan;
 use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline, PatchPipeline};
-use super::super::facts::{EarlierColourSurface, ResourceState, RetainedDepthSurface};
+use super::super::facts::{
+    EarlierColourSurface, EarlierDepthPlane, ResourceState, RetainedDepthSurface,
+};
+use super::super::msaa::grid_scale;
 use super::{HostBuffer, Recorder, RecorderError, colour_format};
 
 /// The retained store as fact extraction reads it at
@@ -40,6 +43,7 @@ pub(crate) struct ExtractionStore {
     pub earlier_colour: Vec<EarlierColourSurface>,
     pub chain_colour: Vec<EarlierColourSurface>,
     pub earlier_depth_ranges: Vec<(u32, u64)>,
+    pub earlier_depth_planes: Vec<EarlierDepthPlane>,
     pub retained_depth: Vec<RetainedDepthSurface>,
 }
 
@@ -164,7 +168,7 @@ pub(super) struct GuestSurfaceStore {
     /// descriptor meeting one inexactly refuses whole
     /// named, stored or not, where a plane only an
     /// earlier chain stored claims nothing inexact.
-    chain_planes: Vec<[(u32, u64); 2]>,
+    chain_planes: Vec<EarlierDepthPlane>,
     /// The colour ranges a depth store superseded in
     /// the chain recording now: the surface no longer
     /// stands, but its bytes still claim a descriptor
@@ -235,6 +239,10 @@ pub(super) struct GuestAttachments {
     /// picture stays in its retained image alone, so
     /// no buffer, copy or map stands behind it.
     pub(super) readback: Option<HostBuffer>,
+    /// The sampled diagnostic's stored-grid copy of a
+    /// raw intermediate, beside the resolved readback;
+    /// `None` off the sampled chain.
+    pub(super) diag_grid: Option<HostBuffer>,
     /// The depth planes this scene owes guest memory,
     /// prepared whole where the device spells them
     /// exact; `None` where none was named or the device
@@ -624,8 +632,8 @@ impl Recorder {
     pub(crate) fn guest_chain_plane_claim(&self, addr: u32, bytes: u64) -> bool {
         addr != 0
             && bytes > 0
-            && self.guest_surfaces.chain_planes.iter().any(|ranges| {
-                ranges.iter().any(|&(plane_addr, plane_bytes)| {
+            && self.guest_surfaces.chain_planes.iter().any(|plane| {
+                plane.ranges.iter().any(|&(plane_addr, plane_bytes)| {
                     plane_addr != 0
                         && plane_bytes > 0
                         && u64::from(addr) < u64::from(plane_addr).saturating_add(plane_bytes)
@@ -713,20 +721,32 @@ impl Recorder {
     /// plane ranges earlier passes named, and the depth
     /// store a load resolves against.
     pub(crate) fn extraction_store(&self) -> ExtractionStore {
-        let surface = |key: ColourKey, standing: bool| EarlierColourSurface {
-            addr: key.addr,
-            width: key.width,
-            height: key.height,
-            stride_px: key.stride_px,
-            format: key.format,
-            gamma: key.gamma,
-            standing,
+        let chain = self.guest_surfaces.chain;
+        let surface = |key: ColourKey, standing: bool, chain_written: bool, claims: bool| {
+            EarlierColourSurface {
+                addr: key.addr,
+                width: key.width,
+                height: key.height,
+                stride_px: key.stride_px,
+                format: key.format,
+                gamma: key.gamma,
+                standing,
+                chain_written,
+                claims,
+            }
         };
         let mut earlier_colour: Vec<EarlierColourSurface> = self
             .guest_surfaces
             .colour
             .iter()
-            .map(|held| surface(held.key, true))
+            .map(|held| {
+                surface(
+                    held.key,
+                    true,
+                    chain != 0 && held.written_chain == chain,
+                    held.chain_written,
+                )
+            })
             .collect();
         earlier_colour.extend(self.guest_surfaces.chain_superseded.iter().map(
             |&(addr, bytes)| EarlierColourSurface {
@@ -739,9 +759,10 @@ impl Recorder {
                 format: 0x8080_0000,
                 gamma: false,
                 standing: false,
+                chain_written: true,
+                claims: true,
             },
         ));
-        let chain = self.guest_surfaces.chain;
         let chain_colour = if chain == 0 {
             Vec::new()
         } else {
@@ -749,7 +770,7 @@ impl Recorder {
                 .colour
                 .iter()
                 .filter(|held| held.written_chain == chain)
-                .map(|held| surface(held.key, true))
+                .map(|held| surface(held.key, true, true, true))
                 .collect()
         };
         let mut earlier_depth_ranges: Vec<(u32, u64)> = self
@@ -763,9 +784,32 @@ impl Recorder {
             self.guest_surfaces
                 .chain_planes
                 .iter()
-                .flat_map(|ranges| *ranges)
+                .flat_map(|plane| plane.ranges)
                 .filter(|&(addr, bytes)| addr != 0 && bytes > 0),
         );
+        // The plane writers whole beside their ranges:
+        // retained depth surfaces by their key, then
+        // this chain's planes in pass order, so a
+        // chain-window refusal spells its writer.
+        let mut earlier_depth_planes: Vec<EarlierDepthPlane> = self
+            .guest_surfaces
+            .depth
+            .iter()
+            .map(|held| {
+                let (scale_x, scale_y) = grid_scale(held.key.samples);
+                EarlierDepthPlane {
+                    ranges: held.ranges,
+                    depth_addr: held.key.addr,
+                    stencil_addr: held.stencil_addr,
+                    colour_addr: 0,
+                    width: held.key.width,
+                    height: held.key.height,
+                    scale_x,
+                    scale_y,
+                }
+            })
+            .collect();
+        earlier_depth_planes.extend(self.guest_surfaces.chain_planes.iter().copied());
         let retained_depth = self
             .guest_surfaces
             .depth
@@ -785,6 +829,7 @@ impl Recorder {
             earlier_colour,
             chain_colour,
             earlier_depth_ranges,
+            earlier_depth_planes,
             retained_depth,
         }
     }
@@ -1426,6 +1471,17 @@ impl Recorder {
                 (None, None, picture)
             };
 
+            let diag_grid = if plan.diag_grid && plan.raw {
+                let (stored_width, stored_height) = plan.stored_extent();
+                Some(self.take_host_buffer(
+                    u64::from(stored_width)
+                        * u64::from(stored_height)
+                        * plan.colour_kind.bytes(),
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                )?)
+            } else {
+                None
+            };
             let readback = if readback && picture.0.is_some() {
                 Some(self.take_host_buffer(
                     u64::from(picture.1) * u64::from(picture.2) * plan.colour_kind.bytes(),
@@ -1470,6 +1526,7 @@ impl Recorder {
                 depth_store_image,
                 depth_store_layout,
                 readback,
+                diag_grid,
                 depth_readback,
                 transient: Vec::new(),
                 extra_views: Vec::new(),
@@ -1527,6 +1584,9 @@ impl Recorder {
         if let Some(readback) = attachments.readback {
             self.release_host_buffer(readback);
         }
+        if let Some(diag_grid) = attachments.diag_grid {
+            self.release_host_buffer(diag_grid);
+        }
         for image in attachments.transient {
             self.recycle_guest_image(image);
         }
@@ -1557,7 +1617,22 @@ impl Recorder {
             .iter()
             .any(|&(addr, bytes)| addr != 0 && bytes > 0)
         {
-            self.guest_surfaces.chain_planes.push(plan.plane_ranges);
+            let (scale_x, scale_y) = grid_scale(plan.samples);
+            self.guest_surfaces.chain_planes.push(EarlierDepthPlane {
+                ranges: plan.plane_ranges,
+                depth_addr: plan
+                    .depth
+                    .and_then(|depth| depth.store.or(depth.load))
+                    .map_or(plan.plane_ranges[0].0, |key| key.addr),
+                stencil_addr: plan.depth.map_or(plan.plane_ranges[1].0, |depth| {
+                    depth.stencil_addr
+                }),
+                colour_addr: plan.colour_key.addr,
+                width: plan.width,
+                height: plan.height,
+                scale_x,
+                scale_y,
+            });
         }
         let sequence = self.guest_surfaces.sequence;
         // A sampled retained source stands in the

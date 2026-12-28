@@ -66,23 +66,25 @@ use crate::vulkan::refusal::{IneligibleReason, RefusalCounts, record_refusal, re
 /// shapes actually run.
 pub const REMAINING: &[&str] = &[
     "extraction undecided remainder where the caller cannot state its \
-     entry whole: the store before a shadow chain (a window or bound \
-     texture meeting only a pre-chain surface, a depth load only a \
-     pre-chain store answers), a bound texture naming its own target \
-     past the self-window scan, the full plane-writer detail a chain \
-     window refusal logs past its class and claim counts, and device \
-     limits past the Vulkan floors unstated; stated whole, as the \
-     guest entry states its retained store, cache occupancy, knobs \
-     and pass disposition and the matrix entry states the proven \
-     device beside an empty store, the window overlap and packing, \
-     chain composition, depth hand-off, texture and window staging \
-     pricing and the format families decide",
+     entry whole: device limits past the Vulkan floors unstated, and \
+     the arms no descriptor plus stated entry proves (a vertex-stage \
+     exact self window beside a meeting surface, a depth-exact \
+     spelling a retained plane might answer, a reconstruction \
+     spelling extraction cannot price); stated whole, as the guest \
+     entry states its retained store, cache occupancy, knobs and \
+     pass disposition, the shadow its pre-chain store snapshot, \
+     and the matrix entry the proven device beside an empty store, \
+     the window overlap and packing, chain composition, depth \
+     hand-off, texture and window staging pricing, the format \
+     families, a bound texture naming its own target past the \
+     self-window scan and the reconstruction judgement past an \
+     exact standing answer decide, and a chain window refusal \
+     spells its plane writers whole",
     "refusal detail-word spelling past the shapes whose proven site \
-     carries the shape (own-target window, store window and primitive \
-     words stand inside the captured proven log lines whole; where \
-     the proven site logs file and line the extracted word spells \
-     the condition instead, and the diagnostic log lines past the \
-     refusal words stay uncompared)",
+     carries the shape (own-target window, store window, primitive \
+     and chain-window plane-writer words stand inside the captured \
+     proven log lines whole; where the proven site logs file and \
+     line the extracted word spells the condition instead)",
     "guest shapes outside the recorded shape: a \
      differing-pitch or multisampled own target, another texel width \
      over a self window, and a cube self window refuse whole named \
@@ -101,11 +103,11 @@ pub const REMAINING: &[&str] = &[
      precedence shapes outside the spelled matrix",
     "multi-draw precedence past the eight spelled pairs (the first \
      refusing draw in guest order, site order inside it)",
-    "the surface diagnostic's log spelling past its statistics: the \
-     proven substitution verdict and dummy-bind lines unspelled, and a \
-     raw intermediate's statistics sampling its resolved picture where \
-     the proven chain samples the stored grid; the handed-back targets \
-     clear exact either way",
+    "the surface diagnostic's log spelling beside the proven chain \
+     on a real title: substitution verdict, dummy-bind and raw \
+     stored-grid lines spell on the sampled chain and the handed- \
+     back targets clear exact, uncompared line for line against \
+     the proven diagnostic on a phone log",
     "a real guest workload's speed old against new and phone frame times \
      (the synthetic six-pass workload benches on lavapipe only)",
     "phone proof of the wired loop, the hold and the pools on a real \

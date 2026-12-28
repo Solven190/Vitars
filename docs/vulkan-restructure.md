@@ -3884,3 +3884,60 @@ pool they replace; no file deleted. Speed gain on a
 phone unproven until it runs there, download no on
 this slice alone. Swap gate: 0 pass, 8 partial,
 2 blocked.
+
+The remaining local honesty now stands stated whole.
+Probing the proven chain first pinned its spellings:
+a chain window over an earlier pass's depth plane
+logs the plane writer whole past its class and claim
+counts, and the sampled diagnostic logs substitution
+verdict and dummy-bind lines beside per-surface
+statistics. Extraction now judges a bound texture
+whole past the exact standing answer - its own
+target at no window spelling refusing named however
+whole an earlier answer stands, an exact window
+deciding where the self-window knob stands stated
+and standing undecided where it does not, and the
+reconstruction over a meeting standing surface
+covering, gracing or refusing inexact, seam and
+mip arms named - guarded exact: an arm no descriptor
+plus stated entry proves (a vertex exact window
+beside a meeting surface, a depth-exact spelling a
+retained plane might answer) stands undecided, never
+guessed, and a surface a single scene wrote claims
+nothing. The shadow judge declares the pre-chain
+store whole: the proven renderer snapshots its
+retained colour, committed depth planes with their
+writers and retained depth before submission, the
+Android loop snapshots before it submits and judges
+after, and a window or bound texture meeting only a
+pre-chain surface decides instead of standing
+undecided; unstated, it stands open as before. A
+chain window refusal spells its plane writers whole
+- range, delta, depth, stencil, colour, extent and
+grid scale - and its claiming colour surfaces with
+standing and delta, the word standing inside the
+captured proven chain line whole beside the
+own-window, store-window and primitive words. The
+sampled surface diagnostic spells its substitution
+verdict a planned scene in the proven form, its
+dummy binds a chain and total beside a dummy_binds
+summary counter, and a raw intermediate's stored
+grid whole at its stored extent beside its resolved
+picture; the forced bytes and grid clear before
+handback and the targets stand exact against the
+proven chain. Refusals extraction now proves return
+under their family with the detail word where the
+guest judgement returned them unnamed. Full
+vitars-gpu suite 902 passed, 88 ignored on lavapipe,
+baseline 897; Clippy vitars-gpu --all-targets clean
+with -D warnings, workspace Clippy blocked locally
+by the Dynarmic pin and Boost setup, and the
+Android shadow wiring uncompiled locally for the
+same reason. Organisation: no new file, no file
+deleted; the old tree and wgpu deletion stay gated
+on phone proof. Speed gain zero: extraction and
+diagnostic honesty only, download no on this slice
+alone; one batched phone test reads refused_by,
+dummy_binds and the host counters beside the
+sampled lines. Swap gate: 0 pass, 8 partial,
+2 blocked.

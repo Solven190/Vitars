@@ -48,7 +48,7 @@
 use vitars_platform::gpu::RenderScene;
 
 use super::dual_run::{Agreement, DualRunReport};
-use super::facts::{ExtractionContext, extract_chain};
+use super::facts::{ExtractionContext, PreChainStore, extract_chain};
 use crate::vulkan::refusal::{IneligibleReason, diagnostic_knob_set};
 
 /// How one swap gate stands. `Partial` is spelled-shape
@@ -115,11 +115,16 @@ pub const SWAP_GATES: &[SwapGate] = &[
                where the entry stands stated whole - the guest states \
                its retained store, occupancy, knobs and disposition, \
                the shadow chain its earlier passes - and still leaves \
-               the pre-chain store, a bound texture naming its own \
-               target past the self-window scan, the full plane-writer \
-               detail past class and claim counts, and the detail \
-               word past the captured log-line shapes and its \
-               diagnostic lines uncompared",
+               the arms no descriptor plus stated entry proves \
+               (a vertex exact self window beside a meeting \
+               surface, a depth-exact spelling a retained plane \
+               might answer) and the detail word past the \
+               captured log-line shapes uncompared; the shadow \
+               declares its pre-chain store whole, a bound \
+               texture naming its own target and the \
+               reconstruction past an exact standing answer \
+               decide, and a chain window spells its plane \
+               writers whole",
     },
     SwapGate {
         name: "pixel dual-run on spelled shapes",
@@ -581,11 +586,10 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    before handback, the sampled chain's \
                    targets, final image and hold exact \
                    against the proven chain",
-        owed: "the surface diagnostic's proven \
-               substitution and dummy-bind log lines, a raw \
-               intermediate's stored-grid statistics, and \
-               phone proof of the scaled final's byte \
-               present",
+        owed: "phone proof of the scaled final's byte \
+               present and of the surface diagnostic's \
+               substitution, dummy-bind and stored-grid \
+               lines on a real title",
     },
     SwapGate {
         name: "graveyard, pools and drop",
@@ -748,13 +752,33 @@ impl ShadowJudge {
     /// proven renderer reads them: the MSAA mode and the
     /// diagnostic-knob set. The chain extracts whole
     /// against the surfaces its earlier passes wrote,
-    /// with the store before the chain unstated, and the
-    /// depth format's stencil plane is the device's
+    /// with the store before the chain unstated here
+    /// (declared whole by
+    /// [`ShadowJudge::observe_chain_with_store`]), and
+    /// the depth format's stencil plane is the device's
     /// choice, unstated here.
     pub fn observe_chain(
         &mut self,
         scenes: &[RenderScene],
         proven: Option<IneligibleReason>,
+    ) -> Agreement {
+        self.observe_chain_with_store(scenes, proven, None)
+    }
+
+    /// Judge one chain beside the retained store
+    /// standing before it, declared whole by the
+    /// caller from the proven renderer's own store
+    /// snapshot before submission: a window or bound
+    /// texture meeting only a pre-chain surface, and
+    /// a depth load only that store answers, decide
+    /// whole instead of standing undecided. Without
+    /// the declaration the store stands unstated, as
+    /// before.
+    pub fn observe_chain_with_store(
+        &mut self,
+        scenes: &[RenderScene],
+        proven: Option<IneligibleReason>,
+        store: Option<&PreChainStore>,
     ) -> Agreement {
         if self.chains >= SHADOW_CHAIN_CAP {
             self.skipped += 1;
@@ -777,12 +801,14 @@ impl ShadowJudge {
             retain_colour: None,
             guest_mip_levels: None,
             generated_mips: None,
-            earlier_colour: None,
+            earlier_colour: store.map(|store| store.earlier_colour.as_slice()),
             chain_colour: None,
             earlier_depth_ranges: None,
-            retained_depth: None,
+            earlier_depth_planes: store.map(|store| store.earlier_depth_planes.as_slice()),
+            self_window_on: Some(crate::gpu_state::self_window_sampling()),
+            retained_depth: store.map(|store| store.retained_depth.as_slice()),
             disposition: None,
-            store_complete: false,
+            store_complete: store.is_some(),
         };
         let chain = extract_chain(scenes, &context);
         self.chains += 1;
@@ -824,7 +850,8 @@ impl ShadowJudge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vulkan::oracle_fixtures::{draw, scene};
+    use crate::vulkan::oracle_fixtures::{draw, mem_fragment_program, scene};
+    use super::super::facts::EarlierDepthPlane;
 
     #[test]
     fn the_swap_gate_is_not_ready_and_names_every_owed_gate() {
@@ -949,6 +976,64 @@ mod tests {
         assert_eq!(shadow.skipped(), 1);
         assert_eq!(shadow.report().shapes(), 0);
         assert!(shadow.summary().contains("skipped=1"));
+    }
+
+    #[test]
+    fn a_declared_pre_chain_store_decides_a_window_whole() {
+        // A window meeting only a plane the pre-chain
+        // store declares refuses whole and agrees with
+        // the proven refusal; the same chain with the
+        // store unstated stands undecided, and beside
+        // an empty declared store no refusal stands.
+        let mut reader = draw([1.0, 0.0, 0.0, 1.0]);
+        {
+            let gxp = reader.gxp.as_mut().expect("gxp");
+            gxp.fprog = mem_fragment_program().into();
+            gxp.frag_mem_windows = vec![(0x8000, vec![0u8; 64].into())];
+        }
+        let scenes = [scene(vec![reader])];
+        let store = PreChainStore {
+            earlier_colour: Vec::new(),
+            earlier_depth_planes: vec![EarlierDepthPlane {
+                ranges: [(0x8000, 64), (0, 0)],
+                depth_addr: 0x8000,
+                stencil_addr: 0,
+                colour_addr: 0x7000,
+                width: 8,
+                height: 4,
+                scale_x: 1,
+                scale_y: 1,
+            }],
+            retained_depth: Vec::new(),
+        };
+        let mut shadow = ShadowJudge::default();
+        assert_eq!(
+            shadow.observe_chain_with_store(
+                &scenes,
+                Some(IneligibleReason::MemoryWindow),
+                Some(&store),
+            ),
+            Agreement::Agree
+        );
+        let mut shadow = ShadowJudge::default();
+        assert_eq!(
+            shadow.observe_chain(&scenes, Some(IneligibleReason::MemoryWindow)),
+            Agreement::UndecidedByExtraction
+        );
+        let empty = PreChainStore {
+            earlier_colour: Vec::new(),
+            earlier_depth_planes: Vec::new(),
+            retained_depth: Vec::new(),
+        };
+        let mut shadow = ShadowJudge::default();
+        assert_ne!(
+            shadow.observe_chain_with_store(
+                &scenes,
+                Some(IneligibleReason::MemoryWindow),
+                Some(&empty),
+            ),
+            Agreement::Agree
+        );
     }
 
     /// Speed shape, run explicitly. Synthetic: shadow

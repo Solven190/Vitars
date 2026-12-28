@@ -24,7 +24,9 @@ use std::sync::Arc;
 
 use vitars_platform::gpu::{GxmDraw, RenderScene};
 
-use super::super::facts::{ExtractedFacts, ExtractionContext, ExtractionDevice, extract};
+use super::super::facts::{
+    ExtractedFacts, ExtractionContext, ExtractionDevice, extract, extract_chain,
+};
 use super::*;
 use crate::vulkan::oracle_fixtures::{
     colour_fragment, dest_kill_fragment, draw, knob_read_lock, mem_fragment_program,
@@ -272,6 +274,8 @@ fn shape(name: String, scene: RenderScene, device: &Device) -> Shape {
         earlier_colour: Some(&[]),
         chain_colour: Some(&[]),
         earlier_depth_ranges: Some(&[]),
+        earlier_depth_planes: Some(&[]),
+        self_window_on: Some(crate::gpu_state::self_window_sampling()),
         retained_depth: Some(&[]),
         disposition: None,
         store_complete: true,
@@ -609,6 +613,12 @@ fn window_shape(vertex: bool) -> RenderScene {
 /// it. Unique addresses keep the process-wide dedup from
 /// swallowing a line another shape already logged.
 fn proven_log_lines(device: &Device, shape: &Shape) -> Vec<String> {
+    capture_lines(|| {
+        let _ = proven_reason(device, shape);
+    })
+}
+
+fn capture_lines(run: impl FnOnce()) -> Vec<String> {
     use std::sync::{Arc as StdArc, Mutex};
     struct Capture(StdArc<Mutex<Vec<String>>>);
     struct Visitor(String);
@@ -644,10 +654,40 @@ fn proven_log_lines(device: &Device, shape: &Shape) -> Vec<String> {
         fn exit(&self, _: &tracing::span::Id) {}
     }
     let lines = StdArc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(Capture(lines.clone()), || {
-        let _ = proven_reason(device, shape);
-    });
+    tracing::subscriber::with_default(Capture(lines.clone()), run);
     lines.lock().expect("capture").clone()
+}
+
+/// The chain entry stated whole beside a fresh proven
+/// renderer: empty pre-chain store, the proven device,
+/// and the knobs the proven planner reads.
+fn chain_context(device: &Device) -> ExtractionContext<'static> {
+    ExtractionContext {
+        msaa_mode: vitars_platform::knobs::msaa_mode(),
+        diagnostic_knob: diagnostic_knob_set(),
+        single_scene: false,
+        depth_has_stencil: None,
+        device: Some(extraction_device(device)),
+        depth_handoff: None,
+        retained_colour: Some(&[]),
+        colour_loads: Some(false),
+        self_window_possible: Some(false),
+        retain_depth_sample: Some(false),
+        zls_on: Some(true),
+        dest_input_enabled: Some(!vitars_platform::knobs::flag("VITARS_GXM_NO_INPUT_DEST")),
+        resources: Some(super::super::facts::ResourceState::default()),
+        retain_colour: Some(false),
+        guest_mip_levels: Some(true),
+        generated_mips: Some(true),
+        earlier_colour: Some(&[]),
+        chain_colour: Some(&[]),
+        earlier_depth_ranges: Some(&[]),
+        earlier_depth_planes: Some(&[]),
+        self_window_on: Some(crate::gpu_state::self_window_sampling()),
+        retained_depth: Some(&[]),
+        disposition: None,
+        store_complete: true,
+    }
 }
 
 #[test]
@@ -691,6 +731,38 @@ fn detail_words_match_the_proven_log_lines() {
             "{name}: word {word:?} not in proven lines {lines:?}"
         );
     }
+    // A chain window over an earlier pass's depth plane
+    // at unique addresses: the plane-writer detail word
+    // extraction derives stands inside the proven
+    // chain's refusal line whole, writer and claims
+    // included.
+    let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    writer.target.as_mut().expect("target").data_addr = 0x1358_0000;
+    writer.depth_addr = 0x1359_0000;
+    writer.zls_control = 0x4;
+    let mut reader = window_shape(false);
+    reader.target.as_mut().expect("target").data_addr = 0x135a_0000;
+    reader.draws[0]
+        .gxp
+        .as_mut()
+        .expect("gxp")
+        .frag_mem_windows = vec![(0x1359_0000, vec![0u8; 64].into())];
+    let chain = [writer, reader];
+    let context = chain_context(&device);
+    let extracted = extract_chain(&chain, &context);
+    let reason = extracted.reason().expect("chain window refuses");
+    let word = extracted
+        .detail_word(reason)
+        .expect("chain detail word")
+        .to_string();
+    let lines = capture_lines(|| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let _ = renderer.draw_chain(&device, &chain, [0.0, 0.0, 0.0, 1.0], 0);
+    });
+    assert!(
+        lines.iter().any(|line| line.contains(&word)),
+        "chain window: word {word:?} not in proven lines {lines:?}"
+    );
 }
 
 fn proven_reason(device: &Device, shape: &Shape) -> Option<IneligibleReason> {

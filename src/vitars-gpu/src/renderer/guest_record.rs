@@ -3141,7 +3141,7 @@ impl Recorder {
         flight: GuestFlight,
     ) -> Result<
         (
-            Vec<(Vec<u8>, Option<GuestDepthWriteback>)>,
+            Vec<(Vec<u8>, Option<GuestDepthWriteback>, Vec<u8>)>,
             std::time::Duration,
         ),
         RecorderError,
@@ -3156,8 +3156,12 @@ impl Recorder {
                 .map(|pass| {
                     self.harvest_guest_readback(&pass.plan, &pass.attachments)
                         .and_then(|pixels| {
-                            self.harvest_depth_readback(&pass.attachments)
-                                .map(|depth| (pixels, depth))
+                            self.harvest_depth_readback(&pass.attachments).and_then(
+                                |depth| {
+                                    self.harvest_diag_grid(&pass.plan, &pass.attachments)
+                                        .map(|grid| (pixels, depth, grid))
+                                },
+                            )
                         })
                 })
                 .collect::<Result<Vec<_>, _>>(),
@@ -3252,6 +3256,34 @@ impl Recorder {
 
     /// The readback bytes one finished scene queued,
     /// mapped exact; empty where no bytes were named.
+    /// The sampled diagnostic's stored-grid bytes,
+    /// mapped exact; empty off the sampled chain.
+    fn harvest_diag_grid(
+        &self,
+        plan: &GuestScenePlan,
+        attachments: &GuestAttachments,
+    ) -> Result<Vec<u8>, RecorderError> {
+        let Some(diag_grid) = &attachments.diag_grid else {
+            return Ok(Vec::new());
+        };
+        let (stored_width, stored_height) = plan.stored_extent();
+        let bytes = (u64::from(stored_width)
+            * u64::from(stored_height)
+            * plan.colour_kind.bytes()) as usize;
+        let grid = unsafe {
+            let mapped = self.device.map_memory(
+                diag_grid.memory,
+                0,
+                bytes as u64,
+                vk::MemoryMapFlags::empty(),
+            )?;
+            let grid = std::slice::from_raw_parts(mapped.cast::<u8>(), bytes).to_vec();
+            self.device.unmap_memory(diag_grid.memory);
+            grid
+        };
+        Ok(grid)
+    }
+
     fn harvest_guest_readback(
         &self,
         plan: &GuestScenePlan,
@@ -5545,6 +5577,32 @@ impl Recorder {
                             .image_extent(vk::Extent3D {
                                 width: attachments.picture_width,
                                 height: attachments.picture_height,
+                                depth: 1,
+                            })],
+                    );
+                }
+                // The sampled diagnostic's stored grid
+                // whole, copied beside the resolved
+                // readback from the picture image itself.
+                if let (Some(picture_image), Some(diag_grid)) =
+                    (attachments.picture_image, &attachments.diag_grid)
+                {
+                    let (stored_width, stored_height) = plan.stored_extent();
+                    self.device.cmd_copy_image_to_buffer(
+                        self.render,
+                        picture_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        diag_grid.buffer,
+                        &[vk::BufferImageCopy::default()
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: stored_width,
+                                height: stored_height,
                                 depth: 1,
                             })],
                     );

@@ -14,12 +14,16 @@ use super::draw::BindCounts;
 use super::refusal::{IneligibleReason, RefusalCounts};
 use super::scene_convert_support::ConvertSupport;
 use super::scene_depth_image::DepthImage;
+use super::scene_depth_store::{depth_guest_bytes, stencil_guest_bytes};
 use super::scene_live_state::Graveyard;
 use super::scene_plan_spares::ArenaBytes;
 use super::scene_resources::{ConvertedImage, SceneResources};
 use super::scene_retained_colour::ColourImage;
 use super::scene_state::GxmState;
 use super::texture_cache::TextureMissReasons;
+use crate::renderer::facts::{
+    EarlierColourSurface, EarlierDepthPlane, PreChainStore, RetainedDepthSurface,
+};
 
 /// One chain target: its guest colour address and extent, with
 /// attachment bytes in tight rows only where the CPU needs
@@ -347,5 +351,83 @@ impl Drop for GxmSceneRenderer {
             image.destroy(&device);
         }
         self.graveyard.destroy_all(&device);
+    }
+}
+
+impl GxmSceneRenderer {
+    /// The retained store standing before the next
+    /// chain, declared whole for the refounded shadow
+    /// judge: colour surfaces standing in record
+    /// order, committed depth planes with their
+    /// writers, and the retained depth store a load
+    /// resolves against. Snapshot before submission;
+    /// after it the chain's own surfaces stand here
+    /// and the declaration would name them pre-chain.
+    /// Pending and sampled depth are chain-local and
+    /// stand empty between chains, so neither is
+    /// declared.
+    pub fn pre_chain_store(&self) -> PreChainStore {
+        let earlier_colour = self
+            .state
+            .retained
+            .keys_in_order(|_, _| true)
+            .into_iter()
+            .map(|key| EarlierColourSurface {
+                addr: key.addr,
+                width: key.width,
+                height: key.height,
+                stride_px: key.stride_px,
+                format: key.format,
+                gamma: key.gamma,
+                standing: true,
+                chain_written: false,
+                claims: true,
+            })
+            .collect();
+        let mut earlier_depth_planes = Vec::new();
+        let mut retained_depth = Vec::new();
+        for key in self.state.depth.keys_in_order(|_, _| true) {
+            let entry = &self.state.depth.entries[&key];
+            let stencil_addr = entry.value.stencil_addr;
+            let (scale_x, scale_y) = match key.samples {
+                2 => (2, 1),
+                4 => (2, 2),
+                _ => (1, 1),
+            };
+            earlier_depth_planes.push(EarlierDepthPlane {
+                ranges: [
+                    (key.addr, depth_guest_bytes(key)),
+                    (
+                        stencil_addr,
+                        if stencil_addr == 0 {
+                            0
+                        } else {
+                            stencil_guest_bytes(key)
+                        },
+                    ),
+                ],
+                depth_addr: key.addr,
+                stencil_addr,
+                colour_addr: 0,
+                width: key.width,
+                height: key.height,
+                scale_x,
+                scale_y,
+            });
+            retained_depth.push(RetainedDepthSurface {
+                addr: key.addr,
+                width: key.width,
+                height: key.height,
+                format_word: key.format as u32,
+                samples: key.samples,
+                stencil_addr,
+                pending: false,
+            });
+        }
+        PreChainStore {
+            earlier_colour,
+            earlier_depth_planes,
+            retained_depth,
+        }
     }
 }

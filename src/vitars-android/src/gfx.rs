@@ -2428,21 +2428,15 @@ impl VulkanGfx {
             .presentation
             .as_ref()
             .expect("presentation checked above");
-        let renderer = self
-            .scene_renderer
-            .as_mut()
-            .expect("scene renderer checked above");
-        let outcome = renderer.submit_chain(
-            presentation.device(),
-            &render_scenes,
-            clear_colour(),
-            vitars_core::rtt_writeback::rtt_writeback_texels(),
-        );
         // The refounded shadow, where the knob asks for it,
         // judges the same guest chain beside the proven
         // outcome and tallies agreement; it draws nothing
         // and the picture below is the proven renderer's
-        // alone. An errored submit has no verdict to compare.
+        // alone. Its pre-chain store declaration snapshots
+        // the proven retained store before submission, so
+        // a surface only that store holds decides whole
+        // instead of standing undecided. An errored submit
+        // has no verdict to compare.
         if !self.shadow_checked {
             self.shadow_checked = true;
             self.shadow = vitars_gpu::renderer::swap_gate::ShadowJudge::from_knob(
@@ -2458,6 +2452,17 @@ impl VulkanGfx {
                 );
             }
         }
+        let renderer = self
+            .scene_renderer
+            .as_mut()
+            .expect("scene renderer checked above");
+        let shadow_store = self.shadow.as_ref().map(|_| renderer.pre_chain_store());
+        let outcome = renderer.submit_chain(
+            presentation.device(),
+            &render_scenes,
+            clear_colour(),
+            vitars_core::rtt_writeback::rtt_writeback_texels(),
+        );
         if let Some(shadow) = self.shadow.as_mut() {
             let proven = match &outcome {
                 Ok(ChainSubmission::Drawn(_)) => Some(None),
@@ -2465,7 +2470,11 @@ impl VulkanGfx {
                 Err(_) => None,
             };
             if let Some(proven) = proven {
-                let agreement = shadow.observe_chain(&render_scenes, proven);
+                let agreement = shadow.observe_chain_with_store(
+                    &render_scenes,
+                    proven,
+                    shadow_store.as_ref(),
+                );
                 if agreement
                     == vitars_gpu::renderer::dual_run::Agreement::EligibilityDifference
                     || shadow.chains() % 30 == 0
