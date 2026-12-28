@@ -193,17 +193,17 @@ use super::msaa::{
 };
 use super::recorder::{
     GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
-    GuestScenePlan, GuestSeedBytes, GuestTextureCrop, GuestTexturePlan, GuestWindowFill,
-    MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS, Recorder, RecorderError,
-    byte_segments_cover, crops_cover,
+    GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop, GuestTexturePlan,
+    GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS, Recorder,
+    RecorderError, byte_segments_cover, crops_cover,
 };
 use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, PlaneWriter, SampleDescriptor,
-    Seam, SeedNeed, SelfDecision, SelfWindowSource, TargetFacts, classify_self_window,
-    descriptor_bytes, descriptor_tight_intersects_range, guest_bytes_per_pixel,
-    intervals_intersect, mixed_overlay_plan, overlay_covers, overlay_shape, plane_intersects,
-    rect_covers_window, resolve_depth, seed_need, self_window_may_convert, self_window_rect,
-    self_window_wins, surface_tight_intersects_descriptor, tight_intervals,
+    Seam, SeedNeed, SelfDecision, SelfWindowSource, SurfaceGeometry, TargetFacts,
+    classify_self_window, descriptor_bytes, descriptor_tight_intersects_range,
+    guest_bytes_per_pixel, intervals_intersect, mixed_overlay_plan, overlay_covers, overlay_shape,
+    plane_intersects, rect_covers_window, resolve_depth, seed_need, self_window_may_convert,
+    self_window_rect, self_window_wins, surface_tight_intersects_descriptor, tight_intervals,
 };
 use super::shader::{
     BindingShape, DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling, guest_bindings,
@@ -462,10 +462,7 @@ fn depth_only_extent(scene: &RenderScene) -> Option<(u32, u32)> {
 /// paints and samples nothing itself.
 fn scene_rasterises(scene: &RenderScene) -> bool {
     let extent = scene_extent(scene);
-    scene
-        .draws
-        .iter()
-        .any(|draw| draw_rasterises(draw, extent))
+    scene.draws.iter().any(|draw| draw_rasterises(draw, extent))
 }
 
 /// Whether one scene's depth FORCE_STORE would act: the
@@ -516,11 +513,7 @@ fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
         .iter()
         .enumerate()
         .map(|(index, scene)| {
-            let Some(target) = scene
-                .target
-                .as_ref()
-                .filter(|target| target.data_addr != 0)
-            else {
+            let Some(target) = scene.target.as_ref().filter(|target| target.data_addr != 0) else {
                 return false;
             };
             if scene.draws.is_empty() || scene_rasterises(scene) {
@@ -684,11 +677,7 @@ fn trailing_names_other(
     scene: &RenderScene,
     presented: Option<&vitars_platform::gpu::RttTarget>,
 ) -> bool {
-    let Some(target) = scene
-        .target
-        .as_ref()
-        .filter(|target| target.data_addr != 0)
-    else {
+    let Some(target) = scene.target.as_ref().filter(|target| target.data_addr != 0) else {
         return false;
     };
     !presented.is_some_and(|presented| {
@@ -784,12 +773,10 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
                 target.multisample,
                 target.msaa_downscale,
             )),
-            _ => depth_only_extent(scene)
-                .map(|(width, height)| (0, width, height, 0, false)),
+            _ => depth_only_extent(scene).map(|(width, height)| (0, width, height, 0, false)),
         };
         if scene.depth_addr != 0
-            && let Some((colour_addr, width, height, guest_mode, downscale)) =
-                writer
+            && let Some((colour_addr, width, height, guest_mode, downscale)) = writer
         {
             let extents = [
                 (width, height),
@@ -1117,14 +1104,17 @@ fn overlay_segments(
     width: u32,
     height: u32,
     row_bytes: u32,
+    desc_bpp: usize,
+    word_row: u32,
 ) -> Option<Vec<GuestSeedBytes>> {
-    if width == 0 || height == 0 || row_bytes == 0 {
+    if width == 0 || height == 0 || row_bytes == 0 || desc_bpp == 0 || word_row == 0 {
         return None;
     }
+    let tight_row = u128::from(width) * desc_bpp as u128;
     let rows: Vec<(u128, u128, u32)> = (0..height)
         .map(|y| {
             let start = u128::from(addr) + u128::from(y) * u128::from(row_bytes);
-            (start, start + u128::from(width) * 4, y)
+            (start, start + tight_row, y)
         })
         .collect();
     let (lo, hi) = (
@@ -1139,7 +1129,12 @@ fn overlay_segments(
         if !intervals_intersect(&tight, &rows) {
             continue;
         }
-        if key.format != 0 || key.width == 0 || key.height == 0 {
+        let geometry = SurfaceGeometry::new(*key)?;
+        // A descriptor texel wider than the surface's
+        // own names bytes past the seam the proven
+        // reconstruction paints; no spelling here
+        // serves it whole, so it refuses inexact.
+        if desc_bpp > 4 && desc_bpp > geometry.guest_bpp {
             return None;
         }
         // Each descriptor row meets the tight rows it
@@ -1159,15 +1154,12 @@ fn overlay_segments(
                 if seg_end <= seg_start {
                     continue;
                 }
-                let dst = usize::try_from(
-                    u128::from(y) * u128::from(width) * 4 + (seg_start - row_start),
-                )
-                .ok()?;
+                let dst =
+                    usize::try_from(u128::from(y) * u128::from(word_row) + (seg_start - row_start))
+                        .ok()?;
                 let src = usize::try_from(
-                    u128::from(sy) * u128::from(key.width) * 4
-                        + (seg_start
-                            - (u128::from(key.addr)
-                                + u128::from(sy) * u128::from(key.pitch_px()) * 4)),
+                    u128::from(sy) * geometry.tight
+                        + (seg_start - (u128::from(key.addr) + u128::from(sy) * geometry.pitch)),
                 )
                 .ok()?;
                 let len = usize::try_from(seg_end - seg_start).ok()?;
@@ -1195,6 +1187,67 @@ fn overlay_segments(
         });
     }
     Some(groups)
+}
+
+/// One clear colour as the target format's own guest
+/// texel bytes, quantised as the attachment store
+/// quantises it: the self window's clear start stands
+/// in these bytes whole. Formats no window converts
+/// answer the plain word.
+fn encode_clear_texel(format: u32, clear: [f32; 4]) -> [u8; 8] {
+    let lane = |value: f32, max: f32| (value.clamp(0.0, 1.0) * max).round() as u32;
+    let mut out = [0u8; 8];
+    match format {
+        // Packed 5-6-5 in the low word.
+        0x3000_0000 => {
+            let word =
+                lane(clear[0], 31.0) | (lane(clear[1], 63.0) << 5) | (lane(clear[2], 31.0) << 11);
+            out[..2].copy_from_slice(&(word as u16).to_le_bytes());
+        }
+        // Alpha alone, then the single lanes.
+        0x8090_0000 => out[0] = lane(clear[3], 255.0) as u8,
+        0x8080_0000 => out[0] = lane(clear[0], 255.0) as u8,
+        0xF000_0000 => {
+            let half = vitars_platform::gpu::f32_to_half(clear[0]);
+            out[..2].copy_from_slice(&half.to_le_bytes());
+        }
+        // F11F11F10 small float lanes in one word.
+        0x2100_0000 => {
+            let small = |value: f32, mant_bits: u32| -> u32 {
+                if value.is_nan() || value <= 0.0 {
+                    return 0;
+                }
+                let bits = value.to_bits();
+                let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+                let mant = bits & 0x7f_ffff;
+                if exp <= 0 {
+                    let shift = (1 - exp) as u32 + (23 - mant_bits);
+                    if shift >= 25 {
+                        return 0;
+                    }
+                    let full = mant | 0x80_0000;
+                    return (full + (1 << (shift - 1))) >> shift;
+                }
+                if exp >= 31 {
+                    return (31 << mant_bits) | ((1 << mant_bits) - 1);
+                }
+                let shift = 23 - mant_bits;
+                let rounded = mant + (1 << (shift - 1));
+                if rounded >> 23 != 0 {
+                    return ((exp as u32 + 1) << mant_bits).min(31 << mant_bits);
+                }
+                ((exp as u32) << mant_bits) | (rounded >> shift)
+            };
+            let word = small(clear[0], 6) | (small(clear[1], 6) << 11) | (small(clear[2], 5) << 22);
+            out[..4].copy_from_slice(&word.to_le_bytes());
+        }
+        _ => {
+            for (index, value) in clear.iter().enumerate() {
+                out[index] = lane(*value, 255.0) as u8;
+            }
+        }
+    }
+    out
 }
 
 /// The guest recorder: the device-owning recorder beside
@@ -1663,8 +1716,7 @@ impl GuestRecorder {
             .zip(&colour_read)
             .map(|((scene, retain), read)| chain_pass(scene, *retain, *read))
             .collect();
-        let drawn: Vec<bool> =
-            passes.iter().map(|pass| pass.records()).collect();
+        let drawn: Vec<bool> = passes.iter().map(|pass| pass.records()).collect();
         // The presented pass is the last recording pass
         // naming a colour surface; a clear pass records
         // only where a later pass reads it, so it never
@@ -2267,9 +2319,7 @@ impl GuestRecorder {
         // before either, so nothing it sampled dies or
         // changes under it.
         self.wait_presented()?;
-        let plan = match self
-            .plan_scene(scene, clear, in_chain, false, false, None, false)
-        {
+        let plan = match self.plan_scene(scene, clear, in_chain, false, false, None, false) {
             Ok(plan) => plan,
             Err(why) => {
                 // Placements a refused plan made rewind with
@@ -2302,11 +2352,14 @@ impl GuestRecorder {
             self.frames.note_allocation(slot);
         }
         let draws = plan.draws.len() as u64;
-        let outcome = self.recorder.submit_guest(plan, readback, false).and_then(|flight| {
-            self.recorder
-                .finish_guest(flight)
-                .map(|(mut harvested, _wait)| harvested.remove(0))
-        });
+        let outcome = self
+            .recorder
+            .submit_guest(plan, readback, false)
+            .and_then(|flight| {
+                self.recorder
+                    .finish_guest(flight)
+                    .map(|(mut harvested, _wait)| harvested.remove(0))
+            });
         match outcome {
             Ok((pixels, _depth)) => {
                 // The recorder waited its fence, so the slot
@@ -2661,14 +2714,46 @@ impl GuestRecorder {
         let mut seed_crops: Vec<GuestTextureCrop> = Vec::new();
         let mut seed_bytes: Vec<GuestSeedBytes> = Vec::new();
         let mut seed_zero = false;
+        let mut seed_decode: Option<GuestSeedDecode> = None;
         if in_chain && retain_colour {
             let earlier = self.recorder.guest_chain_colour_keys();
-            if seed_need(colour_key, &earlier) == SeedNeed::Required && colour_key.format != 0 {
-                return Err(unsupported(
-                    "overlay seed over a non-plain retained surface",
-                ));
-            }
             if seed_need(colour_key, &earlier) == SeedNeed::Required {
+                // The target spelled as its own descriptor:
+                // the shared colour-format table names the
+                // base and selector its guest bytes decode
+                // through, exact or no seed at all - a seed
+                // read through an inexact mapping would
+                // load the wrong channels, as the proven
+                // chain refuses it under ChainShape.
+                let guest_bpp = guest_bytes_per_pixel(colour_key.format);
+                let (tex_format, exact) =
+                    vitars_platform::gpu::color_format_to_texture_format(colour_key.format);
+                let base_format = (tex_format >> 24) & 0xff;
+                let selector = (tex_format >> 12) & 0x7;
+                let decode = match (colour_key.format, guest_bpp) {
+                    (0, Some(_)) => None,
+                    (_, Some(_)) if colour_kind.is_raw64() => Some(GuestSeedDecode::Raw64),
+                    (_, Some(bpp))
+                        if exact
+                            && descriptor_bytes(base_format) == Some(bpp)
+                            && retained_spelling(base_format, selector << 12).is_some() =>
+                    {
+                        Some(GuestSeedDecode::Convert {
+                            base_format,
+                            selector,
+                        })
+                    }
+                    _ => {
+                        return Err(GuestError::Refused {
+                            reason: IneligibleReason::ChainShape,
+                            detail: format!(
+                                "required overlay seed unavailable target {:#x} {}x{} stride {}",
+                                target_addr, width, height, stride_px
+                            ),
+                        });
+                    }
+                };
+                let guest_bpp = guest_bpp.unwrap_or(4);
                 let descriptor = SampleDescriptor {
                     addr: target_addr,
                     width: colour_key.width,
@@ -2678,10 +2763,14 @@ impl GuestRecorder {
                     planar_yuv: false,
                     raw_identity: true,
                     supported: true,
-                    row_bytes: colour_key.pitch_px().saturating_mul(4),
-                    base_format: 0x0c,
-                    selector: 0,
-                    seam_bytes: 4,
+                    row_bytes: colour_key.pitch_px().saturating_mul(guest_bpp as u32),
+                    base_format: if colour_key.format == 0 {
+                        0x0c
+                    } else {
+                        base_format
+                    },
+                    selector: if colour_key.format == 0 { 0 } else { selector },
+                    seam_bytes: guest_bpp,
                     seam: Seam::Byte,
                     gamma: false,
                     mips: false,
@@ -2690,21 +2779,24 @@ impl GuestRecorder {
                 };
                 let covered = overlay_shape(&descriptor, &earlier)
                     .is_some_and(|shape| overlay_covers(&shape, &earlier, &[]));
-                let crops = covered
-                    .then(|| {
-                        overlay_crops(
-                            &earlier,
-                            target_addr,
-                            colour_key.width,
-                            colour_key.height,
-                            descriptor.row_bytes,
-                        )
-                    })
-                    .flatten();
-                // The exact surface's own spelling stands
-                // identity in the picture it names, which
-                // already holds it whole; the neighbours
-                // over it paint in record order.
+                // Plain pictures take crops where they spell
+                // the overlay whole; a non-plain picture
+                // always stands in guest bytes, decoded
+                // into the attachment whole, the exact
+                // surface under its neighbours included -
+                // its own bytes encode and decode as the
+                // proven CPU seed quantises them.
+                let crops = if decode.is_none() && covered {
+                    overlay_crops(
+                        &earlier,
+                        target_addr,
+                        colour_key.width,
+                        colour_key.height,
+                        descriptor.row_bytes,
+                    )
+                } else {
+                    None
+                };
                 match crops {
                     Some(crops) => {
                         seed_zero = !crops_cover(colour_key.width, colour_key.height, &crops);
@@ -2714,6 +2806,7 @@ impl GuestRecorder {
                             .collect();
                     }
                     None => {
+                        let word_row = (colour_key.width * guest_bpp as u32).div_ceil(4) * 4;
                         let groups = covered
                             .then(|| {
                                 overlay_segments(
@@ -2722,6 +2815,8 @@ impl GuestRecorder {
                                     colour_key.width,
                                     colour_key.height,
                                     descriptor.row_bytes,
+                                    guest_bpp,
+                                    word_row,
                                 )
                             })
                             .flatten();
@@ -2734,12 +2829,21 @@ impl GuestRecorder {
                                 ),
                             });
                         };
-                        seed_zero =
-                            !byte_segments_cover(colour_key.width, colour_key.height, &groups);
-                        seed_bytes = groups
-                            .into_iter()
-                            .filter(|group| group.key != colour_key)
-                            .collect();
+                        seed_zero = !byte_segments_cover(
+                            colour_key.width * guest_bpp as u32,
+                            word_row,
+                            colour_key.height,
+                            &groups,
+                        );
+                        seed_bytes = if decode.is_some() {
+                            groups
+                        } else {
+                            groups
+                                .into_iter()
+                                .filter(|group| group.key != colour_key)
+                                .collect()
+                        };
+                        seed_decode = decode;
                     }
                 }
                 load_colour = true;
@@ -3072,6 +3176,7 @@ impl GuestRecorder {
             seed_crops,
             seed_bytes,
             seed_zero,
+            seed_decode,
             dest_input,
             plane_ranges: ranges.depth,
             depth: (!depthless).then_some(GuestDepthPlan {
@@ -3109,8 +3214,7 @@ impl GuestRecorder {
         anisotropy: u32,
     ) -> Result<GuestTexturePlan, GuestError> {
         let features = self.recorder.upload_format_features(shape.format);
-        let linear =
-            filter_linear(descriptor, shape.levels) && features.filter_linear;
+        let linear = filter_linear(descriptor, shape.levels) && features.filter_linear;
         judge_format(
             linear,
             features,
@@ -3222,8 +3326,8 @@ impl GuestRecorder {
         // proven chain refuses it; a plane only an
         // earlier chain stored claims nothing inexact,
         // so a captured upload over it stands whole.
-        let float_plane = tex.texel == TexelSeam::Rgba16Float
-            && matches!(tex.base_format, 0x12 | 0x13);
+        let float_plane =
+            tex.texel == TexelSeam::Rgba16Float && matches!(tex.base_format, 0x12 | 0x13);
         let desc_bpp = descriptor_bytes(tex.base_format).unwrap_or(4);
         let tight_row = u64::from(tex.width).saturating_mul(desc_bpp as u64);
         // The guest bytes the descriptor names whole:
@@ -3433,9 +3537,19 @@ impl GuestRecorder {
             spelling,
             Some(RetainedSpelling::Convert { base_format, .. }) if convert_is_wide(base_format)
         );
+        // A non-plain target's window stands in its own
+        // guest texel width whole: the descriptor's
+        // texels are the target's, its rows walk the
+        // target's guest pitch, and the rectangle stands
+        // inside the stored extent - the same exact
+        // spelling the plain window takes at four bytes.
+        // A descriptor at another width over the target
+        // (rgba8 over packed rows) names no window and
+        // refuses named below, as the proven chain
+        // refuses it; a raw target converts no window.
+        let own_guest_bpp = guest_bytes_per_pixel(own.format).unwrap_or(4);
         let self_shape = !ranges.depth_only
-            && ranges.colour_kind == ColourKind::Unorm8
-            && desc_bpp == 4
+            && desc_bpp == own_guest_bpp
             && (tex.texel == TexelSeam::Rgba8
                 || (wide_convert && tex.texel == TexelSeam::Rgba16Float))
             && spelling.is_some()
@@ -3448,16 +3562,42 @@ impl GuestRecorder {
                 cube_sampler,
                 ranges.colour_kind,
             );
+        let self_rect_of = |addr: u32, width: u32, height: u32, row_bytes: u32| {
+            if own.format == 0 {
+                return self_window_rect(addr, width, height, row_bytes, &own);
+            }
+            // The descriptor's rows walk the target's
+            // pitch at the seam's texel width: a wide
+            // spelling's rows stand four bytes a texel
+            // in guest space however wide its texels
+            // decode, as the proven window prices them.
+            let pitch = u64::from(own.pitch_px()) * own_guest_bpp as u64;
+            let seam_pitch = u64::from(own.pitch_px()) * desc_bpp.min(4) as u64;
+            if width == 0 || height == 0 || u64::from(row_bytes) != seam_pitch {
+                return None;
+            }
+            let offset = u64::from(addr.checked_sub(own.addr)?);
+            if !offset.is_multiple_of(own_guest_bpp as u64) {
+                return None;
+            }
+            let x = (offset % pitch) / own_guest_bpp as u64;
+            let y = offset / pitch;
+            if x + u64::from(width) > u64::from(own.width)
+                || y + u64::from(height) > u64::from(own.height)
+            {
+                return None;
+            }
+            Some((x as u32, y as u32))
+        };
         let self_rect = if self_shape && (tex.levels == 1 || tex.texel != TexelSeam::Rgba8) {
-            self_window_rect(tex.data_addr, tex.width, tex.height, tex.row_bytes, &own)
+            self_rect_of(tex.data_addr, tex.width, tex.height, tex.row_bytes)
         } else {
             None
         };
         let self_mip_refusal = self_shape
             && tex.levels > 1
             && tex.texel == TexelSeam::Rgba8
-            && self_window_rect(tex.data_addr, tex.width, tex.height, tex.row_bytes, &own)
-                .is_some();
+            && self_rect_of(tex.data_addr, tex.width, tex.height, tex.row_bytes).is_some();
         let self_written = self_rect.is_some_and(|(x, y)| {
             self_read
                 .written
@@ -3518,8 +3658,7 @@ impl GuestRecorder {
                 .guest_depth_sample(tex.data_addr, tex.width, tex.height, spelling.stencil_plane)
         {
             if written || tex.guest_bytes_unwritten {
-                let texture_bytes =
-                    u64::from(tex.row_bytes).saturating_mul(u64::from(tex.height));
+                let texture_bytes = u64::from(tex.row_bytes).saturating_mul(u64::from(tex.height));
                 let other_plane = ranges.depth[usize::from(!spelling.stencil_plane)].0;
                 let colour_overlaps = u64::from(tex.data_addr)
                     < u64::from(ranges.colour.0).saturating_add(ranges.colour.1)
@@ -3668,10 +3807,7 @@ impl GuestRecorder {
                 .saturating_mul(u64::from(tex.row_bytes))
                 .saturating_add(
                     u64::from(raw_width)
-                        * if matches!(
-                            spelling,
-                            Some(RetainedSpelling::Convert { .. })
-                        ) {
+                        * if matches!(spelling, Some(RetainedSpelling::Convert { .. })) {
                             4
                         } else {
                             tex.texel.bytes_per_texel() as u64
@@ -3882,11 +4018,14 @@ impl GuestRecorder {
         // instead, byte-shifted as guest memory lies;
         // one touching tight rows any other way makes
         // it unspellable whole, never half-copied.
-        let crops = if meeting.is_empty() || spelling.is_none() {
+        let crops = if meeting.is_empty()
+            || spelling.is_none()
+            || meeting
+                .iter()
+                .any(|key| desc_bpp > 4 && desc_bpp > guest_bytes_per_pixel(key.format).unwrap_or(4))
+        {
             None
-        } else if exact.is_some_and(|key| key != own)
-            && meeting.len() == 1
-            && injections.is_empty()
+        } else if exact.is_some_and(|key| key != own) && meeting.len() == 1 && injections.is_empty()
         {
             // The exact surface alone: no neighbour
             // stands over it, so no overlay judgement. A
@@ -3906,13 +4045,22 @@ impl GuestRecorder {
                 tex.row_bytes,
             )
         };
+        let tight_row_bytes = match spelling {
+            Some(RetainedSpelling::Convert { .. }) => tex.width.saturating_mul(desc_bpp as u32),
+            _ => tex.width.saturating_mul(4),
+        };
         let byte_groups = if crops.is_none() && !meeting.is_empty() && spelling.is_some() {
             overlay_segments(
                 &meeting,
                 tex.data_addr,
-                raw_width,
+                tex.width,
                 tex.height,
                 tex.row_bytes,
+                match spelling {
+                    Some(RetainedSpelling::Convert { .. }) => desc_bpp,
+                    _ => 4,
+                },
+                raw_width * 4,
             )
         } else {
             None
@@ -3933,12 +4081,11 @@ impl GuestRecorder {
         let grace = in_chain
             && spelling.is_some()
             && crops.as_ref().is_none_or(|crops| {
-                !crops_cover(raw_width, tex.height, crops)
-                    && !(exact.is_some() && crops.len() <= 1)
+                !crops_cover(raw_width, tex.height, crops) && !(exact.is_some() && crops.len() <= 1)
             })
-            && byte_groups
-                .as_ref()
-                .is_none_or(|groups| !byte_segments_cover(raw_width, tex.height, groups))
+            && byte_groups.as_ref().is_none_or(|groups| {
+                !byte_segments_cover(tight_row_bytes, raw_width * 4, tex.height, groups)
+            })
             && (crops.is_some() || byte_groups.is_some() || meeting.is_empty())
             && {
                 // Anchoring first, the cheap superset:
@@ -3961,7 +4108,9 @@ impl GuestRecorder {
                 anchored && {
                     let standing = self.recorder.guest_colour_meeting(
                         1,
-                        u64::from(tex.data_addr).saturating_add(span).saturating_sub(1),
+                        u64::from(tex.data_addr)
+                            .saturating_add(span)
+                            .saturating_sub(1),
                         tex.guest_bytes_unwritten,
                     );
                     overlay_shape(&overlay_descriptor, &standing)
@@ -3978,13 +4127,16 @@ impl GuestRecorder {
         // on that base alone. Anything else meeting a
         // surface refuses inexact rather than painting
         // stale.
-        if !injections.is_empty() && crops.as_ref().is_none_or(|crops| crops.is_empty()) {
-            // The plane bytes stand, but no crop spells
-            // the colour part they cross from: a byte
-            // overlay under a plane crossing refuses
-            // whole under Texture, as the proven chain
-            // refuses it, rather than patching over a
-            // base its mixed plan never spelled.
+        if !injections.is_empty()
+            && crops.as_ref().is_none_or(|crops| crops.is_empty())
+            && byte_groups.as_ref().is_none_or(|groups| groups.is_empty())
+        {
+            // The plane bytes stand, but neither a crop
+            // nor a byte overlay spells the colour part
+            // they cross from: the crossing refuses whole
+            // under Texture, as the proven chain refuses
+            // it, rather than patching over a base its
+            // mixed plan never spelled.
             return Err(plane_refusal(
                 IneligibleReason::Texture,
                 "texture samples a retained depth plane over an overlay no crop spells",
@@ -4000,6 +4152,12 @@ impl GuestRecorder {
                 return Err(plane_refusal(
                     IneligibleReason::Texture,
                     "mip-chained texture samples a window of its own target",
+                ));
+            }
+            if own.format != 0 {
+                return Err(plane_refusal(
+                    IneligibleReason::Texture,
+                    "texture samples its own non-plain target in no window spelling",
                 ));
             }
             return Err(unsupported("texture samples the scene's own target"));
@@ -4022,8 +4180,17 @@ impl GuestRecorder {
                 (None, crops, Vec::new(), true)
             }
             (_, Some(crops), _) if grace => (None, crops, Vec::new(), true),
-            (_, _, Some(groups)) if byte_segments_cover(raw_width, tex.height, &groups) => {
+            (_, _, Some(groups))
+                if byte_segments_cover(tight_row_bytes, raw_width * 4, tex.height, &groups) =>
+            {
                 (None, Vec::new(), groups, false)
+            }
+            (_, _, Some(groups)) if !injections.is_empty() => {
+                // The mixed plan proved the byte overlay,
+                // the injections and the zero grace cover
+                // the descriptor whole together, as over
+                // the crops.
+                (None, Vec::new(), groups, true)
             }
             (_, _, Some(groups)) if grace => {
                 // The grace completes the byte overlay
@@ -4061,6 +4228,12 @@ impl GuestRecorder {
                         "mip-chained texture samples a window of its own target",
                     ));
                 }
+                if meeting.iter().any(|key| key.format != 0) {
+                    return Err(plane_refusal(
+                        IneligibleReason::Texture,
+                        "texture meets a retained non-plain surface inexactly",
+                    ));
+                }
                 return Err(unsupported("texture meets a retained surface inexactly"));
             }
         };
@@ -4073,8 +4246,7 @@ impl GuestRecorder {
         if in_chain
             && !recycled_plane
             && injections.is_empty()
-            && (zero_base
-                || (source.is_none() && crops.is_empty() && overlay_bytes.is_empty()))
+            && (zero_base || (source.is_none() && crops.is_empty() && overlay_bytes.is_empty()))
             && chain_plane_claim
         {
             return Err(plane_refusal(
@@ -4129,6 +4301,9 @@ impl GuestRecorder {
         // not spell.
         let convert = matches!(spelling, Some(RetainedSpelling::Convert { .. }));
         let format = match spelling {
+            Some(RetainedSpelling::Convert {
+                base_format: 0x1e, ..
+            }) => UploadFormat::Rg32Float,
             Some(RetainedSpelling::Convert { .. }) if wide_convert => UploadFormat::Rgba16Float,
             Some(RetainedSpelling::Convert { .. }) if tex.gamma => UploadFormat::Rgba8Srgb,
             Some(RetainedSpelling::Convert { .. }) => UploadFormat::Rgba8Unorm,
@@ -4155,8 +4330,7 @@ impl GuestRecorder {
             ));
         }
         if source.is_none() {
-            let linear =
-                filter_linear(&descriptor, levels) && features.filter_linear;
+            let linear = filter_linear(&descriptor, levels) && features.filter_linear;
             judge_format(
                 linear,
                 features,
@@ -4261,8 +4435,18 @@ impl GuestRecorder {
         source: SelfWindowSource,
         ranges: WindowRanges,
     ) -> Result<GuestTexturePlan, GuestError> {
+        let own = ranges.own;
+        let guest_bpp = guest_bytes_per_pixel(own.format).unwrap_or(4);
+        let desc_bpp = descriptor_bytes(tex.base_format).unwrap_or(4);
+        let raw_width = (tex.width * desc_bpp as u32).div_ceil(4).max(1);
+        // A plain window copies its rectangle whole; a
+        // non-plain window paints the attachment's guest
+        // bytes over the descriptor's tight rows through
+        // the byte overlay, the attachment itself the
+        // one group, so the decode spells them as it
+        // spells a retained surface's.
         let crop = GuestTextureCrop {
-            key: ranges.own,
+            key: own,
             src_x: rect.0,
             src_y: rect.1,
             dst_x: 0,
@@ -4270,25 +4454,49 @@ impl GuestRecorder {
             width: tex.width,
             height: tex.height,
         };
-        let (crops, texels, self_live) = match source {
-            SelfWindowSource::Live => (vec![crop], Vec::new(), true),
-            SelfWindowSource::Start if ranges.load_colour => (vec![crop], Vec::new(), false),
+        let overlay = vec![GuestSeedBytes {
+            key: own,
+            segments: (0..tex.height)
+                .map(|y| {
+                    (
+                        (y * raw_width * 4) as usize,
+                        ((rect.1 + y) * own.width + rect.0) as usize * guest_bpp,
+                        tex.width as usize * desc_bpp,
+                    )
+                })
+                .collect(),
+        }];
+        let (crops, overlay_bytes, texels, self_live) = match source {
+            SelfWindowSource::Live if own.format == 0 => (vec![crop], Vec::new(), Vec::new(), true),
+            SelfWindowSource::Live => (Vec::new(), overlay, Vec::new(), true),
+            SelfWindowSource::Start if ranges.load_colour && own.format == 0 => {
+                (vec![crop], Vec::new(), Vec::new(), false)
+            }
+            SelfWindowSource::Start if ranges.load_colour => {
+                (Vec::new(), overlay, Vec::new(), false)
+            }
             SelfWindowSource::Start => {
-                // The clear stands as one guest word a
-                // texel whatever seam the descriptor
-                // carries: the spelling then routes or
-                // decodes those words whole.
-                let clear: [u8; 4] = ranges
-                    .clear
-                    .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
-                let words = tex.width as usize * tex.height as usize;
+                // The clear stands as the target's own
+                // guest texel repeated over the window's
+                // tight rows, word padding zero: the
+                // spelling then routes or decodes those
+                // bytes whole, as the proven window
+                // converts the clear attachment.
+                let texel = encode_clear_texel(own.format, ranges.clear);
+                let mut bytes = vec![0u8; raw_width as usize * tex.height as usize * 4];
+                for y in 0..tex.height as usize {
+                    for x in 0..tex.width as usize {
+                        let at = y * raw_width as usize * 4 + x * desc_bpp;
+                        bytes[at..at + desc_bpp].copy_from_slice(&texel[..desc_bpp]);
+                    }
+                }
                 self.staging
-                    .place(words * 4, 4)
+                    .place(bytes.len(), 4)
                     .map_err(|refusal| GuestError::Refused {
                         reason: refusal.reason,
                         detail: format!("staging detail {}", refusal.detail),
                     })?;
-                (Vec::new(), clear.repeat(words), false)
+                (Vec::new(), Vec::new(), bytes, false)
             }
         };
         // Gamma reads the window through the sRGB
@@ -4297,6 +4505,9 @@ impl GuestRecorder {
         // both; the sampler filters where the format
         // carries it on this device.
         let format = match spelling {
+            Some(RetainedSpelling::Convert {
+                base_format: 0x1e, ..
+            }) => UploadFormat::Rg32Float,
             Some(RetainedSpelling::Convert { base_format, .. }) if convert_is_wide(base_format) => {
                 UploadFormat::Rgba16Float
             }
@@ -4315,7 +4526,7 @@ impl GuestRecorder {
             ),
             source: None,
             crops,
-            overlay_bytes: Vec::new(),
+            overlay_bytes,
             retained: spelling,
             injections: Vec::new(),
             self_live,
@@ -4352,8 +4563,7 @@ impl GuestRecorder {
             if sampler.raw || (!sampler.cube && sampler.coords > 2) {
                 return Err(unsupported("sampler is not a plain 2D sampler"));
             }
-            let Some(texture) = bound.iter().find(|texture| texture.unit == sampler.unit)
-            else {
+            let Some(texture) = bound.iter().find(|texture| texture.unit == sampler.unit) else {
                 return Err(unsupported("declared sampler has no bound texture"));
             };
             plans.push(self.plan_texture(texture, sampler.cube, ranges, in_chain, self_read)?);
@@ -4624,14 +4834,15 @@ impl GuestRecorder {
                         // longer than its declared or
                         // per-draw window clips here, row by
                         // row, a clipped texel refusing.
-                        let pitch = u64::from(copy.row_pitch_px) * 4;
+                        let guest_bpp = guest_bytes_per_pixel(key.format).unwrap_or(4) as u64;
+                        let pitch = u64::from(copy.row_pitch_px) * guest_bpp;
                         for row in 0..copy.rows {
                             let start = copy.dst + u64::from(row) * pitch;
-                            let end = (start + u64::from(copy.width) * 4).min(packed);
+                            let end = (start + u64::from(copy.width) * guest_bpp).min(packed);
                             if start >= end {
                                 continue;
                             }
-                            if (end - start) % 4 != 0 || (data + start) % 4 != 0 {
+                            if !(end - start).is_multiple_of(guest_bpp) || !(data + start).is_multiple_of(4) {
                                 return Err(GuestError::Refused {
                                     reason: IneligibleReason::MemoryWindow,
                                     detail: format!(
@@ -4645,7 +4856,7 @@ impl GuestRecorder {
                                 stage,
                                 x: copy.x,
                                 y: copy.y + row,
-                                width: ((end - start) / 4) as u32,
+                                width: ((end - start) / guest_bpp) as u32,
                                 rows: 1,
                                 dst: data + start,
                                 row_pitch_px: copy.row_pitch_px,

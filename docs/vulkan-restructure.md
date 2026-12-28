@@ -3415,3 +3415,49 @@ the presented entry at the chain finish; no file
 deleted. Speed gain zero on a phone until it runs
 there, download no. Swap gate: 0 pass, 8 partial,
 2 blocked.
+
+Non-plain retained interactions now draw where the
+proven chain draws them. One guest-byte
+reconstruction serves them whole: a retained
+surface's attachment texels encode back to its
+guest bytes at its own texel width - packed, float,
+raw, alpha and single-lane kinds alike - paint over
+the descriptor's or target's tight rows in record
+order through the byte overlay, and decode through
+the descriptor's spelling or the target format's
+own exact spelling into the picture. The overlay
+seed composes into and out of every kind that way,
+the exact surface under its neighbours included,
+an inexact target mapping or a seed the overlay
+does not cover refusing ChainShape whole; exact and
+overlay samples over a non-plain surface decode in
+its own spelling or a foreign one, a window past
+the coverage refusing Texture; a self window of a
+non-plain target converts live in the split, loaded
+in the prerender half, or from the clear encoded as
+the target's own texel, another texel width over
+the target and a raw target refusing Texture; a
+memory window fills from a raw surface's words
+whole and into a non-plain target, every other
+non-plain source refusing MemoryWindow; and mixed
+plane injection patches over the non-plain colour
+reconstruction in word rows whole. Pixel-exact and
+refusal-exact on lavapipe against the proven chain
+for every seed pairing spelled, exact, foreign and
+offset samples, self windows, window fills and
+mixed crossings above. What remains named: a cube
+claim over a compressed or mip-chained descriptor,
+a superseded surface, or a retained surface in a
+single scene stands uncompared, beside extraction
+undecided, the refusal detail word, a repeated
+clip assignment, precedence and multi-draw order,
+and CPU materialisation. Full vitars-gpu suite 873
+passed, 87 ignored; Clippy vitars-gpu --all-targets
+clean with -D warnings, workspace Clippy blocked
+locally by the Dynarmic pin and Boost setup.
+Organisation: no new file, the reconstruction
+standing in the byte overlay and conversion beside
+the plain spellings they generalise; no file
+deleted. Speed gain zero on a phone until it runs
+there, download no. Swap gate: 0 pass, 8 partial,
+2 blocked.

@@ -291,12 +291,17 @@ impl Recorder {
         if self.guest_surfaces.colour.is_empty() || bytes == 0 {
             return Ok(Vec::new());
         }
-        if let Some(surface) = self
-            .guest_surfaces
-            .colour
-            .iter()
-            .find(|surface| surface.key.format != 0 && surface.key.overlaps_range(addr, bytes))
-        {
+        // A raw surface's guest bytes are its image
+        // words whole, so a window fills from it as from
+        // a plain one; every other non-plain surface
+        // stores decoded texels no copy spells as guest
+        // bytes, and a window meeting one refuses, as
+        // the proven chain refuses it.
+        if let Some(surface) = self.guest_surfaces.colour.iter().find(|surface| {
+            surface.key.format != 0
+                && !surface.key.kind().is_raw64()
+                && surface.key.overlaps_range(addr, bytes)
+        }) {
             return Err(WindowRefusal {
                 reason: crate::vulkan::refusal::IneligibleReason::MemoryWindow,
                 detail: format!(
@@ -305,20 +310,34 @@ impl Recorder {
                 ),
             });
         }
-        let surfaces: Vec<FillSurface> = self
+        let standing: Vec<(usize, FillSurface)> = self
             .guest_surfaces
             .colour
             .iter()
-            .map(|surface| FillSurface {
-                addr: surface.key.addr,
-                width: surface.key.width,
-                height: surface.key.height,
-                stride_px: surface.key.stride_px,
+            .enumerate()
+            .filter(|(_, surface)| surface.key.format == 0 || surface.key.kind().is_raw64())
+            .map(|(index, surface)| {
+                (
+                    index,
+                    FillSurface {
+                        addr: surface.key.addr,
+                        width: surface.key.width,
+                        height: surface.key.height,
+                        stride_px: surface.key.stride_px,
+                        guest_bpp: if surface.key.kind().is_raw64() { 8 } else { 4 },
+                    },
+                )
             })
             .collect();
+        let surfaces: Vec<FillSurface> = standing.iter().map(|&(_, surface)| surface).collect();
         Ok(judge_window_fill(addr, bytes, &surfaces)?
             .into_iter()
-            .map(|copy| (self.guest_surfaces.colour[copy.surface].key, copy))
+            .map(|copy| {
+                (
+                    self.guest_surfaces.colour[standing[copy.surface].0].key,
+                    copy,
+                )
+            })
             .collect())
     }
 
@@ -346,17 +365,16 @@ impl Recorder {
             .depth
             .iter()
             .filter(|surface| {
-                surface.written_chain == self.guest_surfaces.chain
-                    && self.guest_surfaces.chain != 0
+                surface.written_chain == self.guest_surfaces.chain && self.guest_surfaces.chain != 0
             })
             .any(|surface| {
-            surface.ranges.iter().any(|&(plane_addr, plane_bytes)| {
-                plane_addr != 0
-                    && plane_bytes > 0
-                    && u64::from(addr) < u64::from(plane_addr).saturating_add(plane_bytes)
-                    && u64::from(plane_addr) < u64::from(addr).saturating_add(bytes)
+                surface.ranges.iter().any(|&(plane_addr, plane_bytes)| {
+                    plane_addr != 0
+                        && plane_bytes > 0
+                        && u64::from(addr) < u64::from(plane_addr).saturating_add(plane_bytes)
+                        && u64::from(plane_addr) < u64::from(addr).saturating_add(bytes)
+                })
             })
-        })
     }
 
     /// The mixed byte space standing over a descriptor:
@@ -389,8 +407,7 @@ impl Recorder {
             ordered.push((written, false, ByteWriter::Colour(index)));
         }
         for surface in self.guest_surfaces.depth.iter().filter(|surface| {
-            surface.written_chain == self.guest_surfaces.chain
-                && self.guest_surfaces.chain != 0
+            surface.written_chain == self.guest_surfaces.chain && self.guest_surfaces.chain != 0
         }) {
             ordered.push((
                 surface.written,
@@ -843,9 +860,11 @@ impl Recorder {
         // chain may still name; a guest store adopts
         // the newest surface at its key whole, a sampled
         // one included, and commit promotes it.
-        if let Some(at) = self.guest_surfaces.depth.iter().rposition(|surface| {
-            surface.key == key && (!depth.sample_store || surface.sample_only)
-        }) {
+        if let Some(at) =
+            self.guest_surfaces.depth.iter().rposition(|surface| {
+                surface.key == key && (!depth.sample_store || surface.sample_only)
+            })
+        {
             self.guest_surfaces.depth[at].stencil_addr = depth.stencil_addr;
             self.guest_surfaces.depth[at].writer = depth.writer;
             self.guest_surfaces.depth[at].ranges = depth.ranges;
@@ -1303,11 +1322,7 @@ impl Recorder {
         // it, which planning refuses, so the two never
         // name one surface.
         for draw in &plan.draws {
-            for texture in draw
-                .fragment_textures
-                .iter()
-                .chain(&draw.vertex_textures)
-            {
+            for texture in draw.fragment_textures.iter().chain(&draw.vertex_textures) {
                 for key in texture.retained_keys() {
                     if let Some(surface) = self
                         .guest_surfaces
@@ -1327,32 +1342,19 @@ impl Recorder {
         // restates the layout where it also loaded or
         // stored the surface.
         for draw in &plan.draws {
-            for texture in draw
-                .fragment_textures
-                .iter()
-                .chain(&draw.vertex_textures)
-            {
+            for texture in draw.fragment_textures.iter().chain(&draw.vertex_textures) {
                 if let Some(sample) = texture.depth
-                    && let Some(surface) = self
-                        .guest_surfaces
-                        .depth
-                        .iter_mut()
-                        .rev()
-                        .find(|surface| {
-                            surface.key == sample.key
-                                && surface.sample_only == sample.sample_only
+                    && let Some(surface) =
+                        self.guest_surfaces.depth.iter_mut().rev().find(|surface| {
+                            surface.key == sample.key && surface.sample_only == sample.sample_only
                         })
                 {
                     surface.layout = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
                     surface.last_used = sequence;
                 }
                 for injection in &texture.injections {
-                    if let Some(surface) = self
-                        .guest_surfaces
-                        .depth
-                        .iter_mut()
-                        .rev()
-                        .find(|surface| {
+                    if let Some(surface) =
+                        self.guest_surfaces.depth.iter_mut().rev().find(|surface| {
                             surface.key == injection.key
                                 && surface.sample_only == injection.sample_only
                         })
@@ -1401,8 +1403,9 @@ impl Recorder {
             self.guest_surfaces.colour.push(surface);
         }
         if let Some(depth) = plan.depth {
-            if let Some(load) =
-                depth.load.filter(|_| depth.load_served && depth.load != depth.store)
+            if let Some(load) = depth
+                .load
+                .filter(|_| depth.load_served && depth.load != depth.store)
                 && let Some(surface) = self
                     .guest_surfaces
                     .depth
@@ -1426,13 +1429,12 @@ impl Recorder {
                 // keeps its own ending with the chain.
                 surface.sample_only = depth.sample_store;
                 surface.written_chain = self.guest_surfaces.chain;
-                surface.layout = if !depth.sample_store
-                    && (depth.load == depth.store || depth.load.is_none())
-                {
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                } else {
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL
-                };
+                surface.layout =
+                    if !depth.sample_store && (depth.load == depth.store || depth.load.is_none()) {
+                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                    } else {
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL
+                    };
                 surface.last_used = sequence;
                 surface.written = sequence;
                 self.guest_surfaces.depth.push(surface);
@@ -1496,8 +1498,7 @@ impl Recorder {
             .iter()
             .enumerate()
             .filter(|(_, surface)| {
-                Some(surface.key) != keep_colour
-                    && sequence.saturating_sub(surface.last_used) > ttl
+                Some(surface.key) != keep_colour && sequence.saturating_sub(surface.last_used) > ttl
             })
             .map(|(at, _)| at)
             .collect();

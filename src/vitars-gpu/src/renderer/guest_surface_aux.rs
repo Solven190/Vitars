@@ -28,8 +28,7 @@ use super::super::msaa::{
 };
 use super::super::state::ColourKind;
 use super::super::texture::{
-    DepthSpelling, colour_patch_wgsl, convert_is_wide, depth_convert_wgsl, plane_patch_wgsl,
-    retained_convert_wgsl,
+    DepthSpelling, colour_patch_wgsl, depth_convert_wgsl, plane_patch_wgsl, retained_convert_wgsl,
 };
 use super::{Recorder, RecorderError, colour_format};
 
@@ -50,6 +49,10 @@ pub(super) enum AuxKind {
     Convert {
         base_format: u32,
         selector: u32,
+        /// The decode writes float lanes whole (a wide
+        /// sample, a float seed) rather than the byte
+        /// reduction a byte attachment or sample takes.
+        float_output: bool,
     },
     /// A retained plane converted exact: its spelling,
     /// the source sample count and stored-grid
@@ -104,7 +107,7 @@ pub(super) struct AuxDraw {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PatchKind {
     Plane { guest_format: u32, stencil: bool },
-    Colour,
+    Colour { format: u32, kind: ColourKind },
 }
 
 /// One cached patch compute pipeline, by its kind.
@@ -145,9 +148,12 @@ impl Recorder {
         // writes the plain byte spelling.
         let format = match kind {
             AuxKind::Seed { colour, .. } | AuxKind::Expand { colour } => colour_format(colour),
-            AuxKind::Convert { base_format, .. } if convert_is_wide(base_format) => {
-                vk::Format::R16G16B16A16_SFLOAT
-            }
+            AuxKind::Convert {
+                float_output: true, ..
+            } => vk::Format::R16G16B16A16_SFLOAT,
+            AuxKind::Convert {
+                base_format: 0x1e, ..
+            } => vk::Format::R32G32_SFLOAT,
             _ => super::FORMAT,
         };
         let colour_ref = [vk::AttachmentReference {
@@ -202,7 +208,8 @@ impl Recorder {
             AuxKind::Convert {
                 base_format,
                 selector,
-            } => retained_convert_wgsl(base_format, selector),
+                float_output,
+            } => retained_convert_wgsl(base_format, selector, float_output),
             AuxKind::DepthConvert {
                 spelling,
                 samples: source_samples,
@@ -593,7 +600,7 @@ impl Recorder {
         {
             Some(at) => at,
             None => {
-                if self.guest_surfaces.patch_pipelines.len() >= 32 {
+                if self.guest_surfaces.patch_pipelines.len() >= 96 {
                     return Err(RecorderError::Refused(super::PlanRefusal::GuestShape));
                 }
                 let built = self.build_patch_pipeline(kind)?;
@@ -633,7 +640,7 @@ impl Recorder {
         }
         let source_layout = match kind {
             PatchKind::Plane { .. } => vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-            PatchKind::Colour => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            PatchKind::Colour { .. } => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         };
         for &(binding, view) in sources {
             let image_info = [vk::DescriptorImageInfo::default()
@@ -664,7 +671,7 @@ impl Recorder {
                 guest_format,
                 stencil,
             } => (guest_format, stencil),
-            PatchKind::Colour => (0, false),
+            PatchKind::Colour { .. } => (0, false),
         };
         let mut bindings = vec![
             vk::DescriptorSetLayoutBinding::default()
@@ -717,7 +724,7 @@ impl Recorder {
         let built = (|| -> Result<vk::Pipeline, RecorderError> {
             let wgsl = match kind {
                 PatchKind::Plane { .. } => plane_patch_wgsl(guest_format, stencil),
-                PatchKind::Colour => colour_patch_wgsl().to_string(),
+                PatchKind::Colour { format, kind } => colour_patch_wgsl(format, kind),
             };
             let words = super::spirv(&wgsl, naga::ShaderStage::Compute, "cs")?;
             let module = unsafe {

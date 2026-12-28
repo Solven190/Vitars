@@ -474,8 +474,8 @@ impl Recorder {
         }?;
         let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
         let android_loader = ash::khr::android_surface::Instance::new(&entry, &instance);
-        let create_info = vk::AndroidSurfaceCreateInfoKHR::default()
-            .window(window.cast::<vk::ANativeWindow>());
+        let create_info =
+            vk::AndroidSurfaceCreateInfoKHR::default().window(window.cast::<vk::ANativeWindow>());
         // SAFETY: window is the caller's live
         // ANativeWindow reference, and create_info
         // outlives the call.
@@ -558,16 +558,14 @@ impl Recorder {
                 let shared = queues
                     .iter()
                     .any(|family| family.graphics && family.present && family.queue_count > 0);
-                let offered = unsafe {
-                    instance.enumerate_device_extension_properties(*physical)
-                }
-                .map(|offered| {
-                    offered.iter().any(|property| {
-                        property.extension_name_as_c_str().unwrap_or(c"")
-                            == vk::KHR_SWAPCHAIN_NAME
+                let offered = unsafe { instance.enumerate_device_extension_properties(*physical) }
+                    .map(|offered| {
+                        offered.iter().any(|property| {
+                            property.extension_name_as_c_str().unwrap_or(c"")
+                                == vk::KHR_SWAPCHAIN_NAME
+                        })
                     })
-                })
-                .unwrap_or(false);
+                    .unwrap_or(false);
                 if !shared || !offered {
                     for family in &mut queues {
                         family.graphics = false;
@@ -1900,9 +1898,9 @@ mod present_swapchain;
 
 pub use guest_pass::{
     GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
-    GuestScenePlan, GuestSeedBytes, GuestTextureCrop, GuestTexturePlan, GuestWindowFill,
-    MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS, byte_segments_cover, crops_cover,
-    judge_guest_plan,
+    GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop, GuestTexturePlan,
+    GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS, byte_segments_cover,
+    crops_cover, judge_guest_plan,
 };
 pub use guest_record::{GuestChainRecording, GuestFlight};
 

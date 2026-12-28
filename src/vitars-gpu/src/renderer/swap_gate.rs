@@ -402,13 +402,22 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    composes, reformats at the same extent \
                    without seeding, reads its destination \
                    and presents or keeps its bytes exact \
-                   against the proven chain",
-        owed: "the rest of the guest shape: a seed, overlay \
-               or exact sample over a packed, float or raw64 \
-               retained surface, a self window or \
-               memory-window fill over a non-plain target, \
-               mixed plane injection over a non-plain colour \
-               reconstruction, and a cube claim over a \
+                   against the proven chain; a seed, \
+                   overlay or exact sample over a packed, \
+                   float, raw64, alpha or single-lane \
+                   retained surface reconstructs its guest \
+                   bytes whole and decodes them through \
+                   the descriptor or the target's own \
+                   spelling, a self window of a non-plain \
+                   target converts live, loaded or from \
+                   the clear, a memory window fills from \
+                   a raw surface and into a non-plain \
+                   target, and mixed plane injection \
+                   patches over a non-plain colour \
+                   reconstruction, pixel-exact and \
+                   refusal-exact against the proven \
+                   chain for every shape spelled",
+        owed: "the rest of the guest shape: a cube claim over a \
                compressed or mip-chained descriptor, a \
                superseded surface, or a retained surface in \
                a single scene uncompared; the Android frame \

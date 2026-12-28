@@ -68,6 +68,7 @@
 
 use vitars_platform::gpu::TexelSeam;
 
+use super::state::ColourKind;
 use super::vertex::Refusal;
 use crate::vulkan::refusal::IneligibleReason;
 
@@ -185,6 +186,54 @@ pub fn retained_spelling(base_format: u32, swizzle: u32) -> Option<RetainedSpell
             base_format,
             selector,
         },
+        // The packed two-byte spellings over a retained
+        // surface of any kind: the reconstruction stands
+        // in guest bytes and the decode expands the
+        // lanes the descriptor names, the four-lane
+        // packed forms under the four-lane selector, the
+        // outer-lane forms swapping at selector 1 alone,
+        // and the two-lane forms under the two-lane
+        // routing. The signed forms are wide: their
+        // lanes stand below zero whole in the float
+        // image, never clamped through the byte seam.
+        0x02 | 0x03 => RetainedSpelling::Convert {
+            base_format,
+            selector: if selector <= 3 { selector } else { 0 },
+        },
+        0x04..=0x06 => RetainedSpelling::Convert {
+            base_format,
+            selector: u32::from(selector == 1),
+        },
+        0x07 | 0x08 => RetainedSpelling::Convert {
+            base_format,
+            selector: if selector <= 5 { selector } else { 0 },
+        },
+        // The one-lane signed and float spellings beside
+        // U8 and U16, wide whole.
+        0x01 | 0x0a | 0x0b => RetainedSpelling::Convert {
+            base_format,
+            selector,
+        },
+        // The three-byte spellings, opaque, the outer
+        // lanes swapping at selector 1 alone; the signed
+        // form is wide.
+        0x98 | 0x99 => RetainedSpelling::Convert {
+            base_format,
+            selector: u32::from(selector == 1),
+        },
+        // The eight-byte spellings: four half, unorm or
+        // signed lanes under the four-lane selector, and
+        // two word lanes under the two-lane routing. The
+        // half form decodes into the float image whole;
+        // the signed form is wide.
+        0x1b..=0x1d => RetainedSpelling::Convert {
+            base_format,
+            selector: if selector <= 3 { selector } else { 0 },
+        },
+        0x1e | 0x1f => RetainedSpelling::Convert {
+            base_format,
+            selector: if selector <= 5 { selector } else { 0 },
+        },
         // The wide four-byte spellings: signed and
         // float lanes a byte image would clamp away,
         // decoded whole into the float image. The
@@ -223,7 +272,22 @@ pub fn retained_spelling(base_format: u32, swizzle: u32) -> Option<RetainedSpell
 pub fn convert_is_wide(base_format: u32) -> bool {
     matches!(
         base_format,
-        0x0d | 0x10 | 0x11 | 0x12 | 0x13 | 0x18 | 0x19 | 0x1a | 0x9a
+        0x01 | 0x06
+            | 0x08
+            | 0x0a
+            | 0x0b
+            | 0x0d
+            | 0x10
+            | 0x11
+            | 0x12
+            | 0x13
+            | 0x18
+            | 0x19
+            | 0x1a
+            | 0x1b
+            | 0x1d
+            | 0x99
+            | 0x9a
     )
 }
 
@@ -238,7 +302,9 @@ pub fn convert_is_wide(base_format: u32) -> bool {
 /// The byte lanes recover from the normalised load
 /// scaled back and rounded, which is the byte the
 /// surface held; the float lane stands whole.
-pub fn retained_convert_wgsl(base_format: u32, selector: u32) -> String {
+pub fn retained_convert_wgsl(base_format: u32, selector: u32, float_output: bool) -> String {
+    // The lane routings, byte and float spellings of the
+    // same selector tables.
     let swizzle1 = |lane: &str| match selector {
         0 => format!("vec4<u32>({lane}, 0u, 0u, 255u)"),
         1 => format!("vec4<u32>({lane}, 0u, 0u, 0u)"),
@@ -257,87 +323,27 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32) -> String {
         5 => format!("vec4<u32>({g}, {r}, 0u, 0u)"),
         _ => format!("vec4<u32>({r}, {g}, 0u, 255u)"),
     };
-    let (helper, decode) = match base_format {
-        // U2U10U10U10: three 10-bit lanes rounded to
-        // the byte under a 2-bit alpha.
-        0x0e => {
-            let ten =
-                |sh: u32| format!("u32(floor(f32((w >> {sh}u) & 0x3ffu) / 1023.0 * 255.0 + 0.5))");
-            let alpha = "((w >> 30u) & 0x3u) * 85u";
-            let decode = if selector == 1 {
-                format!("vec4<u32>({}, {}, {}, {alpha})", ten(20), ten(10), ten(0))
-            } else {
-                format!("vec4<u32>({}, {}, {}, {alpha})", ten(0), ten(10), ten(20))
-            };
-            ("", decode)
-        }
-        // U16U16: each lane quantised over its whole
-        // range, rounded half up in integer arithmetic.
-        0x0f => (
-            "",
-            swizzle2(
-                "(((w & 0xffffu) * 255u + 32767u) / 65535u)",
-                "(((w >> 16u) * 255u + 32767u) / 65535u)",
-            ),
-        ),
-        // X8U24: the stencil byte over a 24-bit depth
-        // lane rounded to the byte.
-        0x15 => {
-            let depth = "u32(floor(f32(w & 0xffffffu) / 16777215.0 * 255.0 + 0.5))";
-            let decode = if selector == 1 {
-                format!("vec4<u32>({depth}, w >> 24u, 0u, 255u)")
-            } else {
-                format!("vec4<u32>(w >> 24u, {depth}, 0u, 255u)")
-            };
-            ("", decode)
-        }
-        // U8: the byte the texel stands on in its
-        // reconstructed word, routed whole.
-        0x00 => (
-            "",
-            swizzle1("((w >> ((u32(pos.x) % 4u) * 8u)) & 0xffu)"),
-        ),
-        // U16: the halfword the texel stands on,
-        // quantised over its whole range as U16U16's
-        // lanes are.
-        0x09 => (
-            "",
-            swizzle1(
-                "((((w >> ((u32(pos.x) % 2u) * 16u)) & 0xffffu) * 255u + 32767u) / 65535u)",
-            ),
-        ),
-        // U32: one lane over its whole range, rounded
-        // half up on the fraction itself.
-        _ => (
-            "fn unorm32_byte(w: u32) -> u32 {\n\
-             \x20   let x = f32(w) / 4294967295.0 * 255.0;\n\
-             \x20   let f = floor(x);\n\
-             \x20   return u32(f) + select(0u, 1u, x - f >= 0.5);\n\
-             }\n",
-            swizzle1("unorm32_byte(w)"),
-        ),
+    let swizzle4 = |lanes: [String; 4]| {
+        let routed = match selector {
+            1 => [2, 1, 0, 3],
+            2 => [3, 2, 1, 0],
+            3 => [1, 2, 3, 0],
+            _ => [0, 1, 2, 3],
+        };
+        format!(
+            "vec4<u32>({}, {}, {}, {})",
+            lanes[routed[0]], lanes[routed[1]], lanes[routed[2]], lanes[routed[3]]
+        )
     };
-    let raw_at = match base_format {
-        0x00 => "vec2<i32>(i32(pos.x) / 4, i32(pos.y))",
-        0x09 => "vec2<i32>(i32(pos.x) / 2, i32(pos.y))",
-        _ => "vec2<i32>(pos.xy)",
-    };
-    // The wide spellings decode whole in float: the
-    // one-, two- and four-lane routings over their
-    // signed and float lanes, the packed float lanes
-    // under their shared or own exponent. Gamma names
-    // no sRGB float spelling, so a gamma descriptor
-    // over a wide spelling reads the float lanes as
-    // they stand.
     let swizzle1f = |lane: &str| match selector {
-            0 => format!("vec4<f32>({lane}, 0.0, 0.0, 1.0)"),
-            1 => format!("vec4<f32>({lane}, 0.0, 0.0, 0.0)"),
-            2 => format!("vec4<f32>({lane}, 1.0, 1.0, 1.0)"),
-            3 => format!("vec4<f32>({lane}, {lane}, {lane}, {lane})"),
-            4 => format!("vec4<f32>({lane}, {lane}, {lane}, 0.0)"),
-            5 => format!("vec4<f32>({lane}, {lane}, {lane}, 1.0)"),
-            6 => format!("vec4<f32>(0.0, 0.0, 0.0, {lane})"),
-            _ => format!("vec4<f32>(1.0, 1.0, 1.0, {lane})"),
+        0 => format!("vec4<f32>({lane}, 0.0, 0.0, 1.0)"),
+        1 => format!("vec4<f32>({lane}, 0.0, 0.0, 0.0)"),
+        2 => format!("vec4<f32>({lane}, 1.0, 1.0, 1.0)"),
+        3 => format!("vec4<f32>({lane}, {lane}, {lane}, {lane})"),
+        4 => format!("vec4<f32>({lane}, {lane}, {lane}, 0.0)"),
+        5 => format!("vec4<f32>({lane}, {lane}, {lane}, 1.0)"),
+        6 => format!("vec4<f32>(0.0, 0.0, 0.0, {lane})"),
+        _ => format!("vec4<f32>(1.0, 1.0, 1.0, {lane})"),
     };
     let swizzle2f = |r: &str, g: &str| match selector {
         1 => format!("vec4<f32>({r}, {g}, 0.0, 0.0)"),
@@ -347,121 +353,398 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32) -> String {
         5 => format!("vec4<f32>({g}, {r}, 0.0, 0.0)"),
         _ => format!("vec4<f32>({r}, {g}, 0.0, 1.0)"),
     };
-    let (helper, returned) = match base_format {
-        // F32 whole, F32M by magnitude, S32 over its
-        // whole signed range, one lane routed whole.
-        0x12 => (helper, swizzle1f("bitcast<f32>(w)")),
-        0x13 => (helper, swizzle1f("abs(bitcast<f32>(w))")),
-        0x18 => (
-            helper,
-            swizzle1f("max(f32(bitcast<i32>(w)) / 2147483647.0, -1.0)"),
+    let swizzle4f = |lanes: [String; 4]| {
+        let routed = match selector {
+            1 => [2, 1, 0, 3],
+            2 => [3, 2, 1, 0],
+            3 => [1, 2, 3, 0],
+            _ => [0, 1, 2, 3],
+        };
+        format!(
+            "vec4<f32>({}, {}, {}, {})",
+            lanes[routed[0]], lanes[routed[1]], lanes[routed[2]], lanes[routed[3]]
+        )
+    };
+    // Shared lane helpers, spelled once where a decode
+    // names them: the byte reductions the proven decode
+    // tables (half, small float, shared exponent and
+    // signed lanes clamped to the byte on the bits) and
+    // the float lanes whole.
+    let helpers = "\
+        fn unorm16_byte(h: u32) -> u32 { return (h * 255u + 32767u) / 65535u; }\n\
+        fn snorm16_byte(h: u32) -> u32 {\n\
+        \x20   let s = select(h, 0u, h >= 32768u);\n\
+        \x20   return (s * 255u + 16383u) / 32767u;\n\
+        }\n\
+        fn snorm16(h: u32) -> f32 {\n\
+        \x20   let s = select(f32(h), f32(h) - 65536.0, h >= 32768u);\n\
+        \x20   return max(s / 32767.0, -1.0);\n\
+        }\n\
+        fn snorm8(b: u32) -> f32 {\n\
+        \x20   let s = select(f32(b), f32(b) - 256.0, b >= 128u);\n\
+        \x20   return max(s / 127.0, -1.0);\n\
+        }\n\
+        fn snorm8_byte(b: u32) -> u32 {\n\
+        \x20   let s = select(b, 0u, b >= 128u);\n\
+        \x20   return (s * 255u + 63u) / 127u;\n\
+        }\n\
+        fn half_byte(h: u32) -> u32 {\n\
+        \x20   let exp = min((h >> 10u) & 0x1fu, 15u);\n\
+        \x20   let shift = 25u - exp;\n\
+        \x20   let byte = min(((1024u + (h & 0x3ffu)) * 255u + (1u << (shift - 1u))) >> shift, 255u);\n\
+        \x20   return select(0u, byte, h <= 0x7c00u);\n\
+        }\n\
+        fn small_float(v: u32, mant: u32) -> f32 {\n\
+        \x20   let exp = v >> mant;\n\
+        \x20   let frac = v & ((1u << mant) - 1u);\n\
+        \x20   if exp == 0u { return f32(frac) * exp2(-14.0 - f32(mant)); }\n\
+        \x20   return bitcast<f32>(((exp + 112u) << 23u) | (frac << (23u - mant)));\n\
+        }\n\
+        fn float_byte(x: f32) -> u32 {\n\
+        \x20   return u32(floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5));\n\
+        }\n\
+        fn unorm32_byte(w: u32) -> u32 {\n\
+        \x20   let x = f32(w) / 4294967295.0 * 255.0;\n\
+        \x20   let f = floor(x);\n\
+        \x20   return u32(f) + select(0u, 1u, x - f >= 0.5);\n\
+        }\n";
+    // The guest texel's first word stands in `w`, its
+    // second in `w2` where the texel is eight bytes or
+    // three bytes crossing a word; narrower texels read
+    // the half or byte they stand on in the word.
+    let (raw_at, word) = match base_format {
+        0x00 | 0x01 => (
+            "vec2<i32>(i32(pos.x) / 4, i32(pos.y))",
+            "((w >> ((u32(pos.x) % 4u) * 8u)) & 0xffu)".to_string(),
         ),
-        // S8S8S8S8: signed bytes under the four-lane
-        // routing.
-        0x0d => {
-            let lane = |sh: u32| format!("snorm8((w >> {sh}u) & 0xffu)");
-            let lanes = [lane(0), lane(8), lane(16), lane(24)];
-            let routed = match selector {
-                1 => [2, 1, 0, 3],
-                2 => [3, 2, 1, 0],
-                3 => [1, 2, 3, 0],
-                _ => [0, 1, 2, 3],
-            };
-            (
-                "fn snorm8(b: u32) -> f32 {\n\
-                 \x20   let s = select(f32(b), f32(b) - 256.0, b >= 128u);\n\
-                 \x20   return max(s / 127.0, -1.0);\n\
-                 }\n",
-                format!(
-                    "vec4<f32>({}, {}, {}, {})",
-                    lanes[routed[0]], lanes[routed[1]], lanes[routed[2]], lanes[routed[3]]
-                ),
-            )
+        0x02..=0x0b => (
+            "vec2<i32>(i32(pos.x) / 2, i32(pos.y))",
+            "((w >> ((u32(pos.x) % 2u) * 16u)) & 0xffffu)".to_string(),
+        ),
+        _ => ("vec2<i32>(pos.xy)", "w".to_string()),
+    };
+    let h = word.as_str();
+    // Byte decode: the descriptor's lanes reduced to the
+    // byte exactly as the proven decode spells them,
+    // packed lanes truncating over their range.
+    let byte_decode = match base_format {
+        0x0e => {
+            let ten =
+                |sh: u32| format!("u32(floor(f32((w >> {sh}u) & 0x3ffu) / 1023.0 * 255.0 + 0.5))");
+            let alpha = "((w >> 30u) & 0x3u) * 85u";
+            if selector == 1 {
+                format!("vec4<u32>({}, {}, {}, {alpha})", ten(20), ten(10), ten(0))
+            } else {
+                format!("vec4<u32>({}, {}, {}, {alpha})", ten(0), ten(10), ten(20))
+            }
         }
-        // S16S16 signed halfwords, F16F16 half lanes,
-        // two lanes routed whole.
-        0x10 => (
-            "fn snorm16(h: u32) -> f32 {\n\
-             \x20   let s = select(f32(h), f32(h) - 65536.0, h >= 32768u);\n\
-             \x20   return max(s / 32767.0, -1.0);\n\
-             }\n",
-            swizzle2f("snorm16(w & 0xffffu)", "snorm16(w >> 16u)"),
+        0x0f => swizzle2("unorm16_byte(w & 0xffffu)", "unorm16_byte(w >> 16u)"),
+        0x10 => swizzle2("snorm16_byte(w & 0xffffu)", "snorm16_byte(w >> 16u)"),
+        0x11 => swizzle2("half_byte(w & 0xffffu)", "half_byte(w >> 16u)"),
+        0x15 => {
+            let depth = "u32(floor(f32(w & 0xffffffu) / 16777215.0 * 255.0 + 0.5))";
+            if selector == 1 {
+                format!("vec4<u32>({depth}, w >> 24u, 0u, 255u)")
+            } else {
+                format!("vec4<u32>(w >> 24u, {depth}, 0u, 255u)")
+            }
+        }
+        0x00 => swizzle1(h),
+        0x01 => swizzle1(&format!("snorm8_byte({h})")),
+        0x09 => swizzle1(&format!("unorm16_byte({h})")),
+        0x0a => swizzle1(&format!("snorm16_byte({h})")),
+        0x0b => swizzle1(&format!("half_byte({h})")),
+        0x12 => swizzle1("float_byte(bitcast<f32>(w))"),
+        0x13 => swizzle1("float_byte(abs(bitcast<f32>(w)))"),
+        0x17 => swizzle1("unorm32_byte(w)"),
+        0x18 => swizzle1("float_byte(max(f32(bitcast<i32>(w)) / 2147483647.0, -1.0))"),
+        0x02 => swizzle4([
+            format!("((({h} & 0xfu) * 255u) / 15u)"),
+            format!("(((({h} >> 4u) & 0xfu) * 255u) / 15u)"),
+            format!("(((({h} >> 8u) & 0xfu) * 255u) / 15u)"),
+            format!("(((({h} >> 12u) & 0xfu) * 255u) / 15u)"),
+        ]),
+        0x03 => swizzle4([
+            format!("((({h} & 0x3u) * 255u) / 3u)"),
+            format!("(((({h} >> 2u) & 0x7u) * 255u) / 7u)"),
+            format!("(((({h} >> 5u) & 0x7u) * 255u) / 7u)"),
+            format!("({h} >> 8u)"),
+        ]),
+        0x04 => {
+            let lane = |sh: u32| format!("(((({h} >> {sh}u) & 0x1fu) * 255u) / 31u)");
+            let alpha = format!("select(0u, 255u, {h} >= 0x8000u)");
+            if selector == 1 {
+                format!("vec4<u32>({}, {}, {}, {alpha})", lane(10), lane(5), lane(0))
+            } else {
+                format!("vec4<u32>({}, {}, {}, {alpha})", lane(0), lane(5), lane(10))
+            }
+        }
+        0x05 => {
+            let hi = format!("(((({h} >> 11u) & 0x1fu) * 255u) / 31u)");
+            let g = format!("(((({h} >> 5u) & 0x3fu) * 255u) / 63u)");
+            let lo = format!("((({h} & 0x1fu) * 255u) / 31u)");
+            if selector == 1 {
+                format!("vec4<u32>({hi}, {g}, {lo}, 255u)")
+            } else {
+                format!("vec4<u32>({lo}, {g}, {hi}, 255u)")
+            }
+        }
+        0x06 => {
+            let signed5 = |sh: u32| {
+                format!(
+                    "u32(floor(clamp(snorm5_lane(({h} >> {sh}u) & 0x1fu), 0.0, 1.0) * 255.0 + 0.5))"
+                )
+            };
+            let lo = format!("((({h} & 0x3fu) * 255u) / 63u)");
+            if selector == 1 {
+                format!("vec4<u32>({}, {}, {lo}, 255u)", signed5(11), signed5(6))
+            } else {
+                format!("vec4<u32>({lo}, {}, {}, 255u)", signed5(6), signed5(11))
+            }
+        }
+        0x07 => swizzle2(&format!("({h} & 0xffu)"), &format!("({h} >> 8u)")),
+        0x08 => swizzle2(
+            &format!("snorm8_byte({h} & 0xffu)"),
+            &format!("snorm8_byte({h} >> 8u)"),
         ),
-        0x11 => (
-            helper,
-            swizzle2f("unpack2x16float(w).x", "unpack2x16float(w).y"),
-        ),
-        // SE5M9M9M9 under its shared exponent, opaque,
-        // selector 1 swapping the outer lanes.
+        0x98 | 0x99 => {
+            // Three bytes across the word boundary: byte
+            // `i` of the texel stands at guest offset
+            // `pos.x * 3 + i` in the tight row.
+            let byte = |i: u32| {
+                if base_format == 0x99 {
+                    format!("snorm8_byte(guest_byte(u32(pos.x) * 3u + {i}u, i32(pos.y)))")
+                } else {
+                    format!("guest_byte(u32(pos.x) * 3u + {i}u, i32(pos.y))")
+                }
+            };
+            if selector == 1 {
+                format!("vec4<u32>({}, {}, {}, 255u)", byte(2), byte(1), byte(0))
+            } else {
+                format!("vec4<u32>({}, {}, {}, 255u)", byte(0), byte(1), byte(2))
+            }
+        }
+        0x0c | 0x14 | 0x16 => swizzle4([
+            "(w & 0xffu)".to_string(),
+            "((w >> 8u) & 0xffu)".to_string(),
+            "((w >> 16u) & 0xffu)".to_string(),
+            "(w >> 24u)".to_string(),
+        ]),
+        0x0d => swizzle4([
+            "snorm8_byte(w & 0xffu)".to_string(),
+            "snorm8_byte((w >> 8u) & 0xffu)".to_string(),
+            "snorm8_byte((w >> 16u) & 0xffu)".to_string(),
+            "snorm8_byte(w >> 24u)".to_string(),
+        ]),
         0x19 => {
-            let scale = "bitcast<f32>(((w >> 27u) + 103u) << 23u)";
-            let lane = |sh: u32| format!("f32((w >> {sh}u) & 0x1ffu) * {scale}");
-            let decode = if selector == 1 {
+            let lane = |sh: u32| format!("float_byte(f32((w >> {sh}u) & 0x1ffu) * se5_scale)");
+            if selector == 1 {
+                format!("vec4<u32>({}, {}, {}, 255u)", lane(18), lane(9), lane(0))
+            } else {
+                format!("vec4<u32>({}, {}, {}, 255u)", lane(0), lane(9), lane(18))
+            }
+        }
+        0x1a => {
+            let lanes = [
+                "float_byte(small_float(w & 0x7ffu, 6u))",
+                "float_byte(small_float((w >> 11u) & 0x7ffu, 6u))",
+                "float_byte(small_float((w >> 22u) & 0x3ffu, 5u))",
+            ];
+            if selector == 1 {
+                format!("vec4<u32>({}, {}, {}, 255u)", lanes[2], lanes[1], lanes[0])
+            } else {
+                format!("vec4<u32>({}, {}, {}, 255u)", lanes[0], lanes[1], lanes[2])
+            }
+        }
+        0x9a => {
+            let lane = |sh: u32| format!("float_byte(small_float((w >> {sh}u) & 0x3ffu, 5u))");
+            let alpha = "((w >> 30u) & 0x3u) * 85u";
+            if selector == 1 {
+                format!(
+                    "vec4<u32>({}, {}, {}, {alpha})",
+                    lane(20),
+                    lane(10),
+                    lane(0)
+                )
+            } else {
+                format!(
+                    "vec4<u32>({}, {}, {}, {alpha})",
+                    lane(0),
+                    lane(10),
+                    lane(20)
+                )
+            }
+        }
+        0x1b => swizzle4([
+            "half_byte(w & 0xffffu)".to_string(),
+            "half_byte(w >> 16u)".to_string(),
+            "half_byte(w2 & 0xffffu)".to_string(),
+            "half_byte(w2 >> 16u)".to_string(),
+        ]),
+        0x1c => swizzle4([
+            "unorm16_byte(w & 0xffffu)".to_string(),
+            "unorm16_byte(w >> 16u)".to_string(),
+            "unorm16_byte(w2 & 0xffffu)".to_string(),
+            "unorm16_byte(w2 >> 16u)".to_string(),
+        ]),
+        0x1d => swizzle4([
+            "snorm16_byte(w & 0xffffu)".to_string(),
+            "snorm16_byte(w >> 16u)".to_string(),
+            "snorm16_byte(w2 & 0xffffu)".to_string(),
+            "snorm16_byte(w2 >> 16u)".to_string(),
+        ]),
+        0x1e => swizzle2(
+            "float_byte(bitcast<f32>(w))",
+            "float_byte(bitcast<f32>(w2))",
+        ),
+        0x1f => swizzle2("unorm32_byte(w)", "unorm32_byte(w2)"),
+        _ => swizzle1("unorm32_byte(w)"),
+    };
+    // Float decode: the wide lanes whole, signed and HDR
+    // unclamped, as a sample of the descriptor reads
+    // them; a narrow spelling decoded for a float
+    // attachment quantises to the byte first, as the
+    // proven seed decode spells it.
+    let float_decode = match base_format {
+        0x12 => swizzle1f("bitcast<f32>(w)"),
+        0x13 => swizzle1f("abs(bitcast<f32>(w))"),
+        0x18 => swizzle1f("max(f32(bitcast<i32>(w)) / 2147483647.0, -1.0)"),
+        0x01 => swizzle1f(&format!("snorm8({h})")),
+        0x0a => swizzle1f(&format!("snorm16({h})")),
+        0x0b => swizzle1f(&format!("unpack2x16float({h}).x")),
+        0x06 => {
+            let signed5 = |sh: u32| format!("snorm5_lane(({h} >> {sh}u) & 0x1fu)");
+            let lo = format!("f32({h} & 0x3fu) / 63.0");
+            if selector == 1 {
+                format!("vec4<f32>({}, {}, {lo}, 1.0)", signed5(11), signed5(6))
+            } else {
+                format!("vec4<f32>({lo}, {}, {}, 1.0)", signed5(6), signed5(11))
+            }
+        }
+        0x08 => swizzle2f(
+            &format!("snorm8({h} & 0xffu)"),
+            &format!("snorm8({h} >> 8u)"),
+        ),
+        0x99 => {
+            let byte = |i: u32| format!("snorm8(guest_byte(u32(pos.x) * 3u + {i}u, i32(pos.y)))");
+            if selector == 1 {
+                format!("vec4<f32>({}, {}, {}, 1.0)", byte(2), byte(1), byte(0))
+            } else {
+                format!("vec4<f32>({}, {}, {}, 1.0)", byte(0), byte(1), byte(2))
+            }
+        }
+        0x0d => swizzle4f([
+            "snorm8(w & 0xffu)".to_string(),
+            "snorm8((w >> 8u) & 0xffu)".to_string(),
+            "snorm8((w >> 16u) & 0xffu)".to_string(),
+            "snorm8(w >> 24u)".to_string(),
+        ]),
+        0x10 => swizzle2f("snorm16(w & 0xffffu)", "snorm16(w >> 16u)"),
+        0x11 => swizzle2f("unpack2x16float(w).x", "unpack2x16float(w).y"),
+        0x19 => {
+            let lane = |sh: u32| format!("f32((w >> {sh}u) & 0x1ffu) * se5_scale");
+            if selector == 1 {
                 format!("vec4<f32>({}, {}, {}, 1.0)", lane(18), lane(9), lane(0))
             } else {
                 format!("vec4<f32>({}, {}, {}, 1.0)", lane(0), lane(9), lane(18))
-            };
-            (helper, decode)
+            }
         }
-        // F11F11F10 opaque and U2F10F10F10 under its
-        // 2-bit alpha, selector 1 swapping the outer
-        // lanes. The top exponent stands as the large
-        // normal its bits spell, saturating where the
-        // sample lands, never a NaN.
-        0x1a | 0x9a => {
-            let small = "fn small_float(v: u32, mant: u32) -> f32 {\n\
-                 \x20   let exp = v >> mant;\n\
-                 \x20   let frac = v & ((1u << mant) - 1u);\n\
-                 \x20   if exp == 0u {\n\
-                 \x20       return f32(frac) * exp2(-14.0 - f32(mant));\n\
-                 \x20   }\n\
-                 \x20   return bitcast<f32>(((exp + 112u) << 23u) | (frac << (23u - mant)));\n\
-                 }\n";
-            let decode = if base_format == 0x1a {
-                let lanes = [
-                    "small_float(w & 0x7ffu, 6u)",
-                    "small_float((w >> 11u) & 0x7ffu, 6u)",
-                    "small_float((w >> 22u) & 0x3ffu, 5u)",
-                ];
-                if selector == 1 {
-                    format!("vec4<f32>({}, {}, {}, 1.0)", lanes[2], lanes[1], lanes[0])
-    } else {
-                    format!("vec4<f32>({}, {}, {}, 1.0)", lanes[0], lanes[1], lanes[2])
-                }
+        0x1a => {
+            let lanes = [
+                "small_float(w & 0x7ffu, 6u)",
+                "small_float((w >> 11u) & 0x7ffu, 6u)",
+                "small_float((w >> 22u) & 0x3ffu, 5u)",
+            ];
+            if selector == 1 {
+                format!("vec4<f32>({}, {}, {}, 1.0)", lanes[2], lanes[1], lanes[0])
             } else {
-                let lane = |sh: u32| format!("small_float((w >> {sh}u) & 0x3ffu, 5u)");
-                let alpha = "f32((w >> 30u) & 0x3u) / 3.0";
-                if selector == 1 {
-                    format!(
-                        "vec4<f32>({}, {}, {}, {alpha})",
-                        lane(20),
-                        lane(10),
-                        lane(0)
-                    )
-                } else {
-                    format!(
-                        "vec4<f32>({}, {}, {}, {alpha})",
-                        lane(0),
-                        lane(10),
-                        lane(20)
-                    )
-                }
-            };
-            (small, decode)
+                format!("vec4<f32>({}, {}, {}, 1.0)", lanes[0], lanes[1], lanes[2])
+            }
         }
-        _ => (helper, format!("vec4<f32>({decode}) / 255.0")),
+        0x9a => {
+            let lane = |sh: u32| format!("small_float((w >> {sh}u) & 0x3ffu, 5u)");
+            let alpha = "f32((w >> 30u) & 0x3u) / 3.0";
+            if selector == 1 {
+                format!(
+                    "vec4<f32>({}, {}, {}, {alpha})",
+                    lane(20),
+                    lane(10),
+                    lane(0)
+                )
+            } else {
+                format!(
+                    "vec4<f32>({}, {}, {}, {alpha})",
+                    lane(0),
+                    lane(10),
+                    lane(20)
+                )
+            }
+        }
+        0x1b => swizzle4f([
+            "unpack2x16float(w).x".to_string(),
+            "unpack2x16float(w).y".to_string(),
+            "unpack2x16float(w2).x".to_string(),
+            "unpack2x16float(w2).y".to_string(),
+        ]),
+        0x1d => swizzle4f([
+            "snorm16(w & 0xffffu)".to_string(),
+            "snorm16(w >> 16u)".to_string(),
+            "snorm16(w2 & 0xffffu)".to_string(),
+            "snorm16(w2 >> 16u)".to_string(),
+        ]),
+        0x1e => swizzle2f("bitcast<f32>(w)", "bitcast<f32>(w2)"),
+        _ => format!("vec4<f32>({byte_decode}) / 255.0"),
+    };
+    let returned = if float_output {
+        float_decode
+    } else if base_format == 0x1e {
+        // The word-pair seam: the two float lanes whole
+        // into the pair image, routed as declared.
+        swizzle2f("bitcast<f32>(w)", "bitcast<f32>(w2)")
+    } else {
+        format!("vec4<f32>({byte_decode}) / 255.0")
+    };
+    // The second word stands beside the first where the
+    // texel crosses it: eight-byte texels read it whole,
+    // three-byte texels read the bytes past the first
+    // word through `guest_byte`.
+    let second = match base_format {
+        0x1b..=0x1f => {
+            "let c2 = textureLoad(raw_src, vec2<i32>(i32(pos.x) * 2 + 1, i32(pos.y)), 0);\n\
+             \x20   let g2 = vec4<u32>(floor(c2 * 255.0 + 0.5));\n\
+             \x20   let w2 = g2.x | (g2.y << 8u) | (g2.z << 16u) | (g2.w << 24u);\n"
+        }
+        0x98 | 0x99 => "let w2 = 0u;\n",
+        _ => "let w2 = 0u;\n",
+    };
+    let first = if matches!(base_format, 0x1b..=0x1f) {
+        "vec2<i32>(i32(pos.x) * 2, i32(pos.y))".to_string()
+    } else {
+        raw_at.to_string()
     };
     format!(
         "@group(0) @binding(0) var raw_src: texture_2d<f32>;\n\
-         {helper}\
+         {helpers}\
+         fn snorm5_lane(v: u32) -> f32 {{\n\
+         \x20   let s = select(f32(v), f32(v) - 32.0, v >= 16u);\n\
+         \x20   return max(s / 15.0, -1.0);\n\
+         }}\n\
+         fn guest_byte(at: u32, y: i32) -> u32 {{\n\
+         \x20   let c = textureLoad(raw_src, vec2<i32>(i32(at / 4u), y), 0);\n\
+         \x20   let g = vec4<u32>(floor(c * 255.0 + 0.5));\n\
+         \x20   let w = g.x | (g.y << 8u) | (g.z << 16u) | (g.w << 24u);\n\
+         \x20   return (w >> ((at % 4u) * 8u)) & 0xffu;\n\
+         }}\n\
          @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
          \x20   let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
          \x20   return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);\n\
          }}\n\
          @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
-         \x20   let c = textureLoad(raw_src, {raw_at}, 0);\n\
+         \x20   let c = textureLoad(raw_src, {first}, 0);\n\
          \x20   let g = vec4<u32>(floor(c * 255.0 + 0.5));\n\
          \x20   let w = g.x | (g.y << 8u) | (g.z << 16u) | (g.w << 24u);\n\
+         \x20   {second}\
+         \x20   let se5_scale = bitcast<f32>(((w >> 27u) + 103u) << 23u);\n\
          \x20   return {returned};\n\
          }}\n"
     )
@@ -729,29 +1012,316 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool) -> String {
 /// land whole beside each other. The scratch stands
 /// at binding 0, the segment entries at 1 and the
 /// surface at 2.
-pub fn colour_patch_wgsl() -> &'static str {
-    "@group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
-     @group(0) @binding(1) var<storage, read> entries: array<vec4<u32>>;\n\
-     @group(0) @binding(2) var colour_tex: texture_2d<f32>;\n\
-     @compute @workgroup_size(64) fn cs(\
-         @builtin(global_invocation_id) id: vec3<u32>) {\
-         if (id.x >= arrayLength(&entries)) { return; }\
-         let entry = entries[id.x];\
-         for (var at = 0u; at < entry.z; at += 1u) {\
-             let src = entry.y + at;\
-             let texel = textureLoad(colour_tex, \
-                 vec2<i32>(i32((src % entry.w) >> 2u), i32(src / entry.w)), 0);\
-             let word = u32(texel.x * 255.0 + 0.5) \
-                 | (u32(texel.y * 255.0 + 0.5) << 8u) \
-                 | (u32(texel.z * 255.0 + 0.5) << 16u) \
-                 | (u32(texel.w * 255.0 + 0.5) << 24u);\
-             let dst = entry.x + at;\
-             let byte = (word >> ((src & 3u) * 8u)) & 0xffu;\
-             let shift = (dst & 3u) * 8u;\
-             atomicAnd(&scratch[dst >> 2u], ~(0xffu << shift));\
-             atomicOr(&scratch[dst >> 2u], byte << shift);\
-         }\
-     }\n"
+pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
+    let base = format & 0xf180_0000;
+    let sel = (format >> 20) & 3;
+    let guest_bpp = match base {
+        0x8080_0000 | 0x9080_0000 => 1,
+        0x3000_0000 | 0x4000_0000 | 0x5000_0000 | 0x6000_0000 | 0xf000_0000 | 0x2080_0000
+        | 0x4080_0000 | 0xa080_0000 | 0xb080_0000 | 0xc080_0000 => 2,
+        0x1000_0000 => 3,
+        0x0100_0000 | 0x1100_0000 => 8,
+        _ => 4,
+    };
+    // The texel's guest words: `guest.x` the first four
+    // guest bytes little-endian, `guest.y` the next four
+    // where the texel is eight bytes.
+    let (texel_type, encode) = match kind {
+        ColourKind::Raw64 => (
+            "texture_2d<u32>",
+            "let guest = vec2<u32>(texel.x, texel.y);".to_string(),
+        ),
+        ColourKind::Float16 => {
+            // The attachment halves whole: pack each pair
+            // back to its bits, so the encode reads the
+            // lanes the surface stored, never a widened
+            // rounding of them.
+            let halves = "let h0 = pack2x16float(texel.xy);\n\
+                          \x20           let h1 = pack2x16float(texel.zw);\n\
+                          \x20           let hr = h0 & 0xffffu;\n\
+                          \x20           let hg = h0 >> 16u;\n\
+                          \x20           let hb = h1 & 0xffffu;\n\
+                          \x20           let ha = h1 >> 16u;\n";
+            let word = match base {
+                0xf000_0000 => "hr".to_string(),
+                0x0080_0000 => "h0".to_string(),
+                0x1080_0000 => "bitcast<u32>(texel.x)".to_string(),
+                0x2100_0000 => {
+                    let (l0, l1, l2) = if sel == 1 {
+                        ("hb", "hg", "hr")
+                    } else {
+                        ("hr", "hg", "hb")
+                    };
+                    format!(
+                        "unsigned_float({l0}, 6u) | (unsigned_float({l1}, 6u) << 11u) \
+                         | (unsigned_float({l2}, 5u) << 22u)"
+                    )
+                }
+                0x3100_0000 => {
+                    let lanes = if sel == 1 { "hb, hg, hr" } else { "hr, hg, hb" };
+                    format!("halves_to_se5({lanes})")
+                }
+                0x4100_0000 => {
+                    let (hi, mid, lo) = if sel == 1 {
+                        ("hr", "hg", "hb")
+                    } else {
+                        ("hb", "hg", "hr")
+                    };
+                    format!(
+                        "(unorm2(ha) << 30u) | (unsigned_float({hi}, 5u) << 20u) \
+                         | (unsigned_float({mid}, 5u) << 10u) | unsigned_float({lo}, 5u)"
+                    )
+                }
+                _ => "0u".to_string(),
+            };
+            (
+                "texture_2d<f32>",
+                format!("{halves}            let guest = vec2<u32>({word}, 0u);"),
+            )
+        }
+        ColourKind::Unorm8 | ColourKind::Srgb8 => {
+            let bytes = "let rgba = vec4<u32>(floor(texel * 255.0 + 0.5));\n\
+                         \x20           let r = rgba.x;\n\
+                         \x20           let g = rgba.y;\n\
+                         \x20           let b = rgba.z;\n\
+                         \x20           let a = rgba.w;\n";
+            let swizzle4 = |lanes: [&str; 4]| {
+                let routed = match sel {
+                    1 => [2, 1, 0, 3],
+                    2 => [3, 2, 1, 0],
+                    3 => [1, 2, 3, 0],
+                    _ => [0, 1, 2, 3],
+                };
+                // Memory order is the inverse routing of
+                // the decode's lanes.
+                let mut memory = [""; 4];
+                for (at, lane) in routed.iter().enumerate() {
+                    memory[*lane] = lanes[at];
+                }
+                format!(
+                    "{} | ({} << 8u) | ({} << 16u) | ({} << 24u)",
+                    memory[0], memory[1], memory[2], memory[3]
+                )
+            };
+            let word = match base {
+                0x0000_0000 | 0xd080_0000 | 0xe080_0000 => swizzle4(["r", "g", "b", "a"]),
+                0x1000_0000 => {
+                    if sel == 1 {
+                        "b | (g << 8u) | (r << 16u)".to_string()
+                    } else {
+                        "r | (g << 8u) | (b << 16u)".to_string()
+                    }
+                }
+                0x3000_0000 => {
+                    let (hi, lo) = if sel == 0 { ("b", "r") } else { ("r", "b") };
+                    format!(
+                        "(quantise({hi}, 31u) << 11u) | (quantise(g, 63u) << 5u) | quantise({lo}, 31u)"
+                    )
+                }
+                0x4000_0000 => {
+                    let (hi, mid, lo) = if sel == 1 {
+                        ("r", "g", "b")
+                    } else {
+                        ("b", "g", "r")
+                    };
+                    format!(
+                        "(quantise(a, 1u) << 15u) | (quantise({hi}, 31u) << 10u) \
+                         | (quantise({mid}, 31u) << 5u) | quantise({lo}, 31u)"
+                    )
+                }
+                0x5000_0000 => {
+                    let lanes = match sel {
+                        1 => ["b", "g", "r", "a"],
+                        2 => ["a", "b", "g", "r"],
+                        3 => ["a", "r", "g", "b"],
+                        _ => ["r", "g", "b", "a"],
+                    };
+                    format!(
+                        "quantise({}, 15u) | (quantise({}, 15u) << 4u) \
+                         | (quantise({}, 15u) << 8u) | (quantise({}, 15u) << 12u)",
+                        lanes[0], lanes[1], lanes[2], lanes[3]
+                    )
+                }
+                0x6000_0000 => {
+                    let lanes = match sel {
+                        1 => ["b", "g", "r", "a"],
+                        2 => ["a", "b", "g", "r"],
+                        3 => ["a", "r", "g", "b"],
+                        _ => ["r", "g", "b", "a"],
+                    };
+                    format!(
+                        "({} << 8u) | (quantise({}, 7u) << 5u) \
+                         | (quantise({}, 7u) << 2u) | quantise({}, 3u)",
+                        lanes[3], lanes[2], lanes[1], lanes[0]
+                    )
+                }
+                0xf000_0000 => "half_of_byte(r)".to_string(),
+                0x0080_0000 => "half_of_byte(r) | (half_of_byte(g) << 16u)".to_string(),
+                0x1080_0000 => "bitcast<u32>(f32(r) / 255.0)".to_string(),
+                0x2080_0000 => "snorm_lane(r, 32767u)".to_string(),
+                0x3080_0000 => "snorm_lane(r, 32767u) | (snorm_lane(g, 32767u) << 16u)".to_string(),
+                0x4080_0000 => "(r * 257u)".to_string(),
+                0x5080_0000 => "(r * 257u) | ((g * 257u) << 16u)".to_string(),
+                0x6080_0000 => {
+                    let (hi, mid, lo) = if sel == 1 {
+                        ("r", "g", "b")
+                    } else {
+                        ("b", "g", "r")
+                    };
+                    format!(
+                        "(quantise(a, 3u) << 30u) | (quantise({hi}, 1023u) << 20u) \
+                         | (quantise({mid}, 1023u) << 10u) | quantise({lo}, 1023u)"
+                    )
+                }
+                0x8080_0000 | 0x9080_0000 => "r".to_string(),
+                0xa080_0000 => {
+                    let (hi, lo) = if sel == 1 { ("r", "b") } else { ("b", "r") };
+                    format!("(signed5({hi}) << 11u) | (signed5(g) << 6u) | quantise({lo}, 63u)")
+                }
+                0xb080_0000 => "r | (g << 8u)".to_string(),
+                0xc080_0000 => "snorm_lane(r, 127u) | (snorm_lane(g, 127u) << 8u)".to_string(),
+                0x2100_0000 => {
+                    let (l0, l1, l2) = if sel == 1 {
+                        ("b", "g", "r")
+                    } else {
+                        ("r", "g", "b")
+                    };
+                    format!(
+                        "unsigned_float(half_of_byte({l0}), 6u) \
+                         | (unsigned_float(half_of_byte({l1}), 6u) << 11u) \
+                         | (unsigned_float(half_of_byte({l2}), 5u) << 22u)"
+                    )
+                }
+                0x3100_0000 => {
+                    let lanes = if sel == 1 { "b, g, r" } else { "r, g, b" };
+                    format!("bytes_to_se5({lanes})")
+                }
+                0x4100_0000 => {
+                    let (hi, mid, lo) = if sel == 1 {
+                        ("r", "g", "b")
+                    } else {
+                        ("b", "g", "r")
+                    };
+                    format!(
+                        "(quantise(a, 3u) << 30u) | (ten_bit_nearest({hi}) << 20u) \
+                         | (ten_bit_nearest({mid}) << 10u) | ten_bit_nearest({lo})"
+                    )
+                }
+                _ => "r | (g << 8u) | (b << 16u) | (a << 24u)".to_string(),
+            };
+            (
+                "texture_2d<f32>",
+                format!("{bytes}            let guest = vec2<u32>({word}, 0u);"),
+            )
+        }
+    };
+    format!(
+        "@group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
+         @group(0) @binding(1) var<storage, read> entries: array<vec4<u32>>;\n\
+         @group(0) @binding(2) var colour_tex: {texel_type};\n\
+         fn quantise(c: u32, max: u32) -> u32 {{ return (c * max + 127u) / 255u; }}\n\
+         fn snorm_lane(c: u32, max: u32) -> u32 {{ return (c * max + 127u) / 255u; }}\n\
+         fn signed5(c: u32) -> u32 {{\n\
+         \x20   let s = i32(floor((f32(c) / 255.0 * 2.0 - 1.0) * 15.0 + 0.5));\n\
+         \x20   return u32(clamp(s, -15, 15)) & 0x1fu;\n\
+         }}\n\
+         fn half_of_byte(c: u32) -> u32 {{\n\
+         \x20   return pack2x16float(vec2<f32>(f32(c) / 255.0, 0.0)) & 0xffffu;\n\
+         }}\n\
+         fn lane_keep(h: u32) -> u32 {{\n\
+         \x20   return select(0u, 0xffffffffu, h <= 0x7c00u);\n\
+         }}\n\
+         fn unsigned_float(h: u32, mant: u32) -> u32 {{\n\
+         \x20   let max_finite = (30u << mant) | ((1u << mant) - 1u);\n\
+         \x20   let rounded = (h + (1u << (9u - mant))) >> (10u - mant);\n\
+         \x20   return min(rounded, max_finite) & lane_keep(h);\n\
+         }}\n\
+         fn unorm2(h: u32) -> u32 {{\n\
+         \x20   let lanes = u32(h >= 0x3156u) + u32(h >= 0x3800u) + u32(h >= 0x3aabu);\n\
+         \x20   return lanes & lane_keep(h);\n\
+         }}\n\
+         fn se5_mantissa(h: u32, exp: u32) -> u32 {{\n\
+         \x20   if h == 0u {{ return 0u; }}\n\
+         \x20   let e = h >> 10u;\n\
+         \x20   var sig = h & 0x3ffu;\n\
+         \x20   var shift = i32(exp);\n\
+         \x20   if e != 0u {{\n\
+         \x20       sig = 1024u + sig;\n\
+         \x20       shift = i32(exp) + 1 - i32(e);\n\
+         \x20   }}\n\
+         \x20   if shift < 0 {{ return sig << u32(-shift); }}\n\
+         \x20   if shift >= 12 {{ return 0u; }}\n\
+         \x20   if shift == 0 {{ return sig; }}\n\
+         \x20   return (sig + (1u << u32(shift - 1))) >> u32(shift);\n\
+         }}\n\
+         fn halves_to_se5(l0: u32, l1: u32, l2: u32) -> u32 {{\n\
+         \x20   if l0 == 0x7c00u || l1 == 0x7c00u || l2 == 0x7c00u {{\n\
+         \x20       return (31u << 27u) | (0x1ffu << 18u) | (0x1ffu << 9u) | 0x1ffu;\n\
+         \x20   }}\n\
+         \x20   let c0 = select(0u, l0, l0 < 0x7c00u);\n\
+         \x20   let c1 = select(0u, l1, l1 < 0x7c00u);\n\
+         \x20   let c2 = select(0u, l2, l2 < 0x7c00u);\n\
+         \x20   let top = max(c0, max(c1, c2));\n\
+         \x20   if top == 0u {{ return 0u; }}\n\
+         \x20   let top_exp = top >> 10u;\n\
+         \x20   var exp = top_exp + 1u;\n\
+         \x20   if top_exp == 0u {{\n\
+         \x20       exp = (31u - firstLeadingBit(top)) - 8u;\n\
+         \x20   }}\n\
+         \x20   if se5_mantissa(top, exp) > 0x1ffu {{\n\
+         \x20       if exp == 31u {{\n\
+         \x20           return (31u << 27u) | (0x1ffu << 18u) | (0x1ffu << 9u) | 0x1ffu;\n\
+         \x20       }}\n\
+         \x20       exp += 1u;\n\
+         \x20   }}\n\
+         \x20   return (exp << 27u) | (se5_mantissa(c2, exp) << 18u) \
+         | (se5_mantissa(c1, exp) << 9u) | se5_mantissa(c0, exp);\n\
+         }}\n\
+         fn bytes_to_se5(l0: u32, l1: u32, l2: u32) -> u32 {{\n\
+         \x20   let top = max(l0, max(l1, l2));\n\
+         \x20   if top == 0u {{ return 0u; }}\n\
+         \x20   var exp = (31u - firstLeadingBit(top)) + 8u;\n\
+         \x20   if ((top << (24u - exp)) + 127u) / 255u > 0x1ffu {{ exp += 1u; }}\n\
+         \x20   let m0 = ((l0 << (24u - exp)) + 127u) / 255u;\n\
+         \x20   let m1 = ((l1 << (24u - exp)) + 127u) / 255u;\n\
+         \x20   let m2 = ((l2 << (24u - exp)) + 127u) / 255u;\n\
+         \x20   return (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;\n\
+         }}\n\
+         fn ten_bit_nearest(c: u32) -> u32 {{\n\
+         \x20   var best = 0u;\n\
+         \x20   var best_err = 1000000u;\n\
+         \x20   for (var word = 0u; word < 1024u; word += 1u) {{\n\
+         \x20       let decoded = u32(floor(clamp(small_float_lane(word), 0.0, 1.0) * 255.0 + 0.5));\n\
+         \x20       let err = select(decoded - c, c - decoded, decoded >= c);\n\
+         \x20       if err < best_err {{ best_err = err; best = word; }}\n\
+         \x20   }}\n\
+         \x20   return best;\n\
+         }}\n\
+         fn small_float_lane(v: u32) -> f32 {{\n\
+         \x20   let exp = v >> 5u;\n\
+         \x20   let frac = v & 0x1fu;\n\
+         \x20   if exp == 0u {{ return f32(frac) * exp2(-19.0); }}\n\
+         \x20   return bitcast<f32>(((exp + 112u) << 23u) | (frac << 18u));\n\
+         }}\n\
+         @compute @workgroup_size(64) fn cs(\n\
+         \x20   @builtin(global_invocation_id) id: vec3<u32>) {{\n\
+         \x20   if (id.x >= arrayLength(&entries)) {{ return; }}\n\
+         \x20   let entry = entries[id.x];\n\
+         \x20   for (var at = 0u; at < entry.z; at += 1u) {{\n\
+         \x20       let src = entry.y + at;\n\
+         \x20       let texel = textureLoad(colour_tex,\n\
+         \x20           vec2<i32>(i32((src % entry.w) / {guest_bpp}u), i32(src / entry.w)), 0);\n\
+         \x20       {encode}\n\
+         \x20       let lane = src % {guest_bpp}u;\n\
+         \x20       let word = select(guest.x, guest.y, lane >= 4u);\n\
+         \x20       let byte = (word >> ((lane & 3u) * 8u)) & 0xffu;\n\
+         \x20       let dst = entry.x + at;\n\
+         \x20       let shift = (dst & 3u) * 8u;\n\
+         \x20       atomicAnd(&scratch[dst >> 2u], ~(0xffu << shift));\n\
+         \x20       atomicOr(&scratch[dst >> 2u], byte << shift);\n\
+         \x20   }}\n\
+         }}\n"
+    )
 }
 
 /// The staging ring's cap: past it a scene refuses whole

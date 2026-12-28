@@ -217,14 +217,15 @@ impl Refusal {
 
 /// One retained colour surface as the fill judgement
 /// reads it: the guest range its tight rows occupy at
-/// four bytes a texel, the identity byte layout this
-/// shape retains (plain RGBA8, tight or pitched rows).
+/// its own guest texel width - four bytes plain, eight
+/// raw - the identity byte layout those shapes retain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FillSurface {
     pub addr: u32,
     pub width: u32,
     pub height: u32,
     pub stride_px: u32,
+    pub guest_bpp: u32,
 }
 
 /// One copy filling part of a window from a retained
@@ -260,8 +261,9 @@ pub fn judge_window_fill(
     let mut copies: Vec<FillCopy> = Vec::new();
     for (at, surface) in surfaces.iter().enumerate() {
         let pitch_px = surface.stride_px.max(surface.width);
-        let pitch = u64::from(pitch_px) * 4;
-        let tight = u64::from(surface.width) * 4;
+        let guest_bpp = u64::from(surface.guest_bpp.max(1));
+        let pitch = u64::from(pitch_px) * guest_bpp;
+        let tight = u64::from(surface.width) * guest_bpp;
         let base = u64::from(surface.addr);
         if pitch == 0
             || tight == 0
@@ -271,7 +273,7 @@ pub fn judge_window_fill(
         {
             continue;
         }
-        if !addr.is_multiple_of(4) {
+        if !u64::from(addr).is_multiple_of(guest_bpp) {
             return Err(refuse(
                 IneligibleReason::MemoryWindow,
                 format!(
@@ -300,7 +302,7 @@ pub fn judge_window_fill(
             if start >= end {
                 continue;
             }
-            if (start - row_start) % 4 != 0 || (end - start) % 4 != 0 {
+            if (start - row_start) % guest_bpp != 0 || (end - start) % guest_bpp != 0 {
                 return Err(refuse(
                     IneligibleReason::MemoryWindow,
                     format!(
@@ -311,9 +313,9 @@ pub fn judge_window_fill(
             }
             let copy = FillCopy {
                 surface: at,
-                x: ((start - row_start) / 4) as u32,
+                x: ((start - row_start) / guest_bpp) as u32,
                 y: row as u32,
-                width: ((end - start) / 4) as u32,
+                width: ((end - start) / guest_bpp) as u32,
                 rows: 1,
                 dst: start - lo,
                 row_pitch_px: pitch_px,
@@ -526,18 +528,21 @@ mod tests {
                 width: 8,
                 height: 8,
                 stride_px: 8,
+                guest_bpp: 4,
             },
             FillSurface {
                 addr: 0x1000,
                 width: 1,
                 height: 1,
                 stride_px: 1,
+                guest_bpp: 4,
             },
             FillSurface {
                 addr: 0x2000,
                 width: 4,
                 height: 2,
                 stride_px: 8,
+                guest_bpp: 4,
             },
         ];
         let copies = judge_window_fill(0x1000, 64, &surfaces).expect("fills");
@@ -600,6 +605,7 @@ mod tests {
             width: 8,
             height: 8,
             stride_px: 8,
+            guest_bpp: 4,
         }];
         for (addr, len) in [(0x1002, 64), (0x0ff8, 10), (0x1000, 62)] {
             let refusal = judge_window_fill(addr, len, &surfaces).expect_err("refuses");

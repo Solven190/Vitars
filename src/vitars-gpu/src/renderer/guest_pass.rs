@@ -263,6 +263,18 @@ impl GuestTexturePlan {
         }
     }
 
+    /// The descriptor's tight row in guest bytes: its
+    /// width at its own texel width where a conversion
+    /// decodes it, four bytes a texel otherwise.
+    pub fn tight_row_bytes(&self) -> u32 {
+        match self.retained {
+            Some(RetainedSpelling::Convert { base_format, .. }) => self
+                .width
+                .saturating_mul(descriptor_bytes(base_format).unwrap_or(4) as u32),
+            _ => self.width.saturating_mul(4),
+        }
+    }
+
     /// Every retained surface this texture reads, the
     /// exact source or each crop's surface in order.
     pub fn retained_keys(&self) -> impl Iterator<Item = ColourKey> + '_ {
@@ -316,9 +328,13 @@ pub fn crops_cover(width: u32, height: u32, crops: &[GuestTextureCrop]) -> bool 
 /// union of their destination segments is the whole
 /// extent, so no byte stands from stale contents
 /// where the zero grace does not answer it.
-pub fn byte_segments_cover(width: u32, height: u32, groups: &[GuestSeedBytes]) -> bool {
-    let whole = width as usize * height as usize * 4;
-    if whole == 0 || groups.is_empty() {
+pub fn byte_segments_cover(
+    tight_row: u32,
+    word_row: u32,
+    height: u32,
+    groups: &[GuestSeedBytes],
+) -> bool {
+    if tight_row == 0 || word_row < tight_row || height == 0 || groups.is_empty() {
         return false;
     }
     let mut spans: Vec<(usize, usize)> = groups
@@ -326,14 +342,21 @@ pub fn byte_segments_cover(width: u32, height: u32, groups: &[GuestSeedBytes]) -
         .flat_map(|group| group.segments.iter().map(|&(dst, _, len)| (dst, dst + len)))
         .collect();
     spans.sort_unstable();
-    let mut covered_to = 0usize;
-    for (start, end) in spans {
-        if start > covered_to {
-            return false;
+    (0..height).all(|y| {
+        let start = y as usize * word_row as usize;
+        let end = start + tight_row as usize;
+        let mut covered_to = start;
+        for &(span_start, span_end) in &spans {
+            if span_start > covered_to {
+                break;
+            }
+            covered_to = covered_to.max(span_end);
+            if covered_to >= end {
+                break;
+            }
         }
-        covered_to = covered_to.max(end);
-    }
-    covered_to >= whole
+        covered_to >= end
+    })
 }
 
 /// One attribute as the packed row spells it: its
@@ -475,6 +498,16 @@ pub struct GuestDepthPlan {
 /// alone and its depth plan always stands. An empty
 /// colour scene retains nothing and disturbs no retained
 /// surface.
+/// How a non-plain picture starts from its seed's
+/// guest bytes: decoded through the target format's
+/// own descriptor spelling, or copied as the raw
+/// words a raw picture holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestSeedDecode {
+    Convert { base_format: u32, selector: u32 },
+    Raw64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestScenePlan {
     pub width: u32,
@@ -515,6 +548,15 @@ pub struct GuestScenePlan {
     /// the row past a surface's end - answers the rest
     /// as zero, never as the clear or stale contents.
     pub seed_zero: bool,
+    /// The seed's guest bytes decode into a non-plain
+    /// picture whole: the target format's own descriptor
+    /// spelling where one stands exact, the raw words
+    /// copied whole where the picture stands raw. The
+    /// scratch holds the target's tight guest rows and
+    /// the picture starts from their decode, never from
+    /// a byte picture no attachment spells. `None`
+    /// beside the plain seed the crops or bytes paint.
+    pub seed_decode: Option<GuestSeedDecode>,
     /// Destination reads stand in place: the colour
     /// attachment is its own input attachment in the
     /// general layout, with the self-dependency and
@@ -540,6 +582,21 @@ pub struct GuestScenePlan {
 }
 
 impl GuestScenePlan {
+    /// The seed scratch's width in words: the picture's
+    /// tight guest row rounded up to whole words where
+    /// a decode stands, its stored width plain.
+    pub fn seed_word_width(&self) -> u32 {
+        match self.seed_decode {
+            Some(_) => {
+                let guest_bpp =
+                    super::super::retained::guest_bytes_per_pixel(self.colour_key.format)
+                        .unwrap_or(4) as u32;
+                (self.colour_key.width * guest_bpp).div_ceil(4)
+            }
+            None => self.colour_key.width,
+        }
+    }
+
     /// The stored picture's extent: the raw grid where
     /// the target stores samples, the raster extent
     /// otherwise.
@@ -643,8 +700,28 @@ pub fn judge_guest_plan(
             && (plan.colour_kind != plan.colour_key.kind()
                 || plan.alpha_single != plan.colour_key.alpha_single()
                 || plan.alpha_fix != plan.colour_key.alpha_fix()))
-        || ((!plan.seed_crops.is_empty() || !plan.seed_bytes.is_empty())
+        || (!plan.seed_crops.is_empty() && plan.colour_key.format != 0)
+        || (plan.seed_decode.is_some()
+            && (plan.seed_bytes.is_empty()
+                || !plan.seed_crops.is_empty()
+                || plan.colour_key.format == 0
+                || super::super::retained::SurfaceGeometry::new(plan.colour_key).is_none()))
+        || (plan.seed_decode.is_none()
+            && !plan.seed_bytes.is_empty()
             && plan.colour_key.format != 0)
+        || match plan.seed_decode {
+            Some(GuestSeedDecode::Convert {
+                base_format,
+                selector,
+            }) => {
+                descriptor_bytes(base_format)
+                    != super::super::retained::guest_bytes_per_pixel(plan.colour_key.format)
+                    || retained_spelling(base_format, selector << 12).is_none()
+                    || plan.colour_kind.is_raw64()
+            }
+            Some(GuestSeedDecode::Raw64) => !plan.colour_kind.is_raw64(),
+            None => false,
+        }
         || stored.0 != Some(plan.colour_key.width)
         || stored.1 != Some(plan.colour_key.height)
         || plan.colour_key.width > max_image_dimension_2d
@@ -652,7 +729,10 @@ pub fn judge_guest_plan(
         || (plan.raw && plan.samples == 1)
         || (plan.raw && plan.colour_key.stride_px > plan.colour_key.width)
         || (plan.load_colour && !plan.retain_colour)
-        || ((!plan.seed_crops.is_empty() || !plan.seed_bytes.is_empty() || plan.seed_zero)
+        || ((!plan.seed_crops.is_empty()
+            || !plan.seed_bytes.is_empty()
+            || plan.seed_zero
+            || plan.seed_decode.is_some())
             && (!plan.load_colour || !plan.retain_colour))
         || (plan.seed_zero && plan.seed_crops.is_empty() && plan.seed_bytes.is_empty())
         || (!plan.seed_crops.is_empty() && !plan.seed_bytes.is_empty())
@@ -664,20 +744,23 @@ pub fn judge_guest_plan(
             .sum::<usize>()
             > MAX_SEED_SEGMENTS
         || plan.seed_bytes.iter().any(|group| {
-            group.key == plan.colour_key
-                || group.key.format != 0
+            (plan.seed_decode.is_none() && group.key == plan.colour_key)
+                || super::super::retained::SurfaceGeometry::new(group.key).is_none()
                 || group.key.width == 0
                 || group.key.height == 0
                 || group.segments.is_empty()
                 || group.segments.iter().any(|&(dst, src, len)| {
                     len == 0
                         || dst.checked_add(len).is_none_or(|end| {
-                            end > plan.colour_key.width as usize
+                            end > plan.seed_word_width() as usize
                                 * plan.colour_key.height as usize
                                 * 4
                         })
                         || src.checked_add(len).is_none_or(|end| {
-                            end > group.key.width as usize * group.key.height as usize * 4
+                            end > group.key.width as usize
+                                * group.key.height as usize
+                                * super::super::retained::guest_bytes_per_pixel(group.key.format)
+                                    .unwrap_or(4)
                         })
                 })
         })
@@ -809,10 +892,12 @@ pub fn judge_guest_plan(
                 1 => &draw.frag_window,
                 _ => return Err(PlanRefusal::GuestShape),
             };
+            let guest_bpp =
+                super::super::retained::guest_bytes_per_pixel(fill.key.format).unwrap_or(4) as u64;
             let span = u64::from(fill.rows.saturating_sub(1))
-                .checked_mul(u64::from(fill.row_pitch_px) * 4)
-                .and_then(|rows| rows.checked_add(u64::from(fill.width) * 4));
-            if fill.key.format != 0
+                .checked_mul(u64::from(fill.row_pitch_px) * guest_bpp)
+                .and_then(|rows| rows.checked_add(u64::from(fill.width) * guest_bpp));
+            if (fill.key.format != 0 && !fill.key.kind().is_raw64())
                 || fill.width == 0
                 || fill.rows == 0
                 || fill.row_pitch_px < fill.width
@@ -833,11 +918,7 @@ pub fn judge_guest_plan(
                 return Err(PlanRefusal::GuestShape);
             }
         }
-        for texture in draw
-            .fragment_textures
-            .iter()
-            .chain(&draw.vertex_textures)
-        {
+        for texture in draw.fragment_textures.iter().chain(&draw.vertex_textures) {
             // Captured texels stand at the descriptor
             // extent; a retained zero base stands in
             // reconstructed word rows at the raw width,
@@ -847,7 +928,11 @@ pub fn judge_guest_plan(
                 && texture.source.is_none()
                 && texture.depth.is_none();
             let wanted = u64::from(
-                if zero_base || !texture.crops.is_empty() || !texture.overlay_bytes.is_empty() {
+                if zero_base
+                    || !texture.crops.is_empty()
+                    || !texture.overlay_bytes.is_empty()
+                    || matches!(texture.retained, Some(RetainedSpelling::Convert { .. }))
+                {
                     texture.raw_width()
                 } else {
                     texture.width
@@ -884,10 +969,7 @@ pub fn judge_guest_plan(
                     && texture.depth.is_none()
                     && !texture.texels.is_empty()
                     && (texture.retained.is_none()
-                        || texture
-                            .upload_copies
-                            .iter()
-                            .all(|copy| copy.level >= 1))));
+                        || texture.upload_copies.iter().all(|copy| copy.level >= 1))));
             // A live self window stands alone whole: one
             // crop of this plan's own colour surface at
             // the texture's extent, single-sample, its
@@ -896,21 +978,25 @@ pub fn judge_guest_plan(
             let self_live_spelled = !texture.self_live
                 || (plan.samples == 1
                     && !plan.depth_only
-                    && plan.colour_kind == ColourKind::Unorm8
+                    && matches!(plan.colour_kind, ColourKind::Unorm8 | ColourKind::Float16)
                     && !plan.raw
                     && plan.retain_colour
                     && texture.source.is_none()
                     && texture.depth.is_none()
                     && texture.injections.is_empty()
-                    && texture.overlay_bytes.is_empty()
                     && texture.texels.is_empty()
                     && texture.retained.is_some()
-                    && texture.crops.len() == 1
-                    && texture.crops[0].key == plan.colour_key
-                    && texture.crops[0].dst_x == 0
-                    && texture.crops[0].dst_y == 0
-                    && texture.crops[0].width == texture.width
-                    && texture.crops[0].height == texture.height);
+                    && ((texture.overlay_bytes.is_empty()
+                        && texture.crops.len() == 1
+                        && texture.crops[0].key == plan.colour_key
+                        && texture.crops[0].dst_x == 0
+                        && texture.crops[0].dst_y == 0
+                        && texture.crops[0].width == texture.width
+                        && texture.crops[0].height == texture.height)
+                        || (texture.crops.is_empty()
+                            && texture.overlay_bytes.len() == 1
+                            && texture.overlay_bytes[0].key == plan.colour_key
+                            && plan.colour_key.format != 0)));
             if !self_live_spelled
                 || !upload_spelled
                 || !matches!(texture.layers, 1 | 6)
@@ -976,12 +1062,13 @@ pub fn judge_guest_plan(
                             > MAX_SEED_SEGMENTS
                         || (!texture.zero_base
                             && !byte_segments_cover(
-                                texture.raw_width(),
+                                texture.tight_row_bytes(),
+                                texture.raw_width() * 4,
                                 texture.height,
                                 &texture.overlay_bytes,
                             ))
                         || texture.overlay_bytes.iter().any(|group| {
-                            group.key.format != 0
+                            super::super::retained::SurfaceGeometry::new(group.key).is_none()
                                 || group.key.width == 0
                                 || group.key.height == 0
                                 || group.segments.is_empty()
@@ -996,7 +1083,10 @@ pub fn judge_guest_plan(
                                         || src.checked_add(len).is_none_or(|end| {
                                             end > group.key.width as usize
                                                 * group.key.height as usize
-                                                * 4
+                                                * super::super::retained::guest_bytes_per_pixel(
+                                                    group.key.format,
+                                                )
+                                                .unwrap_or(4)
                                         })
                                 })
                         })))
@@ -1101,7 +1191,7 @@ pub fn judge_guest_plan(
                 // descriptor's tight rows and its plane's
                 // sample spelling whole.
                 || (!texture.injections.is_empty()
-                    && (texture.crops.is_empty()
+                    && ((texture.crops.is_empty() && texture.overlay_bytes.is_empty())
                         || texture.source.is_some()
                         || texture.depth.is_some()
                         || texture.retained.is_none()

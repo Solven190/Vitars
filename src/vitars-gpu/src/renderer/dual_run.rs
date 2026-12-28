@@ -66,11 +66,7 @@ pub const REMAINING: &[&str] = &[
     "guest shapes outside the recorded shape: a \
      differing-pitch or multisampled own target, another texel width \
      over a self window, and a cube self window refuse whole named \
-     instead of dual-running; a seed, overlay or exact sample over \
-     a packed, float or raw64 retained surface, a self window or \
-     memory-window fill over a non-plain target, and mixed plane \
-     injection over a non-plain colour reconstruction refuse named \
-     where the proven chain draws some of them, and a cube claim \
+     instead of dual-running; a cube claim \
      over a compressed or mip-chained descriptor, a superseded \
      surface, or a retained surface in a single scene stands \
      uncompared",
