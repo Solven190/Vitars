@@ -69,7 +69,8 @@ use super::super::texture::{AddressMode, RetainedSpelling};
 use super::super::vertex::FetchFormat;
 use super::super::guest_depth::GuestDepthWriteback;
 use super::guest_pass::{
-    GuestAttributePlan, GuestDrawPlan, GuestScenePlan, GuestTextureCrop, GuestTexturePlan,
+    GuestAttributePlan, GuestDrawPlan, GuestScenePlan, GuestSeedBytes, GuestTextureCrop,
+    GuestTexturePlan,
     MAX_GUEST_PIPELINES, judge_guest_plan, judged_accesses, judged_layout, judged_stages,
     vertex_format,
 };
@@ -220,6 +221,10 @@ struct GuestTextureObjects {
     /// reconstruction, where the descriptor crossed a
     /// plane; `None` where no plane byte stands last.
     patch: Option<GuestTexturePatch>,
+    /// The byte overlay standing over the zero base,
+    /// where crops cannot spell the sampled overlay
+    /// whole; `None` where crops serve.
+    overlay_patch: Option<GuestBytePatch>,
     view: vk::ImageView,
     sampler: vk::Sampler,
 }
@@ -277,20 +282,21 @@ struct GuestPatchGroup {
     draw: PatchDraw,
 }
 
-/// One byte seed whole: the scratch buffer the
+/// One byte overlay whole: the scratch buffer the
 /// picture's tight rows cross through, and one group
 /// a surface painting its guest bytes over them in
-/// record order. All die after the fence with the
-/// pass; the retained surface images stand.
-struct GuestSeedPatch {
+/// record order - a seed picture or a sampled
+/// reconstruction alike. All die after the fence
+/// with the pass; the retained surface images stand.
+struct GuestBytePatch {
     scratch: super::HostBuffer,
-    groups: Vec<GuestSeedGroup>,
+    groups: Vec<GuestByteGroup>,
 }
 
-/// One seed group's objects: the retained image it
+/// One byte group's objects: the retained image it
 /// reads, its segment entries, and the compute draw
 /// painting them into the scratch.
-struct GuestSeedGroup {
+struct GuestByteGroup {
     key: super::super::retained::ColourKey,
     entries: super::HostBuffer,
     draw: PatchDraw,
@@ -312,7 +318,7 @@ struct GuestPassFlight {
     plan: GuestScenePlan,
     attachments: GuestAttachments,
     objects: Vec<GuestObjects>,
-    seed_patch: Option<GuestSeedPatch>,
+    seed_patch: Option<GuestBytePatch>,
     pool: vk::DescriptorPool,
     /// This pass's own command pair where a chain
     /// recorded it beside its sibling passes; `None`
@@ -925,6 +931,7 @@ impl Recorder {
                         convert: None,
                         depth_convert: Some(depth_convert),
                         patch: None,
+                        overlay_patch: None,
                         view,
                         sampler,
                     }),
@@ -943,7 +950,10 @@ impl Recorder {
         // no upload stands, and the captured texels are
         // stale. A source that no longer stands refuses
         // rather than sampling a guessed surface.
-        if let Some(key) = plan.source.filter(|_| plan.crops.is_empty()) {
+        if let Some(key) = plan
+            .source
+            .filter(|_| plan.crops.is_empty() && plan.overlay_bytes.is_empty())
+        {
             let (image, view, _) = self
                 .guest_sample_source(key)
                 .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
@@ -987,6 +997,7 @@ impl Recorder {
                 convert: None,
                 depth_convert: None,
                 patch: None,
+                overlay_patch: None,
                 view,
                 sampler,
             });
@@ -1044,7 +1055,10 @@ impl Recorder {
                         } else {
                             vk::ImageUsageFlags::empty()
                         }
-                } else if plan.injections.is_empty() && !plan.generate_mips {
+                } else if plan.injections.is_empty()
+                    && plan.overlay_bytes.is_empty()
+                    && !plan.generate_mips
+                {
                     vk::ImageUsageFlags::TRANSFER_DST
                 } else {
                     // The patch crosses the reconstructed
@@ -1075,7 +1089,7 @@ impl Recorder {
                     let built = (|| -> Result<GuestTextureConvert, RecorderError> {
                         let raw_usage = vk::ImageUsageFlags::SAMPLED
                             | vk::ImageUsageFlags::TRANSFER_DST
-                            | if plan.injections.is_empty() {
+                            | if plan.injections.is_empty() && plan.overlay_bytes.is_empty() {
                                 vk::ImageUsageFlags::empty()
                             } else {
                                 vk::ImageUsageFlags::TRANSFER_SRC
@@ -1173,6 +1187,34 @@ impl Recorder {
                     return Err(why);
                 }
             };
+            let overlay_patch = match self.build_byte_patch(
+                pool,
+                &plan.overlay_bytes,
+                plan.raw_width(),
+                plan.height,
+            ) {
+                Ok(overlay_patch) => overlay_patch,
+                Err(why) => {
+                    if let Some(patch) = patch {
+                        self.destroy_guest_patch(patch);
+                    }
+                    if let Some(convert) = convert {
+                        unsafe {
+                            self.device
+                                .destroy_framebuffer(convert.draw.framebuffer, None);
+                            self.device.destroy_image_view(convert.dest_view, None);
+                        }
+                        self.destroy_texture_image(
+                            convert.raw_image,
+                            convert.raw_memory,
+                            convert.raw_view,
+                        );
+                    }
+                    self.destroy_texture_image(image, image_memory, view);
+                    unsafe { self.device.destroy_sampler(sampler, None) };
+                    return Err(why);
+                }
+            };
             Ok(GuestTextureObjects {
                 owned: Some((image, image_memory, view, None)),
                 crops,
@@ -1180,6 +1222,7 @@ impl Recorder {
                 convert,
                 depth_convert: None,
                 patch,
+                overlay_patch,
                 view,
                 sampler,
             })
@@ -1370,32 +1413,33 @@ impl Recorder {
         self.release_host_buffer(patch.scratch);
     }
 
-    /// Build one byte seed whole: the scratch the
+    /// Build one byte overlay whole: the scratch the
     /// picture's tight rows cross through and a group
     /// a surface, each resolving its retained image
     /// before anything stands, so a surface that no
     /// longer stands refuses whole. Every failure
     /// destroys what stands.
-    fn build_guest_seed_patch(
+    fn build_byte_patch(
         &mut self,
         pool: vk::DescriptorPool,
-        plan: &GuestScenePlan,
-    ) -> Result<Option<GuestSeedPatch>, RecorderError> {
-        if plan.seed_bytes.is_empty() {
+        byte_groups: &[GuestSeedBytes],
+        width: u32,
+        height: u32,
+    ) -> Result<Option<GuestBytePatch>, RecorderError> {
+        if byte_groups.is_empty() {
             return Ok(None);
         }
-        let scratch_bytes =
-            u64::from(plan.colour_key.width) * u64::from(plan.colour_key.height) * 4;
+        let scratch_bytes = u64::from(width) * u64::from(height) * 4;
         let scratch = self.take_host_buffer(
             scratch_bytes,
             vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
-        let built = (|| -> Result<Vec<GuestSeedGroup>, RecorderError> {
-            let mut groups = Vec::with_capacity(plan.seed_bytes.len());
-            for group in &plan.seed_bytes {
-                let built_group = (|| -> Result<GuestSeedGroup, RecorderError> {
+        let built = (|| -> Result<Vec<GuestByteGroup>, RecorderError> {
+            let mut groups = Vec::with_capacity(byte_groups.len());
+            for group in byte_groups {
+                let built_group = (|| -> Result<GuestByteGroup, RecorderError> {
                     let (_, view, _) = self
                         .guest_sample_source(group.key)
                         .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
@@ -1433,7 +1477,7 @@ impl Recorder {
                             return Err(why);
                         }
                     };
-                    Ok(GuestSeedGroup {
+                    Ok(GuestByteGroup {
                         key: group.key,
                         entries,
                         draw,
@@ -1452,7 +1496,7 @@ impl Recorder {
             Ok(groups)
         })();
         match built {
-            Ok(groups) => Ok(Some(GuestSeedPatch { scratch, groups })),
+            Ok(groups) => Ok(Some(GuestBytePatch { scratch, groups })),
             Err(why) => {
                 self.release_host_buffer(scratch);
                 Err(why)
@@ -1460,40 +1504,48 @@ impl Recorder {
         }
     }
 
-    fn destroy_guest_seed_patch(&mut self, patch: GuestSeedPatch) {
+    fn destroy_byte_patch(&mut self, patch: GuestBytePatch) {
         for group in patch.groups {
             self.release_host_buffer(group.entries);
         }
         self.release_host_buffer(patch.scratch);
     }
 
-    /// Record one byte seed in the prerender half: the
-    /// picture's tight rows cross into the scratch
+    /// Record one byte overlay in the prerender half:
+    /// the picture's tight rows cross into the scratch
     /// whole - over the transparent-zero base where
-    /// the grace answers the rest, the exact surface's
-    /// own picture standing under its neighbours
-    /// otherwise - each group paints its surface's
-    /// guest bytes over them in record order, and the
-    /// rows cross back into the picture, shader-read
-    /// where the crop seed leaves it. Every source
-    /// stands shader-read after it, the layout commit
-    /// records. Answers the source images, so the
+    /// `zero_clear` stands, the picture as it stands
+    /// under its neighbours otherwise - each group
+    /// paints its surface's guest bytes over them in
+    /// record order, and the rows cross back into the
+    /// picture, shader-read where the crops leave it.
+    /// Every source stands shader-read after it, the
+    /// layout commit records; a source already
+    /// standing there this pass transitions from
+    /// there. Answers the source images, so the
     /// caller names them shader-read beside the
     /// picture.
-    fn record_guest_seed_patch(
+    #[allow(clippy::too_many_arguments)]
+    fn record_byte_patch(
         &self,
-        plan: &GuestScenePlan,
         picture: vk::Image,
-        patch: &GuestSeedPatch,
+        picture_layout: vk::ImageLayout,
+        width: u32,
+        height: u32,
+        zero_clear: bool,
+        patch: &GuestBytePatch,
+        shader_read: &[vk::Image],
     ) -> Result<Vec<vk::Image>, RecorderError> {
-        let (_, _, picture_layout) = self
-            .guest_sample_source(plan.colour_key)
-            .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
         let mut sources: Vec<(vk::Image, vk::ImageLayout)> = Vec::new();
         for group in &patch.groups {
             let (image, _, layout) = self
                 .guest_sample_source(group.key)
                 .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+            let layout = if shader_read.contains(&image) {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            } else {
+                layout
+            };
             if !sources.iter().any(|&(held, _)| held == image) {
                 sources.push((image, layout));
             }
@@ -1514,8 +1566,8 @@ impl Recorder {
             layer_count: 1,
         };
         let extent = vk::Extent3D {
-            width: plan.colour_key.width,
-            height: plan.colour_key.height,
+            width,
+            height,
             depth: 1,
         };
         unsafe {
@@ -1547,7 +1599,7 @@ impl Recorder {
                 &[],
                 &transitions,
             );
-            if plan.seed_zero {
+            if zero_clear {
                 self.device.cmd_clear_color_image(
                     self.prerender,
                     picture,
@@ -2163,6 +2215,9 @@ impl Recorder {
             if let Some(patch) = texture.patch {
                 self.destroy_guest_patch(patch);
             }
+            if let Some(patch) = texture.overlay_patch {
+                self.destroy_byte_patch(patch);
+            }
             if let Some((image, image_memory, view, staging)) = texture.owned {
                 self.destroy_texture_image(image, image_memory, view);
                 if let Some(staging) = staging {
@@ -2403,6 +2458,7 @@ impl Recorder {
                     matches!(texture.retained, Some(RetainedSpelling::Convert { .. }))
                         || texture.depth.is_some(),
                 ) + texture.injections.len() as u32
+                    + texture.overlay_bytes.len() as u32
             })
             .sum::<u32>();
         // A plane conversion naming both aspects binds
@@ -2434,7 +2490,7 @@ impl Recorder {
                             + u32::from(injection.stencil || injection.guest_format == 0x0126_6000)
                     })
                     .sum();
-                converted + patched
+                converted + patched + texture.overlay_bytes.len() as u32
             })
             .sum::<u32>()
             + seed_groups;
@@ -2445,7 +2501,9 @@ impl Recorder {
             .draws
             .iter()
             .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
-            .map(|texture| texture.injections.len() as u32 * 2)
+            .map(|texture| {
+                (texture.injections.len() + texture.overlay_bytes.len()) as u32 * 2
+            })
             .sum::<u32>()
             + seed_groups * 2;
         let mut pool_sizes = vec![
@@ -2491,9 +2549,14 @@ impl Recorder {
             }
         };
 
-        let mut seed_patch: Option<GuestSeedPatch> = None;
+        let mut seed_patch: Option<GuestBytePatch> = None;
         let mut objects: Vec<GuestObjects> = Vec::new();
-        let mut built = match self.build_guest_seed_patch(pool, &plan) {
+        let mut built = match self.build_byte_patch(
+            pool,
+            &plan.seed_bytes,
+            plan.colour_key.width,
+            plan.colour_key.height,
+        ) {
             Ok(built_seed) => {
                 seed_patch = built_seed;
                 Ok(())
@@ -2535,7 +2598,7 @@ impl Recorder {
             self.fail_guest_surfaces(&plan);
             self.destroy_guest_objects(objects);
             if let Some(seed_patch) = seed_patch {
-                self.destroy_guest_seed_patch(seed_patch);
+                self.destroy_byte_patch(seed_patch);
             }
             unsafe {
                 self.device.destroy_descriptor_pool(pool, None);
@@ -2629,7 +2692,7 @@ impl Recorder {
         for pass in passes {
             self.destroy_guest_objects(pass.objects);
             if let Some(seed_patch) = pass.seed_patch {
-                self.destroy_guest_seed_patch(seed_patch);
+                self.destroy_byte_patch(seed_patch);
             }
             unsafe {
                 self.device.destroy_descriptor_pool(pass.pool, None);
@@ -3454,7 +3517,7 @@ impl Recorder {
         plan: &GuestScenePlan,
         attachments: &GuestAttachments,
         objects: &[GuestObjects],
-        seed_patch: Option<&GuestSeedPatch>,
+        seed_patch: Option<&GuestBytePatch>,
     ) -> Result<(), RecorderError> {
         let (width, height) = (plan.width, plan.height);
         let barrier = |image: vk::Image,
@@ -3564,7 +3627,18 @@ impl Recorder {
             // transitions below read from.
             if let Some(seed_patch) = seed_patch {
                 let picture = attachments.picture_image;
-                let sources = self.record_guest_seed_patch(plan, picture, seed_patch)?;
+                let (_, _, picture_layout) = self
+                    .guest_sample_source(plan.colour_key)
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                let sources = self.record_byte_patch(
+                    picture,
+                    picture_layout,
+                    plan.colour_key.width,
+                    plan.colour_key.height,
+                    plan.seed_zero,
+                    seed_patch,
+                    &shader_read,
+                )?;
                 shader_read.extend(sources);
                 shader_read.push(picture);
                 self.scene.note_prerender_op()?;
@@ -3743,7 +3817,9 @@ impl Recorder {
                         .chain(&draw.vertex_textures)
                     {
                         if let Some(key) =
-                            texture.source.filter(|_| texture.crops.is_empty())
+                            texture.source.filter(|_| {
+                                texture.crops.is_empty() && texture.overlay_bytes.is_empty()
+                            })
                         {
                             let (image, _, layout) = self
                                 .guest_sample_source(key)
@@ -3877,13 +3953,16 @@ impl Recorder {
                             .convert
                             .as_ref()
                             .map_or(image, |convert| convert.raw_image);
-                        if !texture.crops.is_empty() {
+                        if !texture.crops.is_empty() || texture.overlay_patch.is_some() {
                             // The window copies its overlay
                             // rectangles out of their retained
                             // sources whole, in record order,
                             // before any draw samples it, over
                             // the transparent-zero base where
-                            // the grace spells one, and each
+                            // the grace spells one - or paints
+                            // the overlay in guest bytes over
+                            // that base where crops cannot
+                            // spell it whole - and each
                             // source returns to the
                             // shader-read layout commit records
                             // for it. Overlapping destinations
@@ -3950,6 +4029,21 @@ impl Recorder {
                             // overlapping-destination barrier
                             // that orders them among
                             // themselves.
+                            if texture.overlay_patch.is_some() && !texture_plan.zero_base {
+                                // The byte overlay covers the
+                                // rows whole; the base under
+                                // its segments stands zero
+                                // either way, cleared here
+                                // where no staged zero base
+                                // stands.
+                                self.device.cmd_clear_color_image(
+                                    self.prerender,
+                                    copy_image,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    &vk::ClearColorValue { float32: [0.0; 4] },
+                                    &[colour_range()],
+                                );
+                            }
                             if texture_plan.zero_base
                                 && let Some(staging) = staging
                             {
@@ -4060,6 +4154,23 @@ impl Recorder {
                                 &restores,
                             );
                             self.scene.note_prerender_op()?;
+                            if let Some(patch) = &texture.overlay_patch {
+                                let sources = self.record_byte_patch(
+                                    copy_image,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    texture_plan.raw_width(),
+                                    texture_plan.height,
+                                    false,
+                                    patch,
+                                    &shader_read,
+                                )?;
+                                for source in sources {
+                                    if !shader_read.contains(&source) {
+                                        shader_read.push(source);
+                                    }
+                                }
+                                self.scene.note_prerender_op()?;
+                            }
                             if let Some(patch) = &texture.patch {
                                 self.record_guest_patch(
                                     copy_image,

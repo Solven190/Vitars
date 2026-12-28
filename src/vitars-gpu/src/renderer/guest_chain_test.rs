@@ -2694,3 +2694,332 @@ fn a_self_window_samples_its_own_target() {
         );
     }
 }
+
+#[test]
+fn a_sampled_overlay_past_the_crop_cap_paints_in_guest_bytes() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // A reader naming a descriptor over retained colour
+    // at `addr`, its tight rows walking `row_bytes` a
+    // row, stale yellow captured bytes behind it.
+    let reader = |addr: u32, width: u32, height: u32, row_bytes: u32, base: u32| {
+        let mut sample = eligible(textured_draw(2, 0.0, 1.0));
+        let gxp = sample.gxp.as_mut().expect("gxp");
+        let mut vertices = gxp.vertices.to_vec();
+        for (corner, v) in [0.0f32, 0.0, 1.0, 1.0].into_iter().enumerate() {
+            let at = corner * 32 + 20;
+            vertices[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        gxp.vertices = vertices.into();
+        let tex = &mut std::sync::Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = width;
+        tex.height = height;
+        tex.row_bytes = row_bytes;
+        tex.base_format = base;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat((width * height) as usize));
+        sample
+    };
+    let sized = |mut shape: RenderScene, width: u32, height: u32| {
+        let target = shape.target.as_mut().expect("target");
+        target.width = width;
+        target.height = height;
+        target.stride_px = width;
+        for draw in &mut shape.draws {
+            let viewport = [
+                width as f32 / 2.0,
+                width as f32 / 2.0,
+                height as f32 / 2.0,
+                -(height as f32) / 2.0,
+                0.5,
+                0.5,
+            ];
+            draw.viewport = viewport;
+            draw.gxp.as_mut().expect("gxp").viewport = viewport;
+        }
+        shape
+    };
+    let compare = |chain: &[RenderScene], cap: u32, what: &str| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, chain, clear, cap));
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let ours = guest
+            .execute_chain(chain, clear, cap)
+            .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+        ours
+    };
+
+    // The diagonal sampled overlay past the crop cap:
+    // a 40x40 descriptor at a 41-texel pitch over the
+    // 40x40 red-and-green writer walks each row a texel
+    // further through it, some eighty rectangles where
+    // the cap carries 64, its last row standing in the
+    // grace past the surface's end.
+    let writer = sized(
+        at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+        40,
+        40,
+    );
+    let chain = vec![
+        writer.clone(),
+        sized(
+            at_addr(scene(vec![reader(0x4000, 40, 40, 164, 0x0c)]), 0x80000),
+            40,
+            40,
+        ),
+    ];
+    let ours = compare(&chain, 4096, "diagonal sampled overlay past crop cap");
+    assert!(
+        ours[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|texel| texel != [255, 255, 0, 255]),
+        "stale yellow never paints"
+    );
+
+    // The same diagonal under a narrow conversion
+    // spelling: eighty U16 texels a row stand in the
+    // same guest bytes the routed descriptor read.
+    let chain = vec![
+        writer,
+        sized(
+            at_addr(scene(vec![reader(0x4000, 80, 40, 164, 0x09)]), 0x80000),
+            40,
+            40,
+        ),
+    ];
+    compare(&chain, 4096, "diagonal narrow conversion past crop cap");
+
+    // A narrow descriptor row splitting a word: five
+    // U16 texels stand ten bytes a row, so each row
+    // starts two bytes further into a word than the
+    // last and no texel crop spells the meeting
+    // segments whole.
+    let writers = || {
+        vec![
+            at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+        ]
+    };
+    let mut chain = writers();
+    chain.push(at_addr(
+        scene(vec![reader(0x4000, 5, 4, 10, 0x09)]),
+        0x8000,
+    ));
+    compare(&chain, 64, "narrow row splitting a word");
+
+    // A routed descriptor at a pitch splitting a word:
+    // eight texels a row walking thirty-four bytes.
+    let mut chain = writers();
+    chain.push(at_addr(
+        scene(vec![reader(0x4000, 8, 4, 34, 0x0c)]),
+        0x8000,
+    ));
+    compare(&chain, 64, "routed pitch splitting a word");
+
+    // A routed descriptor two bytes into the surface.
+    let mut chain = writers();
+    chain.push(at_addr(
+        scene(vec![reader(0x4002, 8, 4, 32, 0x0c)]),
+        0x8000,
+    ));
+    compare(&chain, 64, "routed descriptor splitting a word");
+
+    // Two surfaces under a word-splitting pitch stand
+    // in record order: the later blue overwrites the
+    // red and green where its rows stand.
+    let mut lower = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x4040);
+    lower.target.as_mut().expect("target").height = 2;
+    let chain = vec![
+        at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+        lower,
+        at_addr(scene(vec![reader(0x4000, 8, 4, 34, 0x0c)]), 0x8000),
+    ];
+    compare(&chain, 64, "two surfaces under a splitting pitch");
+
+    // A narrower U8 row stands in guest bytes alike.
+    let mut chain = writers();
+    chain.push(at_addr(scene(vec![reader(0x4000, 9, 4, 9, 0x00)]), 0x8000));
+    compare(&chain, 64, "narrow u8 row splitting a word");
+    // A conversion two bytes into a word and a routed
+    // descriptor one byte in stand byte-shifted alike.
+    let mut chain = writers();
+    chain.push(at_addr(
+        scene(vec![reader(0x4002, 8, 4, 32, 0x0f)]),
+        0x8000,
+    ));
+    compare(&chain, 64, "conversion splitting a word");
+    let mut chain = writers();
+    chain.push(at_addr(
+        scene(vec![reader(0x4001, 8, 4, 32, 0x0c)]),
+        0x8000,
+    ));
+    compare(&chain, 64, "routed descriptor one byte in");
+
+    // An exact surface under a later neighbour, read
+    // diagonally past the crop cap, copies out in
+    // guest bytes in record order rather than binding
+    // the stale whole.
+    let mut neighbour = sized(
+        at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x4000 + 1640),
+        20,
+        20,
+    );
+    neighbour.target.as_mut().expect("target").stride_px = 40;
+    let chain = vec![
+        sized(
+            at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+            40,
+            40,
+        ),
+        neighbour,
+        sized(
+            at_addr(scene(vec![reader(0x4000, 40, 40, 164, 0x0c)]), 0x80000),
+            40,
+            40,
+        ),
+    ];
+    compare(&chain, 4096, "exact surface under a neighbour diagonally");
+
+    // Gamma, a linear filter and mip chains stand
+    // over the byte overlay as over the crops: gamma
+    // reads the diagonal through the sRGB spelling,
+    // the guest's own levels stand below the routed
+    // reconstruction, and a packed conversion's chain
+    // generates from its decode.
+    fn tex_of(draw: &mut GxmDraw) -> &mut vitars_platform::gpu::GxmTexture {
+        &mut std::sync::Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex
+    }
+    let diagonal_writer = || {
+        sized(
+            at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+            40,
+            40,
+        )
+    };
+    let mut gamma = reader(0x4000, 40, 40, 164, 0x0c);
+    tex_of(&mut gamma).gamma = true;
+    tex_of(&mut gamma).min_filter_linear = true;
+    tex_of(&mut gamma).mag_filter_linear = true;
+    compare(
+        &[
+            diagonal_writer(),
+            sized(at_addr(scene(vec![gamma]), 0x80000), 40, 40),
+        ],
+        4096,
+        "gamma linear diagonal past crop cap",
+    );
+    let mut guest_mips = reader(0x4000, 40, 40, 164, 0x0c);
+    {
+        let tex = tex_of(&mut guest_mips);
+        tex.levels = 3;
+        tex.mip_filter = 1;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.lod_min = 2;
+        let mips = [9, 99, 199, 255].repeat(500);
+        tex.guest_mips = Some(vitars_platform::gpu::GuestMips {
+            levels: 3,
+            bytes: mips.len(),
+            texels: Texels::ready(mips),
+        });
+    }
+    compare(
+        &[
+            diagonal_writer(),
+            sized(at_addr(scene(vec![guest_mips]), 0x80000), 40, 40),
+        ],
+        4096,
+        "guest mip diagonal past crop cap",
+    );
+    let mut generated = reader(0x4000, 40, 40, 164, 0x0f);
+    {
+        let tex = tex_of(&mut generated);
+        tex.levels = 3;
+        tex.mip_filter = 1;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.lod_min = 2;
+    }
+    compare(
+        &[
+            diagonal_writer(),
+            sized(at_addr(scene(vec![generated]), 0x80000), 40, 40),
+        ],
+        4096,
+        "generated mip conversion past crop cap",
+    );
+
+    // A plane tail crossing under a word-splitting
+    // pitch refuses whole under Texture on both,
+    // where no crop spells the colour part: the colour
+    // base stands at 0x4000, the plane writer's depth
+    // rows begin in its tail at 0x4080, and the
+    // descriptor's rows walk thirty-four bytes into
+    // them.
+    let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
+    strip.region_clip = vitars_platform::gpu::RegionClip {
+        mode: vitars_platform::gpu::RegionClip::INSIDE,
+        rect: [0, 0, 3, 3],
+    };
+    strip.gxp.as_mut().expect("gxp").stencil =
+        [7 << 25, 0, 0, 2, 0xff, 0xff, 0xff, 7 << 25, 0, 0, 2, 0xff, 0xff, 0xff];
+    let mut plane = at_addr(scene(vec![strip]), 0x1000);
+    plane.depth_addr = 0x4080;
+    plane.stencil_addr = 0x5000;
+    plane.zls_control = 0x0006_6000 | 0x4;
+    plane.depth_clear = 1.0;
+    let chain = vec![
+        at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x4000),
+        plane,
+        at_addr(scene(vec![reader(0x4000, 8, 5, 34, 0x0c)]), 0x8000),
+    ];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    assert_eq!(
+        proven_chain(&mut renderer, &device, &chain, clear, 64),
+        GxmChainOutcome::Ineligible(IneligibleReason::Texture),
+        "plane tail over a splitting pitch proven refuses"
+    );
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    assert!(
+        matches!(
+            guest.execute_chain(&chain, clear, 64),
+            Err(GuestError::Refused {
+                reason: IneligibleReason::Texture,
+                ..
+            })
+        ),
+        "plane tail over a splitting pitch refounded refuses under Texture"
+    );
+
+    // Past the grace the overlay refuses whole on both:
+    // the diagonal descriptor four rows taller names
+    // bytes no surface and no grace row holds.
+    let writer = sized(
+        at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+        40,
+        40,
+    );
+    let chain = vec![
+        writer,
+        sized(
+            at_addr(scene(vec![reader(0x4000, 40, 44, 164, 0x0c)]), 0x80000),
+            40,
+            40,
+        ),
+    ];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    assert_eq!(
+        proven_chain(&mut renderer, &device, &chain, clear, 4096),
+        GxmChainOutcome::Ineligible(IneligibleReason::Texture),
+        "past grace proven refuses"
+    );
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    assert!(
+        guest.execute_chain(&chain, clear, 4096).is_err(),
+        "past grace refounded refuses"
+    );
+}

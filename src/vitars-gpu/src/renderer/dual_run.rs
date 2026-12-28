@@ -65,9 +65,8 @@ pub const REMAINING: &[&str] = &[
      only the family; extracted details are pinned by extraction tests alone)",
     "guest shapes outside the recorded shape: a \
      differing-pitch or multisampled own target, another texel width \
-     over a self window, a cube self window, a narrow descriptor \
-     row or crop segment splitting a word, a sampled overlay \
-     past the crop cap, and a cube claim standing past its first face's \
+     over a self window, a cube self window, and a cube claim \
+     standing past its first face's \
      priced span refuse whole named instead of dual-running",
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
      families as single-scene verdict shapes: each spells at its own \

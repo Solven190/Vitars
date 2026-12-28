@@ -3256,3 +3256,52 @@ the plane patch it shares the scratch with; no
 file deleted. Speed gain zero on a phone until it
 runs there, download no. Swap gate: 0 pass, 8
 partial, 2 blocked.
+
+The sampled overlay now stands whole in guest bytes
+where texel crops cannot spell it, the same byte
+segments the seed paints through the same scratch.
+Probing the proven chain first pinned the semantics:
+a diagonal descriptor past the crop cap samples
+whole, routed and under a narrow conversion alike,
+its last row standing in the grace past the
+surface's end, and four rows taller refuses whole
+under Texture; a narrow descriptor row, a pitch or
+a descriptor splitting a word, and a conversion two
+bytes into a word all sample byte-shifted exactly
+as guest memory lies; gamma, a linear filter, the
+guest's own mip levels below the reconstruction
+and a generated chain below a packed decode stand
+over it as over the crops; and a plane tail
+crossing under a word-splitting pitch refuses
+whole under Texture, where no crop spells the
+colour part its mixed plan crosses from. The crops
+keep the shapes they spell, and where they cannot
+the overlay paints as byte segments over the
+transparent-zero base in record order before any
+decode, a narrow row standing closer than its word
+row meeting the tight rows it overlaps whole.
+Pixel-exact on lavapipe against the proven chain
+for the diagonal past the crop cap routed, narrow,
+gamma and linear, under guest and generated mip
+chains, the narrow U16 and U8 rows, the splitting
+pitch and descriptor, the conversion splitting a
+word, two surfaces and an exact surface under a
+neighbour in record order, and refusal-exact for
+the plane tail over a splitting pitch and the
+diagonal past the grace, where this chain refused
+every one named before this slice. The divergences
+that remain named: a pass whose draws all skip at
+an inexact address, a cube claim standing past its
+first face's priced span, and a raw grid blending
+over transparent texels landing at half alpha
+where the proven chain lands opaque. Full
+vitars-gpu suite 870 passed, 87 ignored; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic
+pin and Boost setup. Organisation: no new file,
+the byte overlay standing in the texture judgement
+and plan beside the crops it completes and its
+patch sharing the seed's scratch whole; no file
+deleted. Speed gain zero on a phone until it runs
+there, download no. Swap gate: 0 pass, 8 partial,
+2 blocked.

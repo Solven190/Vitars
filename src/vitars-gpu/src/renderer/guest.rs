@@ -190,7 +190,8 @@ use super::msaa::{
 use super::recorder::{
     GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
     GuestScenePlan, GuestSeedBytes, GuestTextureCrop, GuestTexturePlan, GuestWindowFill,
-    MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS, Recorder, RecorderError, crops_cover,
+    MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS, Recorder, RecorderError,
+    byte_segments_cover, crops_cover,
 };
 use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, PlaneWriter, SampleDescriptor,
@@ -862,31 +863,32 @@ fn overlay_crops(
     judged
 }
 
-/// The overlay seed in guest bytes over `keys` in
-/// record order, where texel crops cannot spell it
-/// whole: every surface whose tight rows touch the
-/// seed descriptor's paints the meeting byte segments
+/// The overlay in guest bytes over `keys` in record
+/// order, where texel crops cannot spell it whole:
+/// every surface whose tight rows touch the
+/// descriptor's paints the meeting byte segments
 /// into the picture's tight rows, at whatever
 /// alignment the descriptor and the surfaces stand -
-/// a texel-unaligned composition seeds byte-shifted
-/// exactly as guest memory lies, a segment splitting
-/// a word paints its bytes whole, and an overlay past
-/// the crop cap stands as segments instead of
+/// a texel-unaligned composition or descriptor
+/// stands byte-shifted exactly as guest memory
+/// lies, a narrow row or a segment splitting a word
+/// paints its bytes whole, and an overlay past the
+/// crop cap stands as segments instead of
 /// rectangles. A narrower-stride surface prices its
 /// pitch at its stored width, as the crops spell it.
 /// A surface meeting only pitch padding claims no
 /// byte and stands aside; one touching tight rows in
 /// a form nothing here reads, or past the segment
-/// cap, makes the seed unspellable whole, never
+/// cap, makes the overlay unspellable whole, never
 /// half-painted.
-fn overlay_seed_bytes(
+fn overlay_segments(
     keys: &[ColourKey],
     addr: u32,
     width: u32,
     height: u32,
     row_bytes: u32,
 ) -> Option<Vec<GuestSeedBytes>> {
-    if width == 0 || height == 0 || row_bytes < width.saturating_mul(4) {
+    if width == 0 || height == 0 || row_bytes == 0 {
         return None;
     }
     let rows: Vec<(u128, u128, u32)> = (0..height)
@@ -910,17 +912,23 @@ fn overlay_seed_bytes(
         if key.format != 0 || key.gamma || key.width == 0 || key.height == 0 {
             return None;
         }
-        // Both row sets stand sorted and disjoint -
-        // each pitch covers its tight row whole - so
-        // one walk meets every segment in guest order.
+        // Each descriptor row meets the tight rows it
+        // overlaps in guest order; a narrow row stands
+        // closer than its word row, so consecutive rows
+        // overlap each other and a tight row can meet
+        // several of them whole.
         let mut segments: Vec<(usize, usize, usize)> = Vec::new();
-        let (mut at, mut over) = (0usize, 0usize);
-        while at < rows.len() && over < tight.len() {
-            let (row_start, row_end, y) = rows[at];
-            let (tight_start, tight_end, sy) = tight[over];
-            let seg_start = row_start.max(tight_start);
-            let seg_end = row_end.min(tight_end);
-            if seg_end > seg_start {
+        for &(row_start, row_end, y) in &rows {
+            let first = tight.partition_point(|&(_, tight_end, _)| tight_end <= row_start);
+            for &(tight_start, tight_end, sy) in &tight[first..] {
+                if tight_start >= row_end {
+                    break;
+                }
+                let seg_start = row_start.max(tight_start);
+                let seg_end = row_end.min(tight_end);
+                if seg_end <= seg_start {
+                    continue;
+                }
                 let dst = usize::try_from(
                     u128::from(y) * u128::from(width) * 4 + (seg_start - row_start),
                 )
@@ -939,12 +947,9 @@ fn overlay_seed_bytes(
                     }
                     _ => segments.push((dst, src, len)),
                 }
-            }
-            if row_end <= tight_end {
-                at += 1;
-            }
-            if tight_end <= row_end {
-                over += 1;
+                if segments.len() > MAX_SEED_SEGMENTS {
+                    return None;
+                }
             }
         }
         if segments.is_empty() {
@@ -960,31 +965,6 @@ fn overlay_seed_bytes(
         });
     }
     Some(groups)
-}
-
-/// Whether the byte seed's groups cover every byte of
-/// the picture's tight rows: the union of their
-/// destination segments is the whole extent, so no
-/// byte seeds from stale contents where the zero
-/// grace does not answer it.
-fn seed_bytes_cover(width: u32, height: u32, groups: &[GuestSeedBytes]) -> bool {
-    let whole = width as usize * height as usize * 4;
-    if whole == 0 || groups.is_empty() {
-        return false;
-    }
-    let mut spans: Vec<(usize, usize)> = groups
-        .iter()
-        .flat_map(|group| group.segments.iter().map(|&(dst, _, len)| (dst, dst + len)))
-        .collect();
-    spans.sort_unstable();
-    let mut covered_to = 0usize;
-    for (start, end) in spans {
-        if start > covered_to {
-            return false;
-        }
-        covered_to = covered_to.max(end);
-    }
-    covered_to >= whole
 }
 
 /// The guest recorder: the device-owning recorder beside
@@ -2372,7 +2352,7 @@ impl GuestRecorder {
                     None => {
                         let groups = covered
                             .then(|| {
-                                overlay_seed_bytes(
+                                overlay_segments(
                                     &earlier,
                                     target.data_addr,
                                     colour_key.width,
@@ -2394,7 +2374,7 @@ impl GuestRecorder {
                             });
                         };
                         seed_zero =
-                            !seed_bytes_cover(colour_key.width, colour_key.height, &groups);
+                            !byte_segments_cover(colour_key.width, colour_key.height, &groups);
                         seed_bytes = groups
                             .into_iter()
                             .filter(|group| group.key != colour_key)
@@ -2839,6 +2819,7 @@ impl GuestRecorder {
             ),
             source: None,
             crops: Vec::new(),
+            overlay_bytes: Vec::new(),
             retained: None,
             injections: Vec::new(),
             self_live: false,
@@ -3213,6 +3194,7 @@ impl GuestRecorder {
                     sampler: judge_sampler(&descriptor, 1, linear_supported, anisotropy),
                     source: None,
                     crops: Vec::new(),
+                    overlay_bytes: Vec::new(),
                     retained: None,
                     injections: Vec::new(),
                     self_live: false,
@@ -3529,11 +3511,15 @@ impl GuestRecorder {
         // meeting row segments in the guest byte space,
         // at whatever pitch the descriptor walks it:
         // four-byte texels both sides, texel-aligned
-        // addresses. A
-        // surface meeting only pitch padding claims no
-        // sampled texel and stands aside; one touching
-        // tight rows any other way makes the overlay
-        // unspellable whole, never half-copied.
+        // addresses. A surface meeting only pitch
+        // padding claims no sampled texel and stands
+        // aside. Where crops cannot spell the overlay
+        // whole - a narrow row or a segment splitting
+        // a word, more rectangles than the crop cap -
+        // the same overlay stands in guest bytes
+        // instead, byte-shifted as guest memory lies;
+        // one touching tight rows any other way makes
+        // it unspellable whole, never half-copied.
         let crops = if meeting.is_empty() || spelling.is_none() {
             None
         } else if exact.is_some_and(|key| key != own)
@@ -3552,6 +3538,11 @@ impl GuestRecorder {
         } else {
             overlay_crops(&meeting, tex.data_addr, raw_width, tex.height, tex.row_bytes)
         };
+        let byte_groups = if crops.is_none() && !meeting.is_empty() && spelling.is_some() {
+            overlay_segments(&meeting, tex.data_addr, raw_width, tex.height, tex.row_bytes)
+        } else {
+            None
+        };
         // The zero grace, judged by the retained
         // overlay judgement whole over every standing
         // surface that could anchor or cover the
@@ -3560,18 +3551,21 @@ impl GuestRecorder {
         // names it: anchored within the alias slack past
         // a surface's base, pitch padding and the one
         // guest row past a surface's end cover as zero.
-        // It answers only where the crops spell every
-        // tight row they meet, or no surface meets the
-        // descriptor at all; a tight neighbour nothing
-        // here spells, or the crop cap, still refuses
-        // inexact below, grace or none.
+        // It answers only where the crops or the byte
+        // segments spell every tight row they meet, or
+        // no surface meets the descriptor at all; a
+        // tight neighbour nothing here spells still
+        // refuses inexact below, grace or none.
         let grace = in_chain
             && spelling.is_some()
             && crops.as_ref().is_none_or(|crops| {
                 !crops_cover(raw_width, tex.height, crops)
                     && !(exact.is_some() && crops.len() <= 1)
             })
-            && (crops.is_some() || meeting.is_empty())
+            && byte_groups
+                .as_ref()
+                .is_none_or(|groups| !byte_segments_cover(raw_width, tex.height, groups))
+            && (crops.is_some() || byte_groups.is_some() || meeting.is_empty())
             && {
                 // Anchoring first, the cheap superset:
                 // no surface base within the slack behind
@@ -3612,11 +3606,15 @@ impl GuestRecorder {
         // stale.
         if !injections.is_empty() && crops.as_ref().is_none_or(|crops| crops.is_empty()) {
             // The plane bytes stand, but no crop spells
-            // the colour part they cross from - an
-            // unspellable neighbour or the crop cap - so
-            // the reconstruction refuses whole inexact
-            // rather than patching over a guessed base.
-            return Err(unsupported("texture meets a retained surface inexactly"));
+            // the colour part they cross from: a byte
+            // overlay under a plane crossing refuses
+            // whole under Texture, as the proven chain
+            // refuses it, rather than patching over a
+            // base its mixed plan never spelled.
+            return Err(plane_refusal(
+                IneligibleReason::Texture,
+                "texture samples a retained depth plane over an overlay no crop spells",
+            ));
         }
         if self_rect.is_none() && own_overlap && meeting.is_empty() {
             // No earlier surface answers and no window
@@ -3632,25 +3630,35 @@ impl GuestRecorder {
             }
             return Err(unsupported("texture samples the scene's own target"));
         }
-        let (source, crops, zero_base) = match (exact, crops) {
-            (Some(key), Some(crops))
+        let (source, crops, overlay_bytes, zero_base) = match (exact, crops, byte_groups) {
+            (Some(key), Some(crops), _)
                 if key != own && crops.len() <= 1 && injections.is_empty() =>
             {
-                (Some(key), Vec::new(), false)
+                (Some(key), Vec::new(), Vec::new(), false)
             }
-            (_, Some(crops)) if crops_cover(raw_width, tex.height, &crops) => {
-                (None, crops, false)
+            (_, Some(crops), _) if crops_cover(raw_width, tex.height, &crops) => {
+                (None, crops, Vec::new(), false)
             }
-            (_, Some(crops)) if !injections.is_empty() => {
+            (_, Some(crops), _) if !injections.is_empty() => {
                 // The mixed plan proved the crops, the
                 // injections and the zero grace cover the
                 // descriptor whole together; the base
                 // stands zero wherever the crops alone do
                 // not cover, under the patch.
-                (None, crops, true)
+                (None, crops, Vec::new(), true)
             }
-            (_, Some(crops)) if grace => (None, crops, true),
-            _ if meeting.is_empty() => (None, Vec::new(), grace),
+            (_, Some(crops), _) if grace => (None, crops, Vec::new(), true),
+            (_, _, Some(groups)) if byte_segments_cover(raw_width, tex.height, &groups) => {
+                (None, Vec::new(), groups, false)
+            }
+            (_, _, Some(groups)) if grace => {
+                // The grace completes the byte overlay
+                // whole; the base stands zero wherever
+                // the segments alone do not cover, under
+                // the segments.
+                (None, Vec::new(), groups, true)
+            }
+            _ if meeting.is_empty() => (None, Vec::new(), Vec::new(), grace),
             _ => {
                 // No earlier answer spells the window
                 // whole: the attachment as the pass found
@@ -3682,7 +3690,8 @@ impl GuestRecorder {
                 return Err(unsupported("texture meets a retained surface inexactly"));
             }
         };
-        let retained = source.is_some() || !crops.is_empty() || zero_base;
+        let retained =
+            source.is_some() || !crops.is_empty() || !overlay_bytes.is_empty() || zero_base;
         // A zero base never paints over a retained depth
         // plane's bytes: where a plane wrote last and no
         // mixed plan injected it, the grace refuses there
@@ -3690,7 +3699,8 @@ impl GuestRecorder {
         if in_chain
             && !recycled_plane
             && injections.is_empty()
-            && (zero_base || (source.is_none() && crops.is_empty()))
+            && (zero_base
+                || (source.is_none() && crops.is_empty() && overlay_bytes.is_empty()))
             && chain_plane_claim
         {
             return Err(plane_refusal(
@@ -3856,6 +3866,7 @@ impl GuestRecorder {
             ),
             source,
             crops,
+            overlay_bytes,
             retained: spelling,
             injections,
             self_live: false,
@@ -3949,6 +3960,7 @@ impl GuestRecorder {
             ),
             source: None,
             crops,
+            overlay_bytes: Vec::new(),
             retained: spelling,
             injections: Vec::new(),
             self_live,

@@ -70,10 +70,12 @@ pub struct GuestTextureCrop {
 }
 
 /// One retained colour surface's guest bytes painted
-/// over a seed picture's tight rows where texel crops
-/// cannot spell the overlay whole - a texel-unaligned
-/// composition, a segment splitting a word, or more
-/// rectangles than the crop cap carries: the surface
+/// over a picture's tight rows where texel crops
+/// cannot spell the overlay whole - a seed picture or
+/// a sampled reconstruction, a texel-unaligned
+/// composition or descriptor, a narrow row or a
+/// segment splitting a word, or more rectangles than
+/// the crop cap carries: the surface
 /// by its key and the byte segments it paints, each
 /// destination byte in the picture's tight rows,
 /// source byte in the surface's tight rows and
@@ -87,7 +89,7 @@ pub struct GuestSeedBytes {
     pub segments: Vec<(usize, usize, usize)>,
 }
 
-/// The most byte segments one seed spells: past it
+/// The most byte segments one overlay spells: past it
 /// the scene refuses whole rather than enumerating
 /// first, the interval budget the overlay judgement
 /// already walks under.
@@ -139,10 +141,13 @@ pub struct GuestPlaneInjection {
 /// A texture naming a window over retained surfaces
 /// instead carries the crops reconstructing it, copied
 /// into its own image before any draw samples it, and
-/// no captured texels; where the overlay's zero grace
-/// completes a partial window, or covers the descriptor
-/// whole, the texels stand as its transparent-zero base,
-/// uploaded first under the crops. A descriptor in
+/// no captured texels - or, where crops cannot spell
+/// the overlay whole, its byte segments painted over
+/// the zero base through the scratch; where the
+/// overlay's zero grace completes a partial window, or
+/// covers the descriptor whole, the texels stand as
+/// its transparent-zero base, uploaded first under
+/// the crops or the segments. A descriptor in
 /// another base format at the surface's texel width
 /// reads those reconstructed bytes converted: its
 /// packed lanes decode per texel before any draw
@@ -170,6 +175,13 @@ pub struct GuestTexturePlan {
     pub sampler: SamplerState,
     pub source: Option<ColourKey>,
     pub crops: Vec<GuestTextureCrop>,
+    /// The overlay in guest bytes where crops cannot
+    /// spell it whole - a narrow row or a segment
+    /// splitting a word, or more rectangles than the
+    /// crop cap carries - painted over the zero base
+    /// in record order before any decode; empty where
+    /// crops, an exact source or an upload serve.
+    pub overlay_bytes: Vec<GuestSeedBytes>,
     /// How the retained bytes spell the descriptor,
     /// where a retained serving stands; `None` for an
     /// upload, whose texels already stand decoded
@@ -259,6 +271,7 @@ impl GuestTexturePlan {
         self.source
             .into_iter()
             .chain(self.crops.iter().map(|crop| crop.key))
+            .chain(self.overlay_bytes.iter().map(|group| group.key))
     }
 }
 
@@ -300,6 +313,31 @@ pub fn crops_cover(width: u32, height: u32, crops: &[GuestTextureCrop]) -> bool 
         }
         covered_to >= width
     })
+}
+
+/// Whether the byte groups cover every byte of a
+/// `width` by `height` picture's tight rows: the
+/// union of their destination segments is the whole
+/// extent, so no byte stands from stale contents
+/// where the zero grace does not answer it.
+pub fn byte_segments_cover(width: u32, height: u32, groups: &[GuestSeedBytes]) -> bool {
+    let whole = width as usize * height as usize * 4;
+    if whole == 0 || groups.is_empty() {
+        return false;
+    }
+    let mut spans: Vec<(usize, usize)> = groups
+        .iter()
+        .flat_map(|group| group.segments.iter().map(|&(dst, _, len)| (dst, dst + len)))
+        .collect();
+    spans.sort_unstable();
+    let mut covered_to = 0usize;
+    for (start, end) in spans {
+        if start > covered_to {
+            return false;
+        }
+        covered_to = covered_to.max(end);
+    }
+    covered_to >= whole
 }
 
 /// One attribute as the packed row spells it: its
@@ -774,15 +812,18 @@ pub fn judge_guest_plan(
                 && texture.retained.is_some()
                 && texture.source.is_none()
                 && texture.depth.is_none();
-            let wanted = u64::from(if zero_base || !texture.crops.is_empty() {
-                texture.raw_width()
-            } else {
-                texture.width
-            })
+            let wanted = u64::from(
+                if zero_base || !texture.crops.is_empty() || !texture.overlay_bytes.is_empty() {
+                    texture.raw_width()
+                } else {
+                    texture.width
+                },
+            )
             .checked_mul(u64::from(texture.height))
             .and_then(|count| count.checked_mul(4));
             let retained = texture.source.is_some()
                 || !texture.crops.is_empty()
+                || !texture.overlay_bytes.is_empty()
                 || texture.depth.is_some()
                 || zero_base;
             // An upload's staging copies stand whole
@@ -825,6 +866,7 @@ pub fn judge_guest_plan(
                     && texture.source.is_none()
                     && texture.depth.is_none()
                     && texture.injections.is_empty()
+                    && texture.overlay_bytes.is_empty()
                     && texture.texels.is_empty()
                     && texture.retained.is_some()
                     && texture.crops.len() == 1
@@ -876,7 +918,53 @@ pub fn judge_guest_plan(
                         || (texture.zero_base
                             && texture.upload_copies.is_empty()
                             && wanted != Some(texture.texels.len() as u64))))
-                || (texture.source.is_some() && !texture.crops.is_empty())
+                || (texture.source.is_some()
+                    && (!texture.crops.is_empty() || !texture.overlay_bytes.is_empty()))
+                // The byte overlay stands alone beside
+                // the zero base: no
+                // crops beside it, a retained spelling
+                // over it, its segments inside the
+                // reconstructed rows and their surfaces'
+                // tight rows whole, under the segment
+                // cap, covering the rows or standing
+                // over the zero base the grace spells.
+                || (!texture.overlay_bytes.is_empty()
+                    && (!texture.crops.is_empty()
+                        || texture.depth.is_some()
+                        || texture.retained.is_none()
+                        || texture
+                            .overlay_bytes
+                            .iter()
+                            .map(|group| group.segments.len())
+                            .sum::<usize>()
+                            > MAX_SEED_SEGMENTS
+                        || (!texture.zero_base
+                            && !byte_segments_cover(
+                                texture.raw_width(),
+                                texture.height,
+                                &texture.overlay_bytes,
+                            ))
+                        || texture.overlay_bytes.iter().any(|group| {
+                            group.key.format != 0
+                                || group.key.gamma
+                                || group.key.width == 0
+                                || group.key.height == 0
+                                || group.segments.is_empty()
+                                || group.segments.iter().any(|&(dst, src, len)| {
+                                    len == 0
+                                        || dst.checked_add(len).is_none_or(|end| {
+                                            end as u64
+                                                > u64::from(texture.raw_width())
+                                                    * u64::from(texture.height)
+                                                    * 4
+                                        })
+                                        || src.checked_add(len).is_none_or(|end| {
+                                            end > group.key.width as usize
+                                                * group.key.height as usize
+                                                * 4
+                                        })
+                                })
+                        })))
                 // A plane sample stands alone: no source,
                 // crops or colour spelling beside it, its
                 // spelling normalised as the texture
@@ -887,6 +975,7 @@ pub fn judge_guest_plan(
                 || texture.depth.is_some_and(|depth| {
                     texture.source.is_some()
                         || !texture.crops.is_empty()
+                        || !texture.overlay_bytes.is_empty()
                         || texture.retained.is_some()
                         || !texture.texels.is_empty()
                         || depth.key.addr == 0
@@ -931,7 +1020,9 @@ pub fn judge_guest_plan(
                     ) => {
                         retained_spelling(base_format, selector << 12) != Some(spelling)
                             || texture.source.is_some()
-                            || (texture.crops.is_empty() && texture.texels.is_empty())
+                            || (texture.crops.is_empty()
+                                && texture.overlay_bytes.is_empty()
+                                && texture.texels.is_empty())
                     }
                 }
                 || texture.source.is_some_and(|key| {

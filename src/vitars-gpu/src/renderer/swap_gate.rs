@@ -356,15 +356,25 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    narrower-stride writer at its \
                    stored-width pitch, and a diagonal \
                    overlay past the crop cap as byte \
-                   segments, pixel-exact and \
+                   segments, and the sampled overlay in \
+                   guest bytes whole where crops cannot \
+                   spell it: a diagonal descriptor past \
+                   the crop cap routed and under a narrow \
+                   conversion, gamma, linear, the guest's \
+                   mip levels and a generated conversion \
+                   chain over it, a narrow row and a \
+                   pitch or descriptor splitting a word, \
+                   two surfaces and an exact surface \
+                   under a neighbour in record order, a \
+                   plane tail over a splitting pitch and \
+                   a diagonal past the grace refusing \
+                   Texture on both, pixel-exact and \
                    refusal-exact against the proven \
                    chain",
         owed: "the rest of the guest shape: a pass \
                whose draws all skip at an inexact address \
                refusing whole where the proven chain draws its \
-               clear, a narrow descriptor \
-               row or crop segment splitting a word, a sampled \
-               overlay past the crop cap, a cube \
+               clear, a cube \
                claim past its first face's priced span, and a raw grid \
                blending over transparent texels \
                landing at half alpha where the proven chain \
