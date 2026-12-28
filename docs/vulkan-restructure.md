@@ -4167,3 +4167,44 @@ by the Dynarmic pin and Boost setup. Organisation:
 no new file, no file deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate: 0 pass, 8 partial, 2 blocked.
+
+One retained serving a chain. The serving above
+stood for its pass alone, so a chain sampling the
+same retained window, conversion or plane in pass
+after pass copied and decoded it again in every
+pass's prerender half. The servings a chain builds
+now stand beside its recorded passes whole: a later
+pass naming the identical plan binds the first
+pass's image and records no second copy, decode or
+patch, where every source the serving read still
+stands as the image it read, in the layout that
+read left it in. A pass writing over a source - its
+colour target, the depth and stencil planes it
+names, or its depth store, priced as guest bytes
+against the serving's sources, the plane sources by
+key beside range - retires the serving before its
+draws build and again after it commits, so no later
+pass binds it stale; an evicted or recreated source
+rebuilds whole, and live self windows still refill
+per reader, never deduping. The views die with the
+pass objects that built them after the chain's one
+fence, and a failed pass clears every standing
+serving with its objects. Fail-before: four draws
+sampling one window in each of two passes built two
+servings with six dedup binds. After: one serving,
+seven dedup binds, and a pass writing over the
+source between them rebuilds and samples the
+rewrite whole, pixels exact against the proven
+chain on lavapipe either way. Bench, lavapipe only:
+a 960x544 picture sampled as a half-extent window
+by eight draws in each of four passes fell from
+74.1 to 59.3-62.7 ms a chain across runs, the proven
+chain 58.3-61.5 across the same runs, servings one a
+chain against four before. Full vitars-gpu suite 908
+passed, 90 ignored, baseline 907 and 89; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic pin
+and Boost setup. Organisation: no new file, no file
+deleted; the old tree and wgpu deletion stay gated
+on phone proof, Dynarmic untouched. Swap gate: 0
+pass, 8 partial, 2 blocked.

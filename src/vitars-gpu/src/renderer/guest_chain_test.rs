@@ -2068,6 +2068,172 @@ fn a_retained_serving_copies_once_for_every_draw_in_a_pass() {
     assert_eq!(targets[1].rgba, &*proven[1].rgba, "serving pixels");
 }
 
+/// One retained serving a chain: the same window plan
+/// named in a later pass binds the first pass's image
+/// where no intervening pass wrote its source, and
+/// rebuilds whole where one wrote over that source,
+/// pixel-exact against the proven chain either way,
+/// where every pass rebuilt the serving before.
+#[test]
+fn a_retained_serving_stands_across_passes_until_its_source_is_written() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    // A 4x2 window into the writer's green half, copied
+    // into its own image in the prerender half; the
+    // stale captured bytes are blue and never paint
+    // where the retained surface answers.
+    let mut sample = eligible(textured_draw(2, 0.125, 0.875));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000 + 8 * 4 + 4 * 4;
+        tex.width = 4;
+        tex.height = 2;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([0, 0, 255, 255].repeat(8));
+    }
+    let samples = |draws: usize| (0..draws).map(|_| sample.clone()).collect::<Vec<_>>();
+
+    // The serving built in the second pass stands for
+    // the fourth: the third pass writes elsewhere, so
+    // one serving and seven dedup binds serve eight
+    // draws across both sampling passes.
+    let chain = vec![
+        at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+        at_addr(scene(samples(4)), 0x8000),
+        at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0xc000),
+        at_addr(scene(samples(4)), 0x10000),
+    ];
+    let targets = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("cross-pass serving chain");
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "tex_servings="), 1, "{summary}");
+    assert_eq!(count(&summary, "tex_serving_dedup="), 7, "{summary}");
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    assert_same_targets(&targets, &proven, "cross-pass serving");
+
+    // A pass writing over the source between the two
+    // sampling passes retires the serving: the later
+    // pass copies the blue surface the writer left,
+    // never the green window the first pass copied.
+    let chain = vec![
+        at_addr(scene(samples(2)), 0x8000),
+        at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x4000),
+        at_addr(scene(samples(2)), 0x10000),
+    ];
+    let targets = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("written-source serving chain");
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "tex_servings="), 3, "{summary}");
+    assert_eq!(count(&summary, "tex_serving_dedup="), 9, "{summary}");
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    assert_same_targets(&targets, &proven, "written-source serving");
+    assert!(
+        targets[2]
+            .rgba
+            .chunks_exact(4)
+            .all(|texel| texel == [0, 0, 255, 255]),
+        "the later pass samples the blue rewrite whole"
+    );
+}
+
+/// Cross-pass serving speed shape, run explicitly.
+/// Synthetic lavapipe workload at the Vita panel
+/// extent: one retained picture and four passes
+/// sampling the same half-extent window of it with
+/// eight draws each, through both renderers whole.
+/// Host software Vulkan: it bounds host recording and
+/// submission cost and says nothing about phone frame
+/// time.
+#[test]
+#[ignore = "bench: run with --ignored"]
+fn bench_guest_cross_pass_serving_against_proven() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let big = |mut shape: RenderScene, addr: u32| {
+        let target = shape.target.as_mut().expect("target");
+        target.data_addr = addr;
+        target.width = 960;
+        target.height = 544;
+        target.stride_px = 960;
+        for draw in &mut shape.draws {
+            draw.viewport = [480.0, 480.0, 272.0, -272.0, 0.5, 0.5];
+            if let Some(gxp) = draw.gxp.as_mut() {
+                gxp.viewport = draw.viewport;
+            }
+        }
+        shape
+    };
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x400000 + 272 * 960 * 4 + 480 * 4;
+        tex.width = 480;
+        tex.height = 272;
+        tex.row_bytes = 960 * 4;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; 480 * 272 * 4]);
+    }
+    let samples = (0..8).map(|_| sample.clone()).collect::<Vec<_>>();
+    let chain = vec![
+        big(
+            scene(
+                (0..8)
+                    .map(|_| eligible(draw([1.0, 0.0, 0.0, 1.0])))
+                    .collect(),
+            ),
+            0x400000,
+        ),
+        big(scene(samples.clone()), 0x800000),
+        big(scene(samples.clone()), 0xc00000),
+        big(scene(samples.clone()), 0x1000000),
+        big(scene(samples), 0x1400000),
+    ];
+    let rounds = 10;
+    guest.execute_chain(&chain, clear, 16).expect("warmup");
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest.execute_chain(&chain, clear, 16).expect("bench guest");
+    }
+    let guest_elapsed = start.elapsed();
+    let mut renderer = GxmSceneRenderer::new(&device);
+    drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    }
+    let proven_elapsed = start.elapsed();
+    eprintln!(
+        "guest cross-pass serving x{rounds} (lavapipe only, 960x544, \
+         5 passes, 40 draws): refounded {:?} ({:?}/chain), proven {:?} \
+         ({:?}/chain); {}",
+        guest_elapsed,
+        guest_elapsed / rounds,
+        proven_elapsed,
+        proven_elapsed / rounds,
+        guest.summary()
+    );
+}
+
 /// Heavy speed shape, run explicitly. Synthetic
 /// lavapipe workload at the Vita panel extent: the
 /// six-pass chain - solid, blended compose, retained

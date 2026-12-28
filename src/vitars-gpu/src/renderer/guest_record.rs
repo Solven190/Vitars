@@ -61,7 +61,17 @@
 //! whole, and a retained surface written over the
 //! texture's guest bytes invalidates the resident copy,
 //! evicted and invalidated images alike waiting in the
-//! graveyard for the finish fence. One submission
+//! graveyard for the finish fence. A retained serving -
+//! a window copy, a packed decode, a plane conversion
+//! or patch - stands whole for its chain beside it:
+//! the first draw naming its plan builds it in the
+//! prerender half and every later draw with the
+//! identical plan binds that image, in a later pass
+//! too where no intervening pass wrote over its
+//! sources and they still stand as it read them; a
+//! pass writing over a source retires the serving
+//! before the next pass can bind it stale, and live
+//! self windows still refill per reader. One submission
 //! in flight is still the honest shape: a chain records
 //! every pass into its own pooled command pair,
 //! committing retained surfaces at record with
@@ -78,7 +88,7 @@ use ash::vk;
 use super::super::guest_depth::GuestDepthWriteback;
 use super::super::input::{PassSpelling, reader_barrier};
 use super::super::msaa::sample_flag_word;
-use super::super::retained::guest_bytes_per_pixel;
+use super::super::retained::{ColourKey, DepthKey, guest_bytes_per_pixel};
 use super::super::shader::{
     BindingShape, DescriptorKind, Stage, TRIVIAL_FRAGMENT_WGSL, guest_bindings, translate,
 };
@@ -119,6 +129,84 @@ fn same_serving(held: &GuestTexturePlan, plan: &GuestTexturePlan) -> bool {
         && held.dummy == plan.dummy
         && held.resident == plan.resident
         && ((held.zero_base && held.upload_copies.is_empty()) || held.texels == plan.texels)
+}
+
+/// One retained serving standing for its chain: the
+/// plan that built it, the image view every later draw
+/// naming that plan binds, and the retained sources it
+/// read, by key and the image each stood as when the
+/// serving built. A later pass binds the view whole
+/// where every source still stands as that image in
+/// the layout its first read left it in and no pass
+/// since wrote over a source; a plain upload or dummy
+/// serving reads no retained source and stands on its
+/// plan alone. `fresh` stands only in the pass that
+/// built it, whose recording already transitioned its
+/// sources where its copy or conversion read them, so
+/// the layout the store still names for them is the
+/// one that pass began in, not the one it leaves.
+struct GuestServing {
+    plan: GuestTexturePlan,
+    view: vk::ImageView,
+    colour: Vec<(ColourKey, Option<vk::Image>)>,
+    depth: Vec<(DepthKey, bool, Option<vk::Image>)>,
+    fresh: bool,
+}
+
+/// Whether two guest ranges meet whole: both named,
+/// both standing, and their bytes overlapping.
+fn ranges_meet(one: (u32, u64), other: (u32, u64)) -> bool {
+    one.0 != 0
+        && other.0 != 0
+        && one.1 > 0
+        && other.1 > 0
+        && u64::from(one.0) < u64::from(other.0).saturating_add(other.1)
+        && u64::from(other.0) < u64::from(one.0).saturating_add(one.1)
+}
+
+/// Retire every standing serving a pass writes over:
+/// its colour target, the depth and stencil planes it
+/// names whole, and its depth store beside them, each
+/// priced as guest bytes, against every retained
+/// source a serving read, the depth sources by their
+/// store or load key beside their range, so a plane
+/// rewritten under its own key retires the serving
+/// whatever range the pass priced it at. A serving
+/// built in this same pass stands for its draws whole
+/// - its copy read the sources before the pass
+/// rendered - and retires here only for the passes
+/// after it, the caller pruning once before the pass
+/// builds, for the servings earlier passes left, and
+/// once after it commits, for its own.
+fn prune_servings(servings: &mut Vec<GuestServing>, plan: &GuestScenePlan) {
+    let mut writes: Vec<(u32, u64)> = Vec::new();
+    if !plan.depth_only {
+        writes.push((plan.colour_key.addr, plan.colour_key.bytes()));
+    }
+    writes.extend(plan.plane_ranges.iter().copied());
+    let mut depth_keys: Vec<DepthKey> = Vec::new();
+    if let Some(depth) = plan.depth {
+        depth_keys.extend(depth.load);
+        depth_keys.extend(depth.store);
+        if let Some(store) = depth.store {
+            writes.push((store.addr, store.depth_guest_bytes()));
+            if depth.stencil_addr != 0 {
+                writes.push((depth.stencil_addr, store.stencil_guest_bytes()));
+            }
+        }
+    }
+    servings.retain(|serving| {
+        !serving.colour.iter().any(|(key, _)| {
+            writes
+                .iter()
+                .any(|&write| ranges_meet((key.addr, key.bytes()), write))
+        }) && !serving.depth.iter().any(|(key, _, _)| {
+            depth_keys.contains(key)
+                || writes
+                    .iter()
+                    .any(|&write| ranges_meet((key.addr, key.depth_guest_bytes()), write))
+        })
+    });
 }
 
 fn srgb_decode(value: f32) -> f32 {
@@ -527,8 +615,15 @@ pub struct GuestFlight {
 /// every pass fenced alone. The chain's one submission
 /// carries every pair in guest order behind one fence;
 /// aborting it destroys the recorded work unsubmitted.
+/// The retained servings its passes built stand beside
+/// them whole, so a later pass naming the same plan
+/// binds the first pass's image where its sources
+/// stand unchanged; the views themselves die with the
+/// pass objects that built them, after the one fence,
+/// so no serving outlives the chain that built it.
 pub struct GuestChainRecording {
     passes: Vec<GuestPassFlight>,
+    servings: Vec<GuestServing>,
 }
 
 fn address_mode(mode: AddressMode) -> vk::SamplerAddressMode {
@@ -1152,6 +1247,81 @@ impl Recorder {
             self.guest_texture_serving_dedup,
             self.guest_texture_staged,
         )
+    }
+
+    /// One serving standing whole for its chain, its
+    /// sources named by the images they stand as now:
+    /// the plan that built it, the view later draws
+    /// bind, and every retained colour and plane source
+    /// it read.
+    fn guest_serving(&self, plan: GuestTexturePlan, view: vk::ImageView) -> GuestServing {
+        let colour = plan
+            .retained_keys()
+            .map(|key| {
+                (
+                    key,
+                    self.guest_sample_source(key).map(|(image, _, _)| image),
+                )
+            })
+            .collect();
+        let depth = plan
+            .depth
+            .map(|sample| (sample.key, sample.sample_only))
+            .into_iter()
+            .chain(
+                plan.injections
+                    .iter()
+                    .map(|injection| (injection.key, injection.sample_only)),
+            )
+            .map(|(key, sample_only)| {
+                (
+                    key,
+                    sample_only,
+                    self.guest_depth_image(key, sample_only)
+                        .map(|(image, _)| image),
+                )
+            })
+            .collect();
+        GuestServing {
+            plan,
+            view,
+            colour,
+            depth,
+            fresh: true,
+        }
+    }
+
+    /// Whether a standing serving still answers its
+    /// plan whole: every source it read still stands as
+    /// the image it read, so an evicted or recreated
+    /// surface rebuilds instead of sampling what no
+    /// longer stands, and, past the pass that built it,
+    /// in the layout that read left it in - shader-read
+    /// for a copied or painted colour source, read-only
+    /// for a converted plane - because a dedup bind
+    /// records no copy or conversion to transition it
+    /// again and the commit names that layout whole. An
+    /// exact colour source transitions by its plan in
+    /// every pass that samples it, dedup or not, so its
+    /// layout alone never holds the serving back.
+    fn serving_stands(&self, serving: &GuestServing, plan: &GuestTexturePlan) -> bool {
+        let exact = plan.source.is_some() && plan.crops.is_empty() && plan.overlay_bytes.is_empty();
+        serving.colour.iter().all(|(key, image)| {
+            self.guest_sample_source(*key)
+                .is_some_and(|(standing, _, layout)| {
+                    Some(standing) == *image
+                        && (serving.fresh
+                            || exact
+                            || layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                })
+        }) && serving.depth.iter().all(|(key, sample_only, image)| {
+            self.guest_depth_image(*key, *sample_only)
+                .is_some_and(|(standing, layout)| {
+                    Some(standing) == *image
+                        && (serving.fresh
+                            || layout == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+                })
+        })
     }
 
     /// The component mapping one four-lane selector
@@ -3242,7 +3412,10 @@ impl Recorder {
         self.guest_texture_epoch += 1;
         self.begin_guest_chain_surfaces();
         self.guest_chain_open = true;
-        Ok(GuestChainRecording { passes: Vec::new() })
+        Ok(GuestChainRecording {
+            passes: Vec::new(),
+            servings: Vec::new(),
+        })
     }
 
     /// Record one judged chain pass into its own
@@ -3264,13 +3437,18 @@ impl Recorder {
             return Err(RecorderError::ChainPending);
         }
         let buffers = self.allocate_guest_pair()?;
-        match self.build_guest_pass(plan, readback, Some(buffers), true) {
+        match self.build_guest_pass(plan, readback, Some(buffers), true, &mut recording.servings) {
             Ok(pass) => match self.scene.mark_recorded() {
                 Ok(()) => {
                     recording.passes.push(pass);
                     Ok(())
                 }
                 Err(why) => {
+                    // The pass's objects die here, the
+                    // servings it built with them: no
+                    // standing serving names their views
+                    // past this failure.
+                    recording.servings.clear();
                     self.destroy_guest_passes(vec![pass]);
                     Err(why.into())
                 }
@@ -3389,7 +3567,11 @@ impl Recorder {
         // the chain's open; opening it again here would
         // leave this scene's planned hits unprotected
         // while it records.
-        let pass = match self.build_guest_pass(plan, readback, None, defer_commit) {
+        // A single scene's servings stand for its draws
+        // alone: no chain carries them to a later pass,
+        // and its objects die at its own finish.
+        let mut servings: Vec<GuestServing> = Vec::new();
+        let pass = match self.build_guest_pass(plan, readback, None, defer_commit, &mut servings) {
             Ok(pass) => pass,
             Err(why) => {
                 self.drop_pending_textures();
@@ -3434,16 +3616,38 @@ impl Recorder {
     /// `commit_at_record` stands. Nothing submits here.
     /// A refused plan records nothing; a failed pass
     /// idles the device, fails its surfaces and destroys
-    /// its objects whole.
+    /// its objects whole, and no standing serving names
+    /// a view past the failure. The servings earlier
+    /// passes in the chain built stand into this pass
+    /// whole where this pass writes over none of their
+    /// sources; the ones it writes over retire before
+    /// its draws build, and its own retire after it
+    /// commits where its target or planes meet their
+    /// sources, so a later pass never binds a serving
+    /// an intervening write left stale.
     fn build_guest_pass(
         &mut self,
         plan: GuestScenePlan,
         readback: bool,
         buffers: Option<(vk::CommandBuffer, vk::CommandBuffer)>,
         commit_at_record: bool,
+        servings: &mut Vec<GuestServing>,
     ) -> Result<GuestPassFlight, RecorderError> {
-        judge_guest_plan(&plan, self.max_image_dimension_2d).map_err(RecorderError::Refused)?;
-        let attachments = self.prepare_guest_attachments(&plan, readback)?;
+        if let Err(why) = judge_guest_plan(&plan, self.max_image_dimension_2d) {
+            servings.clear();
+            return Err(RecorderError::Refused(why));
+        }
+        prune_servings(servings, &plan);
+        for serving in servings.iter_mut() {
+            serving.fresh = false;
+        }
+        let attachments = match self.prepare_guest_attachments(&plan, readback) {
+            Ok(attachments) => attachments,
+            Err(why) => {
+                servings.clear();
+                return Err(why);
+            }
+        };
         let pass = attachments.pass;
 
         let draws = plan.draws.len() as u32;
@@ -3554,6 +3758,7 @@ impl Recorder {
         let pool = match pool {
             Ok(pool) => pool,
             Err(why) => {
+                servings.clear();
                 self.fail_guest_surfaces(&plan);
                 self.destroy_guest_attachments(attachments);
                 return Err(why.into());
@@ -3582,17 +3787,19 @@ impl Recorder {
             }
             Err(why) => Err(why),
         };
-        // One retained serving a pass: the same window,
-        // conversion or plane plan named by many draws
-        // copies and decodes once in the prerender half
+        // One retained serving a chain: the same window,
+        // conversion or plane plan named by many draws,
+        // in this pass or a later one whose sources no
+        // intervening pass wrote, copies and decodes
+        // once in the first prerender half that names it
         // and every later draw binds that image, where
-        // each draw rebuilt the whole serving before.
-        let mut serving_cache: Vec<(GuestTexturePlan, vk::ImageView)> = Vec::new();
+        // each draw, and then each pass, rebuilt the
+        // whole serving before.
         for draw in &plan.draws {
             if built.is_err() {
                 break;
             }
-            match self.guest_objects(pool, &plan, pass, &attachments, draw, &mut serving_cache) {
+            match self.guest_objects(pool, &plan, pass, &attachments, draw, servings) {
                 Ok(built_draw) => objects.push(built_draw),
                 Err(why) => {
                     built = Err(why);
@@ -3620,6 +3827,7 @@ impl Recorder {
             unsafe {
                 let _ = self.device.device_wait_idle();
             }
+            servings.clear();
             self.fail_guest_surfaces(&plan);
             self.destroy_guest_objects(objects);
             if let Some(seed_patch) = seed_patch {
@@ -3644,6 +3852,13 @@ impl Recorder {
             // before the finish fence.
             self.commit_guest_surfaces(&plan, true);
         }
+        // This pass rendered over its target and planes
+        // after every serving it built or bound copied
+        // its sources in the prerender half, so a
+        // serving whose source this pass wrote stands
+        // for this pass alone and retires here, before
+        // any later pass can bind it stale.
+        prune_servings(servings, &plan);
         Ok(GuestPassFlight {
             plan,
             attachments,
@@ -3943,7 +4158,7 @@ impl Recorder {
         pass: vk::RenderPass,
         attachments: &GuestAttachments,
         draw: &GuestDrawPlan,
-        serving_cache: &mut Vec<(GuestTexturePlan, vk::ImageView)>,
+        servings: &mut Vec<GuestServing>,
     ) -> Result<GuestObjects, RecorderError> {
         let pipeline = self.guest_pipeline(plan, pass, draw)?;
         let set_layouts = self.guest_pipelines[pipeline].set_layouts;
@@ -4093,21 +4308,37 @@ impl Recorder {
         {
             let pair = pair as u32;
             // A retained serving stands whole for the
-            // pass: its source surfaces cannot change
-            // while the pass records, so an identical
-            // plan (unit and sampler aside, the sampler
-            // cached by state) binds the first draw's
-            // image and records no second copy, decode
-            // or patch. Live self windows refill per
-            // reader and plain uploads answer from the
-            // resident cache, so neither dedups here.
+            // chain: its source surfaces cannot change
+            // while a pass records, and a later pass
+            // binds it whole where no intervening pass
+            // wrote over a source and every source still
+            // stands as the image it read, so an
+            // identical plan (unit and sampler aside, the
+            // sampler cached by state) binds the first
+            // draw's image and records no second copy,
+            // decode or patch in any pass. Live self
+            // windows refill per reader and plain uploads
+            // answer from the resident cache, so neither
+            // dedups here.
             let serving = plan.resident.is_none() && !plan.self_live;
             let mut normalized = None;
             let objects = if serving {
-                let hit = serving_cache
+                let held = servings
                     .iter()
-                    .find(|(held, _)| same_serving(held, plan))
-                    .map(|(_, view)| *view);
+                    .position(|held| same_serving(&held.plan, plan));
+                let hit = match held {
+                    Some(at) if self.serving_stands(&servings[at], plan) => Some(servings[at].view),
+                    Some(at) => {
+                        // A source no longer stands as the
+                        // serving read it: the serving
+                        // retires and this draw rebuilds
+                        // whole, refusing where the source
+                        // itself no longer stands.
+                        servings.remove(at);
+                        None
+                    }
+                    None => None,
+                };
                 match hit {
                     Some(view) => match self.guest_sampler(plan.sampler) {
                         Ok(sampler) => {
@@ -4128,7 +4359,7 @@ impl Recorder {
                         Err(why) => Err(why),
                     },
                     None => {
-                        // The held key stands once a pass,
+                        // The held key stands once a chain,
                         // its zero base dropped whole: the
                         // shape beside it spells those
                         // texels, and no draw clones or
@@ -4177,7 +4408,8 @@ impl Recorder {
             }
             if let Some(key) = normalized {
                 self.guest_texture_servings += 1;
-                serving_cache.push((key, objects.view));
+                let serving = self.guest_serving(key, objects.view);
+                servings.push(serving);
             }
             textures.push(objects);
         }
