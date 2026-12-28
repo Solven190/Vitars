@@ -96,8 +96,10 @@
 //! each committing its retained surfaces at record, and
 //! submits once behind one fence, strict as the proven
 //! chain: exact
-//! empty passes skip, inexact ones and a drawn pass
-//! naming no address refuse as `ChainShape`, an
+//! empty passes skip, inexact ones, a drawn pass
+//! naming no address and a blended composition over
+//! an overlapping retained target its exact identity
+//! does not name refuse as `ChainShape`, an
 //! intermediate image clears transparent black and the
 //! final drawn pass to the chain clear, and a refused
 //! chain hands nothing back, aborts its recorded
@@ -309,6 +311,18 @@ struct SelfRead<'a> {
 
 fn unsupported(what: &'static str) -> GuestError {
     GuestError::Unsupported(what)
+}
+
+/// A retained-plane refusal under its family, as the
+/// proven chain names it: an inexact plane meeting is
+/// a texture refusal, a plane that cannot sample
+/// per-sample is DepthLoad, and a stencil byte no
+/// surface carries is StencilState.
+fn plane_refusal(reason: IneligibleReason, detail: &'static str) -> GuestError {
+    GuestError::Refused {
+        reason,
+        detail: detail.to_string(),
+    }
 }
 
 /// What one fragment blob spells about the destination,
@@ -1896,9 +1910,6 @@ impl GuestRecorder {
         if retain_colour && target.data_addr == 0 {
             return Err(unsupported("colour target names no guest address"));
         }
-        if retain_colour && target.stride_px != colour_key.width {
-            return Err(unsupported("target rows are not tight at the stored width"));
-        }
         if !retain_colour {
             // An empty scene returns its clear at the
             // raster extent whatever the stored pitch.
@@ -1908,6 +1919,50 @@ impl GuestRecorder {
             && self
                 .recorder
                 .guest_colour_loads(colour_key, crate::gpu_state::rtt_clear_every_frame());
+        // A chain pass composing over a retained surface
+        // its exact identity does not name starts from
+        // the overlay seed on the proven chain. No seed
+        // stands here yet, so a composition whose blend
+        // or destination read takes the seeded picture
+        // as an operand refuses whole under ChainShape
+        // rather than blending over the clear and
+        // painting bytes neither renderer spells. A
+        // replacing pass reads no destination colour;
+        // where its geometry leaves the seed standing
+        // is the seed slice's own residual, named in
+        // the gate.
+        let seed_reads_destination = in_chain
+            && retain_colour
+            && !load_colour
+            && scene.draws.iter().any(|draw| {
+                draw.gxp.as_ref().is_some_and(|gxp| {
+                    gxp.fragment_program_enabled
+                        && ((gxp.blend_state[0] & 0xe != 0 && gxp.blend_state[1] != 0)
+                            || (gxp.blend_state[0] & 0x1 != 0 && gxp.blend_state[2] != 0)
+                            || self.reads_dest(&gxp.fprog))
+                })
+            });
+        if seed_reads_destination
+            && self.recorder.guest_colour_overlaps(
+                target.data_addr,
+                colour_key.bytes().max(
+                    u64::from(target.stride_px)
+                        .saturating_mul(u64::from(target.height))
+                        .saturating_mul(4),
+                ),
+            )
+        {
+            return Err(GuestError::Refused {
+                reason: IneligibleReason::ChainShape,
+                detail: format!(
+                    "required overlay seed unavailable target {:#x} {}x{} stride {}",
+                    target.data_addr, target.width, target.height, target.stride_px
+                ),
+            });
+        }
+        if retain_colour && target.stride_px != colour_key.width {
+            return Err(unsupported("target rows are not tight at the stored width"));
+        }
         if seed_refuses(raw, load_colour, || self.recorder.sample_rate_shading()) {
             return Err(GuestError::Refused {
                 reason: IneligibleReason::TargetMsaa,
@@ -2392,7 +2447,10 @@ impl GuestRecorder {
                     && u64::from(ranges.colour.0)
                         < u64::from(tex.data_addr).saturating_add(texture_bytes);
                 if colour_overlaps || (other_plane != 0 && tex.data_addr == other_plane) {
-                    return Err(unsupported("texture samples a retained depth plane"));
+                    return Err(plane_refusal(
+                        IneligibleReason::Texture,
+                        "texture samples a retained depth plane over colour or the other plane",
+                    ));
                 }
                 if !sampleable {
                     return Err(GuestError::Refused {
@@ -2571,12 +2629,18 @@ impl GuestRecorder {
                 let at_colour_base =
                     standing.iter().any(|key| key.addr == tex.data_addr);
                 if plane_shaped && !at_colour_base {
-                    return Err(unsupported("texture samples a retained depth plane"));
+                    return Err(plane_refusal(
+                        IneligibleReason::Texture,
+                        "texture samples a retained depth plane away from a colour base",
+                    ));
                 }
                 let Some((plan, _shape)) =
                     mixed_overlay_plan(&overlay_descriptor, &standing, &writers)
                 else {
-                    return Err(unsupported("texture samples a retained depth plane"));
+                    return Err(plane_refusal(
+                        IneligibleReason::Texture,
+                        "texture samples a retained depth plane in a crossing no mixed plan spells",
+                    ));
                 };
                 for injection in plan.injections {
                     let writer = injection.writer;
@@ -2584,13 +2648,25 @@ impl GuestRecorder {
                         .recorder
                         .guest_plane_source(writer, tex.guest_bytes_unwritten)
                     else {
-                        return Err(unsupported("texture samples a retained depth plane"));
+                        return Err(plane_refusal(
+                            IneligibleReason::Texture,
+                            "texture samples a retained depth plane with no standing source",
+                        ));
                     };
                     let needs_stencil = injection.stencil || writer.guest_format == 0x0126_6000;
                     let has_stencil = DepthFormat::from_word(key.format_word as u32)
                         .is_some_and(|format| format.has_stencil());
-                    if !sampleable || (needs_stencil && !has_stencil) {
-                        return Err(unsupported("texture samples a retained depth plane"));
+                    if !sampleable {
+                        return Err(plane_refusal(
+                            IneligibleReason::DepthLoad,
+                            "texture samples a retained depth plane that cannot sample per-sample",
+                        ));
+                    }
+                    if needs_stencil && !has_stencil {
+                        return Err(plane_refusal(
+                            IneligibleReason::StencilState,
+                            "texture samples a retained depth plane whose stencil byte no surface carries",
+                        ));
                     }
                     injections.push(GuestPlaneInjection {
                         key,
@@ -2849,7 +2925,10 @@ impl GuestRecorder {
                 .recorder
                 .guest_range_meets_retained_depth(tex.data_addr, span)
         {
-            return Err(unsupported("texture samples a retained depth plane"));
+            return Err(plane_refusal(
+                IneligibleReason::Texture,
+                "texture samples a retained depth plane under the zero grace",
+            ));
         }
         if !retained {
             // Nothing earlier answers the window and the
@@ -3657,6 +3736,10 @@ mod chain_tests;
 #[cfg(test)]
 #[path = "guest_depth_test.rs"]
 mod depth_tests;
+#[cfg(test)]
+#[path = "guest_verdict_test.rs"]
+mod verdict_tests;
+
 #[cfg(test)]
 #[path = "guest_test.rs"]
 mod tests;

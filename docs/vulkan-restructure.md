@@ -2742,3 +2742,69 @@ depth-window overlay and the five verdict families;
 speed gain zero on a phone until it runs there,
 download no. Swap gate: 0 pass, 8 partial, 2
 blocked.
+
+The five verdict families no single scene spells now
+stand at the entries that spell them, behind the same
+knob. DepthLoad, ClipFixup, StencilState,
+DiagnosticKnob and ChainShape cannot stand in the
+single-scene matrix: lavapipe's depth formats transfer
+both ways and carry stencil, the linker always spells
+exactly one clip assignment, the diagnostic judgement
+is process-cached, and chain shape is composition
+state. Each family therefore dual-runs where its
+judgement lives: the depth hand-off gate against the
+proven gate over every arm and transfer answer, the
+stencil gate against the proven expression over every
+depth format and both faces, the sample-count gate
+and extraction's stated knob against the proven gate
+with the knob ahead of target MSAA and a clear
+drawing under it, the linked module against the
+proven clip fixup word for word with a missing
+assignment refusing ClipFixup on both, and chains
+against the proven chain. Probing the proven chain
+found two namings this chain did not spell: a
+descriptor meeting a retained depth plane inexactly
+- a selector no plane spelling routes, a colour
+descriptor over a plane, a window into it, a stencil
+descriptor at the depth plane and the reverse, an
+extent the surface does not stand at, and a
+multisampled mixed crossing - refused as an unnamed
+unsupported shape where the proven chain names
+Texture, and a blended composition over an
+overlapping retained target its exact identity does
+not name - offset into the surface, smaller at its
+address, wider in stride - blended over the clear
+where the proven chain seeds the overlay or refuses
+ChainShape. The plane refusals now name their
+families whole, Texture for the inexact meeting,
+DepthLoad where a mixed plane cannot sample
+per-sample and StencilState where its stencil byte
+stands on no surface, and the blended overlapping
+composition refuses whole under ChainShape rather
+than painting bytes neither renderer spells; a
+replacing pass reads no destination colour and still
+draws, where its geometry leaves the seed standing
+named as the seed slice's residual. Pixel-exact on
+lavapipe against the proven chain for the drawn
+counterparts - the split depth hand-off, the
+non-default stencil state a stencil format serves,
+the exact composition, and the ordinary scene under
+no diagnostic knob - and refusal-exact for the six
+plane shapes, where this chain refused unnamed or
+painted the clear blend before this slice. A repeated
+clip assignment still refuses here where the proven
+fixup wraps the first, extraction still leaves depth
+load, clip fixup and chain shape undecided from a
+descriptor alone, and the overlay seed itself, the
+differing-pitch and multisampled own target, another
+texel width and the wide float and gamma spellings
+over a self window, a mip or cube self window and
+the depth-window overlay remain. Full vitars-gpu
+suite 855 passed, 87 ignored; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and Boost
+setup. Organisation: one new test file,
+`guest_verdict_test.rs`, beside the guest chain tests
+it spells the families through, no file deleted.
+Speed gain zero on a phone until it runs there,
+download no. Swap gate: 0 pass, 8 partial, 2 blocked.

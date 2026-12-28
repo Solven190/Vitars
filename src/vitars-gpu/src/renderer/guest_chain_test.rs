@@ -1913,8 +1913,14 @@ fn a_retained_depth_plane_samples_as_a_texture() {
             .execute_chain(&chain, clear, 64)
             .expect_err("an unspellable plane descriptor refuses whole");
         assert!(
-            format!("{refused:?}").contains("texture samples a retained depth plane"),
-            "{what} refusal names the plane: {refused:?}"
+            matches!(
+                refused,
+                GuestError::Refused {
+                    reason: IneligibleReason::Texture,
+                    ..
+                }
+            ),
+            "{what} refusal names the texture family: {refused:?}"
         );
     }
 }
@@ -2137,8 +2143,14 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
             .execute_chain(&chain, clear, 64)
             .expect_err("a multisampled plane crossing refuses whole");
         assert!(
-            format!("{refused:?}").contains("texture samples a retained depth plane"),
-            "the refusal names the plane: {refused:?}"
+            matches!(
+                refused,
+                GuestError::Refused {
+                    reason: IneligibleReason::Texture,
+                    ..
+                }
+            ),
+            "the refusal names the texture family: {refused:?}"
         );
     }
 }

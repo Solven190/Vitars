@@ -219,6 +219,22 @@ impl Recorder {
         )
     }
 
+    /// Whether any retained colour surface overlaps a
+    /// guest range, exact identity aside: a chain pass
+    /// composing over such a range starts from the
+    /// overlay seed, which this chain does not spell
+    /// yet, so planning refuses it by name instead of
+    /// clearing over the retained picture.
+    pub(crate) fn guest_colour_overlaps(&self, addr: u32, bytes: u64) -> bool {
+        addr != 0
+            && bytes != 0
+            && self
+                .guest_surfaces
+                .colour
+                .iter()
+                .any(|surface| surface.key.overlaps_range(addr, bytes))
+    }
+
     /// The retained depth keys standing at one address
     /// and extent, whatever format or count spells them:
     /// the candidates a load resolves against.

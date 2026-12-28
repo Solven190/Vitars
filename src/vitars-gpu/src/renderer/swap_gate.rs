@@ -87,12 +87,22 @@ pub const SWAP_GATES: &[SwapGate] = &[
         status: GateStatus::Partial,
         evidence: "117 shapes: 89 agree, 27 undecided by extraction, \
                    1 precedence difference, 0 eligibility differences; \
-                   16 of 21 refusal families spelled alone and in pairs",
-        owed: "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob \
-               and ChainShape families have no single-scene shape; \
-               extraction still leaves link, clip fixup, declared \
+                   16 of 21 refusal families spelled alone and in pairs, \
+                   and DepthLoad, ClipFixup, StencilState, DiagnosticKnob \
+                   and ChainShape spelled at their own entries: the \
+                   hand-off, stencil and sample-count gates against the \
+                   proven gates, the linked module against the proven \
+                   clip fixup, extraction's stated knob, and chains \
+                   against the proven chain, drawn counterparts \
+                   pixel-exact on lavapipe",
+        owed: "the five families have no single-scene shape, extraction \
+               still leaves link, depth load, clip fixup, declared \
                sampler units, linked attribute locations and device \
-               limits undecided on guest descriptors",
+               limits undecided on guest descriptors, a repeated clip \
+               assignment refuses here where the proven fixup wraps \
+               the first, and a blended composition over an \
+               overlapping retained target refuses ChainShape where \
+               the proven chain seeds the overlay",
     },
     SwapGate {
         name: "pixel dual-run on spelled shapes",
@@ -259,10 +269,12 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    pitch, another texel width, a \
                    multisampled target or a rectangle \
                    crossing the edge refusing whole named",
-        owed: "the rest of the guest shape; the \
-               Android frame loop wires the shape that stands \
-               behind the knob alone, holding a deferrable \
-               chain across the guest frame",
+        owed: "the rest of the guest shape, the overlay seed a \
+               blended composition over an overlapping retained \
+               target starts from, and the seed standing where a \
+               replacing pass leaves it; the Android frame loop \
+               wires the shape that stands behind the knob alone, \
+               holding a deferrable chain across the guest frame",
     },
     SwapGate {
         name: "present",
