@@ -10,7 +10,8 @@
 
 use super::*;
 use crate::vulkan::oracle_fixtures::{
-    draw, knob_read_lock, open_device, scene, textured_draw, vertices_at,
+    colour_fragment, dest_fragment, draw, knob_read_lock, open_device, sampler_vertex_program,
+    scene, textured_draw, vertices_at,
 };
 use crate::vulkan::{Device, GxmChainOutcome, GxmChainTarget, GxmSceneRenderer};
 use vitars_platform::gpu::{GxmDraw, Texels};
@@ -503,11 +504,11 @@ fn inexact_and_own_target_samples_refuse_named() {
         .expect("writer");
 
     // A texture running past the retained surface's
-    // bytes and the grace row past them, and one
-    // naming the scene's own target:
-    // both read pixels no upload spells, and refuse
-    // whole named where the self-window serving still
-    // stands owed.
+    // bytes and the grace row past them reads pixels
+    // no upload spells and refuses whole named. One
+    // naming the scene's own target exact stands as
+    // its self window instead: the attachment as the
+    // pass found it, the retained red whole.
     let sample_at = |addr: u32, width: u32, height: u32| {
         let mut sample = eligible(textured_draw(2, 0.25, 0.75));
         let tex =
@@ -529,12 +530,16 @@ fn inexact_and_own_target_samples_refuse_named() {
         ))
     ));
     let own = vec![at_addr(scene(vec![sample_at(0x4000, 8, 4)]), 0x4000)];
-    assert!(matches!(
-        guest.execute_chain(&own, clear, 64),
-        Err(GuestError::Unsupported(
-            "texture samples the scene's own target"
-        ))
-    ));
+    let targets = guest
+        .execute_chain(&own, clear, 64)
+        .expect("own exact window");
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|texel| texel == [255, 0, 0, 255]),
+        "the loaded picture stands whole"
+    );
     let _ = device;
 }
 
@@ -2134,6 +2139,521 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
         assert!(
             format!("{refused:?}").contains("texture samples a retained depth plane"),
             "the refusal names the plane: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_self_window_samples_its_own_target() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    fn vp(draw: &mut GxmDraw, x: f32, y: f32, width: f32, height: f32) {
+        let viewport = [
+            x + width / 2.0,
+            width / 2.0,
+            y + height / 2.0,
+            -height / 2.0,
+            0.5,
+            0.5,
+        ];
+        draw.viewport = viewport;
+        draw.gxp.as_mut().expect("gxp").viewport = viewport;
+    }
+    fn reader(addr: u32, width: u32, height: u32, row: u32, base: u32) -> GxmDraw {
+        let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = width;
+        tex.height = height;
+        tex.row_bytes = row;
+        tex.base_format = base;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat((width * height) as usize));
+        sample
+    }
+    fn writer(colour: [f32; 4], x: f32, width: f32) -> GxmDraw {
+        let mut draw = eligible(draw(colour));
+        vp(&mut draw, x, 0.0, width, 4.0);
+        draw
+    }
+    fn right(mut sample: GxmDraw) -> GxmDraw {
+        vp(&mut sample, 4.0, 0.0, 4.0, 4.0);
+        sample
+    }
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // Every shape dual-runs whole against the proven
+    // chain, target for target, on a fresh pair so no
+    // retained surface answers for another shape.
+    let run = |name: &str, chain: Vec<RenderScene>, clear: [f32; 4]| {
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{name}: {why:?}"));
+        assert_same_targets(&ours, &proven, name);
+        ours
+    };
+
+    // The attachment as found: exact and window alike,
+    // under the reader or beside it, the fractional
+    // clear quantised whole and the stale yellow never
+    // painting; a packed spelling decodes the clear's
+    // bytes as the descriptor reads them.
+    let targets = run(
+        "exact start clear",
+        vec![at_addr(scene(vec![reader(0x1000, 8, 4, 32, 0x0c)]), 0x1000)],
+        [0.5, 0.25, 0.0, 0.5],
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|texel| texel == [128, 64, 0, 128]),
+        "exact window reads the clear"
+    );
+    run(
+        "window start beside reader",
+        vec![at_addr(
+            scene(vec![right(reader(0x1000, 4, 2, 32, 0x0c))]),
+            0x1000,
+        )],
+        clear,
+    );
+    run(
+        "packed start clear",
+        vec![at_addr(scene(vec![reader(0x1000, 8, 4, 32, 0x0f)]), 0x1000)],
+        [0.5, 0.25, 0.0, 0.5],
+    );
+
+    // Live: the earlier draw wrote the window and the
+    // reader beside it samples what it left, exact,
+    // offset and in every four-byte spelling, routed
+    // lanes and packed decodes alike; under its own
+    // pixels the same reader reads the scene start.
+    let targets = run(
+        "live window",
+        vec![at_addr(
+            scene(vec![
+                writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0),
+                right(reader(0x1000, 4, 2, 32, 0x0c)),
+            ]),
+            0x1000,
+        )],
+        clear,
+    );
+    assert_eq!(
+        &targets[0].rgba[28..32],
+        [255, 0, 0, 255],
+        "live red sampled"
+    );
+    let mut under = reader(0x1000, 4, 2, 32, 0x0c);
+    vp(&mut under, 0.0, 0.0, 4.0, 4.0);
+    let targets = run(
+        "start under written",
+        vec![at_addr(
+            scene(vec![writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0), under]),
+            0x1000,
+        )],
+        clear,
+    );
+    assert_eq!(
+        &targets[0].rgba[0..4],
+        [0, 0, 0, 255],
+        "start clear sampled"
+    );
+    let mut offset = reader(0x1000 + 32 + 16, 4, 2, 32, 0x0c);
+    vp(&mut offset, 0.0, 0.0, 4.0, 4.0);
+    run(
+        "offset window",
+        vec![at_addr(
+            scene(vec![writer([0.0, 1.0, 0.0, 1.0], 4.0, 4.0), offset]),
+            0x1000,
+        )],
+        clear,
+    );
+    for base in [0x14u32, 0x16, 0x0e, 0x0f, 0x15, 0x17] {
+        run(
+            &format!("live base {base:#x}"),
+            vec![at_addr(
+                scene(vec![
+                    writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0),
+                    right(reader(0x1000, 4, 2, 32, base)),
+                ]),
+                0x1000,
+            )],
+            clear,
+        );
+    }
+    let mut routed = right(reader(0x1000, 4, 2, 32, 0x0c));
+    std::sync::Arc::make_mut(&mut routed.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .swizzle = 1 << 12;
+    run(
+        "live routed selector",
+        vec![at_addr(
+            scene(vec![writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0), routed]),
+            0x1000,
+        )],
+        clear,
+    );
+    let mut linear = right(reader(0x1000, 4, 2, 32, 0x0c));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut linear.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+    }
+    run(
+        "live linear",
+        vec![at_addr(
+            scene(vec![writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0), linear]),
+            0x1000,
+        )],
+        clear,
+    );
+
+    // Refill: each reader samples the attachment its
+    // own predecessors left, the second reader the
+    // green the first never saw.
+    let mut first = reader(0x1000, 4, 2, 32, 0x0c);
+    vp(&mut first, 4.0, 0.0, 4.0, 2.0);
+    let mut second = reader(0x1000, 4, 2, 32, 0x0c);
+    vp(&mut second, 4.0, 2.0, 4.0, 2.0);
+    let targets = run(
+        "refill twice",
+        vec![at_addr(
+            scene(vec![
+                writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0),
+                first,
+                writer([0.0, 1.0, 0.0, 1.0], 0.0, 4.0),
+                second,
+            ]),
+            0x1000,
+        )],
+        clear,
+    );
+    assert_eq!(
+        &targets[0].rgba[28..32],
+        [255, 0, 0, 255],
+        "first refill red"
+    );
+    assert_eq!(
+        &targets[0].rgba[(2 * 8 + 7) * 4..(2 * 8 + 7) * 4 + 4],
+        [0, 255, 0, 255],
+        "second refill green"
+    );
+
+    // An earlier pass's answer stands where this pass
+    // neither wrote the window nor reads under it, and
+    // the own attachment wins where it did either: live
+    // over the earlier red, the loaded red at the start
+    // under the reader.
+    let earlier = || at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000);
+    run(
+        "earlier answer stands",
+        vec![
+            earlier(),
+            at_addr(
+                scene(vec![
+                    writer([0.0, 0.0, 1.0, 1.0], 4.0, 4.0),
+                    right(reader(0x1000, 4, 2, 32, 0x0c)),
+                ]),
+                0x1000,
+            ),
+        ],
+        clear,
+    );
+    run(
+        "written wins over earlier",
+        vec![
+            earlier(),
+            at_addr(
+                scene(vec![
+                    writer([0.0, 1.0, 0.0, 1.0], 0.0, 4.0),
+                    right(reader(0x1000, 4, 2, 32, 0x0c)),
+                ]),
+                0x1000,
+            ),
+        ],
+        clear,
+    );
+    let mut under = reader(0x1000, 4, 2, 32, 0x0c);
+    vp(&mut under, 0.0, 0.0, 4.0, 4.0);
+    run(
+        "under reads loaded start",
+        vec![
+            earlier(),
+            at_addr(
+                scene(vec![writer([0.0, 1.0, 0.0, 1.0], 0.0, 4.0), under]),
+                0x1000,
+            ),
+        ],
+        clear,
+    );
+
+    // Mixed precedence: a plane crossing the window's
+    // rows answers where the own attachment does not
+    // win, and the live or start attachment wins whole
+    // where it does, the plane bytes never injecting
+    // over it.
+    let colour = || at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000);
+    let plane = || {
+        let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
+        strip.region_clip = vitars_platform::gpu::RegionClip {
+            mode: vitars_platform::gpu::RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        strip.gxp.as_mut().expect("gxp").stencil = [
+            7 << 25,
+            0,
+            0,
+            2,
+            0xff,
+            0xff,
+            0xff,
+            7 << 25,
+            0,
+            0,
+            2,
+            0xff,
+            0xff,
+            0xff,
+        ];
+        let mut writer = at_addr(scene(vec![strip]), 0x1000);
+        writer.depth_addr = 0x4020;
+        writer.stencil_addr = 0x5000;
+        writer.zls_control = 0x0006_6000;
+        writer
+    };
+    run(
+        "mixed earlier stands",
+        vec![
+            colour(),
+            plane(),
+            at_addr(
+                scene(vec![
+                    writer([0.0, 0.0, 1.0, 1.0], 4.0, 4.0),
+                    right(reader(0x4000, 4, 2, 32, 0x0c)),
+                ]),
+                0x4000,
+            ),
+        ],
+        clear,
+    );
+    run(
+        "live wins over mixed",
+        vec![
+            colour(),
+            plane(),
+            at_addr(
+                scene(vec![
+                    writer([0.0, 1.0, 0.0, 1.0], 0.0, 4.0),
+                    right(reader(0x4000, 4, 2, 32, 0x0c)),
+                ]),
+                0x4000,
+            ),
+        ],
+        clear,
+    );
+    let mut under = reader(0x4000, 4, 2, 32, 0x0c);
+    vp(&mut under, 0.0, 0.0, 4.0, 4.0);
+    run(
+        "start wins over mixed",
+        vec![
+            colour(),
+            plane(),
+            at_addr(
+                scene(vec![writer([0.0, 1.0, 0.0, 1.0], 0.0, 4.0), under]),
+                0x4000,
+            ),
+        ],
+        clear,
+    );
+
+    // A destination reader beside the live reader, in
+    // either order: the in-place read and the split
+    // refill stand in one pass whole.
+    let dest = |x: f32, y: f32, width: f32, height: f32| {
+        let mut over = eligible(draw([0.0, 1.0, 0.0, 0.0]));
+        over.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+        vp(&mut over, x, y, width, height);
+        over
+    };
+    let mut sample = reader(0x1000, 4, 2, 32, 0x0c);
+    vp(&mut sample, 4.0, 0.0, 4.0, 2.0);
+    run(
+        "live then destination",
+        vec![at_addr(
+            scene(vec![
+                writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0),
+                sample,
+                dest(4.0, 2.0, 4.0, 2.0),
+            ]),
+            0x1000,
+        )],
+        clear,
+    );
+    run(
+        "destination then live",
+        vec![at_addr(
+            scene(vec![
+                writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0),
+                dest(0.0, 0.0, 4.0, 4.0),
+                right(reader(0x1000, 4, 2, 32, 0x0c)),
+            ]),
+            0x1000,
+        )],
+        clear,
+    );
+
+    // The vertex stage samples the live window the
+    // same way, its fetch reading the refill.
+    let mut vertex = right(reader(0x1000, 4, 2, 32, 0x0c));
+    {
+        let gxp = vertex.gxp.as_mut().expect("gxp");
+        gxp.vprog = sampler_vertex_program().into();
+        gxp.fprog = colour_fragment().into();
+        gxp.vertex_textures = gxp.textures.clone();
+        gxp.textures = std::sync::Arc::from([]);
+    }
+    run(
+        "vertex live window",
+        vec![at_addr(
+            scene(vec![writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0), vertex]),
+            0x1000,
+        )],
+        clear,
+    );
+
+    // A descriptor naming the pass's own depth plane
+    // stands no self window: the captured bytes paint,
+    // as the proven chain leaves them.
+    let mut depth_own = at_addr(
+        scene(vec![
+            eligible(draw([0.0, 1.0, 0.0, 1.0])),
+            reader(0x4000, 8, 4, 32, 0x15),
+        ]),
+        0x1000,
+    );
+    depth_own.depth_addr = 0x4000;
+    depth_own.zls_control = 0x0126_6000 | 0x4;
+    run("own depth plane captured", vec![depth_own], clear);
+
+    // The single-scene entry serves the same window:
+    // live beside the writer, the start under it.
+    {
+        for (name, sample) in [
+            ("single live", right(reader(0x1000, 4, 2, 32, 0x0c))),
+            ("single start", reader(0x1000, 4, 2, 32, 0x0c)),
+        ] {
+            let mut guest = GuestRecorder::open().expect("guest opens");
+            let mut renderer = GxmSceneRenderer::new(&device);
+            let shape = at_addr(
+                scene(vec![writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0), sample]),
+                0x1000,
+            );
+            let proven = match renderer
+                .draw_scene(&device, &shape, clear)
+                .expect("proven single")
+            {
+                crate::vulkan::GxmSceneOutcome::Drawn(pixels) => pixels,
+                crate::vulkan::GxmSceneOutcome::Ineligible(reason) => {
+                    panic!("{name} proven refused: {}", reason.as_str())
+                }
+            };
+            let ours = guest.execute_scene(&shape, clear).expect(name);
+            assert_eq!(ours, proven, "{name} pixels");
+        }
+    }
+
+    // Shapes no window spells refuse whole named on
+    // both: a differing pitch, another texel width, a
+    // multisampled target, a rectangle crossing the
+    // edge or standing past it, and a texel split.
+    let mut msaa = at_addr(
+        scene(vec![
+            writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0),
+            right(reader(0x1000, 4, 2, 32, 0x0c)),
+        ]),
+        0x1000,
+    );
+    {
+        let target = msaa.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    let refusals: Vec<(&str, RenderScene)> = vec![
+        (
+            "differing pitch",
+            at_addr(
+                scene(vec![
+                    writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0),
+                    right(reader(0x1000, 4, 2, 16, 0x0c)),
+                ]),
+                0x1000,
+            ),
+        ),
+        (
+            "another texel width",
+            at_addr(
+                scene(vec![
+                    writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0),
+                    right(reader(0x1000, 4, 2, 32, 0x09)),
+                ]),
+                0x1000,
+            ),
+        ),
+        ("multisampled target", msaa),
+        (
+            "crossing the edge",
+            at_addr(
+                scene(vec![
+                    writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0),
+                    right(reader(0x1000 + 24, 4, 2, 32, 0x0c)),
+                ]),
+                0x1000,
+            ),
+        ),
+        (
+            "grace row past the target",
+            at_addr(
+                scene(vec![
+                    writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0),
+                    right(reader(0x1000, 8, 5, 32, 0x0c)),
+                ]),
+                0x1000,
+            ),
+        ),
+        (
+            "split texel",
+            at_addr(
+                scene(vec![
+                    writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0),
+                    right(reader(0x1000 + 2, 4, 2, 32, 0x0c)),
+                ]),
+                0x1000,
+            ),
+        ),
+    ];
+    for (name, shape) in refusals {
+        let chain = vec![shape];
+        let mut renderer = GxmSceneRenderer::new(&device);
+        assert_eq!(
+            proven_chain(&mut renderer, &device, &chain, clear, 64),
+            GxmChainOutcome::Ineligible(IneligibleReason::Texture),
+            "{name} proven refuses"
+        );
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        assert!(
+            matches!(
+                guest.execute_chain(&chain, clear, 64),
+                Err(GuestError::Unsupported(
+                    "texture samples the scene's own target"
+                ))
+            ),
+            "{name} refounded refuses named"
         );
     }
 }

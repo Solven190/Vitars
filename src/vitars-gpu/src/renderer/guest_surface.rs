@@ -918,7 +918,7 @@ impl Recorder {
             }?;
             framebuffers.push(framebuffer);
 
-            let continuation_pass = if plan.dest_copy() {
+            let continuation_pass = if plan.segment_split() {
                 Some(self.guest_pass(plan, true)?)
             } else {
                 None

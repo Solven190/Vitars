@@ -24,6 +24,7 @@ use crate::vulkan::scene_depth_store::{
     resolve_depth as proven_resolve, stencil_guest_bytes as proven_stencil_bytes,
 };
 use crate::vulkan::scene_direct_sample::direct_sample as proven_direct;
+use crate::vulkan::scene_draw_loop::rect_covers_window as proven_rect_covers;
 use crate::vulkan::scene_draw_shape::{
     depth_store_ranges as proven_store_ranges, encode_is_identity, surface_kind,
 };
@@ -48,7 +49,8 @@ use crate::vulkan::scene_plan_surface::{
 use crate::vulkan::scene_retained_colour::ColourImage;
 use crate::vulkan::scene_retained_targets::{DepthWritebackPlan, RetainedTargets};
 use crate::vulkan::scene_self_window::{
-    SelfDecision as ProvenDecision, classify as proven_classify, self_wins as proven_wins,
+    SelfDecision as ProvenDecision, classify as proven_classify, self_window_spec as proven_spec,
+    self_wins as proven_wins,
 };
 use crate::vulkan::scene_target_encode::{decode_is_identity, raw_payload_is_identity};
 use crate::vulkan::scene_target_spelling::{
@@ -2165,6 +2167,70 @@ fn lavapipe_retained_load_and_materialised_sample_exact() {
 /// foundation yet, so there is no old-against-new
 /// renderer speed to measure, and this bench must not
 /// be read as one.
+/// The exact translated window over a plain RGBA8
+/// target, judged against the proven conversion
+/// spelling whole: the offset where one stands, and
+/// no window where the pitch differs, the rectangle
+/// crosses an edge, the address splits a texel or the
+/// descriptor stands before the target.
+#[test]
+fn self_window_rect_matches_the_proven_spelling() {
+    let own = key(0x1000, 8, 4);
+    let target = RttTarget {
+        data_addr: 0x1000,
+        width: 8,
+        height: 4,
+        format: 0,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: 8,
+    };
+    for (addr, width, height, row) in [
+        (0x1000, 8, 4, 32),
+        (0x1000, 4, 2, 32),
+        (0x1000 + 32 + 16, 4, 2, 32),
+        (0x1000 + 16, 4, 4, 32),
+        (0x1000, 4, 2, 16),
+        (0x1000, 4, 2, 64),
+        (0x1000 + 24, 4, 2, 32),
+        (0x1000 + 96, 4, 2, 32),
+        (0x1000 - 16, 4, 2, 32),
+        (0x1000 + 2, 4, 2, 32),
+        (0x1000, 8, 5, 32),
+        (0x1000, 16, 2, 32),
+    ] {
+        for base in [0x0cu32, 0x14, 0x16, 0x0e, 0x0f, 0x15, 0x17] {
+            let desc = SampleDescriptor {
+                row_bytes: row,
+                base_format: base,
+                ..descriptor(addr, width, height)
+            };
+            let proven = proven_spec(&texture(&desc), &target, 1, ProvenKind::Unorm8, false)
+                .map(|spec| spec.src_offset);
+            assert_eq!(
+                self_window_rect(addr, width, height, row, &own),
+                proven,
+                "addr {addr:#x} {width}x{height} row {row} base {base:#x}"
+            );
+        }
+    }
+    for rect in [
+        (0.0, 0.0, 4.0, 4.0),
+        (4.0, 0.0, 4.0, 4.0),
+        (3.0, 0.0, 4.0, 4.0),
+        (0.0, 2.0, 4.0, 2.0),
+        (0.0, 0.0, 0.0, 4.0),
+        (-2.0, -1.0, 3.0, 2.0),
+    ] {
+        assert_eq!(
+            rect_covers_window(rect, 0, 0, 4, 2),
+            proven_rect_covers(rect, 0, 0, 4, 2),
+            "rect {rect:?}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "bench: run with --ignored"]
 fn bench_retained_judgement_synthetic() {

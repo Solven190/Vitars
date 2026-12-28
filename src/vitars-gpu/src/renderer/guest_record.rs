@@ -1452,11 +1452,16 @@ impl Recorder {
     /// auxiliary pass decodes it whole into the owned
     /// image, and the owned image returns to the
     /// shader-read layout the draw binds it in.
-    fn record_guest_convert(&self, image: vk::Image, convert: &GuestTextureConvert) {
-        self.record_aux(self.prerender, &convert.draw);
+    fn record_guest_convert(
+        &self,
+        command: vk::CommandBuffer,
+        image: vk::Image,
+        convert: &GuestTextureConvert,
+    ) {
+        self.record_aux(command, &convert.draw);
         unsafe {
             self.device.cmd_pipeline_barrier(
-                self.prerender,
+                command,
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                 vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
                 vk::DependencyFlags::empty(),
@@ -2435,6 +2440,138 @@ impl Recorder {
         }
     }
 
+    /// Refill one reader's live self windows between
+    /// segments: each window rectangle copies out of
+    /// the colour attachment as the draws before the
+    /// reader left it, into the texture's own image -
+    /// the raw image where a packed spelling then
+    /// decodes it whole - and the attachment returns
+    /// to its optimal layout for the continuation pass
+    /// to load. Every reader refills its own images, so
+    /// a later reader samples the attachment its own
+    /// predecessors left, never an earlier reader's
+    /// snapshot.
+    fn refill_self_windows(
+        &self,
+        attachments: &GuestAttachments,
+        draw: &GuestDrawPlan,
+        object: &GuestObjects,
+    ) {
+        let barrier = |image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(from)
+                .new_layout(to)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(colour_range())
+        };
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        for (texture_plan, texture) in draw
+            .fragment_textures
+            .iter()
+            .chain(&draw.vertex_textures)
+            .zip(&object.textures)
+        {
+            if !texture_plan.self_live {
+                continue;
+            }
+            let crop = texture_plan.crops[0];
+            let image = texture
+                .owned
+                .as_ref()
+                .expect("live window owns its image")
+                .0;
+            let copy_image = texture
+                .convert
+                .as_ref()
+                .map_or(image, |convert| convert.raw_image);
+            unsafe {
+                self.device.cmd_pipeline_barrier(
+                    self.render,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[
+                        barrier(
+                            attachments.colour_image,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        )
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+                        barrier(
+                            copy_image,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        )
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+                    ],
+                );
+                self.device.cmd_copy_image(
+                    self.render,
+                    attachments.colour_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    copy_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::ImageCopy::default()
+                        .src_subresource(layers)
+                        .src_offset(vk::Offset3D {
+                            x: crop.src_x as i32,
+                            y: crop.src_y as i32,
+                            z: 0,
+                        })
+                        .dst_subresource(layers)
+                        .extent(vk::Extent3D {
+                            width: crop.width,
+                            height: crop.height,
+                            depth: 1,
+                        })],
+                );
+                self.device.cmd_pipeline_barrier(
+                    self.render,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::VERTEX_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[
+                        barrier(
+                            copy_image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        )
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                        barrier(
+                            attachments.colour_image,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        )
+                        .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .dst_access_mask(
+                            vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        ),
+                    ],
+                );
+            }
+            if let Some(convert) = &texture.convert {
+                self.record_guest_convert(self.render, image, convert);
+            }
+        }
+    }
+
     /// Record every retained-surface window fill into the
     /// prerender half, before the pass: the host bytes the
     /// fills overwrite already stand in the window blocks,
@@ -2794,6 +2931,13 @@ impl Recorder {
                         .chain(&draw.vertex_textures)
                         .zip(&object.textures)
                     {
+                        if texture_plan.self_live {
+                            // The window refills live in
+                            // the split before its reader;
+                            // nothing stands in the
+                            // prerender half for it.
+                            continue;
+                        }
                         let Some((image, _, _, ref staging)) = texture.owned else {
                             continue;
                         };
@@ -3053,7 +3197,7 @@ impl Recorder {
                                 self.scene.note_prerender_op()?;
                             }
                             if let Some(convert) = &texture.convert {
-                                self.record_guest_convert(image, convert);
+                                self.record_guest_convert(self.prerender, image, convert);
                                 self.scene.note_prerender_op()?;
                             }
                             continue;
@@ -3112,7 +3256,7 @@ impl Recorder {
                         );
                         self.scene.note_prerender_op()?;
                         if let Some(convert) = &texture.convert {
-                            self.record_guest_convert(image, convert);
+                            self.record_guest_convert(self.prerender, image, convert);
                             self.scene.note_prerender_op()?;
                         }
                     }
@@ -3164,7 +3308,14 @@ impl Recorder {
                     // A cleared attachment starts undefined
                     // whatever it held; a single-sample load
                     // transitions its retained layout whole.
-                    let from = if plan.load_colour {
+                    // Where a self window or an earlier
+                    // answer copied out of this attachment
+                    // in the prerender half, it stands
+                    // shader-read there instead, whatever
+                    // layout recording began in.
+                    let from = if shader_read.contains(&attachments.colour_image) {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else if plan.load_colour {
                         attachments.colour_layout
                     } else {
                         vk::ImageLayout::UNDEFINED
@@ -3344,25 +3495,38 @@ impl Recorder {
             )?;
             let mut copy_layout = vk::ImageLayout::UNDEFINED;
             for (draw, object) in plan.draws.iter().zip(objects) {
-                if draw.needs_dest && !plan.dest_input {
-                    // The copy split: end the segment, copy
-                    // the colour the draws before this
-                    // reader wrote whole, and resume loading
-                    // colour and depth, so the reader reads
-                    // the copy while writing the attachment
-                    // it came from. A reader first in the
-                    // scene copies the clear or loaded
-                    // picture the empty first segment left.
+                let dest_copy = draw.needs_dest && !plan.dest_input;
+                let live = draw
+                    .fragment_textures
+                    .iter()
+                    .chain(&draw.vertex_textures)
+                    .any(|texture| texture.self_live);
+                if dest_copy || live {
+                    // The segment split: end the segment,
+                    // copy what this reader reads - the
+                    // destination whole, each live self
+                    // window's rectangle - and resume
+                    // loading colour and depth, so the
+                    // reader reads the copies while writing
+                    // the attachment they came from. A
+                    // reader first in the scene copies the
+                    // clear or loaded picture the empty
+                    // first segment left.
                     unsafe {
                         self.device.cmd_end_render_pass(self.render);
                     }
                     self.scene.end_pass()?;
-                    self.copy_destination(plan, attachments, copy_layout);
-                    copy_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                    if dest_copy {
+                        self.copy_destination(plan, attachments, copy_layout);
+                        copy_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                    }
+                    if live {
+                        self.refill_self_windows(attachments, draw, object);
+                    }
                     self.begin_guest_segment(
                         attachments
                             .continuation_pass
-                            .expect("copy-split reader stands a continuation pass"),
+                            .expect("split reader stands a continuation pass"),
                         attachments.framebuffer,
                         width,
                         height,

@@ -1572,6 +1572,67 @@ pub fn self_window_may_convert(
         && matches!(kind, ColourKind::Unorm8 | ColourKind::Float16)
 }
 
+/// The exact translated window one descriptor names
+/// inside its own pass's target, as the texel offset
+/// it stands at, or `None` where no window spells it:
+/// a whole number of four-byte texels into the target,
+/// rows at the target's own guest pitch, and every row
+/// inside the target's tight extent whole. A differing
+/// pitch walks the guest byte space diagonally, which
+/// no rectangle copy spells, and a window crossing an
+/// edge names bytes the attachment does not hold, so
+/// both keep the own-target refusal whole. The
+/// descriptor's base format spelling is the caller's:
+/// this judges the rectangle alone.
+pub fn self_window_rect(
+    addr: u32,
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    own: &ColourKey,
+) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || own.width == 0 || own.height == 0 {
+        return None;
+    }
+    let pitch = u64::from(own.pitch_px()) * 4;
+    if u64::from(row_bytes) != pitch {
+        return None;
+    }
+    let offset = u64::from(addr.checked_sub(own.addr)?);
+    if !offset.is_multiple_of(4) {
+        return None;
+    }
+    let x = (offset % pitch) / 4;
+    let y = offset / pitch;
+    if x + u64::from(width) > u64::from(own.width) || y + u64::from(height) > u64::from(own.height)
+    {
+        return None;
+    }
+    Some((x as u32, y as u32))
+}
+
+/// Whether a pixel rectangle `(x, y, width, height)`
+/// covers any of the window at (`x`, `y`) of `width`
+/// by `height` texels. Touching edges do not overlap,
+/// and a rectangle with no area covers nothing: the
+/// written and under judgements both read this, so a
+/// reader standing beside the window never counts as
+/// reading under it.
+pub fn rect_covers_window(
+    rect: (f32, f32, f32, f32),
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    rect.2 > 0.0
+        && rect.3 > 0.0
+        && rect.0 < (x + width) as f32
+        && (x as f32) < rect.0 + rect.2
+        && rect.1 < (y + height) as f32
+        && (y as f32) < rect.1 + rect.3
+}
+
 /// The surface's own texture spelling, as the platform
 /// mapping names it: the base format and selector the
 /// surface was written under, and whether that mapping

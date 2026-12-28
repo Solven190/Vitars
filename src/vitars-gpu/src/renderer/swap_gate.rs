@@ -245,9 +245,21 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    pitch and a tiled origin segment, \
                    pixel-exact against the proven chain, \
                    a multisampled plane crossing refusing \
-                   whole named",
-        owed: "the rest of the guest shape, and the \
-               self-window sampled serving; the \
+                   whole named, and a window of the pass's \
+                   own target at its row pitch sampling \
+                   the attachment as found under the \
+                   reader or where nothing earlier \
+                   answers, what the earlier draws wrote \
+                   beside it refilled live in the segment \
+                   split, an earlier retained or mixed \
+                   answer standing where the pass neither \
+                   wrote it nor reads under it, routed \
+                   and packed spellings alike, pixel-exact \
+                   against the proven chain, a differing \
+                   pitch, another texel width, a \
+                   multisampled target or a rectangle \
+                   crossing the edge refusing whole named",
+        owed: "the rest of the guest shape; the \
                Android frame loop wires the shape that stands \
                behind the knob alone, holding a deferrable \
                chain across the guest frame",

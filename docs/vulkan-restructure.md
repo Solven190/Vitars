@@ -2680,3 +2680,65 @@ whole, so a large descriptor with a small tail pays
 the copy; speed gain zero on a phone until it runs
 there, download no. Swap gate: 0 pass, 8 partial, 2
 blocked.
+
+A window of a pass's own colour target now samples
+as the proven chain samples it: an exact translated
+rectangle at the target's own pitch, single-sample,
+in a four-byte spelling, judged before any earlier
+answer. Where the earlier draws wrote the window and
+the reader stands beside it, the rectangle copies
+live out of the colour attachment in the segment
+split before the reader, refilled for every reader
+so a second reader samples what its own predecessors
+left; where the reader reads under its own pixels,
+the attachment as the pass found it answers, the
+loaded picture copied in the prerender half or the
+clear whole quantised as its texels; and where the
+pass neither wrote the window nor reads under it, an
+earlier retained or mixed answer stands whole, the
+attachment as found answering where nothing earlier
+spells it. The routed spellings route the copied
+lanes through the view and the packed spellings
+decode them in the conversion pass, in the split for
+a live window and the prerender half otherwise, and
+a destination reader beside the live reader stands
+in either order, the in-place read and the refill in
+one pass. A differing pitch, another texel width, a
+multisampled target, a rectangle crossing the
+target's edge, standing past it in the grace row or
+splitting a texel still refuse whole named, as the
+proven chain refuses them; a descriptor naming the
+pass's own depth plane stands no self window, the
+captured bytes painting where no retained plane
+answers. Pixel-exact on lavapipe against the proven
+chain for the exact and offset windows, the start
+clear fractional and packed, the live window in
+every four-byte spelling and routed selector, the
+start under a written window, two refills with the
+colour changing between readers, the earlier answer
+standing and losing to the written and under reads,
+the mixed plane standing and losing likewise, the
+destination reader in both orders, the vertex stage
+fetching the live window, linear filtering, the
+single-scene entry live and at the start, and the
+six refusal shapes refusing on both, where the
+refounded chain refused the window or painted the
+stale captured bytes before this slice while the
+proven chain drew; the window rectangle and its
+cover judgement dual-run against the proven spelling
+over every base format and edge shape. Full
+vitars-gpu suite 849 passed, 87 ignored; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic pin
+and Boost setup. Organisation: no file added or
+deleted, 64 renderer files, the window judgement in
+`retained.rs` beside the classification it feeds,
+the refill in the record path beside the destination
+copy it splits with. The remaining sampled servings
+are the differing-pitch and multisampled own target,
+another texel width and the wide float and gamma
+spellings over it, a mip or cube self window, the
+depth-window overlay and the five verdict families;
+speed gain zero on a phone until it runs there,
+download no. Swap gate: 0 pass, 8 partial, 2
+blocked.

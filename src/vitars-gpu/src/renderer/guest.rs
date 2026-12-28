@@ -56,10 +56,18 @@
 //! reconstruction, a descriptor naming a retained
 //! depth or stencil plane exact - stored, or retained
 //! for the sample alone where a later pass samples it
-//! - converting that plane whole, and one meeting a
+//! - converting that plane whole, a window of the
+//! scene's own target at its row pitch sampling the
+//! attachment as the pass found it under its own
+//! pixels or where nothing earlier answers, what the
+//! earlier draws wrote beside the reader refilled in
+//! the segment split, and an earlier retained or mixed
+//! answer standing where the pass neither wrote the
+//! window nor reads under it, and one meeting a
 //! retained surface inexactly, at another texel
 //! width, a retained depth plane any other way or the
-//! scene's own target refusing whole named. The
+//! scene's own target at no window spelling refusing
+//! whole named. The
 //! colour picture is retained at its stored extent and
 //! a later scene composes onto it; a raw grid seeds and
 //! expands per sample; depth FORCE_LOAD and FORCE_STORE
@@ -136,10 +144,11 @@ use super::recorder::{
     MAX_TEXTURE_CROPS, Recorder, RecorderError, crops_cover,
 };
 use super::retained::{
-    ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, PlaneWriter,
-    SampleDescriptor, Seam, TargetFacts, descriptor_tight_intersects_range, intervals_intersect,
-    mixed_overlay_plan, overlay_covers, overlay_shape, plane_intersects, resolve_depth,
-    tight_intervals,
+    ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, PlaneWriter, SampleDescriptor,
+    Seam, SelfDecision, SelfWindowSource, TargetFacts, classify_self_window,
+    descriptor_tight_intersects_range, intervals_intersect, mixed_overlay_plan, overlay_covers,
+    overlay_shape, plane_intersects, rect_covers_window, resolve_depth, self_window_may_convert,
+    self_window_rect, self_window_wins, tight_intervals,
 };
 use super::shader::{
     BindingShape, DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling, guest_bindings,
@@ -280,6 +289,22 @@ struct WindowRanges {
     colour: (u32, u64),
     depth: [(u32, u64); 2],
     extent: (u32, u32),
+    /// The scene's sample count, clear and colour
+    /// start, as a self-window reader judges them: the
+    /// attachment as the pass found it is the loaded
+    /// picture where `load_colour` stands and the clear
+    /// whole where it does not.
+    samples: u32,
+    clear: [f32; 4],
+    load_colour: bool,
+}
+
+/// What one draw's self-window bindings judge against:
+/// the writable rectangles the draws before it left,
+/// and its own writable rectangle, in guest pixels.
+struct SelfRead<'a> {
+    written: &'a [(f32, f32, f32, f32)],
+    reader: (f32, f32, f32, f32),
 }
 
 fn unsupported(what: &'static str) -> GuestError {
@@ -2131,10 +2156,18 @@ impl GuestRecorder {
                 ),
             ],
             extent: (target.width, target.height),
+            samples,
+            clear,
+            load_colour,
         };
         let mut draws = Vec::with_capacity(scene.draws.len());
+        // The rectangles the draws planned so far wrote,
+        // for each reader's self-window judgement in
+        // turn: a draw a region clip scissors away whole
+        // marks nothing, as the proven loop marks it.
+        let mut written: Vec<(f32, f32, f32, f32)> = Vec::new();
         for draw in &scene.draws {
-            draws.push(self.plan_draw(
+            let planned = self.plan_draw(
                 draw,
                 context,
                 decision,
@@ -2144,7 +2177,22 @@ impl GuestRecorder {
                 dest_input,
                 ranges,
                 in_chain,
-            )?);
+                &written,
+            )?;
+            if !draw
+                .region_clip
+                .rect_in(target.width, target.height)
+                .is_some_and(|(_, _, width, height)| width == 0 || height == 0)
+            {
+                let scale = context.scale.max(1) as f32;
+                written.push((
+                    planned.viewport[0] / scale,
+                    planned.viewport[1] / scale,
+                    planned.viewport[2] / scale,
+                    planned.viewport[3] / scale,
+                ));
+            }
+            draws.push(planned);
         }
         // The gate judged a reader standing; where the
         // link lowered every reader to a blend in the
@@ -2188,6 +2236,7 @@ impl GuestRecorder {
         bound: &vitars_platform::gpu::GxpTex,
         ranges: WindowRanges,
         in_chain: bool,
+        self_read: &SelfRead<'_>,
     ) -> Result<GuestTexturePlan, GuestError> {
         let own = ranges.own;
         let tex = &bound.tex;
@@ -2239,6 +2288,67 @@ impl GuestRecorder {
         if shape.levels != 1 || tex.rgba.len() != shape.expected_bytes {
             return Err(unsupported("texture texels do not match its shape"));
         }
+        // A window of this pass's own target, judged
+        // before any earlier answer: an exact translated
+        // rectangle at the target's own pitch in a
+        // four-byte spelling, single-sample, converts
+        // the attachment where the pass wrote the window
+        // or reads it under its own pixels - live in the
+        // split before the reader, or as the pass found
+        // it under the reader - and an earlier surface's
+        // answer stands where it did neither, the
+        // attachment as found answering where nothing
+        // earlier spells it whole. A shape no window
+        // spells - a differing pitch, another texel
+        // width, a multisampled target, a rectangle
+        // crossing the target's edge - refuses whole
+        // named below where it names the own target at
+        // all, as the proven chain refuses it.
+        let spelling = retained_spelling(tex.base_format, tex.swizzle);
+        let self_rect = if spelling.is_some()
+            && tex.compressed.is_none()
+            && tex.raw.is_none()
+            && tex.planar_yuv.is_none()
+            && self_window_may_convert(
+                crate::gpu_state::self_window_sampling(),
+                ranges.samples,
+                false,
+                ColourKind::Unorm8,
+            ) {
+            self_window_rect(tex.data_addr, tex.width, tex.height, tex.row_bytes, &own)
+        } else {
+            None
+        };
+        let self_written = self_rect.is_some_and(|(x, y)| {
+            self_read
+                .written
+                .iter()
+                .any(|rect| rect_covers_window(*rect, x, y, tex.width, tex.height))
+        });
+        let self_under = self_rect.is_some_and(|(x, y)| {
+            rect_covers_window(self_read.reader, x, y, tex.width, tex.height)
+        });
+        let scene_start = crate::gpu_state::self_window_scene_start();
+        if let Some(rect) = self_rect
+            && self_window_wins(self_written, self_under, scene_start)
+        {
+            let SelfDecision::Convert(source) =
+                classify_self_window(self_written, self_under, true, scene_start)
+            else {
+                unreachable!("a winning window converts");
+            };
+            return self.self_window_plan(tex, &descriptor, &shape, spelling, rect, source, ranges);
+        }
+        // Whether the descriptor's span names the own
+        // target at all, priced as the proven own-surface
+        // judgement prices it: the pitched span whole,
+        // padding included, against the target's bytes.
+        let own_overlap = {
+            let span = u64::from(tex.row_bytes.max(tex.width.saturating_mul(4)))
+                .saturating_mul(u64::from(tex.height.max(1)));
+            u64::from(tex.data_addr) < u64::from(ranges.colour.0).saturating_add(ranges.colour.1)
+                && u64::from(ranges.colour.0) < u64::from(tex.data_addr).saturating_add(span)
+        };
         // A descriptor naming a retained depth or
         // stencil plane exact - plane address, raster
         // extent or stored sample grid, pitch at or past
@@ -2324,6 +2434,7 @@ impl GuestRecorder {
                     crops: Vec::new(),
                     retained: None,
                     injections: Vec::new(),
+                    self_live: false,
                     depth: Some(GuestDepthSample {
                         key,
                         sample_only,
@@ -2338,6 +2449,9 @@ impl GuestRecorder {
         }
         if float_plane {
             return Err(unsupported("texture is not single-level RGBA8"));
+        }
+        if self_rect.is_none() && own_overlap {
+            return Err(unsupported("texture samples the scene's own target"));
         }
         // In a chain, a texture naming an earlier
         // retained colour surface exact - address, extent,
@@ -2395,7 +2509,6 @@ impl GuestRecorder {
         // included, since no view binds packed lanes.
         // Another texel width spells nothing here and
         // the meeting below refuses it inexact.
-        let spelling = retained_spelling(tex.base_format, tex.swizzle);
         let routed = matches!(spelling, Some(RetainedSpelling::Routed(_)));
         let exact = meeting.iter().copied().find(|key| {
             routed
@@ -2407,9 +2520,6 @@ impl GuestRecorder {
                 && key.format == 0
                 && !key.gamma
         });
-        if exact == Some(own) {
-            return Err(unsupported("texture samples the scene's own target"));
-        }
         // The mixed judgement, where an earlier plane's
         // bytes stand in the descriptor's tight rows: the
         // writers in the order they wrote last, colour
@@ -2510,12 +2620,18 @@ impl GuestRecorder {
         // unspellable whole, never half-copied.
         let crops = if meeting.is_empty() || spelling.is_none() {
             None
-        } else if exact.is_some() && meeting.len() == 1 && injections.is_empty() {
+        } else if exact.is_some_and(|key| key != own)
+            && meeting.len() == 1
+            && injections.is_empty()
+        {
             // The exact surface alone: no neighbour
             // stands over it, so no overlay judgement. A
             // plane standing over its rows copies the
             // overlay out instead, never binding the
-            // surface whole and stale under the plane.
+            // surface whole and stale under the plane,
+            // and the scene's own target copies out
+            // likewise, never binding the attachment it
+            // writes.
             Some(Vec::new())
         } else {
             let rows: Vec<(u128, u128, u32)> = (0..tex.height)
@@ -2538,9 +2654,6 @@ impl GuestRecorder {
                 };
                 if !intervals_intersect(&tight, &rows) {
                     continue;
-                }
-                if *key == own {
-                    return Err(unsupported("texture samples the scene's own target"));
                 }
                 let spellable = key.format == 0
                     && !key.gamma
@@ -2686,7 +2799,9 @@ impl GuestRecorder {
             return Err(unsupported("texture meets a retained surface inexactly"));
         }
         let (source, crops, zero_base) = match (exact, crops) {
-            (Some(key), Some(crops)) if crops.len() <= 1 && injections.is_empty() => {
+            (Some(key), Some(crops))
+                if key != own && crops.len() <= 1 && injections.is_empty() =>
+            {
                 (Some(key), Vec::new(), false)
             }
             (_, Some(crops)) if crops_cover(tex.width, tex.height, &crops) => {
@@ -2703,6 +2818,21 @@ impl GuestRecorder {
             (_, Some(crops)) if grace => (None, crops, true),
             _ if meeting.is_empty() => (None, Vec::new(), grace),
             _ => {
+                // No earlier answer spells the window
+                // whole: the attachment as the pass found
+                // it answers, as the proven judgement
+                // converts it where nothing earlier does.
+                if let Some(rect) = self_rect {
+                    return self.self_window_plan(
+                        tex,
+                        &descriptor,
+                        &shape,
+                        spelling,
+                        rect,
+                        SelfWindowSource::Start,
+                        ranges,
+                    );
+                }
                 return Err(unsupported("texture meets a retained surface inexactly"));
             }
         };
@@ -2721,8 +2851,25 @@ impl GuestRecorder {
         {
             return Err(unsupported("texture samples a retained depth plane"));
         }
-        if !retained && tex.row_bytes != tex.width * 4 {
-            return Err(unsupported("texture rows are not tight"));
+        if !retained {
+            // Nothing earlier answers the window and the
+            // pass neither wrote it nor reads under it:
+            // the attachment as found stands, never the
+            // stale captured bytes an upload would paint.
+            if let Some(rect) = self_rect {
+                return self.self_window_plan(
+                    tex,
+                    &descriptor,
+                    &shape,
+                    spelling,
+                    rect,
+                    SelfWindowSource::Start,
+                    ranges,
+                );
+            }
+            if tex.row_bytes != tex.width * 4 {
+                return Err(unsupported("texture rows are not tight"));
+            }
         }
         let texels = if zero_base {
             vec![0; shape.expected_bytes]
@@ -2748,6 +2895,71 @@ impl GuestRecorder {
             crops,
             retained: if retained { spelling } else { None },
             injections,
+            self_live: false,
+            depth: None,
+        })
+    }
+
+    /// One self-window binding as the plan spells it:
+    /// the window rectangle copied out of the colour
+    /// attachment into the texture's own image - live
+    /// in the segment split before its reader, where
+    /// the earlier draws wrote it, and in the prerender
+    /// half where the pass loads the picture it found -
+    /// or, where the pass clears, the clear whole as
+    /// the texels the spelling then routes or decodes,
+    /// the attachment as found standing uniform. The
+    /// four-byte spellings route the copied lanes
+    /// through the view and decode the packed lanes in
+    /// the conversion pass, exactly as a retained
+    /// surface's bytes spell them; the stale captured
+    /// texels never paint.
+    #[allow(clippy::too_many_arguments)]
+    fn self_window_plan(
+        &mut self,
+        tex: &vitars_platform::gpu::GxmTexture,
+        descriptor: &Descriptor,
+        shape: &super::texture::Shape,
+        spelling: Option<RetainedSpelling>,
+        rect: (u32, u32),
+        source: SelfWindowSource,
+        ranges: WindowRanges,
+    ) -> Result<GuestTexturePlan, GuestError> {
+        let crop = GuestTextureCrop {
+            key: ranges.own,
+            src_x: rect.0,
+            src_y: rect.1,
+            dst_x: 0,
+            dst_y: 0,
+            width: tex.width,
+            height: tex.height,
+        };
+        let (crops, texels, self_live) = match source {
+            SelfWindowSource::Live => (vec![crop], Vec::new(), true),
+            SelfWindowSource::Start if ranges.load_colour => (vec![crop], Vec::new(), false),
+            SelfWindowSource::Start => {
+                let clear: [u8; 4] = ranges
+                    .clear
+                    .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+                self.staging
+                    .place(shape.expected_bytes, 4)
+                    .map_err(|refusal| GuestError::Refused {
+                        reason: refusal.reason,
+                        detail: format!("staging detail {}", refusal.detail),
+                    })?;
+                (Vec::new(), clear.repeat(shape.expected_bytes / 4), false)
+            }
+        };
+        Ok(GuestTexturePlan {
+            width: tex.width,
+            height: tex.height,
+            texels,
+            sampler: judge_sampler(descriptor, shape.levels, true, 1),
+            source: None,
+            crops,
+            retained: spelling,
+            injections: Vec::new(),
+            self_live,
             depth: None,
         })
     }
@@ -2766,6 +2978,7 @@ impl GuestRecorder {
         bound: &[vitars_platform::gpu::GxpTex],
         ranges: WindowRanges,
         in_chain: bool,
+        self_read: &SelfRead<'_>,
     ) -> Result<Vec<GuestTexturePlan>, GuestError> {
         let mut plans = Vec::with_capacity(declared.len());
         for sampler in declared {
@@ -2776,7 +2989,7 @@ impl GuestRecorder {
             else {
                 return Err(unsupported("declared sampler has no bound texture"));
             };
-            plans.push(self.plan_texture(texture, ranges, in_chain)?);
+            plans.push(self.plan_texture(texture, ranges, in_chain, self_read)?);
         }
         Ok(plans)
     }
@@ -2792,6 +3005,7 @@ impl GuestRecorder {
         dest_input: bool,
         ranges: WindowRanges,
         in_chain: bool,
+        written: &[(f32, f32, f32, f32)],
     ) -> Result<GuestDrawPlan, GuestError> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return Err(unsupported("draw has no guest shader pair"));
@@ -3248,17 +3462,41 @@ impl GuestRecorder {
         // whole, so no bias lane stands for it; each
         // fragment unit's bias rides its clip-block lane
         // below.
+        // This draw's writable rectangle for its
+        // self-window bindings: its viewport, narrowed
+        // by an OUTSIDE region clip where one stands,
+        // as the proven judgement narrows it.
+        let scale = transform.context.scale.max(1) as f32;
+        let mut reader = (
+            transform.viewport[0] / scale,
+            transform.viewport[1] / scale,
+            transform.viewport[2] / scale,
+            transform.viewport[3] / scale,
+        );
+        if draw.region_clip.mode & 0xC000_0000 == RegionClip::OUTSIDE
+            && let Some((x, y, width, height)) =
+                draw.region_clip.rect_in(ranges.extent.0, ranges.extent.1)
+        {
+            let left = reader.0.max(x as f32);
+            let top = reader.1.max(y as f32);
+            let right = (reader.0 + reader.2).min((x + width) as f32);
+            let bottom = (reader.1 + reader.3).min((y + height) as f32);
+            reader = (left, top, (right - left).max(0.0), (bottom - top).max(0.0));
+        }
+        let self_read = SelfRead { written, reader };
         let fragment_textures = self.plan_samplers(
             &linked.fragment_bindings.samplers,
             &gxp.textures,
             ranges,
             in_chain,
+            &self_read,
         )?;
         let vertex_textures = self.plan_samplers(
             &linked.vertex_bindings.samplers,
             &gxp.vertex_textures,
             ranges,
             in_chain,
+            &self_read,
         )?;
 
         // Uniforms: SA banks judged and placed, padded to

@@ -130,7 +130,12 @@ pub struct GuestPlaneInjection {
 /// plane carries the plane bytes it crosses as
 /// injections over the reconstruction, patched into
 /// the reconstructed rows before any decode, where
-/// the plane wrote last.
+/// the plane wrote last. A window of this pass's own
+/// target the earlier draws wrote carries its one
+/// crop from the colour attachment itself, refilled
+/// in the segment split before its reader instead of
+/// the prerender half, so the sample stands as the
+/// draws before the reader left it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestTexturePlan {
     pub width: u32,
@@ -153,6 +158,11 @@ pub struct GuestTexturePlan {
     /// order; empty where no plane byte stands last in
     /// the descriptor.
     pub injections: Vec<GuestPlaneInjection>,
+    /// The crop stands over this pass's own colour
+    /// attachment and refills live in the split before
+    /// the reader; `false` where every crop copies an
+    /// earlier surface in the prerender half.
+    pub self_live: bool,
 }
 
 impl GuestTexturePlan {
@@ -379,6 +389,23 @@ impl GuestScenePlan {
     pub fn dest_copy(&self) -> bool {
         !self.dest_input && self.draws.iter().any(|draw| draw.needs_dest)
     }
+
+    /// Whether any reader splits the pass segment: a
+    /// destination copy, or a live self-window refill
+    /// copying its window out of the attachment before
+    /// its reader. Every segment of a split scene
+    /// stores colour and depth whole, so the copy and
+    /// the continuation read what the draws before
+    /// them wrote.
+    pub fn segment_split(&self) -> bool {
+        self.dest_copy()
+            || self.draws.iter().any(|draw| {
+                draw.fragment_textures
+                    .iter()
+                    .chain(&draw.vertex_textures)
+                    .any(|texture| texture.self_live)
+            })
+    }
 }
 
 /// Most guest draws one scene records: the descriptor
@@ -572,7 +599,28 @@ pub fn judge_guest_plan(
                 .checked_mul(u64::from(texture.height))
                 .and_then(|count| count.checked_mul(4));
             let retained = texture.source.is_some() || !texture.crops.is_empty() || texture.depth.is_some();
-            if texture.width == 0
+            // A live self window stands alone whole: one
+            // crop of this plan's own colour surface at
+            // the texture's extent, single-sample, its
+            // spelling routing or decoding the copied
+            // bytes, and nothing else beside it.
+            let self_live_spelled = !texture.self_live
+                || (plan.samples == 1
+                    && !plan.raw
+                    && plan.retain_colour
+                    && texture.source.is_none()
+                    && texture.depth.is_none()
+                    && texture.injections.is_empty()
+                    && texture.texels.is_empty()
+                    && texture.retained.is_some()
+                    && texture.crops.len() == 1
+                    && texture.crops[0].key == plan.colour_key
+                    && texture.crops[0].dst_x == 0
+                    && texture.crops[0].dst_y == 0
+                    && texture.crops[0].width == texture.width
+                    && texture.crops[0].height == texture.height);
+            if !self_live_spelled
+                || texture.width == 0
                 || texture.height == 0
                 || (!retained && wanted != Some(texture.texels.len() as u64))
                 // Beside crops the texels stand only as
@@ -830,7 +878,7 @@ pub(super) struct GuestPass {
     pub(super) load_depth: bool,
     pub(super) store_depth: bool,
     pub(super) dest_input: bool,
-    pub(super) dest_copy: bool,
+    pub(super) segment_split: bool,
     pub(super) continuation: bool,
     pub(super) pass: vk::RenderPass,
 }
@@ -1098,7 +1146,7 @@ impl Recorder {
         let load_colour = plan.load_colour || continuation;
         let load_depth = (continuation && depth_format.is_some())
             || plan.depth.is_some_and(|depth| depth.load_served);
-        let store_depth = (plan.dest_copy() && depth_format.is_some())
+        let store_depth = (plan.segment_split() && depth_format.is_some())
             || plan.depth.is_some_and(|depth| depth.store.is_some());
         if let Some(held) = self.guest_passes.iter().find(|held| {
             held.samples == plan.samples
@@ -1108,7 +1156,7 @@ impl Recorder {
                 && held.load_depth == load_depth
                 && held.store_depth == store_depth
                 && held.dest_input == plan.dest_input
-                && held.dest_copy == plan.dest_copy()
+                && held.segment_split == plan.segment_split()
                 && held.continuation == continuation
         }) {
             return Ok(held.pass);
@@ -1117,7 +1165,7 @@ impl Recorder {
             plan.samples,
             load_colour,
             true,
-            plan.raw || plan.dest_copy(),
+            plan.raw || plan.segment_split(),
             false,
             depth_format.is_none(),
         )
@@ -1257,7 +1305,7 @@ impl Recorder {
             load_depth,
             store_depth,
             dest_input: plan.dest_input,
-            dest_copy: plan.dest_copy(),
+            segment_split: plan.segment_split(),
             continuation,
             pass,
         });
