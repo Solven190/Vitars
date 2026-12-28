@@ -4374,3 +4374,25 @@ by the Dynarmic/Boost setup. Organisation: no new
 file, no file deleted; old tree and wgpu deletion
 stay gated on phone proof, Dynarmic untouched.
 Swap gate: 0 pass, 8 partial, 2 blocked.
+
+The ten-bit nearest table now stands only where
+the colour patch encode reads it. Every patch
+spelling built the host table whole - 256 bytes
+judged against 1024 words each - and carried its
+256 words in the module text, though one format
+spelling alone reads it, so every other format
+paid the judging and the words' hash whole. The
+table and its reader now stand only in that
+spelling; every other format's words stand as
+they stood before the table. Fail-before: the
+plain spelling carried TEN_BIT_NEAREST whole.
+After: it carries none, the ten-bit spelling
+keeps the table identical for every byte, pixels
+exact against the proven chain on lavapipe. Full
+vitars-gpu suite 913 passed, 93 ignored; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic
+pin and Boost setup. Organisation: no new file,
+no file deleted; the old tree and wgpu deletion
+stay gated on phone proof, Dynarmic untouched.
+Swap gate: 0 pass, 8 partial, 2 blocked.

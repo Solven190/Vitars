@@ -1277,13 +1277,26 @@ pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
             )
         }
     };
-    let ten_table = ten_bit_nearest_table()
-        .iter()
-        .map(|word| format!("{word}u"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    // The ten-bit table stands only where the encode
+    // reads it, so other formats keep their words.
+    let ten_table = if base == 0x4100_0000
+        && matches!(kind, ColourKind::Unorm8 | ColourKind::Srgb8)
+    {
+        let words = ten_bit_nearest_table()
+            .iter()
+            .map(|word| format!("{word}u"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "const TEN_BIT_NEAREST: array<u32, 256> = \
+             array<u32, 256>({words});\nfn ten_bit_nearest(c: u32) -> u32 \
+             {{ return TEN_BIT_NEAREST[c]; }}\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "const TEN_BIT_NEAREST: array<u32, 256> = array<u32, 256>({ten_table});\n\
+        "{ten_table}\
          @group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
          @group(0) @binding(1) var<storage, read> entries: array<vec4<u32>>;\n\
          @group(0) @binding(2) var colour_tex: {texel_type};\n\
@@ -1355,7 +1368,6 @@ pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
          \x20   let m2 = ((l2 << (24u - exp)) + 127u) / 255u;\n\
          \x20   return (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;\n\
          }}\n\
-         fn ten_bit_nearest(c: u32) -> u32 {{ return TEN_BIT_NEAREST[c]; }}\n\
          @compute @workgroup_size(64) fn cs(\n\
          \x20   @builtin(global_invocation_id) id: vec3<u32>) {{\n\
          \x20   if (id.x >= arrayLength(&entries)) {{ return; }}\n\
@@ -2924,5 +2936,7 @@ mod tests {
         let wgsl = colour_patch_wgsl(0x4100_0000, ColourKind::Unorm8);
         assert!(wgsl.contains("TEN_BIT_NEAREST[c]"));
         assert!(!wgsl.contains("word < 1024u"), "no per-byte search stands");
+        let plain = colour_patch_wgsl(0x0000_0000, ColourKind::Unorm8);
+        assert!(!plain.contains("TEN_BIT_NEAREST"), "table only where read");
     }
 }
