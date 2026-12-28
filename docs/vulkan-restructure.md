@@ -2452,3 +2452,20 @@ until the swap, whose deletion the snapshot route
 cannot carry and phone proof still gates. Swap gate:
 0 pass, 8 partial, 2 blocked. Speed gain zero on a
 phone until it runs there, download no.
+
+Organisation cleanup landed next, with no behaviour change.
+The unused `Foundation` aggregate and its test are deleted:
+the Android loop owns the live recorder and present state,
+so a second state bundle that nothing constructed was
+scaffolding, not architecture. `renderer/mod.rs` now states
+the lifetime organisation and activation gate in 94 lines
+instead of a 300-line module inventory, and groups the
+module list as entry points, guest judgement, then recording
+and retained resources. The renderer still stands at 64
+files and about 62.0k lines including tests; the old tree
+still stands untouched until the swap, and no file was
+emptied to fake a deletion. Full vitars-gpu suite on
+lavapipe: 842 passed, 87 ignored, one fewer than before
+because the deleted aggregate's own test is gone. Swap gate:
+0 pass, 8 partial, 2 blocked. Speed gain zero on a phone,
+download no.
