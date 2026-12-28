@@ -125,6 +125,7 @@ struct GuestPipelineKey {
     stencil_faces: [[u32; 6]; 2],
     needs_dest: bool,
     dest_input: bool,
+    topology: u32,
     colour_format: u32,
     depth_only: bool,
     fragment_elided: bool,
@@ -180,6 +181,7 @@ impl GuestPipelineKey {
             ],
             needs_dest: draw.needs_dest,
             dest_input: plan.dest_input,
+            topology: draw.topology.word(),
             colour_format: plan.colour_kind.format_word(),
             depth_only: plan.depth_only,
             fragment_elided: draw.fragment_elided,
@@ -586,8 +588,15 @@ impl Recorder {
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings_in)
             .vertex_attribute_descriptions(&attributes);
-        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(
+            match draw.topology {
+                super::super::pipeline::Topology::TriangleList => {
+                    vk::PrimitiveTopology::TRIANGLE_LIST
+                }
+                super::super::pipeline::Topology::LineList => vk::PrimitiveTopology::LINE_LIST,
+                super::super::pipeline::Topology::PointList => vk::PrimitiveTopology::POINT_LIST,
+            },
+        );
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);

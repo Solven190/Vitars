@@ -380,9 +380,18 @@ impl Topology {
     pub fn word(self) -> u32 {
         self as u32
     }
+
+    /// Indices in one whole primitive of this topology.
+    pub fn index_multiple(self) -> usize {
+        match self {
+            Topology::TriangleList => 3,
+            Topology::LineList => 2,
+            Topology::PointList => 1,
+        }
+    }
 }
 
-fn topology(primitive: u32) -> Topology {
+pub fn topology(primitive: u32) -> Topology {
     match primitive {
         0x0400_0000 | 0x1400_0000 => Topology::LineList,
         0x0800_0000 => Topology::PointList,

@@ -4001,3 +4001,36 @@ warnings, workspace Clippy blocked locally by the
 Dynarmic pin and Boost setup. Speed gain zero:
 organisation only, download no on this slice alone.
 Swap gate: 0 pass, 8 partial, 2 blocked.
+
+Line, point and edge draws now draw by their topology
+whole. Auditing the classified path past its fix found
+the next shape a gameplay chain can carry: the builder
+expands triangles into a list but hands a line, point
+or edge draw over in segment or point order, and the
+refounded pipeline spelled every draw a triangle list
+while the plan judgement required an index count in
+multiples of three - so eight segment indices or four
+point indices refused the chain whole as a recorder
+shape, and a count that happened to divide by three
+drew as triangles, where the proven chain binds the
+line or point topology. The draw plan now carries the
+judged topology, the plan judgement counts whole
+primitives by it, the pipeline key names it so a line
+and a triangle under the same words and state never
+serve each other, and creation spells it. A line or
+point pass also stays native under the internal
+resolution setting, its one-pixel width no extent-free
+shape at twice the size. Fail-before pinned by a line
+list refused whole; after, line, edge and point chains
+and a mixed line-triangle-point scene record
+pixel-exact against the proven chain on lavapipe.
+Full vitars-gpu suite 904 passed, 88 ignored,
+baseline 903; Clippy vitars-gpu --all-targets clean
+with -D warnings, workspace Clippy blocked locally by
+the Dynarmic pin and Boost setup. Organisation: no
+new file, no file deleted; the old tree and wgpu
+deletion stay gated on phone proof. Speed gain zero
+where no such draw stands; where one does, the chain
+records on the GPU instead of refusing to software or
+painting triangles. Swap gate: 0 pass, 8 partial,
+2 blocked.

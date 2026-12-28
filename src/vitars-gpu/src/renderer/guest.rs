@@ -218,6 +218,7 @@ use super::msaa::{
     DepthWriteback, SceneSampleFacts, Setting, TargetGrid, guest_spelling, judge_framebuffer,
     seed_refuses,
 };
+use super::pipeline::topology;
 use super::recorder::{
     GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
     GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop, GuestTexturePlan,
@@ -239,7 +240,7 @@ use super::state::{
     ColourKind, DepthFormat, DepthIntentFacts, DestBlend, DestFactor, DestTerm, DestVerdict,
     DrawStencil, GuestState, SceneState, StencilNeed, alpha_single_write_mask, choose_depth_format,
     colour_write_mask, depth_clear, depth_intent, depth_sample_store_stands, draw_needs_depth,
-    dual_source_asked, judge_destination, judge_state, stencil_needed,
+    dual_source_asked, judge_destination, judge_state, primitive_has_faces, stencil_needed,
 };
 use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
@@ -3217,7 +3218,9 @@ impl GuestRecorder {
         // no depth hand-off (a retained depth surface
         // names the guest extent). A composition seed
         // upscales in exact nearest blocks where the
-        // format blits both ways; an overlay seed spelled
+        // format blits both ways; a line or point draw
+        // stays native, its one-pixel width no extent-free
+        // shape at twice the size; an overlay seed spelled
         // in crops or guest bytes into the retained
         // picture stays native, as the proven decode seed
         // does. Any other shape keeps the pass native
@@ -3242,6 +3245,11 @@ impl GuestRecorder {
             && height.saturating_mul(2) <= self.recorder.extraction_device().max_target_height
             && self.recorder.colour_sampled_at(colour_kind, 1)
             && (!load_colour || self.recorder.colour_blits(colour_kind))
+            && rasterising.iter().all(|draw| {
+                draw.gxp
+                    .as_ref()
+                    .is_some_and(|gxp| primitive_has_faces(gxp.primitive))
+            })
             && !rasterising.iter().any(|draw| {
                 draw.gxp.as_ref().is_some_and(|gxp| {
                     self.reads_dest(&gxp.fprog)
@@ -5364,7 +5372,7 @@ impl GuestRecorder {
             detail: format!("index detail {}", refusal.detail),
         })?;
         if index_plan.whole_count == 0 {
-            return Err(unsupported("draw assembles no whole triangle"));
+            return Err(unsupported("draw assembles no whole primitive"));
         }
         self.geometry
             .place(
@@ -5578,6 +5586,7 @@ impl GuestRecorder {
             viewport: transform.viewport,
             scissor: transform.scissor,
             state,
+            topology: topology(gxp.primitive),
             needs_dest,
             fragment_elided,
         })

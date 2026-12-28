@@ -345,6 +345,77 @@ fn chains_draw_the_fixed_function_classification_whole() {
 }
 
 #[test]
+fn chains_draw_lines_points_and_edges_by_topology() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // A line, point or edge draw as the builder hands it
+    // over: its indices stand in segment or point order,
+    // never expanded into triangles, so the pipeline
+    // topology is the only spelling that draws it whole.
+    // Eight segment indices and four point indices are no
+    // multiple of three either.
+    let corners = vertices_at(
+        [
+            [-0.75, -0.75, 0.0, 1.0],
+            [0.75, -0.75, 0.0, 1.0],
+            [0.75, 0.75, 0.0, 1.0],
+            [-0.75, 0.75, 0.0, 1.0],
+        ],
+        [1.0, 0.0, 0.0, 1.0],
+    );
+    let shaped = |primitive: u32, indices: &[u32]| {
+        let mut draw = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+        let gxp = draw.gxp.as_mut().expect("gxp");
+        gxp.vertices = corners.clone().into();
+        gxp.indices = indices
+            .iter()
+            .flat_map(|index| index.to_le_bytes())
+            .collect::<Vec<_>>()
+            .into();
+        gxp.index_count = indices.len() as u32;
+        gxp.primitive = primitive;
+        draw
+    };
+    let segments = [0, 1, 1, 2, 2, 3, 3, 0];
+    for (what, primitive, indices) in [
+        ("line list", 0x0400_0000, &segments[..]),
+        ("triangle edges", 0x1400_0000, &segments[..]),
+        ("point list", 0x0800_0000, &[0, 1, 2, 3][..]),
+    ] {
+        let chain = vec![at_addr(
+            scene(vec![shaped(primitive, indices)]),
+            0x1000,
+        )];
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest.execute_chain(&chain, clear, 64).expect(what);
+        assert_same_targets(&ours, &proven, what);
+    }
+
+    // A triangle beside a line under the same words and
+    // state: neither pipeline may serve the other.
+    let chain = vec![at_addr(
+        scene(vec![
+            shaped(0x0400_0000, &segments),
+            shaped(0, &[0, 1, 2]),
+            shaped(0x0800_0000, &[0, 1, 2, 3]),
+            shaped(0, &[0, 2, 3]),
+        ]),
+        0x4000,
+    )];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("mixed topologies record");
+    assert_same_targets(&ours, &proven, "mixed topologies");
+    assert_eq!(guest.chains_recorded(), 4);
+    assert_eq!(guest.chains_refused(), 0);
+}
+
+#[test]
 fn chains_skip_exact_empty_passes_and_refuse_inexact_ones() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };

@@ -29,6 +29,7 @@ use ash::vk;
 use super::super::guest_window::WindowBlock;
 use super::super::input::{Accesses, Layout, PassSpelling, Stages};
 use super::super::msaa::{DepthWriteback, colour_attachments, grid_scale, sample_flag_word};
+use super::super::pipeline::Topology;
 use super::super::retained::{
     ColourKey, DepthKey, MIXED_PLANE_MAX_BYTES, MIXED_PLANE_MAX_SEGMENTS, PlaneWriter,
     descriptor_bytes,
@@ -418,6 +419,12 @@ pub struct GuestDrawPlan {
     pub viewport: [f32; 4],
     pub scissor: [i32; 4],
     pub state: JudgedState,
+    /// The pipeline topology the indices assemble by:
+    /// triangles stand expanded into a list, while a
+    /// line, point or edge draw's indices stand in
+    /// segment or point order and only this spelling
+    /// draws them whole.
+    pub topology: Topology,
     /// The fragment reads the destination colour the
     /// pass is writing, served in place as the colour
     /// attachment's own input attachment where the
@@ -914,7 +921,7 @@ pub fn judge_guest_plan(
             || draw.vertices.is_empty()
             || !draw.vertices.len().is_multiple_of(draw.stride as usize)
             || draw.indices.is_empty()
-            || !draw.indices.len().is_multiple_of(3)
+            || !draw.indices.len().is_multiple_of(draw.topology.index_multiple())
             || draw.attributes.iter().enumerate().any(|(at, attr)| {
                 vertex_format(attr.format).is_none()
                     || u64::from(attr.offset) + u64::from(attr.format.bytes())
