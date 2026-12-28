@@ -53,10 +53,10 @@
 //! for the dual-run and into a swapchain where a surface
 //! stands. The rest of the judged state joins as its
 //! recording wires; until then this
-//! recorder is reachable only behind
-//! `VITARS_RENDERER=refounded` ([`Recorder::open_selected`])
-//! and the proven direct-Vulkan renderer stays the default,
-//! wgpu stays fallback, and nothing a phone can see changes.
+//! recorder is the Android default where direct Vulkan
+//! presentation is on ([`Recorder::open_selected`]);
+//! `VITARS_RENDERER=proven` opts out to the old renderer
+//! and wgpu stays fallback.
 
 use ash::vk;
 
@@ -126,8 +126,8 @@ pub enum PlanRefusal {
 /// Why the recorder could not open or execute.
 #[derive(Debug)]
 pub enum RecorderError {
-    /// The knob did not select the refounded renderer; the
-    /// proven default stands and no device was opened.
+    /// Selection did not name the refounded renderer;
+    /// the proven opt-out stands and no device opened.
     NotSelected,
     /// No enumerated candidate can render.
     NoDevice,

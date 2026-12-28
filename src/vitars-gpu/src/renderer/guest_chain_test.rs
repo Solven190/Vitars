@@ -1818,6 +1818,132 @@ fn bench_guest_workload_against_proven() {
     );
 }
 
+/// The summary a phone log carries names refused
+/// chains by family with counts, not one total alone:
+/// the default backend's refusals are the swap gate's
+/// evidence, and a total cannot say which family keeps
+/// the software picture standing.
+#[test]
+fn the_summary_names_refused_chains_by_reason_with_counts() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    for _ in 0..2 {
+        let refused = guest.execute_chain(&[], [0.0, 0.0, 0.0, 1.0], 16);
+        assert!(
+            matches!(refused, Err(GuestError::Refused { .. })),
+            "empty chain refuses whole"
+        );
+    }
+    let summary = guest.summary();
+    assert!(
+        summary.contains("chains_refused=2"),
+        "summary names the refused total: {summary}"
+    );
+    assert!(
+        summary.contains("refused_by=[chain shape:2]"),
+        "summary names refused chains by reason: {summary}"
+    );
+}
+
+/// Heavy speed shape, run explicitly. Synthetic
+/// lavapipe workload at the Vita panel extent: the
+/// six-pass chain - solid, blended compose, retained
+/// sample, multisample downscale, depth store and a
+/// final sample - at 960x544 with 64 draws a pass,
+/// through both renderers whole, record and finish
+/// priced apart on the refounded side. Host software
+/// Vulkan: it bounds host recording and submission
+/// cost and says nothing about phone frame time.
+#[test]
+#[ignore = "bench: run with --ignored"]
+fn bench_guest_heavy_workload_against_proven() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let big = |mut shape: RenderScene, addr: u32| {
+        let target = shape.target.as_mut().expect("target");
+        target.data_addr = addr;
+        target.width = 960;
+        target.height = 544;
+        target.stride_px = 960;
+        for draw in &mut shape.draws {
+            draw.viewport = [480.0, 480.0, 272.0, -272.0, 0.5, 0.5];
+            if let Some(gxp) = draw.gxp.as_mut() {
+                gxp.viewport = draw.viewport;
+            }
+        }
+        shape
+    };
+    let many = |draw: GxmDraw| (0..64).map(|_| draw.clone()).collect::<Vec<_>>();
+    let sample_at = |addr: u32| {
+        let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = 960;
+        tex.height = 544;
+        tex.row_bytes = 960 * 4;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; 960 * 544 * 4]);
+        sample
+    };
+    let mut msaa = big(
+        scene(many(eligible(draw([0.0, 1.0, 0.0, 1.0])))),
+        0x1c000000,
+    );
+    msaa.target.as_mut().expect("target").multisample = 2;
+    msaa.target.as_mut().expect("target").msaa_downscale = true;
+    let mut depth = big(scene(many(draw([0.0, 0.0, 1.0, 1.0]))), 0x20000000);
+    depth.depth_addr = 0x1c00000;
+    depth.zls_control = 0x4;
+    let chain = vec![
+        big(scene(many(eligible(draw([1.0, 0.0, 0.0, 1.0])))), 0x400000),
+        big(scene(many(blended([0.0, 0.0, 1.0, 0.5]))), 0x400000),
+        big(scene(many(sample_at(0x400000))), 0x800000),
+        msaa,
+        depth,
+        big(scene(many(sample_at(0x1c000000))), 0x2000000),
+    ];
+    let rounds = 5;
+    guest.execute_chain(&chain, clear, 16).expect("warmup");
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest.execute_chain(&chain, clear, 16).expect("bench guest");
+    }
+    let guest_elapsed = start.elapsed();
+    let mut record_total = std::time::Duration::ZERO;
+    let mut finish_total = std::time::Duration::ZERO;
+    for _ in 0..rounds {
+        let pending = guest.submit_chain(&chain, clear, 16).expect("bench submit");
+        record_total += pending.record_elapsed();
+        let start = std::time::Instant::now();
+        guest.finish_chain(pending, true).expect("bench finish");
+        finish_total += start.elapsed();
+    }
+    let mut renderer = GxmSceneRenderer::new(&device);
+    drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    }
+    let proven_elapsed = start.elapsed();
+    eprintln!(
+        "guest heavy workload x{rounds} (lavapipe only, 960x544, 6 passes, \
+         384 draws): refounded {:?} ({:?}/chain, record {:?}/chain, \
+         finish {:?}/chain), proven {:?} ({:?}/chain); {}",
+        guest_elapsed,
+        guest_elapsed / rounds,
+        record_total / rounds,
+        finish_total / rounds,
+        proven_elapsed,
+        proven_elapsed / rounds,
+        guest.summary()
+    );
+}
+
 #[test]
 fn a_retained_depth_plane_samples_as_a_texture() {
     let _knob = knob_read_lock();

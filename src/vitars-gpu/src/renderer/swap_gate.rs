@@ -19,7 +19,7 @@
 //! path serving refused chains.
 //!
 //! Against that path this tree now wires the whole
-//! loop behind the knob: `guest` plans eligible guest
+//! loop as the Android default: `guest` plans eligible guest
 //! scenes whole through the governed shader, vertex,
 //! texture, state, transform, clip and uniform plans
 //! and records chains end to end, holding a deferrable
@@ -28,18 +28,18 @@
 //! colour and depth readback at the finish, pooling
 //! retired images and host buffers by exact shape, and
 //! presenting through its own surface and swapchain;
-//! the Android frame loop selects it only under
-//! `VITARS_RENDERER=refounded`, the proven renderer
-//! alone drawing by default. What remains is named
-//! per gate below: the rest of the guest shape, the
+//! the Android frame loop selects it by default where
+//! direct Vulkan presentation is on, the exact proven
+//! value opting out to the old renderer. What remains is
+//! named per gate below: the rest of the guest shape, the
 //! verdict families no single scene spells, a real
 //! workload's speed, phone proof, and wgpu deletion
 //! separate after it. Beside the wired path,
 //! [`ShadowJudge`] still extracts and judges every
 //! guest chain the proven renderer submits under the
-//! knob and tallies agreement against its outcome,
-//! while the proven renderer alone draws; the default
-//! run constructs no shadow and changes nothing.
+//! exact diagnostic value and tallies agreement against
+//! its outcome, while the proven renderer alone draws
+//! there; the default run constructs no shadow.
 //! [`SWAP_GATES`] pins each gate's standing with its
 //! counts, so the swap cannot read greener than it is:
 //! no gate below is passed whole, and [`swap_ready`]
@@ -631,8 +631,20 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    1.13-1.29ms against proven 1.17-1.51ms \
                    in the same runs where the finish pays \
                    the whole chain with no guest frame \
-                   between; host software Vulkan, no phone \
-                   frame cost read from it",
+                   between; the same six passes at 960x544 \
+                   with 64 draws a pass, five rounds release \
+                   three runs, stand at parity whole - \
+                   refounded 1.20-1.23s a chain against \
+                   proven 1.14-1.22s, lavapipe raster \
+                   bounding both, the refounded record \
+                   segment 45-54ms of it and host buffers \
+                   created 16256 against 640 reused over \
+                   eleven chains naming the next host cost; \
+                   the small six-pass shape re-measured \
+                   release stands refounded 1.29-1.92ms \
+                   against proven 1.03-1.43ms a chain, \
+                   record 0.51-0.55ms; host software \
+                   Vulkan, no phone frame cost read from it",
         owed: "a real guest workload's per-frame cost ledger \
                compared, then phone frame times; host and \
                lavapipe numbers never stand in",
@@ -640,11 +652,12 @@ pub const SWAP_GATES: &[SwapGate] = &[
     SwapGate {
         name: "phone proof",
         status: GateStatus::Blocked,
-        evidence: "nothing here is the Android default; the knob \
-                   wires the frame loop and holds a \
-                   deferrable chain across the guest frame, and no \
-                   phone has run it, so no graphics or frame \
-                   time on the Samsung A15 stands behind it",
+        evidence: "the refounded renderer is the Android \
+                   default where direct Vulkan presentation is on \
+                   and holds a deferrable chain across the guest \
+                   frame, and no phone has run that default yet, \
+                   so no graphics or frame time on the Samsung \
+                   A15 stands behind it",
         owed: "a swap build on the Samsung A15 with correct graphics \
                and frame times at least as good as the pre-swap \
                build, judged from the phone log, before anything \

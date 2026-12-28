@@ -1,10 +1,10 @@
 //! Guest recording wiring over the recorder, written from
 //! zero for the refounded renderer (`docs/vulkan-restructure.md`,
 //! restart 2026-12-27): one eligible guest scene shape
-//! records end to end behind `VITARS_RENDERER=refounded`,
+//! records end to end,
 //! judged whole by the governed plans before anything
-//! records, while the proven direct-Vulkan renderer stays
-//! the Android default, wgpu stays fallback, the software
+//! records as the Android default where direct Vulkan
+//! presentation is on, wgpu stays fallback, the software
 //! path serves refused chains, and Dynarmic is untouched.
 //!
 //! The shape, stated exactly. A scene with a tight colour
@@ -204,8 +204,8 @@ use super::chain_finish::{
 };
 use super::clip::{ClipFeed, FeedDraw};
 use super::facts::{
-    ExtractionContext, PassDisposition, chain_pass_disposition, colour_read_flags,
-    draw_effective, draw_rasterises, extract, trailing_names_other,
+    ExtractionContext, PassDisposition, chain_pass_disposition, colour_read_flags, draw_effective,
+    draw_rasterises, extract, trailing_names_other,
 };
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
 pub use super::guest_depth::GuestDepthWriteback;
@@ -252,7 +252,9 @@ use super::vertex::{
     judge_indices, judge_layout, pack_into, surplus_fill,
 };
 use super::{RendererChoice, select_renderer};
-use crate::vulkan::refusal::{IneligibleReason, diagnostic_knob_set};
+use crate::vulkan::refusal::{
+    IneligibleReason, RefusalCounts, diagnostic_knob_set, record_refusal, refusal_counts,
+};
 
 /// Why a guest scene did not record. `Refused` is the
 /// eligibility contract's family, the same name the
@@ -1138,7 +1140,8 @@ fn surface_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
 
 /// The guest recorder: the device-owning recorder beside
 /// the frame slots and the governed plan state one scene
-/// plans against. Constructed only behind the knob.
+/// plans against. Constructed where the default or
+/// the exact knob value selects it.
 pub struct GuestRecorder {
     recorder: Recorder,
     frames: FrameRing,
@@ -1162,6 +1165,15 @@ pub struct GuestRecorder {
     scenes_refused: u64,
     chains_recorded: u64,
     chains_refused: u64,
+    /// Refused chains by eligibility family, and the
+    /// two named buckets no family covers: a shape
+    /// outside this slice and a recorder refusal. The
+    /// summary names them whole, so a phone log says
+    /// which family keeps the software picture standing
+    /// instead of one total alone.
+    refusals_by_reason: RefusalCounts,
+    refusals_unsupported: u64,
+    refusals_recorder: u64,
     /// Chains submitted whole, the surface diagnostic's
     /// sampling count: every thirtieth under its knob
     /// forces its passes to read back.
@@ -1181,9 +1193,9 @@ pub struct GuestRecorder {
 }
 
 impl GuestRecorder {
-    /// Open only when the knob selects the refounded
-    /// renderer; any other value keeps the proven default
-    /// and opens nothing.
+    /// Open where the refounded renderer is selected:
+    /// absence and the exact value open it, the proven
+    /// opt-out and any typo open nothing.
     pub fn open_selected(value: Option<&str>) -> Result<Self, GuestError> {
         if select_renderer(value) != RendererChoice::Refounded {
             return Err(GuestError::NotSelected);
@@ -1224,6 +1236,9 @@ impl GuestRecorder {
             scenes_refused: 0,
             chains_recorded: 0,
             chains_refused: 0,
+            refusals_by_reason: [0; IneligibleReason::ALL.len()],
+            refusals_unsupported: 0,
+            refusals_recorder: 0,
             chains_submitted: 0,
             pending_chain: false,
             chains_deferred: 0,
@@ -1254,6 +1269,21 @@ impl GuestRecorder {
 
     pub fn chains_refused(&self) -> u64 {
         self.chains_refused
+    }
+
+    /// Count one refused chain whole under its family,
+    /// or under the named bucket its error carries.
+    fn note_chain_refused(&mut self, why: &GuestError) {
+        self.chains_refused += 1;
+        match why {
+            GuestError::Refused { reason, .. } => {
+                record_refusal(&mut self.refusals_by_reason, *reason);
+            }
+            GuestError::Unsupported(_) => self.refusals_unsupported += 1,
+            GuestError::Recorder(_) | GuestError::NotSelected => {
+                self.refusals_recorder += 1;
+            }
+        }
     }
 
     /// Whether one submitted chain stands held across
@@ -1299,6 +1329,7 @@ impl GuestRecorder {
         let (host_held, host_created, host_reused) = self.recorder.guest_host_pool_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
+             refused_by=[{}] refused_unsupported={} refused_recorder={} \
              pending={} deferred={} finished_deferred={} deferred_readback={} \
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
              graveyard={} pool={} pool_created={} pool_reused={} \
@@ -1312,6 +1343,9 @@ impl GuestRecorder {
             self.scenes_refused,
             self.chains_recorded,
             self.chains_refused,
+            refusal_counts(&self.refusals_by_reason),
+            self.refusals_unsupported,
+            self.refusals_recorder,
             u8::from(self.pending_chain),
             self.chains_deferred,
             self.chains_finished_deferred,
@@ -1346,13 +1380,12 @@ impl GuestRecorder {
         )
     }
 
-    /// Open presenting on an Android native window,
-    /// only behind the knob: the same device and queue
-    /// the guest scenes record on, so a final image
-    /// presents in place without crossing devices. The
-    /// Android frame loop calls this only where the
-    /// knob selects it; the proven presentation stays
-    /// the default.
+    /// Open presenting on an Android native window
+    /// where selected: the same device and queue the
+    /// guest scenes record on, so a final image presents
+    /// in place without crossing devices. The Android
+    /// frame loop calls this for the default backend;
+    /// the exact proven value opts out before it.
     #[cfg(target_os = "android")]
     pub fn open_android_selected(
         value: Option<&str>,
@@ -1660,7 +1693,7 @@ impl GuestRecorder {
             for scene in scenes {
                 self.invalidate_scene(scene);
             }
-            self.chains_refused += 1;
+            self.note_chain_refused(&why);
             return Err(why);
         }
         let final_drawn = final_drawn.expect("drawn pass judged");
@@ -1724,8 +1757,9 @@ impl GuestRecorder {
             for scene in scenes {
                 self.invalidate_scene(scene);
             }
-            self.chains_refused += 1;
-            return Err(unsupported("every frame slot is held"));
+            let why = unsupported("every frame slot is held");
+            self.note_chain_refused(&why);
+            return Err(why);
         };
         let mut recording = match self.recorder.begin_guest_chain() {
             Ok(recording) => recording,
@@ -1734,8 +1768,9 @@ impl GuestRecorder {
                 for scene in scenes {
                     self.invalidate_scene(scene);
                 }
-                self.chains_refused += 1;
-                return Err(why.into());
+                let why = GuestError::from(why);
+                self.note_chain_refused(&why);
+                return Err(why);
             }
         };
         let mut targets: Vec<GuestChainTarget> = Vec::new();
@@ -1861,8 +1896,7 @@ impl GuestRecorder {
                         && kind != ColourKind::Raw64
                         && self.recorder.colour_sampled_at(kind, 1)
                         && grid.is_some()
-                        && (!raw_grid
-                            || matches!(kind, ColourKind::Unorm8 | ColourKind::Srgb8))
+                        && (!raw_grid || matches!(kind, ColourKind::Unorm8 | ColourKind::Srgb8))
                 });
             // A small final a writeback could name - the
             // target whole, or the region its last draw
@@ -1963,7 +1997,7 @@ impl GuestRecorder {
                     self.invalidate_scene(scene);
                 }
                 self.scenes_refused += 1;
-                self.chains_refused += 1;
+                self.note_chain_refused(&why);
                 return Err(why);
             }
             let Some(target) = target else {
@@ -2006,10 +2040,11 @@ impl GuestRecorder {
                         for scene in scenes {
                             self.invalidate_scene(scene);
                         }
-                        self.chains_refused += 1;
-                        return Err(GuestError::Recorder(RecorderError::PresentRefused(
+                        let why = GuestError::Recorder(RecorderError::PresentRefused(
                             super::present::PresentRefusal::FinalImageGone,
-                        )));
+                        ));
+                        self.note_chain_refused(&why);
+                        return Err(why);
                     }
                 }
             } else {
@@ -2043,8 +2078,9 @@ impl GuestRecorder {
                 for scene in scenes {
                     self.invalidate_scene(scene);
                 }
-                self.chains_refused += 1;
-                return Err(why.into());
+                let why = GuestError::from(why);
+                self.note_chain_refused(&why);
+                return Err(why);
             }
         };
         let fence = self.frames.submit(slot).expect("recording slot submits");
@@ -2218,10 +2254,11 @@ impl GuestRecorder {
                     for meta in &pending.metas {
                         self.invalidate_meta(*meta);
                     }
-                    self.chains_refused += 1;
-                    return Err(GuestError::Recorder(RecorderError::PresentRefused(
+                    let why = GuestError::Recorder(RecorderError::PresentRefused(
                         super::present::PresentRefusal::FinalImageGone,
-                    )));
+                    ));
+                    self.note_chain_refused(&why);
+                    return Err(why);
                 }
                 Ok(std::mem::take(&mut pending.targets))
             }
@@ -2233,8 +2270,9 @@ impl GuestRecorder {
                 for meta in &pending.metas {
                     self.invalidate_meta(*meta);
                 }
-                self.chains_refused += 1;
-                Err(why.into())
+                let why = GuestError::from(why);
+                self.note_chain_refused(&why);
+                Err(why)
             }
         }
     }

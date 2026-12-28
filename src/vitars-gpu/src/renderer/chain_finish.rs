@@ -47,10 +47,9 @@
 //! pass that painted it (`guest_depth` plans the
 //! depth planes whole before the chain records), so
 //! the bytes harvest at the deferred finish with no
-//! extra submission or fence. Nothing here is
-//! reachable without the knob:
-//! the proven renderer stays the Android default,
-//! wgpu stays fallback, and Dynarmic is untouched.
+//! extra submission or fence. This serves the
+//! refounded Android default; wgpu stays fallback
+//! and Dynarmic is untouched.
 
 use super::frame_ring::SlotId;
 use super::guest::{GuestChainTarget, GuestFinalImage};

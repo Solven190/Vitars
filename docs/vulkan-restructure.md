@@ -3796,3 +3796,53 @@ guest beside the retained answer it precedes; no file
 deleted. Speed gain zero on a phone until it runs
 there, download no. Swap gate: 0 pass, 8 partial,
 2 blocked.
+
+The default wiring now stands verified whole against the
+remote tree, and the refusal log names its families. The
+parallel default slice had landed on the remote while this
+tree still carried the knob-only spelling, so the six
+default files stand merged here whole - selection, open
+fallback to the proven attempt then wgpu, present fallback
+to wgpu, the shadow judge diagnostic-only beside a proven
+fallback - and the stale proven-default headers and gate
+evidence now spell the default they serve. A refused chain
+was counted as one total in the summary a phone log
+carries; every refusal site now counts whole under its
+eligibility family, with the unsupported and recorder
+buckets named beside them, and the summary line spells
+`refused_by=[...]` with counts, fail-before pinned by a
+refusing chain counted twice under chain shape. Speed old
+against new on the heaviest local shape: the six passes -
+solid, blended compose, retained sample, multisample
+downscale, depth store, final sample - at 960x544 with 64
+draws a pass, five rounds release on lavapipe, three runs,
+stand at parity whole, refounded 1.20-1.23s a chain
+against proven 1.14-1.22s, software raster bounding both,
+the refounded record segment 45-54ms of it and host
+buffers created 16256 against 640 reused over eleven
+chains naming the next host cost to pool; the small
+six-pass shape re-measured release stands refounded
+1.29-1.92ms against proven 1.03-1.43ms a chain, record
+0.51-0.55ms. Host numbers only, no phone frame cost read
+from them. Cleanup audit, counted whole: the refounded
+renderer stands 70 files and 84,363 lines, 30 test files
+and 33,509 of those lines, no shell at ten lines or under;
+the old tree stands 351 files and 92,799 lines under
+`vulkan/` - 151 of them emptied shells at ten lines or
+under, each naming the file its work moved to - beside
+33 files and 28,778 lines under `gxm/`. The unused
+foundation modules `core`, `draw` and `texture_cache`
+stand 307, 756 and 593 lines with no caller outside
+themselves; they are deletable in shape but not by the
+snapshot push route, which creates and updates files in
+one commit and deletes none, so they wait with the old
+tree for the batch-deletion route and phone proof, and
+nothing is emptied to fake the deletion. Full
+vitars-gpu suite 896 passed, 88 ignored on lavapipe;
+Clippy vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic pin
+and Boost setup. Organisation: no new file, the counts
+standing in guest beside the totals they complete; no
+file deleted. Speed gain zero
+on a phone until it runs there. Swap gate: 0 pass, 8
+partial, 2 blocked.
