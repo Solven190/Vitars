@@ -1035,7 +1035,7 @@ fn expand_contract_and_depth_shaders_compile_whole() {
             ] {
                 for alpha_fix in [false, true] {
                     assert!(
-                        wgsl_to_spirv(&contract_wgsl(samples, raw, colour, alpha_fix)).is_ok(),
+                        wgsl_to_spirv(&contract_wgsl(samples, raw, colour, alpha_fix, 1)).is_ok(),
                         "contract {samples} raw {raw} colour {colour:?} alpha {alpha_fix}"
                     );
                 }
@@ -2071,7 +2071,7 @@ fn render_pictures(spelling: Spelling) -> Option<Pictures> {
         ),
     });
     let contract_module = ctx.module(&match spelling {
-        Spelling::Mine => contract_wgsl(4, true, ColourKind::Unorm8, false),
+        Spelling::Mine => contract_wgsl(4, true, ColourKind::Unorm8, false, 1),
         Spelling::Proven => proven_contract_wgsl(4, true),
     });
     let plain_layout = ctx.pipeline_layout(None);

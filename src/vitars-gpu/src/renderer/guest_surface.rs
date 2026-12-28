@@ -1001,11 +1001,12 @@ impl Recorder {
             // The colour attachment: the retained picture
             // itself single-sample, a transient multisample
             // image resolving into it or expanding onto its
-            // grid, or a transient image for an empty scene
-            // that retains nothing.
+            // grid, a transient scaled image box-resolving
+            // into it, or a transient image for an empty
+            // scene that retains nothing.
             let (colour_image, colour_view, colour_layout) = if plan.depth_only {
                 (None, None, vk::ImageLayout::UNDEFINED)
-            } else if plan.samples > 1 || !plan.retain_colour {
+            } else if plan.samples > 1 || plan.scale > 1 || !plan.retain_colour {
                 let image = self.guest_image(
                     colour_format(plan.colour_kind),
                     plan.width,
@@ -1171,14 +1172,16 @@ impl Recorder {
             // readback where they stand, beside a set a
             // depth plane where a multisample writeback
             // expands.
-            let aux_sets = u32::from((plan.load_colour && plan.samples > 1) || plan.raw) * 2
-                + u32::from(plan.raw && readback)
-                + plan
-                    .depth_writeback
-                    .filter(|_| plan.samples > 1)
-                    .map_or(0, |writeback| {
-                        u32::from(writeback.write_depth) + u32::from(writeback.write_stencil)
-                    });
+            let aux_sets =
+                u32::from((plan.load_colour && (plan.samples > 1 || plan.scale > 1)) || plan.raw)
+                    * 2
+                    + u32::from((plan.raw && readback) || plan.scale > 1)
+                    + plan
+                        .depth_writeback
+                        .filter(|_| plan.samples > 1)
+                        .map_or(0, |writeback| {
+                            u32::from(writeback.write_depth) + u32::from(writeback.write_stencil)
+                        });
             if aux_sets > 0 {
                 pool = Some(unsafe {
                     self.device.create_descriptor_pool(
@@ -1192,13 +1195,14 @@ impl Recorder {
                     )
                 }?);
             }
-            let seed = if plan.load_colour && plan.samples > 1 {
+            let seed = if plan.load_colour && (plan.samples > 1 || plan.scale > 1) {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
                 Some(self.prepare_aux(
                     pool.expect("aux pool"),
                     AuxKind::Seed {
                         colour: plan.colour_kind,
                         alpha_fix: plan.alpha_fix,
+                        scale: plan.scale,
                     },
                     plan.samples,
                     plan.raw,
@@ -1213,7 +1217,7 @@ impl Recorder {
             if let Some(seed) = &seed {
                 framebuffers.push(seed.framebuffer);
             }
-            let seed_source = if plan.load_colour && plan.samples > 1 {
+            let seed_source = if plan.load_colour && (plan.samples > 1 || plan.scale > 1) {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
                 Some((surface.image.image, surface.layout))
             } else {
@@ -1246,7 +1250,31 @@ impl Recorder {
             // through its sRGB spelling so the copied
             // bytes are the encoded picture the proven
             // resolve hands back.
-            let (resolve_readback, resolved_image, picture) = if plan.raw && readback {
+            let (resolve_readback, resolved_image, picture) = if plan.scale > 1 {
+                // The scaled attachment box-resolves into
+                // the retained picture at the guest extent:
+                // the same four-texel average the raw grid
+                // resolve spells, gamma through its sRGB
+                // spelling whole, so the readback bytes and
+                // every later reader name the resolved
+                // picture and no retained image ever names
+                // the scaled extent.
+                let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
+                let draw = self.prepare_aux(
+                    pool.expect("aux pool"),
+                    AuxKind::Resolve {
+                        colour: plan.colour_kind,
+                    },
+                    4,
+                    true,
+                    colour_view.expect("scaled colour"),
+                    surface.image.view,
+                    stored_width,
+                    stored_height,
+                )?;
+                framebuffers.push(draw.framebuffer);
+                (Some(draw), None, picture)
+            } else if plan.raw && readback {
                 let image = self.guest_image(
                     colour_format(plan.colour_kind),
                     plan.width,

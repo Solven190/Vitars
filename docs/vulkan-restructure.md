@@ -3605,3 +3605,55 @@ it follows, and the Android raw-final guard deleted
 whole; no file deleted. Speed gain zero on a phone
 until it runs there, download no. Swap gate: 0 pass,
 8 partial, 2 blocked.
+
+Forced readback now spells whole in both its spellings.
+Internal resolution asks only of the final drawn pass:
+where the shape proves whole - single sample, byte
+colour, no destination or self-window read, no
+window-position or explicit-derivative read, no depth
+hand-off, a composition seed the format blits both
+ways - it rasterises at twice the guest extent into a
+transient attachment, the exact seed upscaled in
+nearest blocks, and box-resolves into the retained
+guest picture, whose bytes cross whole and present
+from bytes with no final image and no hold; gamma
+resolves through its sRGB spelling, a wider stride,
+region clip, depth test, textured final and the
+retained seed of a second scaled chain draw exact,
+and every other shape - destination reader, downscale,
+raw, float, packed, depth load or store, self window,
+window position, an overlay seed spelled in crops or
+guest bytes, a single scene - stays native rather than
+refusing. The retained materialisation stands in the
+GPU picture at the guest extent where the proven chain
+keeps CPU bytes alone; the texels handed back, sampled
+exact by the next chain and composed over, are the
+same. With VITARS_SURFACE_STATS=1 every thirtieth
+submitted chain forces every drawn colour pass to read
+back, stands the scale down that chain, logs bounded
+per-target statistics and the non-final scenes' draw
+state at the finish, and clears the forced bytes whole
+before handback, so the sampled chain's targets, final
+image, hold and originally named small bytes read
+exact against the proven chain, depth-only and raw
+intermediates included. Pixel-exact against the proven
+chain and scene entry for every shape spelled. What
+remains named: extraction's resource memory and
+format-feature bounds, destination format features,
+memory-window overlap and packing, chain composition,
+an unstated depth hand-off or device past the floors,
+the detail word against the proven log, and the
+surface diagnostic's log spelling past its statistics
+- the proven substitution verdict and dummy-bind
+lines, and a raw intermediate's stored-grid statistics
+where the resolved picture is sampled here. Full
+vitars-gpu suite 885 passed, 87 ignored; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic pin
+and Boost setup. Organisation: no new file, the scale
+standing in the scene plan beside the stored extent it
+doubles, the diagnostic in the chain finish beside the
+harvest it clears, and the seed upscale in the
+contract shader it generalises; no file deleted.
+Speed gain zero on a phone until it runs there,
+download no. Swap gate: 0 pass, 8 partial, 2 blocked.

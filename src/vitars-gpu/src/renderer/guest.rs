@@ -165,7 +165,26 @@
 //! present by name. Depth readback and writeback
 //! planes queue in the pass that painted them and
 //! harvest at that finish, so owing one never refuses
-//! the hold. A raw final resolves at present, retired
+//! the hold. Internal resolution asks only of the final
+//! drawn pass: where the shape proves whole - single
+//! sample, byte colour, no destination or self-window
+//! read, no window-position or derivative read, no
+//! depth hand-off, a composition seed the format blits
+//! both ways - it rasterises at twice the guest extent
+//! into a transient attachment, the exact seed upscaled
+//! in nearest blocks, and box-resolves into the retained
+//! guest picture, whose bytes cross whole and present
+//! from bytes with no final image and no hold; any other
+//! shape stays native rather than refusing, an overlay
+//! seed spelled in crops or guest bytes included. With
+//! `VITARS_SURFACE_STATS=1` every thirtieth submitted
+//! chain forces every drawn colour pass to read back,
+//! stands the scale down that chain, logs each target's
+//! bounded statistics and the non-final scenes' draw
+//! state at the finish, and clears the forced bytes
+//! whole before handback, so the targets, the final
+//! image and the hold read exactly as an unsampled
+//! chain left them. A raw final resolves at present, retired
 //! and transient images pool by exact shape past the
 //! finish fence, and guest speed on a workload and
 //! the phone remain owed, and
@@ -174,11 +193,15 @@
 //! changes.
 
 use vitars_platform::gpu::{
-    DrawSpace, GxmDraw, RegionClip, RenderScene, SCE_GXM_VIEWPORT_DISABLED, TexelSeam,
+    DrawSpace, GxmDraw, MAX_SURFACE_EXTENT, RegionClip, RenderScene, SCE_GXM_VIEWPORT_DISABLED,
+    TexelSeam,
 };
 use vitars_platform::knobs::MsaaMode;
 
-use super::chain_finish::{ChainSceneMeta, DeferRefusal, GuestPendingChain, judge_deferral};
+use super::chain_finish::{
+    ChainSceneMeta, DeferRefusal, GuestPendingChain, SURFACE_STATS_EVERY, SurfaceDiag,
+    judge_deferral, log_surface_stats,
+};
 use super::clip::{ClipFeed, FeedDraw};
 use super::facts::{ExtractionContext, draw_effective, draw_rasterises, extract};
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
@@ -1251,6 +1274,70 @@ fn encode_clear_texel(format: u32, clear: [f32; 4]) -> [u8; 8] {
     out
 }
 
+/// The surface diagnostic's draw lines for one sampled
+/// chain's non-final scenes: the target each names and
+/// each draw's blend, depth, cull and binding counts,
+/// capped per scene with the remainder counted. The
+/// final scene is the composite already audited
+/// innocent; the upstream scenes are where a zero
+/// surface is made, so their state logs beside the
+/// statistics that name it.
+fn surface_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let non_final = scenes.len().saturating_sub(1).min(16);
+    for (scene_index, scene) in scenes[..non_final].iter().enumerate() {
+        lines.push(format!(
+            "scene {scene_index} header: target {} depth {:#x} stencil {:#x} depth-load {:#x} zls {:#x} draws {}",
+            scene.target.as_ref().map_or_else(
+                || "none".to_string(),
+                |target| format!(
+                    "{:#x} {}x{} fmt {:#x} gamma {}",
+                    target.data_addr, target.width, target.height, target.format, target.gamma
+                )
+            ),
+            scene.depth_addr,
+            scene.stencil_addr,
+            scene.depth_load_addr,
+            scene.zls_control,
+            scene.draws.len()
+        ));
+        for (draw_index, draw) in scene.draws.iter().take(6).enumerate() {
+            let Some(gxp) = draw.gxp.as_ref() else {
+                lines.push(format!(
+                    "scene {scene_index} draw {draw_index}: no guest shader (fixed-function) indices {}",
+                    draw.index_count
+                ));
+                continue;
+            };
+            lines.push(format!(
+                "scene {scene_index} draw {draw_index}: frag-enabled {} blend {:?} depth func {} write {} cull {} space {} indices {} prim {} viewport {:?} frag-bind {} vert-bind {}",
+                gxp.fragment_program_enabled,
+                gxp.blend_state,
+                gxp.depth_func,
+                gxp.depth_write,
+                gxp.cull_mode,
+                match draw.space {
+                    DrawSpace::Mvp(_) => "mvp",
+                    DrawSpace::Ndc => "ndc",
+                    DrawSpace::Pixel => "pixel",
+                },
+                gxp.index_count,
+                gxp.primitive,
+                draw.viewport,
+                gxp.textures.len(),
+                gxp.vertex_textures.len(),
+            ));
+        }
+        if scene.draws.len() > 6 {
+            lines.push(format!(
+                "scene {scene_index}: {} more draws not logged",
+                scene.draws.len() - 6
+            ));
+        }
+    }
+    lines
+}
+
 /// The guest recorder: the device-owning recorder beside
 /// the frame slots and the governed plan state one scene
 /// plans against. Constructed only behind the knob.
@@ -1277,6 +1364,10 @@ pub struct GuestRecorder {
     scenes_refused: u64,
     chains_recorded: u64,
     chains_refused: u64,
+    /// Chains submitted whole, the surface diagnostic's
+    /// sampling count: every thirtieth under its knob
+    /// forces its passes to read back.
+    chains_submitted: u64,
     /// One submitted chain stands held across a guest
     /// frame, unfinished: nothing else records,
     /// invalidates or presents a CPU picture until its
@@ -1335,6 +1426,7 @@ impl GuestRecorder {
             scenes_refused: 0,
             chains_recorded: 0,
             chains_refused: 0,
+            chains_submitted: 0,
             pending_chain: false,
             chains_deferred: 0,
             chains_finished_deferred: 0,
@@ -1807,6 +1899,24 @@ impl GuestRecorder {
                     .saturating_mul(kind.bytes())
             })
             .fold(0u64, u64::saturating_add);
+        // With `VITARS_SURFACE_STATS=1`, every thirtieth
+        // submitted chain carries the surface diagnostic:
+        // every drawn colour pass reads back so the finish
+        // can name the first zero surface, the scale stands
+        // down that chain, and the original readback
+        // selection travels with it so the forced bytes
+        // clear before handback and nothing downstream can
+        // tell. Off by default: forcing every pass to read
+        // back one chain in thirty is a diagnostic tax
+        // ordinary play must not pay.
+        self.chains_submitted += 1;
+        let surface_stats = vitars_platform::knobs::flag("VITARS_SURFACE_STATS")
+            && self.chains_submitted.is_multiple_of(SURFACE_STATS_EVERY);
+        let surface_diag = surface_stats.then(|| SurfaceDiag {
+            chain: self.chains_submitted,
+            named: Vec::new(),
+            draw_lines: surface_draw_lines(scenes),
+        });
         // One frame slot and one submission carry the
         // whole chain: the slot submits with it and
         // completes at its finish, and the rings rewind
@@ -1832,6 +1942,7 @@ impl GuestRecorder {
         };
         let mut targets: Vec<GuestChainTarget> = Vec::new();
         let mut depth_named: Vec<bool> = Vec::new();
+        let mut diag_named: Vec<bool> = Vec::new();
         let colour_entries = scenes
             .iter()
             .zip(&drawn)
@@ -1969,12 +2080,49 @@ impl GuestRecorder {
                         painted_region_small(scenes, target.data_addr, writeback_texels)
                     }));
             let presentable = presentable && (raw_grid || !small_writeback);
-            let named = target.is_some()
-                && !presentable
-                && (at == final_drawn || (latest && !raw_msaa && small_writeback));
+            // Internal resolution asks only of the final
+            // drawn pass, the one presented, and stands
+            // down on a surface-stats chain; planning keeps
+            // it native where the shape is not provable,
+            // and only a pass that actually scales drops
+            // its final image and names its resolved bytes
+            // whole. Bytes are named before the pass
+            // records, so an unnamed picture and a final
+            // image that presents in place pay no readback.
+            let requested_scale = if at == final_drawn && !surface_stats {
+                vitars_platform::knobs::internal_resolution()
+            } else {
+                1
+            };
+            let depth_writeback = depth_plans.plans[at];
+            let planned = self.plan_scene(
+                scene,
+                scene_clear,
+                true,
+                passes[at] == ChainPass::Clear,
+                at_presented,
+                at >= final_drawn,
+                depth_writeback,
+                retain_depth[at],
+                requested_scale,
+            );
+            let (presentable, named) = match &planned {
+                Ok(plan) => {
+                    let presentable = presentable && plan.scale == 1;
+                    let named = target.is_some()
+                        && !presentable
+                        && (at == final_drawn || (latest && !raw_msaa && small_writeback));
+                    (presentable, named)
+                }
+                Err(_) => (presentable, false),
+            };
             // The hold is judged whole before the final
             // pass records, against the retained store
-            // the intermediate passes left standing.
+            // the intermediate passes left standing. A
+            // scaled final crosses by bytes, so it refuses
+            // the hold whole; a sampled chain's forced
+            // readback queues in its passes and refuses
+            // nothing.
             if at == final_drawn {
                 defer_refusal = judge_deferral(
                     presentable,
@@ -1984,27 +2132,23 @@ impl GuestRecorder {
                     DEFAULT_CAP_BYTES,
                 );
             }
-            let depth_writeback = depth_plans.plans[at];
-            let planned = self
-                .plan_scene(
-                    scene,
-                    scene_clear,
-                    true,
-                    passes[at] == ChainPass::Clear,
-                    at_presented,
-                    at >= final_drawn,
-                    depth_writeback,
-                    retain_depth[at],
-                )
-                .and_then(|plan| {
-                    for _ in &plan.draws {
-                        self.frames.note_allocation(slot);
-                    }
-                    draws_total += plan.draws.len() as u64;
-                    self.recorder
-                        .record_guest_chain_pass(&mut recording, plan, named)
-                        .map_err(GuestError::from)
-                });
+            if target.is_some() {
+                diag_named.push(named);
+            }
+            let named = if surface_stats {
+                target.is_some()
+            } else {
+                named
+            };
+            let planned = planned.and_then(|plan| {
+                for _ in &plan.draws {
+                    self.frames.note_allocation(slot);
+                }
+                draws_total += plan.draws.len() as u64;
+                self.recorder
+                    .record_guest_chain_pass(&mut recording, plan, named)
+                    .map_err(GuestError::from)
+            });
             if let Err(why) = planned {
                 // The chain is strict: recorded passes
                 // abort unsubmitted and leave nothing
@@ -2128,6 +2272,10 @@ impl GuestRecorder {
                     target_at,
                     submitted,
                     record_elapsed: submitted.elapsed(),
+                    surface_diag: surface_diag.map(|mut diag| {
+                        diag.named = diag_named;
+                        diag
+                    }),
                 })
             }
             Some(refusal) => {
@@ -2150,6 +2298,10 @@ impl GuestRecorder {
                     target_at,
                     submitted,
                     record_elapsed: submitted.elapsed(),
+                    surface_diag: surface_diag.map(|mut diag| {
+                        diag.named = diag_named;
+                        diag
+                    }),
                 };
                 let targets = self.finish_chain_inner(&mut pending)?;
                 Ok(GuestPendingChain {
@@ -2166,6 +2318,7 @@ impl GuestRecorder {
                     target_at: pending.target_at,
                     submitted,
                     record_elapsed: pending.record_elapsed,
+                    surface_diag: None,
                 })
             }
         }
@@ -2248,6 +2401,13 @@ impl GuestRecorder {
                         target.rgba = pixels;
                     }
                 }
+                // The sampled diagnostic logs its forced
+                // bytes and clears them whole, so the
+                // targets hand back exactly as an unsampled
+                // chain left them, final image included.
+                if let Some(diag) = &pending.surface_diag {
+                    log_surface_stats(&mut pending.targets, diag);
+                }
                 if let Some(image) = pending.targets.last().and_then(|target| target.final_image)
                     && self.recorder.guest_final_generation(image.key()) != Some(image.generation)
                 {
@@ -2324,7 +2484,8 @@ impl GuestRecorder {
         // before either, so nothing it sampled dies or
         // changes under it.
         self.wait_presented()?;
-        let plan = match self.plan_scene(scene, clear, in_chain, false, false, true, None, false) {
+        let plan = match self.plan_scene(scene, clear, in_chain, false, false, true, None, false, 1)
+        {
             Ok(plan) => plan,
             Err(why) => {
                 // Placements a refused plan made rewind with
@@ -2524,6 +2685,7 @@ impl GuestRecorder {
         final_pass: bool,
         depth_writeback: Option<DepthWriteback>,
         retain_depth_sample: bool,
+        requested_scale: u32,
     ) -> Result<GuestScenePlan, GuestError> {
         let extent = scene_extent(scene);
         let rasterising: Vec<&GxmDraw> = scene
@@ -3052,6 +3214,64 @@ impl GuestRecorder {
             return Err(unsupported("clear is not finite"));
         }
 
+        // Internal resolution: the final pass at twice
+        // the guest extent, only where every extent it
+        // touches is either scaled with it or provably
+        // extent-free, as the proven gate spells it.
+        // Single sample (the scale replaces the guest's
+        // multisampling question, it does not compound
+        // it), byte colour (the box resolve spells exact),
+        // no destination or self-window reads (texel-space
+        // reads of the attachment), no window-position or
+        // explicit-derivative reads (pixel coordinates
+        // would double, per-pixel differences halve), and
+        // no depth hand-off (a retained depth surface
+        // names the guest extent). A composition seed
+        // upscales in exact nearest blocks where the
+        // format blits both ways; an overlay seed spelled
+        // in crops or guest bytes into the retained
+        // picture stays native, as the proven decode seed
+        // does. Any other shape keeps the pass native
+        // rather than refusing the chain: the setting
+        // sharpens the frames it can prove and leaves the
+        // rest exactly as the device drew them.
+        let scale = if requested_scale > 1
+            && !depth_only
+            && !rasterising.is_empty()
+            && samples == 1
+            && !raw
+            && matches!(colour_kind, ColourKind::Unorm8 | ColourKind::Srgb8)
+            && !hand_off
+            && !sample_store
+            && depth_writeback.is_none()
+            && seed_crops.is_empty()
+            && seed_bytes.is_empty()
+            && seed_decode.is_none()
+            && width.saturating_mul(2) <= MAX_SURFACE_EXTENT
+            && height.saturating_mul(2) <= MAX_SURFACE_EXTENT
+            && width.saturating_mul(2) <= self.recorder.extraction_device().max_target_width
+            && height.saturating_mul(2) <= self.recorder.extraction_device().max_target_height
+            && self.recorder.colour_sampled_at(colour_kind, 1)
+            && (!load_colour || self.recorder.colour_blits(colour_kind))
+            && !rasterising.iter().any(|draw| {
+                draw.gxp.as_ref().is_some_and(|gxp| {
+                    self.reads_dest(&gxp.fprog)
+                        || vitars_shader::fragment_reads_window_position_or_derivative(&gxp.fprog)
+                        || gxp
+                            .textures
+                            .iter()
+                            .chain(gxp.vertex_textures.iter())
+                            .any(|bound| {
+                                bound.tex.data_addr >= target_addr
+                                    && u64::from(bound.tex.data_addr)
+                                        < u64::from(target_addr) + colour_key.bytes()
+                            })
+                })
+            }) {
+            2
+        } else {
+            1
+        };
         // The clip verdict over the whole pass, measured
         // before any draw plans, as the feed judges it.
         let duals: Vec<bool> = rasterising
@@ -3075,7 +3295,7 @@ impl GuestRecorder {
         let context = SceneTransform {
             orientation: Orientation::Identity,
             guest_extent: (width, height),
-            scale: 1,
+            scale,
         };
         // The guest ranges a memory window may not read
         // captured bytes over: this scene's own colour
@@ -3166,8 +3386,9 @@ impl GuestRecorder {
             colour_kind,
             alpha_single: colour_key.alpha_single(),
             alpha_fix: colour_key.alpha_fix(),
-            width,
-            height,
+            width: width * scale,
+            height: height * scale,
+            scale,
             clear,
             samples,
             colour_key,

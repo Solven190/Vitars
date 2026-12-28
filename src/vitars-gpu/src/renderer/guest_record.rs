@@ -5387,6 +5387,16 @@ impl Recorder {
                 // the grid. The grid returns to its
                 // resting layout beside it.
                 if let Some(resolve) = &attachments.resolve_readback {
+                    // The raw grid stands in the picture; the
+                    // scaled attachment stands apart from it
+                    // and resolves into it whole.
+                    let source = if plan.scale > 1 {
+                        attachments.colour_image.expect("scaled colour")
+                    } else {
+                        attachments
+                            .picture_image
+                            .expect("resolved readback stands colour")
+                    };
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -5395,9 +5405,7 @@ impl Recorder {
                         &[],
                         &[],
                         &[colour_barrier(
-                            attachments
-                                .picture_image
-                                .expect("resolved readback stands colour"),
+                            source,
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         )
@@ -5468,7 +5476,11 @@ impl Recorder {
                 // or presented in place from there where
                 // they were not.
                 if let Some(picture_image) = attachments.picture_image {
-                    let resolved = attachments.resolve_readback.is_some();
+                    // A raw picture stands shader-read behind
+                    // its resolve; a scaled picture was the
+                    // resolve's destination and stands in the
+                    // colour-attachment layout it wrote.
+                    let resolved = attachments.resolve_readback.is_some() && plan.scale == 1;
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         if resolved {

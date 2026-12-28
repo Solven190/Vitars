@@ -93,9 +93,11 @@ pub const REMAINING: &[&str] = &[
      precedence shapes outside the spelled matrix",
     "multi-draw precedence past the eight spelled pairs (the first \
      refusing draw in guest order, site order inside it)",
-    "the internal-resolution final's scaled readback and box resolve \
-     with its retained materialisation, and the surface-stats \
-     diagnostic's forced readback, neither spelled yet",
+    "the surface diagnostic's log spelling past its statistics: the \
+     proven substitution verdict and dummy-bind lines unspelled, and a \
+     raw intermediate's statistics sampling its resolved picture where \
+     the proven chain samples the stored grid; the handed-back targets \
+     clear exact either way",
     "a real guest workload's speed old against new and phone frame times \
      (the synthetic six-pass workload benches on lavapipe only)",
     "phone proof of the wired loop, the hold and the pools on a real \

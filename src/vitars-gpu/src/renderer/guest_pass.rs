@@ -510,8 +510,24 @@ pub enum GuestSeedDecode {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestScenePlan {
+    /// The raster extent the pass records at: the guest
+    /// extent times `scale`, where the internal-resolution
+    /// gate scaled the final pass whole. The colour key
+    /// still names the guest surface at its stored extent,
+    /// so the seed upscales into this extent and the box
+    /// resolve writes the retained picture back at the
+    /// guest extent beside it.
     pub width: u32,
     pub height: u32,
+    /// Internal resolution this pass actually renders at:
+    /// 2 only where the gate proved the shape extent-free,
+    /// else 1. A scaled pass is single-sample byte colour,
+    /// reads its destination and window position nowhere,
+    /// hands no depth off, seeds upscaled in exact nearest
+    /// blocks, box-resolves into the retained picture and
+    /// hands back those guest-extent bytes, never a final
+    /// image presenting in place.
+    pub scale: u32,
     pub clear: [f32; 4],
     pub samples: u32,
     pub depth_only: bool,
@@ -679,13 +695,21 @@ pub fn judge_guest_plan(
         return Err(PlanRefusal::GuestShape);
     }
     let (scale_x, scale_y) = grid_scale(plan.samples);
+    // The guest raster extent under the resolution scale:
+    // the stored picture names it (times the raw grid
+    // where the surface stores samples), never the scaled
+    // attachment extent.
+    let guest = (
+        plan.width.checked_div(plan.scale.max(1)),
+        plan.height.checked_div(plan.scale.max(1)),
+    );
     let stored = if plan.raw {
         (
-            plan.width.checked_mul(scale_x),
-            plan.height.checked_mul(scale_y),
+            guest.0.and_then(|width| width.checked_mul(scale_x)),
+            guest.1.and_then(|height| height.checked_mul(scale_y)),
         )
     } else {
-        (Some(plan.width), Some(plan.height))
+        guest
     };
     if (plan.retain_colour && plan.colour_key.addr == 0)
         || (plan.depth_only
@@ -700,7 +724,7 @@ pub fn judge_guest_plan(
                 || plan.colour_key.addr != 0
                 || plan.colour_key.format != 0
                 || plan.colour_key.gamma
-                || plan.colour_key.stride_px != plan.width
+                || plan.colour_key.stride_px != plan.width / plan.scale.max(1)
                 || plan.depth.is_none()))
         || (!plan.depth_only
             && (plan.colour_kind != plan.colour_key.kind()
@@ -798,6 +822,22 @@ pub fn judge_guest_plan(
                 || !plan.retain_colour
                 || !plan.draws.iter().any(|draw| draw.needs_dest)))
         || (plan.draws.is_empty() && plan.dest_input)
+        || !matches!(plan.scale, 1 | 2)
+        || !plan.width.is_multiple_of(plan.scale.max(1))
+        || !plan.height.is_multiple_of(plan.scale.max(1))
+        || (plan.scale > 1
+            && (plan.depth_only
+                || plan.samples != 1
+                || plan.raw
+                || plan.dest_input
+                || plan.segment_split()
+                || !plan.retain_colour
+                || plan.draws.is_empty()
+                || !matches!(plan.colour_kind, ColourKind::Unorm8 | ColourKind::Srgb8)
+                || plan.depth.is_some_and(|depth| {
+                    depth.load.is_some() || depth.store.is_some() || depth.sample_store
+                })
+                || plan.depth_writeback.is_some()))
     {
         return Err(PlanRefusal::GuestShape);
     }
@@ -807,8 +847,8 @@ pub fn judge_guest_plan(
         }
         let key_spells = |key: DepthKey| {
             key.addr != 0
-                && key.width == plan.width
-                && key.height == plan.height
+                && key.width == plan.width / plan.scale.max(1)
+                && key.height == plan.height / plan.scale.max(1)
                 && key.format_word == depth.format.word() as i32
                 && key.samples == plan.samples
         };
@@ -829,8 +869,8 @@ pub fn judge_guest_plan(
                 .store
                 .is_none_or(|store| store.addr != writeback.depth_addr)
                 || writeback.samples != plan.samples
-                || writeback.width != plan.width.saturating_mul(scale_x)
-                || writeback.height != plan.height.saturating_mul(scale_y)
+                || writeback.width != (plan.width / plan.scale.max(1)).saturating_mul(scale_x)
+                || writeback.height != (plan.height / plan.scale.max(1)).saturating_mul(scale_y)
                 || writeback.stride_samples < writeback.width
                 || (!writeback.write_depth && !writeback.write_stencil)
             {
@@ -1465,6 +1505,19 @@ impl Recorder {
                 || self
                     .image_sample_counts(colour_format(kind), vk::ImageUsageFlags::SAMPLED)
                     .is_some_and(|mask| mask & (1 << samples) != 0))
+    }
+
+    /// Whether the colour format blits both ways, as the
+    /// proven scaled seed's upscale blit asks whole: a
+    /// format that cannot blit keeps the final pass native
+    /// rather than seeding it another way.
+    pub(crate) fn colour_blits(&self, kind: ColourKind) -> bool {
+        let features = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, colour_format(kind))
+        }
+        .optimal_tiling_features;
+        features.contains(vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST)
     }
 
     /// The device's input-attachment descriptor limits

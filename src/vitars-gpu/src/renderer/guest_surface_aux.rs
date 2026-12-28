@@ -41,6 +41,10 @@ pub(super) enum AuxKind {
     Seed {
         colour: ColourKind,
         alpha_fix: bool,
+        /// The internal-resolution scale the seed upscales
+        /// by in exact nearest blocks; 1 beside the
+        /// multisample seed it generalises.
+        scale: u32,
     },
     Expand {
         colour: ColourKind,
@@ -208,7 +212,11 @@ impl Recorder {
             return Ok(at);
         }
         let wgsl = match kind {
-            AuxKind::Seed { colour, alpha_fix } => contract_wgsl(samples, raw, colour, alpha_fix),
+            AuxKind::Seed {
+                colour,
+                alpha_fix,
+                scale,
+            } => contract_wgsl(samples, raw, colour, alpha_fix, scale),
             AuxKind::Expand { .. } => expand_wgsl(samples),
             AuxKind::Resolve { .. } => resolve_wgsl(samples),
             AuxKind::Convert {

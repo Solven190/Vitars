@@ -475,10 +475,21 @@ pub fn resolve_wgsl(samples: u32) -> String {
 /// the alpha lane its guest format never stored,
 /// preserving the colour lanes; on raw64 words it
 /// spells nothing and the raw pipeline stands.
-pub fn contract_wgsl(samples: u32, raw: bool, colour: ColourKind, alpha_fix: bool) -> String {
+pub fn contract_wgsl(
+    samples: u32,
+    raw: bool,
+    colour: ColourKind,
+    alpha_fix: bool,
+    scale: u32,
+) -> String {
     let alpha_fix = alpha_fix && colour != ColourKind::Raw64;
     let (scale_x, scale_y) = grid_scale(samples);
-    let at = if raw {
+    let at = if scale > 1 {
+        // The scaled seed: each retained texel becomes its
+        // exact nearest block in the doubled attachment, no
+        // filtering inventing a colour between texels.
+        format!("vec2<i32>(vec2<u32>(pos.xy) / vec2<u32>({scale}u, {scale}u))")
+    } else if raw {
         format!(
             "vec2<i32>(vec2<u32>(pos.xy) * vec2<u32>({scale_x}u, {scale_y}u) \
              + vec2<u32>(sample % {scale_x}u, sample / {scale_x}u))"

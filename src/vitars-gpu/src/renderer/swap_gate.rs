@@ -552,11 +552,26 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    kinds read back four bytes a texel and \
                    float and raw64 eight, the alpha lane \
                    whole where the float format stores none, \
-                   exact against the proven chain",
-        owed: "the internal-resolution final's scaled \
-               readback and box resolve with its retained \
-               materialisation, and the surface-stats \
-               diagnostic's forced readback",
+                   exact against the proven chain; an \
+                   internal-resolution final rasterises at \
+                   twice the guest extent where its shape \
+                   proves whole, box-resolves into the \
+                   retained guest picture and hands its \
+                   bytes back whole with no final image and \
+                   no hold, every other shape staying native \
+                   exact, and with VITARS_SURFACE_STATS=1 \
+                   every thirtieth chain forces every drawn \
+                   colour pass to read back, stands the \
+                   scale down, logs bounded per-target \
+                   statistics and clears the forced bytes \
+                   before handback, the sampled chain's \
+                   targets, final image and hold exact \
+                   against the proven chain",
+        owed: "the surface diagnostic's proven \
+               substitution and dummy-bind log lines, a raw \
+               intermediate's stored-grid statistics, and \
+               phone proof of the scaled final's byte \
+               present",
     },
     SwapGate {
         name: "graveyard, pools and drop",

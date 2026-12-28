@@ -4314,3 +4314,421 @@ fn raw_final_resolves_exact_by_kind_and_stride() {
         assert_eq!(ours, proven, "{what} resolved bytes exact");
     }
 }
+
+#[test]
+fn internal_resolution_and_surface_stats_read_back_whole() {
+    use crate::vulkan::oracle_fixtures::{dest_fragment, flip_knob, knob_write_lock};
+    let _knob = knob_write_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let edge = |colour: [f32; 4]| {
+        let mut shape = eligible(draw(colour));
+        shape.gxp.as_mut().expect("gxp").vertices = vertices_at(
+            [
+                [-1.0, -1.0, 0.0, 1.0],
+                [0.13, -1.0, 0.0, 1.0],
+                [-1.0, 1.0, 0.0, 1.0],
+            ],
+            colour,
+        )
+        .into();
+        shape
+    };
+    let run = |name: &str, chain: &[RenderScene], cap: u32| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = match proven_chain(&mut renderer, &device, chain, clear, cap) {
+            GxmChainOutcome::Drawn(targets) => targets,
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("{name}: proven refused {}", reason.as_str())
+            }
+        };
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let ours = guest
+            .execute_chain(chain, clear, cap)
+            .unwrap_or_else(|why| panic!("{name}: {why:?}"));
+        assert_same_targets(&ours, &proven, name);
+        ours
+    };
+    let _scale = flip_knob("VITARS_INTERNAL_RESOLUTION", "2", "1");
+    // The diagonal final at no writeback cap: the scaled
+    // pass hands back its box-resolved bytes and no final
+    // image, where the native pass presents in place.
+    let ours = run(
+        "scaled diagonal",
+        &[at_addr(scene(vec![edge([1.0, 0.0, 0.0, 1.0])]), 0x1000)],
+        0,
+    );
+    assert!(
+        ours[0].final_image.is_none(),
+        "scaled final crosses by bytes"
+    );
+    assert_eq!(ours[0].rgba.len(), 8 * 4 * 4, "guest extent bytes");
+    assert!(
+        ours[0]
+            .rgba
+            .chunks_exact(4)
+            .any(|texel| texel[0] > 0 && texel[0] < 255),
+        "box resolve spells intermediate texels"
+    );
+    // Gamma averages in linear space whole.
+    let mut gamma = at_addr(scene(vec![edge([1.0, 1.0, 1.0, 1.0])]), 0x2000);
+    gamma.target.as_mut().expect("target").gamma = true;
+    run("scaled gamma", &[gamma], 0);
+    // A wider guest stride still resolves to tight rows.
+    let mut wide = at_addr(scene(vec![edge([1.0, 0.0, 0.0, 1.0])]), 0x3000);
+    wide.target.as_mut().expect("target").stride_px = 16;
+    run("scaled wide stride", &[wide], 0);
+    // Composition in the chain: the earlier pass leaves a
+    // hard edge, the scaled final seeds upscaled exact and
+    // paints its diagonal over it.
+    let mut half = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    half.region_clip = vitars_platform::gpu::RegionClip {
+        mode: vitars_platform::gpu::RegionClip::INSIDE,
+        rect: [0, 0, 3, 3],
+    };
+    let mut corner = edge([0.0, 1.0, 0.0, 0.5]);
+    corner.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 4, 5, 1, 5];
+    run(
+        "scaled compose in chain",
+        &[
+            at_addr(scene(vec![half]), 0x4000),
+            at_addr(scene(vec![corner]), 0x4000),
+        ],
+        0,
+    );
+    // The retained materialisation: a second chain over
+    // the scaled surface seeds from the resolved picture
+    // upscaled and resolves the same, and a native chain
+    // after it composes over that picture exact.
+    {
+        let chain = [at_addr(scene(vec![edge([1.0, 0.0, 0.0, 1.0])]), 0x5000)];
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        for round in 0..2 {
+            let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+            let ours = guest.execute_chain(&chain, clear, 0).expect("scaled again");
+            assert_same_targets(&ours, &proven, "scaled retained seed");
+            assert!(ours[0].final_image.is_none(), "round {round} bytes");
+        }
+    }
+    // Shapes the gate keeps native draw exact beside it:
+    // a destination reader, multisample downscale and
+    // raw, float and packed finals.
+    let mut reader = eligible(draw([0.0, 1.0, 0.0, 0.0]));
+    reader.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    run(
+        "destination reader stays native",
+        &[at_addr(
+            scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0])), reader]),
+            0x6000,
+        )],
+        64,
+    );
+    for (name, format, multisample, downscale) in [
+        ("downscale stays native", 0, 2, true),
+        ("raw stays native", 0, 2, false),
+        ("float stays native", 0x2100_0000, 0, false),
+        ("packed stays native", 0x3000_0000, 0, false),
+    ] {
+        let mut shape = at_addr(scene(vec![edge([1.0, 0.0, 0.0, 1.0])]), 0x7000);
+        let target = shape.target.as_mut().expect("target");
+        target.format = format;
+        target.multisample = multisample;
+        target.msaa_downscale = downscale;
+        if multisample != 0 && !downscale {
+            target.stride_px = 16;
+        }
+        run(name, &[shape], 64);
+    }
+    // A viewport sub-rectangle and region clip scale
+    // whole with the pass.
+    let mut clipped = edge([1.0, 0.0, 0.0, 1.0]);
+    clipped.region_clip = vitars_platform::gpu::RegionClip {
+        mode: vitars_platform::gpu::RegionClip::INSIDE,
+        rect: [1, 0, 6, 3],
+    };
+    run(
+        "scaled region clip",
+        &[at_addr(scene(vec![clipped]), 0xa000)],
+        0,
+    );
+    // Depth test and stencil inside the pass scale with
+    // it; a depth store or load hands off at the guest
+    // extent and stays native whole.
+    run(
+        "scaled depth test",
+        &[at_addr(
+            scene(vec![draw([1.0, 0.0, 0.0, 1.0]), edge([0.0, 1.0, 0.0, 1.0])]),
+            0xb000,
+        )],
+        0,
+    );
+    for (name, zls) in [
+        ("depth store stays native", 0x4),
+        ("depth load stays native", 0x2),
+    ] {
+        let mut shape = at_addr(scene(vec![edge([1.0, 0.0, 0.0, 1.0])]), 0xc000);
+        shape.depth_addr = 0x20000;
+        shape.zls_control = zls;
+        run(name, &[shape], 64);
+    }
+    // A textured final sampling an earlier retained
+    // surface exact scales: the texture names the guest
+    // extent and the pass rasterises doubled beside it.
+    let mut sample = eligible(textured_draw(2, 0.0, 1.0));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0xd000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([9, 9, 9, 255].repeat(8 * 4));
+    }
+    run(
+        "scaled textured final",
+        &[
+            at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0xd000),
+            at_addr(scene(vec![sample]), 0xe000),
+        ],
+        0,
+    );
+    // An overlay seed final: an earlier pass wrote into
+    // its tight rows at an offset, and the diagonal
+    // blends over the seed the chain composes.
+    let mut overlay = edge([0.0, 1.0, 0.0, 0.5]);
+    overlay.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 4, 5, 1, 5];
+    run(
+        "overlay seed final",
+        &[
+            at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0xf000),
+            at_addr(scene(vec![overlay]), 0xf010),
+        ],
+        0,
+    );
+    // A self-window final stays native: the window reads
+    // the attachment at guest texels whole.
+    let mut reader = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut reader.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x10000;
+        tex.width = 4;
+        tex.height = 2;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(4 * 2));
+    }
+    run(
+        "self window stays native",
+        &[at_addr(
+            scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0])), reader]),
+            0x10000,
+        )],
+        64,
+    );
+    // A fragment reading its window POSITION stays
+    // native: pixel coordinates would double whole.
+    {
+        use vitars_shader::gxpwrite::{
+            ContainerSpec, InterpolantSpec, ProgramSpec, write as write_program,
+        };
+        use vitars_shader::ir::Bank;
+        use vitars_shader::usse::asm::{self, Dest, PackFmt};
+        let pack = asm::pack(
+            Dest::new(Bank::Output, 0),
+            PackFmt::U8,
+            Bank::PrimaryAttr,
+            0,
+            PackFmt::F32,
+            [0, 1, 2, 3],
+            [true; 4],
+            true,
+        )
+        .expect("pack");
+        let position = write_program(
+            &ProgramSpec::fragment(vec![pack])
+                .with_interpolants(vec![InterpolantSpec {
+                    usage: 0xd,
+                    registers: 4,
+                    half: false,
+                }])
+                .with_default_uniform_regs(16)
+                .with_containers(vec![
+                    ContainerSpec {
+                        index: 14,
+                        base_sa: 0,
+                        size_regs: 16,
+                    },
+                    ContainerSpec {
+                        index: 16,
+                        base_sa: 16,
+                        size_regs: 4,
+                    },
+                ])
+                .with_registers(4, 20, 8),
+        );
+        let mut shape = edge([1.0, 0.0, 0.0, 1.0]);
+        shape.gxp.as_mut().expect("gxp").fprog = position.into();
+        run(
+            "position fragment stays native",
+            &[at_addr(scene(vec![shape]), 0x11000)],
+            64,
+        );
+    }
+    // The scaled surface sampled exact by the next
+    // chain's final, and a small writeback cap naming
+    // the scaled bytes whole beside it.
+    {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let first = [at_addr(scene(vec![edge([1.0, 0.0, 0.0, 1.0])]), 0x12000)];
+        let proven = drawn(proven_chain(&mut renderer, &device, &first, clear, 64));
+        let ours = guest
+            .execute_chain(&first, clear, 64)
+            .expect("scaled small");
+        assert_same_targets(&ours, &proven, "scaled small writeback");
+        let mut sample = eligible(textured_draw(2, 0.0, 1.0));
+        {
+            let tex =
+                &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0]
+                    .tex;
+            tex.data_addr = 0x12000;
+            tex.width = 8;
+            tex.height = 4;
+            tex.row_bytes = 32;
+            tex.base_format = 0x0c;
+            tex.guest_bytes_unwritten = true;
+            tex.rgba = Texels::ready([9, 9, 9, 255].repeat(8 * 4));
+        }
+        let second = [at_addr(scene(vec![sample]), 0x13000)];
+        let proven = drawn(proven_chain(&mut renderer, &device, &second, clear, 0));
+        let ours = guest
+            .execute_chain(&second, clear, 0)
+            .expect("sample scaled");
+        assert_same_targets(&ours, &proven, "scaled surface sampled exact");
+    }
+    // A single scene never scales: the setting asks only
+    // of a chain's final pass.
+    {
+        let shape = at_addr(scene(vec![edge([1.0, 0.0, 0.0, 1.0])]), 0x14000);
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = match renderer.draw_scene(&device, &shape, clear).expect("proven") {
+            crate::vulkan::GxmSceneOutcome::Drawn(bytes) => bytes,
+            crate::vulkan::GxmSceneOutcome::Ineligible(reason) => {
+                panic!("single scene refused: {}", reason.as_str())
+            }
+        };
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        assert_eq!(
+            guest.execute_scene(&shape, clear).expect("single native"),
+            proven,
+            "single scene stays native"
+        );
+    }
+    // Surface stats: every thirtieth chain forces every
+    // pass to read back, suppresses the scale that chain,
+    // and hands the targets back exactly as an unsampled
+    // chain would - presentable final image standing,
+    // forced bytes cleared, readback owed at the finish.
+    let _stats = flip_knob("VITARS_SURFACE_STATS", "1", "0");
+    let chain = [
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x8000),
+        at_addr(scene(vec![edge([0.0, 1.0, 0.0, 1.0])]), 0x9000),
+    ];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    for round in 1..=31u32 {
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+        let pending = guest.submit_chain(&chain, clear, 0).expect("stats chain");
+        let owed = pending.readback_owed();
+        let ours = guest.finish_chain(pending, false).expect("stats finish");
+        assert_same_targets(&ours, &proven, "surface stats chain");
+        if round == 30 {
+            assert!(owed, "the sampled chain owes its forced readback");
+            assert!(
+                ours[0].rgba.is_empty() && ours[1].rgba.is_empty(),
+                "forced bytes clear before handback"
+            );
+            assert!(
+                ours[1].final_image.is_some(),
+                "the sampled chain stays native and presents in place"
+            );
+        } else {
+            assert!(
+                ours[1].final_image.is_none() && !ours[1].rgba.is_empty(),
+                "round {round} scales beside the diagnostic"
+            );
+        }
+    }
+    // Originally named small bytes keep whole through
+    // the sampled chain: the diagnostic clears only
+    // what it forced.
+    {
+        let chain = [
+            at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x15000),
+            at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x16000),
+        ];
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        for round in 1..=30 {
+            let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+            let ours = guest.execute_chain(&chain, clear, 64).expect("stats small");
+            assert_same_targets(&ours, &proven, "stats small named keep");
+            assert!(
+                ours.iter().all(|target| !target.rgba.is_empty()),
+                "round {round} named bytes stand"
+            );
+        }
+    }
+    // A sampled chain still holds deferred beside its
+    // forced readback: the final image predicts whole
+    // and the forced intermediate bytes clear at the
+    // deferred finish.
+    {
+        let chain = [
+            at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x17000),
+            at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x18000),
+        ];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        for _ in 1..30 {
+            guest.execute_chain(&chain, clear, 0).expect("warm chain");
+        }
+        let pending = guest
+            .submit_chain(&chain, clear, 0)
+            .expect("sampled submit");
+        assert!(pending.readback_owed(), "sampled readback owed");
+        assert!(
+            pending.predicted_final_image().is_some(),
+            "sampled final predicts"
+        );
+        let targets = guest.finish_chain(pending, true).expect("sampled finish");
+        assert!(targets[0].rgba.is_empty(), "forced bytes clear deferred");
+        assert!(targets[1].final_image.is_some(), "final image stands");
+    }
+    // A depth-only pass and a raw intermediate in a
+    // sampled chain: no entry is invented for the depth
+    // pass and the raw forced bytes clear whole.
+    {
+        let mut depth_only = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x19000);
+        depth_only.target = None;
+        depth_only.depth_addr = 0x20000;
+        let mut raw = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1a000);
+        raw.target.as_mut().expect("target").multisample = 2;
+        let chain = [
+            depth_only,
+            raw,
+            at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x1b000),
+        ];
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        for _ in 1..=30 {
+            let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+            let ours = guest.execute_chain(&chain, clear, 0).expect("stats shapes");
+            assert_same_targets(&ours, &proven, "stats depth-only and raw");
+        }
+    }
+}

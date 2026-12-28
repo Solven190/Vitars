@@ -55,6 +55,8 @@
 use super::frame_ring::SlotId;
 use super::guest::{GuestChainTarget, GuestFinalImage};
 use super::recorder::GuestFlight;
+use super::retained::ColourKey;
+use super::state::ColourKind;
 
 /// Why a submitted chain may not be held across the
 /// guest's next frame: the gate's verdict, counted in
@@ -158,6 +160,184 @@ pub struct GuestPendingChain {
     pub(super) target_at: Vec<usize>,
     pub(super) submitted: std::time::Instant,
     pub(super) record_elapsed: std::time::Duration,
+    /// The sampled surface diagnostic, on every thirtieth
+    /// chain under its knob: logged and cleared at the
+    /// finish, before the targets hand back.
+    pub(super) surface_diag: Option<SurfaceDiag>,
+}
+
+/// Chains between sampled surface diagnostics, as the
+/// proven chain samples them.
+pub(super) const SURFACE_STATS_EVERY: u64 = 30;
+/// Texels sampled per surface at most: a strided subset,
+/// so the scan is bounded whatever the extent.
+const MAX_SAMPLED_TEXELS: u64 = 32_768;
+/// Surfaces logged per sampled chain.
+const MAX_LOGGED_SCENES: usize = 16;
+
+/// What one sampled chain carries to its finish: the
+/// readbacks the chain would have made without the
+/// diagnostic, per target entry, so its forced bytes can
+/// clear whole, and the non-final scenes' draw lines,
+/// captured at submission while the scenes are in hand.
+#[derive(Clone, Debug)]
+pub(super) struct SurfaceDiag {
+    pub(super) chain: u64,
+    pub(super) named: Vec<bool>,
+    pub(super) draw_lines: Vec<String>,
+}
+
+/// One surface's sampled channel statistics: how many
+/// sampled texels carry any colour - the black test -
+/// beside each channel's min, max and mean, and the
+/// non-finite lanes a float surface poisoned.
+#[derive(Debug, PartialEq)]
+pub(super) struct SurfaceStats {
+    pub(super) texels: u64,
+    pub(super) sampled: u64,
+    pub(super) nonzero_rgb: u64,
+    pub(super) nonzero_alpha: u64,
+    pub(super) min: [f64; 4],
+    pub(super) max: [f64; 4],
+    pub(super) mean: [f64; 4],
+    pub(super) non_finite: u64,
+}
+
+/// Sample tight-row `bytes` of `kind` texels on a stride
+/// that bounds the scan and summarise each channel. Byte
+/// kinds report 0..=1, the float kind its stored values,
+/// and raw64 its two words in the first two channels:
+/// for raw64 only the nonzero counts are meaningful,
+/// which is the question the diagnostic asks.
+pub(super) fn surface_stats(
+    bytes: &[u8],
+    kind: ColourKind,
+    width: u32,
+    height: u32,
+) -> SurfaceStats {
+    let texels = u64::from(width).saturating_mul(u64::from(height));
+    let bpt = kind.bytes() as usize;
+    let available = texels.min((bytes.len() / bpt) as u64);
+    let stride = available.div_ceil(MAX_SAMPLED_TEXELS).max(1);
+    let mut stats = SurfaceStats {
+        texels,
+        sampled: 0,
+        nonzero_rgb: 0,
+        nonzero_alpha: 0,
+        min: [f64::INFINITY; 4],
+        max: [f64::NEG_INFINITY; 4],
+        mean: [0.0; 4],
+        non_finite: 0,
+    };
+    let mut index = 0u64;
+    while index < available {
+        let at = index as usize * bpt;
+        let texel = &bytes[at..at + bpt];
+        let channels: [f64; 4] = match kind {
+            ColourKind::Unorm8 | ColourKind::Srgb8 => [
+                f64::from(texel[0]) / 255.0,
+                f64::from(texel[1]) / 255.0,
+                f64::from(texel[2]) / 255.0,
+                f64::from(texel[3]) / 255.0,
+            ],
+            ColourKind::Float16 => {
+                let half = |lane: usize| {
+                    f64::from(vitars_platform::gpu::half_to_f32(u16::from_le_bytes([
+                        texel[lane * 2],
+                        texel[lane * 2 + 1],
+                    ])))
+                };
+                [half(0), half(1), half(2), half(3)]
+            }
+            ColourKind::Raw64 => [
+                f64::from(u32::from_le_bytes([texel[0], texel[1], texel[2], texel[3]])),
+                f64::from(u32::from_le_bytes([texel[4], texel[5], texel[6], texel[7]])),
+                0.0,
+                0.0,
+            ],
+        };
+        stats.sampled += 1;
+        if channels[..3].iter().any(|value| *value != 0.0) {
+            stats.nonzero_rgb += 1;
+        }
+        if channels[3] != 0.0 {
+            stats.nonzero_alpha += 1;
+        }
+        for (lane, value) in channels.iter().enumerate() {
+            if value.is_finite() {
+                stats.min[lane] = stats.min[lane].min(*value);
+                stats.max[lane] = stats.max[lane].max(*value);
+                stats.mean[lane] += value;
+            } else {
+                stats.non_finite += 1;
+            }
+        }
+        index += stride;
+    }
+    if stats.sampled > 0 {
+        for lane in 0..4 {
+            stats.mean[lane] /= stats.sampled as f64;
+            if !stats.min[lane].is_finite() {
+                stats.min[lane] = 0.0;
+                stats.max[lane] = 0.0;
+            }
+        }
+    } else {
+        stats.min = [0.0; 4];
+        stats.max = [0.0; 4];
+    }
+    stats
+}
+
+/// Log one sampled chain's per-surface statistics beside
+/// its draw lines, then hand the targets back exactly as
+/// an unsampled chain would have left them: readback
+/// bytes the diagnostic alone forced clear whole, so
+/// writeback selection and the final-image present see
+/// no difference.
+pub(super) fn log_surface_stats(targets: &mut [GuestChainTarget], diag: &SurfaceDiag) {
+    for line in &diag.draw_lines {
+        tracing::info!(target: "vitars::gxm", "gxm vulkan: surface diag chain {} {line}", diag.chain);
+    }
+    let total = targets.len();
+    for (index, target) in targets.iter_mut().enumerate() {
+        if index < MAX_LOGGED_SCENES {
+            let kind = ColourKey {
+                addr: target.data_addr,
+                width: target.width,
+                height: target.height,
+                stride_px: target.stride_px,
+                format: target.format,
+                gamma: target.gamma,
+            }
+            .kind();
+            let stats = surface_stats(&target.rgba, kind, target.width, target.height);
+            tracing::info!(
+                target: "vitars::gxm",
+                "gxm vulkan: surface diag chain {} scene {index}{} target {:#x} {}x{} stride {} format {:#x} gamma {} kind {kind:?} raw-msaa {} texels {} sampled {} nonzero-rgb {} nonzero-alpha {} min [{:.4} {:.4} {:.4} {:.4}] max [{:.4} {:.4} {:.4} {:.4}] mean [{:.4} {:.4} {:.4} {:.4}] non-finite {}",
+                diag.chain,
+                if index + 1 == total { " (final)" } else { "" },
+                target.data_addr,
+                target.width,
+                target.height,
+                target.stride_px,
+                target.format,
+                target.gamma,
+                target.raw_msaa,
+                stats.texels,
+                stats.sampled,
+                stats.nonzero_rgb,
+                stats.nonzero_alpha,
+                stats.min[0], stats.min[1], stats.min[2], stats.min[3],
+                stats.max[0], stats.max[1], stats.max[2], stats.max[3],
+                stats.mean[0], stats.mean[1], stats.mean[2], stats.mean[3],
+                stats.non_finite,
+            );
+        }
+        if !diag.named.get(index).copied().unwrap_or(false) {
+            target.rgba = Vec::new();
+        }
+    }
 }
 
 impl GuestPendingChain {
@@ -253,5 +433,32 @@ mod tests {
         assert_eq!(DeferRefusal::NotPresentable.index(), 0);
         assert_eq!(DeferRefusal::CommitCap.index(), 1);
         assert!(DeferRefusal::NotPresentable.as_str().contains("presentable"));
+    }
+
+    #[test]
+    fn surface_stats_tell_black_from_lit_and_bound_the_scan() {
+        let black = [0u8, 0, 0, 255].repeat(4);
+        let stats = surface_stats(&black, ColourKind::Unorm8, 2, 2);
+        assert_eq!(stats.sampled, 4);
+        assert_eq!(stats.nonzero_rgb, 0, "opaque black is black");
+        assert_eq!(stats.nonzero_alpha, 4);
+        let lit = [255u8, 0, 0, 255, 0, 128, 0, 255, 0, 0, 0, 0, 10, 20, 30, 40];
+        let stats = surface_stats(&lit, ColourKind::Unorm8, 2, 2);
+        assert_eq!(stats.nonzero_rgb, 3);
+        assert_eq!(stats.max[0], 1.0);
+        let halves = [0x3c00u16, 0xb800, 0x7e00, 0x0000];
+        let bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let stats = surface_stats(&bytes, ColourKind::Float16, 1, 1);
+        assert_eq!(stats.nonzero_rgb, 1);
+        assert_eq!(stats.non_finite, 1);
+        assert_eq!(stats.min[1], -0.5);
+        let stats = surface_stats(&[1u8; 8], ColourKind::Raw64, 1, 1);
+        assert_eq!(stats.nonzero_rgb, 1);
+        let bytes = vec![7u8; 4 * 200_000];
+        let stats = surface_stats(&bytes, ColourKind::Unorm8, 1000, 200);
+        assert!(stats.sampled <= MAX_SAMPLED_TEXELS);
+        let stats = surface_stats(&[], ColourKind::Unorm8, 960, 544);
+        assert_eq!(stats.sampled, 0);
+        assert_eq!(stats.min, [0.0; 4]);
     }
 }
