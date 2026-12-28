@@ -2469,3 +2469,24 @@ lavapipe: 842 passed, 87 ignored, one fewer than before
 because the deleted aggregate's own test is gone. Swap gate:
 0 pass, 8 partial, 2 blocked. Speed gain zero on a phone,
 download no.
+
+A differing-pitch window over retained surfaces landed
+next, behind the same knob, generalising the overlay
+judgement from one rectangle per surface to the row
+segments where each descriptor row meets a surface's
+tight rows in the guest byte space. A descriptor
+walking the surface diagonally, or crossing a row
+edge into the next tight row, copies each segment out
+in record order; consecutive rows meeting at the same
+offset merge, so the same-pitch window stays one copy
+and the crop cap still bounds the overlay whole. A
+window whose rows stand past the surfaces still
+refuses inexact whole. Pixel-exact on lavapipe against
+the proven chain for a 4x2 descriptor at a forty-byte
+pitch over an eight-wide surface, which refused
+inexact before this slice while the proven chain drew
+it. Organisation: no file added or deleted, the
+judgement staying in `guest.rs` beside the exact and
+same-pitch servings it generalises. Swap gate: 0 pass,
+8 partial, 2 blocked. Speed gain zero on a phone until
+it runs there, download no.

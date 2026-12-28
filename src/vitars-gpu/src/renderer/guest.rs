@@ -43,9 +43,10 @@
 //! unit's LOD bias in its own clip-block lane, a texture
 //! naming an earlier retained colour surface exact
 //! sampling that surface's image in place, one naming a
-//! window over retained surfaces at their row pitch
-//! copying the overlay of their rectangles out of them
-//! in record order, and one
+//! window over retained surfaces copying the overlay
+//! of their meeting row segments out of them in record
+//! order, at the surfaces' row pitch or a differing
+//! pitch whose rows stand whole inside them, and one
 //! meeting a retained surface inexactly, a retained
 //! depth plane or the scene's own target refusing whole
 //! named. The
@@ -2025,9 +2026,12 @@ impl GuestRecorder {
         // plane, or this scene's own target, reads pixels
         // no upload spells and refuses whole named rather
         // than guessing: another base format over a
-        // retained surface, a differing row pitch, plane
-        // conversion, mixed and self-window servings are
-        // later slices. The guest span a pitched window
+        // retained surface, plane conversion, mixed and
+        // self-window servings are
+        // later slices; a differing pitch whose rows
+        // stand whole inside the surfaces copies its
+        // row segments out of them. The guest span a
+        // pitched window
         // names runs past its tight texels, so the meeting
         // judgement prices the span, not the tight count.
         let span = if tex.height == 0 {
@@ -2065,10 +2069,11 @@ impl GuestRecorder {
             return Err(unsupported("texture samples the scene's own target"));
         }
         // The overlay crops, where every surface whose
-        // tight rows touch the descriptor's spells a
-        // rectangle at the descriptor's row pitch: plain
-        // format both sides, texel-aligned addresses, no
-        // row wrapping past the pitch into the next. A
+        // tight rows touch the descriptor's spells the
+        // meeting row segments in the guest byte space,
+        // at whatever pitch the descriptor walks it:
+        // plain format both sides, texel-aligned
+        // addresses. A
         // surface meeting only pitch padding claims no
         // sampled texel and stands aside; one touching
         // tight rows any other way makes the overlay
@@ -2104,52 +2109,79 @@ impl GuestRecorder {
                 if *key == own {
                     return Err(unsupported("texture samples the scene's own target"));
                 }
-                let pitch = tex.row_bytes / 4;
-                let offset = (i64::from(tex.data_addr) - i64::from(key.addr)) / 4;
-                let (dx, dy) = if pitch == 0 {
-                    (0, 0)
-                } else {
-                    (
-                        offset.rem_euclid(i64::from(pitch)),
-                        offset.div_euclid(i64::from(pitch)),
-                    )
-                };
                 let spellable = key.format == 0
                     && !key.gamma
+                    && key.width > 0
+                    && key.height > 0
+                    && key.stride_px >= key.width
                     && tex.data_addr.is_multiple_of(4)
                     && key.addr.is_multiple_of(4)
                     && tex.row_bytes.is_multiple_of(4)
-                    && tex.row_bytes >= tex.width * 4
-                    && key.stride_px == pitch
-                    && dx + i64::from(tex.width) <= i64::from(pitch);
+                    && tex.row_bytes >= tex.width * 4;
                 if !spellable {
                     judged = None;
                     break;
                 }
-                // The rectangle where the descriptor's
-                // extent, translated into the surface,
-                // meets the surface's tight extent.
-                let x0 = dx.max(0);
-                let x1 = (dx + i64::from(tex.width)).min(i64::from(key.width));
-                let y0 = dy.max(0);
-                let y1 = (dy + i64::from(tex.height)).min(i64::from(key.height));
-                if x1 <= x0 || y1 <= y0 {
-                    // Tight rows touch but no rectangle
-                    // spells them: unspellable whole.
-                    judged = None;
-                    break;
-                }
+                // Each descriptor row is a byte interval
+                // in the guest space; where it meets this
+                // surface's tight rows, the meeting
+                // segment is one crop. A differing pitch
+                // walks diagonally through the surface
+                // and a row crossing its edge splits at
+                // the edge, exactly as the guest bytes
+                // lie. Consecutive rows meeting at the
+                // same offset merge into one taller crop,
+                // so the same-pitch window stays one copy.
+                let stride = i128::from(key.stride_px) * 4;
+                let tight = i128::from(key.width) * 4;
                 let crops = judged.as_mut().expect("judging");
-                crops.push(GuestTextureCrop {
-                    key: *key,
-                    src_x: x0 as u32,
-                    src_y: y0 as u32,
-                    dst_x: (x0 - dx) as u32,
-                    dst_y: (y0 - dy) as u32,
-                    width: (x1 - x0) as u32,
-                    height: (y1 - y0) as u32,
-                });
-                if crops.len() > MAX_TEXTURE_CROPS {
+                let before = crops.len();
+                for &(row_start, row_end, y) in &rows {
+                    let rel_start = row_start as i128 - i128::from(key.addr);
+                    let rel_end = row_end as i128 - i128::from(key.addr);
+                    let first = ((rel_start - tight).div_euclid(stride) + 1).max(0);
+                    let last =
+                        (rel_end - 1).div_euclid(stride).min(i128::from(key.height) - 1);
+                    for sy in first..=last {
+                        let seg_start = rel_start.max(sy * stride);
+                        let seg_end = rel_end.min(sy * stride + tight);
+                        if seg_end <= seg_start {
+                            continue;
+                        }
+                        let crop = GuestTextureCrop {
+                            key: *key,
+                            src_x: ((seg_start - sy * stride) / 4) as u32,
+                            src_y: sy as u32,
+                            dst_x: ((seg_start - rel_start) / 4) as u32,
+                            dst_y: y,
+                            width: ((seg_end - seg_start) / 4) as u32,
+                            height: 1,
+                        };
+                        match crops.last_mut() {
+                            Some(last)
+                                if last.key == crop.key
+                                    && last.src_x == crop.src_x
+                                    && last.dst_x == crop.dst_x
+                                    && last.width == crop.width
+                                    && last.src_y + last.height == crop.src_y
+                                    && last.dst_y + last.height == crop.dst_y =>
+                            {
+                                last.height += 1;
+                            }
+                            _ => crops.push(crop),
+                        }
+                        if crops.len() > MAX_TEXTURE_CROPS {
+                            break;
+                        }
+                    }
+                    if crops.len() > MAX_TEXTURE_CROPS {
+                        break;
+                    }
+                }
+                if crops.len() == before || crops.len() > MAX_TEXTURE_CROPS {
+                    // Tight rows touch but no segment
+                    // spells them, or the overlay stands
+                    // past its crop cap: unspellable whole.
                     judged = None;
                     break;
                 }

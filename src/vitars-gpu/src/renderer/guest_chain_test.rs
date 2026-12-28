@@ -502,10 +502,10 @@ fn inexact_and_own_target_samples_refuse_named() {
         .execute_chain(std::slice::from_ref(&writer), clear, 64)
         .expect("writer");
 
-    // A texture meeting the retained surface at another
-    // extent, and one naming the scene's own target:
+    // A texture running past the retained surface's
+    // bytes, and one naming the scene's own target:
     // both read pixels no upload spells, and refuse
-    // whole named where the overlay and self-window
+    // whole named where the mixed and self-window
     // servings still stand owed.
     let sample_at = |addr: u32, width: u32, height: u32| {
         let mut sample = eligible(textured_draw(2, 0.25, 0.75));
@@ -520,7 +520,7 @@ fn inexact_and_own_target_samples_refuse_named() {
         tex.rgba = Texels::ready(vec![0u8; (width * height * 4) as usize]);
         sample
     };
-    let inexact = vec![at_addr(scene(vec![sample_at(0x4000, 4, 4)]), 0x8000)];
+    let inexact = vec![at_addr(scene(vec![sample_at(0x4000, 4, 9)]), 0x8000)];
     assert!(matches!(
         guest.execute_chain(&inexact, clear, 64),
         Err(GuestError::Unsupported(
@@ -1120,15 +1120,15 @@ fn a_window_texture_samples_inside_the_retained_surface() {
         "window reads the green half exact"
     );
 
-    // A window crossing the surface's edge names bytes
-    // no single surface holds whole, and refuses named
+    // A window crossing the surface's bottom edge
+    // names bytes no surface holds, and refuses named
     // rather than sampling past it.
     let mut crossing = eligible(textured_draw(2, 0.125, 0.875));
     {
         let tex =
             &mut std::sync::Arc::make_mut(&mut crossing.gxp.as_mut().expect("gxp").textures)[0]
                 .tex;
-        tex.data_addr = 0x4000 + 6 * 4;
+        tex.data_addr = 0x4000 + 3 * 32 + 6 * 4;
         tex.width = 4;
         tex.height = 2;
         tex.row_bytes = 32;
@@ -1143,6 +1143,53 @@ fn a_window_texture_samples_inside_the_retained_surface() {
     assert!(
         guest.execute_chain(&chain, clear, 64).is_err(),
         "a window crossing the edge refuses whole"
+    );
+
+    // A descriptor at a differing row pitch walks the
+    // guest byte space diagonally: its first row reads
+    // the surface's first four texels and its second,
+    // forty bytes on, the next row's texels two to
+    // five. Every tight row stands inside the retained
+    // surface, so the overlay copies each row segment
+    // out of it and the stale blue never paints,
+    // pixel-exact against the proven chain.
+    let mut pitched = eligible(textured_draw(2, 0.125, 0.875));
+    {
+        let gxp = pitched.gxp.as_mut().expect("gxp");
+        let mut vertices = gxp.vertices.to_vec();
+        for (corner, v) in [0.25f32, 0.25, 0.75, 0.75].into_iter().enumerate() {
+            let at = corner * 32 + 20;
+            vertices[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        gxp.vertices = vertices.into();
+        let tex = &mut std::sync::Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 4;
+        tex.height = 2;
+        tex.row_bytes = 40;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([0, 0, 255, 255].repeat(8));
+    }
+    let chain = vec![
+        at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+        at_addr(scene(vec![pitched]), 0x8000),
+    ];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("differing-pitch window chain");
+    assert_same_targets(&ours, &proven, "differing-pitch window");
+    assert!(
+        ours[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|texel| texel == [255, 0, 0, 255] || texel == [0, 255, 0, 255])
+            && ours[1]
+                .rgba
+                .chunks_exact(4)
+                .any(|texel| texel == [0, 255, 0, 255]),
+        "pitched rows read red then red and green, never stale blue"
     );
 }
 

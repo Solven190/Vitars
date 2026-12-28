@@ -211,13 +211,15 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    with the later overwriting the earlier \
                    where they overlap, and for an exact \
                    surface standing under a later \
-                   neighbour, a window past the overlay \
-                   or crossing an edge refusing whole",
+                   neighbour, and a differing-pitch window \
+                   whose rows stand whole inside a surface \
+                   copying each row segment where it lies, \
+                   a window past the overlay or crossing \
+                   the bottom edge refusing whole",
         owed: "the rest of the guest shape, and the overlay \
                beyond the channel selector and the plain \
-               same-pitch window overlay - another base \
-               format, a differing row pitch and a \
-               retained depth plane - mixed and \
+               window overlay - another base format and \
+               a retained depth plane - mixed and \
                self-window sampled servings; the \
                Android frame loop wires the shape that stands \
                behind the knob alone, holding a deferrable \
