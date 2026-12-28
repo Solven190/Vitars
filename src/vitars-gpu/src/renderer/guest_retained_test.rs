@@ -9,23 +9,13 @@
 //! requires one.
 
 use super::*;
+use super::tests::{at_addr, eligible};
 use crate::vulkan::oracle_fixtures::{
     draw, knob_read_lock, open_device, scene, textured_draw, vertices_at,
 };
 use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
 use vitars_platform::gpu::GxmDraw;
 
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
-    let gxp = draw.gxp.as_mut().expect("gxp");
-    gxp.depth_write = false;
-    gxp.depth_func = 7 << 22;
-    draw
-}
-
-fn at_addr(mut shape: RenderScene, addr: u32) -> RenderScene {
-    shape.target.as_mut().expect("target").data_addr = addr;
-    shape
-}
 
 fn strip(colour: [f32; 4], left: bool) -> Vec<GxmDraw> {
     let (x0, x1) = if left { (-1.0, 0.0) } else { (0.0, 1.0) };

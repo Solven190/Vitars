@@ -3973,3 +3973,31 @@ now spells its shape and the summary counts
 unsupported refusals by name, so a phone log names the
 exact condition instead of a bucket. No cleanup, no
 old-engine or wgpu deletion, Dynarmic untouched.
+
+Cleanup, counted whole before and after: the refounded
+renderer stood 70 files and 85,980 lines, 30 test files
+and 33,992 of those lines, and stands 70 files and
+85,859 lines, the same 30 test files at 33,887 lines.
+Probing first found the copies byte-identical: the
+guest test helper that brings an oracle draw inside the
+eligible shape stood in 13 test files and the helper
+that names a shape's retained address in 9, and the
+refusal constructor stood in 5 judgement modules beside
+the `Refusal` type it builds. Each now stands once -
+the test helpers in the guest tests' own module, the
+constructor in `vertex` beside its type - and every
+other copy is an import, 121 lines gone with no file
+added, none deleted and no behaviour moved. The unused
+foundation modules `core`, `draw` and `texture_cache`
+still stand 307, 756 and 593 lines with no caller
+outside themselves; merging or deleting them needs file
+deletions the snapshot push route cannot make in one
+commit, so they wait for the batch-deletion route with
+the old tree and wgpu, gated on phone proof, and
+nothing is emptied to fake it. Full vitars-gpu suite
+903 passed, 88 ignored on lavapipe, baseline 903;
+Clippy vitars-gpu --all-targets clean with -D
+warnings, workspace Clippy blocked locally by the
+Dynarmic pin and Boost setup. Speed gain zero:
+organisation only, download no on this slice alone.
+Swap gate: 0 pass, 8 partial, 2 blocked.

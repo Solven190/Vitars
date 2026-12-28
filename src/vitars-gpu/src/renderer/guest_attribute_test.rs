@@ -9,6 +9,7 @@
 //! requires one.
 
 use super::*;
+use super::tests::eligible;
 use crate::vulkan::oracle_fixtures::{draw, knob_read_lock, open_device, scene};
 use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
 use vitars_platform::gpu::{GxmDraw, GxpAttr};
@@ -24,13 +25,6 @@ fn proven_pixels(device: &Device, shape: &RenderScene, clear: [f32; 4]) -> Vec<u
             panic!("attribute pixel shape refused: {}", reason.as_str())
         }
     }
-}
-
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
-    let gxp = draw.gxp.as_mut().expect("gxp");
-    gxp.depth_write = false;
-    gxp.depth_func = 7 << 22;
-    draw
 }
 
 /// The oracle triangle with its vertex stream and

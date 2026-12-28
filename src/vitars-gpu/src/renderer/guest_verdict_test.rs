@@ -16,6 +16,7 @@
 //! `VITARS_REQUIRE_VULKAN` requires one.
 
 use super::*;
+use super::tests::{at_addr, eligible};
 use crate::gxm::{ZFix, inject_clip_fixup as proven_clip_fixup};
 use crate::vulkan::oracle_fixtures::{draw, knob_read_lock, open_device, scene, textured_draw};
 use crate::vulkan::scene_surface_gates::{DepthHandoffGate, SampleCount, SampleCountGate};
@@ -36,17 +37,6 @@ use super::super::state::{
     ColourKind, DepthFormat, DepthHandoff, GuestState, SceneState, judge_state,
 };
 
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
-    let gxp = draw.gxp.as_mut().expect("gxp");
-    gxp.depth_write = false;
-    gxp.depth_func = 7 << 22;
-    draw
-}
-
-fn at_addr(mut shape: RenderScene, addr: u32) -> RenderScene {
-    shape.target.as_mut().expect("target").data_addr = addr;
-    shape
-}
 
 fn blended(colour: [f32; 4]) -> GxmDraw {
     let mut draw = eligible(draw(colour));

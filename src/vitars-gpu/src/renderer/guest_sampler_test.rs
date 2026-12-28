@@ -10,6 +10,7 @@
 //! opens, unless `VITARS_REQUIRE_VULKAN` requires one.
 
 use super::*;
+use super::tests::eligible;
 use crate::vulkan::oracle_fixtures::{
     colour_fragment, knob_read_lock, open_device, sampler_fragment, sampler_vertex_program, scene,
     textured_draw,
@@ -28,13 +29,6 @@ fn proven_pixels(device: &Device, shape: &RenderScene, clear: [f32; 4]) -> Vec<u
             panic!("sampler pixel shape refused: {}", reason.as_str())
         }
     }
-}
-
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
-    let gxp = draw.gxp.as_mut().expect("gxp");
-    gxp.depth_write = false;
-    gxp.depth_func = 7 << 22;
-    draw
 }
 
 /// The textured quad with its texture moved to the

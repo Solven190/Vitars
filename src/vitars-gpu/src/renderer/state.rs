@@ -39,12 +39,8 @@
 //! its create infos.
 
 use super::shader::DepthClamp;
-use super::vertex::Refusal;
+use super::vertex::{Refusal, refuse};
 use crate::vulkan::refusal::IneligibleReason;
-
-fn refuse(reason: IneligibleReason, detail: u64) -> Refusal {
-    Refusal { reason, detail }
-}
 
 /// One compare function, guest and Vulkan sharing the
 /// order. `word` is the Vulkan value the pipeline key

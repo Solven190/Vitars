@@ -35,12 +35,12 @@ fn proven_pixels(device: &Device, scene: &RenderScene, clear: [f32; 4]) -> Vec<u
 /// One independent shape at its own retained address:
 /// retained colour composes, so shapes that must not
 /// compose never share a target.
-fn at_addr(mut shape: RenderScene, addr: u32) -> RenderScene {
+pub(super) fn at_addr(mut shape: RenderScene, addr: u32) -> RenderScene {
     shape.target.as_mut().expect("target").data_addr = addr;
     shape
 }
 
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
+pub(super) fn eligible(mut draw: GxmDraw) -> GxmDraw {
     let gxp = draw.gxp.as_mut().expect("gxp");
     gxp.depth_write = false;
     gxp.depth_func = 7 << 22;

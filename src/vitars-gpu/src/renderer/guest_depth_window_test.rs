@@ -20,23 +20,13 @@
 //! `VITARS_REQUIRE_VULKAN` requires one.
 
 use super::*;
+use super::tests::{at_addr, eligible};
 use crate::vulkan::oracle_fixtures::{
     draw, knob_read_lock, open_device, scene, textured_draw,
 };
 use crate::vulkan::{Device, GxmChainOutcome, GxmSceneRenderer};
-use vitars_platform::gpu::{GxmDraw, Texels};
+use vitars_platform::gpu::Texels;
 
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
-    let gxp = draw.gxp.as_mut().expect("gxp");
-    gxp.depth_write = false;
-    gxp.depth_func = 7 << 22;
-    draw
-}
-
-fn at_addr(mut shape: RenderScene, addr: u32) -> RenderScene {
-    shape.target.as_mut().expect("target").data_addr = addr;
-    shape
-}
 
 /// The plane writer: left half depth 0.5 and stencil
 /// 255, right half the cleared depth and stencil 0, on

@@ -79,7 +79,7 @@ use super::state::{
     compare_op, depth_test_needed, equations_used, judge_cull, primitive_has_faces, stencil_face,
     stencil_is_default,
 };
-use super::vertex::{FetchFormat, Refusal};
+use super::vertex::{FetchFormat, Refusal, refuse};
 use crate::vulkan::refusal::IneligibleReason;
 
 /// Pipelines held before a chain begin evicts the
@@ -99,10 +99,6 @@ pub const PIPELINE_CACHE_HARD_CAP: usize = 4096;
 /// quarters of it.
 pub fn eviction_count(len: usize, cap: usize) -> usize {
     if len >= cap { len - (cap - cap / 4) } else { 0 }
-}
-
-fn refuse(reason: IneligibleReason, detail: u64) -> Refusal {
-    Refusal { reason, detail }
 }
 
 /// One attribute as the packed row spells it: shader

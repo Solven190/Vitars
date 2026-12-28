@@ -69,7 +69,7 @@
 use vitars_platform::gpu::TexelSeam;
 
 use super::state::ColourKind;
-use super::vertex::Refusal;
+use super::vertex::{Refusal, refuse};
 use crate::vulkan::refusal::IneligibleReason;
 
 /// How one decoded texel seam uploads. Plain values: the
@@ -1328,10 +1328,6 @@ pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
 /// by name instead of growing the host allocation without
 /// bound, the geometry ring's budget spelled for textures.
 pub const STAGING_CAP: u64 = 512 * 1024 * 1024;
-
-fn refuse(reason: IneligibleReason, detail: u64) -> Refusal {
-    Refusal { reason, detail }
-}
 
 /// The sampler spelling of one guest address mode, or
 /// `None` past the guest's eight.

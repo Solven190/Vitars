@@ -11,18 +11,12 @@
 //! `VITARS_REQUIRE_VULKAN` requires one.
 
 use super::*;
+use super::tests::{at_addr, eligible};
 use crate::vulkan::oracle_fixtures::{draw, knob_read_lock, open_device, scene, textured_draw};
 use crate::vulkan::{Device, GxmChainOutcome, GxmSceneRenderer};
 use vitars_platform::gpu::{GuestMips, GxmDraw, GxmTexture, Texels};
 
 const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
-    let gxp = draw.gxp.as_mut().expect("gxp");
-    gxp.depth_write = false;
-    gxp.depth_func = 7 << 22;
-    draw
-}
 
 fn tex_mut(draw: &mut GxmDraw) -> &mut GxmTexture {
     &mut std::sync::Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex
@@ -39,11 +33,6 @@ fn vp(draw: &mut GxmDraw, x: f32, y: f32, width: f32, height: f32) {
     ];
     draw.viewport = viewport;
     draw.gxp.as_mut().expect("gxp").viewport = viewport;
-}
-
-fn at_addr(mut shape: RenderScene, addr: u32) -> RenderScene {
-    shape.target.as_mut().expect("target").data_addr = addr;
-    shape
 }
 
 /// The chain drawn on both renderers whole, every

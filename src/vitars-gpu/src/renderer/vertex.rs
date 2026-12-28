@@ -254,7 +254,7 @@ pub struct Refusal {
     pub detail: u64,
 }
 
-fn refuse(reason: IneligibleReason, detail: u64) -> Refusal {
+pub(super) fn refuse(reason: IneligibleReason, detail: u64) -> Refusal {
     Refusal { reason, detail }
 }
 

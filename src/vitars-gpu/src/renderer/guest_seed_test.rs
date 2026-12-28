@@ -21,23 +21,13 @@
 use super::super::present::Scaling;
 use vitars_platform::knobs::PresentFilter;
 use super::*;
+use super::tests::{at_addr, eligible};
 use crate::vulkan::oracle_fixtures::{
     dest_fragment, draw, knob_read_lock, open_device, scene, vertices_at,
 };
 use crate::vulkan::{Device, GxmChainOutcome, GxmSceneRenderer};
 use vitars_platform::gpu::{GxmDraw, RegionClip};
 
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
-    let gxp = draw.gxp.as_mut().expect("gxp");
-    gxp.depth_write = false;
-    gxp.depth_func = 7 << 22;
-    draw
-}
-
-fn at_addr(mut shape: RenderScene, addr: u32) -> RenderScene {
-    shape.target.as_mut().expect("target").data_addr = addr;
-    shape
-}
 
 fn blended(colour: [f32; 4]) -> GxmDraw {
     let mut draw = eligible(draw(colour));

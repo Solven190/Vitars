@@ -12,6 +12,7 @@
 //! requires one.
 
 use super::*;
+use super::tests::{at_addr, eligible};
 use crate::vulkan::oracle_fixtures::{
     dest_fragment, draw, dual_dest_fragment, knob_read_lock, modulate_dest_fragment, open_device,
     scene, textured_draw,
@@ -32,17 +33,6 @@ fn proven_pixels(device: &Device, shape: &RenderScene, clear: [f32; 4]) -> Vec<u
     }
 }
 
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
-    let gxp = draw.gxp.as_mut().expect("gxp");
-    gxp.depth_write = false;
-    gxp.depth_func = 7 << 22;
-    draw
-}
-
-fn at_addr(mut shape: RenderScene, addr: u32) -> RenderScene {
-    shape.target.as_mut().expect("target").data_addr = addr;
-    shape
-}
 
 /// One destination spelling over a red draw: the reader
 /// triangle covers the whole target, so its result

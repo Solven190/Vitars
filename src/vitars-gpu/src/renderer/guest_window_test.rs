@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use super::*;
+use super::tests::{at_addr, eligible};
 use crate::vulkan::oracle_fixtures::{
     draw, knob_read_lock, mem_fragment_program, mem_vertex_program, open_device, scene,
 };
@@ -28,17 +29,6 @@ fn proven_outcome(device: &Device, shape: &RenderScene, clear: [f32; 4]) -> GxmS
         .expect("window proven outcome")
 }
 
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
-    let gxp = draw.gxp.as_mut().expect("gxp");
-    gxp.depth_write = false;
-    gxp.depth_func = 7 << 22;
-    draw
-}
-
-fn at_addr(mut shape: RenderScene, addr: u32) -> RenderScene {
-    shape.target.as_mut().expect("target").data_addr = addr;
-    shape
-}
 
 /// The window bytes both oracle programs load: one green
 /// vec4 at the window base, zeroes past it, so the drawn

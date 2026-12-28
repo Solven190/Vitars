@@ -9,6 +9,7 @@
 //! requires one.
 
 use super::*;
+use super::tests::{at_addr, eligible};
 use crate::vulkan::oracle_fixtures::{
     colour_fragment, dest_fragment, dest_kill_fragment, draw, knob_read_lock, open_device,
     sampler_vertex_program, scene, textured_draw, vertices_at,
@@ -21,17 +22,6 @@ use super::super::present::{PresentRefusal, Scaling};
 use super::super::recorder::RecorderError;
 use super::super::transform::Orientation;
 
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
-    let gxp = draw.gxp.as_mut().expect("gxp");
-    gxp.depth_write = false;
-    gxp.depth_func = 7 << 22;
-    draw
-}
-
-fn at_addr(mut shape: RenderScene, addr: u32) -> RenderScene {
-    shape.target.as_mut().expect("target").data_addr = addr;
-    shape
-}
 
 fn blended(colour: [f32; 4]) -> GxmDraw {
     let mut draw = eligible(draw(colour));

@@ -50,12 +50,8 @@
 //! rather than buried.
 
 use super::state::{ColourKind, DepthFormat, LoadOp, StoreOp};
-use super::vertex::Refusal;
+use super::vertex::{Refusal, refuse};
 use crate::vulkan::refusal::IneligibleReason;
-
-fn refuse(reason: IneligibleReason, detail: u64) -> Refusal {
-    Refusal { reason, detail }
-}
 
 /// The anti-aliasing setting one run names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

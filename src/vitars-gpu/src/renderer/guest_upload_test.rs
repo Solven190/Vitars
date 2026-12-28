@@ -12,6 +12,7 @@
 //! `VITARS_REQUIRE_VULKAN` requires one.
 
 use super::*;
+use super::tests::eligible;
 use crate::vulkan::oracle_fixtures::{
     draw, knob_read_lock, open_device, scene, textured_draw,
 };
@@ -21,13 +22,6 @@ use crate::vulkan::{
 use vitars_platform::gpu::{GuestMips, GxmDraw, GxmTexture, Texels};
 
 const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-
-fn eligible(mut draw: GxmDraw) -> GxmDraw {
-    let gxp = draw.gxp.as_mut().expect("gxp");
-    gxp.depth_write = false;
-    gxp.depth_func = 7 << 22;
-    draw
-}
 
 fn tex_mut(draw: &mut GxmDraw) -> &mut GxmTexture {
     &mut std::sync::Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)
