@@ -927,15 +927,16 @@ impl Recorder {
                 .iter()
                 .chain(&draw.vertex_textures)
             {
-                if let Some(key) = texture.source
-                    && let Some(surface) = self
+                for key in texture.retained_keys() {
+                    if let Some(surface) = self
                         .guest_surfaces
                         .colour
                         .iter_mut()
                         .find(|surface| surface.key == key)
-                {
-                    surface.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-                    surface.last_used = sequence;
+                    {
+                        surface.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                        surface.last_used = sequence;
+                    }
                 }
             }
         }
@@ -1106,7 +1107,7 @@ impl Recorder {
                 draw.fragment_textures
                     .iter()
                     .chain(&draw.vertex_textures)
-                    .filter_map(|texture| texture.source)
+                    .flat_map(|texture| texture.retained_keys())
             })
             .collect();
         if !sampled.is_empty() {

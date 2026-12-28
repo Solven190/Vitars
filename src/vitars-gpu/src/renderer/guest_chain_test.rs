@@ -390,6 +390,10 @@ fn a_refused_chain_leaves_nothing_standing() {
         ),
         "refounded refused chain"
     );
+    // The recorded first pass aborted unsubmitted: the
+    // refused chain queued no submission at all.
+    assert_eq!(guest.guest_submissions(), 0, "refused chain submits nothing");
+    assert_eq!(guest.frames_held(), 0, "refused chain holds no slot");
 
     // Half green over the same target next: the red the
     // refused chain recorded stands on neither renderer,
@@ -398,6 +402,52 @@ fn a_refused_chain_leaves_nothing_standing() {
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
     let ours = guest.execute_chain(&chain, clear, 64).expect("after refusal");
     assert_same_targets(&ours, &proven, "after refusal");
+    assert_eq!(guest.guest_submissions(), 1, "one pass, one submission");
+}
+
+#[test]
+fn a_chain_submits_once_however_many_passes_it_carries() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 1.0, 1.0];
+
+    // Four passes composing and sampling across
+    // targets: one submission and one fence carry the
+    // whole chain, target for target with the proven
+    // chain, and no slot or graveyard stands after it.
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([0, 255, 0, 255].repeat(32));
+    }
+    let chain = vec![
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000),
+        at_addr(scene(vec![blended([0.0, 0.0, 1.0, 0.5])]), 0x1000),
+        at_addr(scene(vec![sample]), 0x8000),
+        at_addr(scene(vec![blended([0.0, 1.0, 0.0, 0.5])]), 0x8000),
+    ];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest.execute_chain(&chain, clear, 64).expect("four passes");
+    assert_same_targets(&ours, &proven, "four passes one submission");
+    assert_eq!(guest.guest_submissions(), 1, "four passes, one submission");
+    assert_eq!(guest.frames_held(), 0, "slot completes at the finish");
+    assert!(guest.summary().contains("submissions=1"), "{}", guest.summary());
+
+    // The same chain again reuses the pooled pairs'
+    // shapes and submits once more, pixels exact.
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest.execute_chain(&chain, clear, 64).expect("four passes again");
+    assert_same_targets(&ours, &proven, "four passes repeated");
+    assert_eq!(guest.guest_submissions(), 2, "second chain, second submission");
 }
 
 #[test]
@@ -1093,6 +1143,96 @@ fn a_window_texture_samples_inside_the_retained_surface() {
     assert!(
         guest.execute_chain(&chain, clear, 64).is_err(),
         "a window crossing the edge refuses whole"
+    );
+}
+
+#[test]
+fn a_window_over_two_retained_surfaces_samples_the_overlay() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // The first writer paints 8x4 red and green at
+    // 0x4000; the second paints 8x2 blue over its lower
+    // two guest rows at 0x4040. Both surfaces stand in
+    // record order, so a descriptor over them samples
+    // the overlay: the first surface where the second
+    // never wrote, the second where it did. The stale
+    // captured bytes are yellow and must never paint.
+    let writers = || {
+        let mut lower = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x4040);
+        lower.target.as_mut().expect("target").height = 2;
+        vec![
+            at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+            lower,
+        ]
+    };
+    let reader = |addr: u32, width: u32, height: u32| {
+        let mut sample = eligible(textured_draw(2, 0.125, 0.875));
+        let gxp = sample.gxp.as_mut().expect("gxp");
+        // Vary v over the quad so the top and bottom
+        // descriptor rows both stand in the picture.
+        let mut vertices = gxp.vertices.to_vec();
+        for (corner, v) in [0.125f32, 0.125, 0.875, 0.875].into_iter().enumerate() {
+            let at = corner * 32 + 20;
+            vertices[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        gxp.vertices = vertices.into();
+        let tex = &mut std::sync::Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = width;
+        tex.height = height;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat((width * height) as usize));
+        at_addr(scene(vec![sample]), 0x8000)
+    };
+
+    // A 4x4 window over the green half: green above,
+    // the later blue below, pixel-exact against the
+    // proven chain.
+    let mut chain = writers();
+    chain.push(reader(0x4010, 4, 4));
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("overlay chain");
+    assert_same_targets(&ours, &proven, "window over two surfaces");
+    let rows: Vec<[u8; 4]> = ours[2]
+        .rgba
+        .chunks_exact(32)
+        .map(|row| row[..4].try_into().expect("texel"))
+        .collect();
+    assert!(
+        rows.iter()
+            .all(|texel| *texel == [0, 255, 0, 255] || *texel == [0, 0, 255, 255])
+            && rows.contains(&[0, 255, 0, 255])
+            && rows.contains(&[0, 0, 255, 255]),
+        "overlay rows stand green and blue, never stale yellow: {rows:?}"
+    );
+
+    // The exact first surface with the second standing
+    // over its lower rows samples the overlay too,
+    // never the first surface whole and stale below.
+    let mut chain = writers();
+    chain.push(reader(0x4000, 8, 4));
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("exact overlay chain");
+    assert_same_targets(&ours, &proven, "exact surface under an overlay");
+
+    // A window running two rows past both surfaces
+    // names bytes no overlay covers, and refuses whole
+    // rather than sampling stale captured bytes there.
+    let mut chain = writers();
+    chain.push(reader(0x4010, 4, 6));
+    assert!(
+        guest.execute_chain(&chain, clear, 64).is_err(),
+        "a window past the overlay refuses whole"
     );
 }
 

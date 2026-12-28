@@ -66,6 +66,10 @@ pub enum ScenePhase {
     Render,
     /// Recording complete, waiting for submission.
     Ended,
+    /// One chain pass recorded whole into its own pair,
+    /// waiting for the chain's one submission; the next
+    /// pass may record beside it.
+    Recorded,
     /// Submitted; the slot fence now owns its lifetime.
     Submitted,
     /// Refused or failed before submission; nothing recorded
@@ -165,7 +169,10 @@ impl SceneRecorder {
 
     fn begin_in(&mut self, context: Option<SceneTransform>) -> Result<(), SceneRefusal> {
         match self.phase {
-            ScenePhase::Idle | ScenePhase::Submitted | ScenePhase::Abandoned => {
+            ScenePhase::Idle
+            | ScenePhase::Submitted
+            | ScenePhase::Abandoned
+            | ScenePhase::Recorded => {
                 self.phase = ScenePhase::Prerender;
                 self.context = context;
                 self.pass_open = false;
@@ -282,6 +289,40 @@ impl SceneRecorder {
         }
         self.phase = ScenePhase::Submitted;
         self.scenes_submitted += 1;
+        Ok(())
+    }
+
+    /// One chain pass stands recorded in its own pair:
+    /// the next pass records beside it, and the chain's
+    /// one submission submits every pair in guest order.
+    pub fn mark_recorded(&mut self) -> Result<(), SceneRefusal> {
+        if self.phase != ScenePhase::Ended {
+            return Err(SceneRefusal::WrongPhase);
+        }
+        self.phase = ScenePhase::Recorded;
+        Ok(())
+    }
+
+    /// The chain's one submission carried `passes`
+    /// recorded pairs behind its one fence.
+    pub fn mark_chain_submitted(&mut self, passes: u64) -> Result<(), SceneRefusal> {
+        if self.phase != ScenePhase::Recorded || passes == 0 {
+            return Err(SceneRefusal::WrongPhase);
+        }
+        self.phase = ScenePhase::Submitted;
+        self.scenes_submitted += passes;
+        Ok(())
+    }
+
+    /// A recorded chain refused or failed before its one
+    /// submission: nothing recorded will run.
+    pub fn abandon_recorded(&mut self, passes: u64) -> Result<(), SceneRefusal> {
+        if self.phase != ScenePhase::Recorded || passes == 0 {
+            return Err(SceneRefusal::WrongPhase);
+        }
+        self.phase = ScenePhase::Abandoned;
+        self.pass_open = false;
+        self.scenes_abandoned += passes;
         Ok(())
     }
 
@@ -423,6 +464,34 @@ mod tests {
         scene.abandon().expect("abandon before submit");
         assert_eq!(scene.scenes_abandoned(), 2);
         assert_eq!(scene.scenes_submitted(), 0);
+    }
+
+    #[test]
+    fn chain_passes_record_beside_each_other_then_submit_once() {
+        let mut scene = SceneRecorder::new();
+        for _ in 0..3 {
+            scene.begin().expect("pass begins beside recorded passes");
+            scene.finish_prerender().expect("render");
+            scene.begin_pass().expect("pass");
+            scene.note_draw().expect("draw");
+            scene.end_pass().expect("close");
+            scene.end_scene().expect("end");
+            scene.mark_recorded().expect("recorded for the chain");
+        }
+        assert_eq!(scene.scenes_submitted(), 0);
+        scene.mark_chain_submitted(3).expect("one submission");
+        assert_eq!(scene.scenes_submitted(), 3);
+        assert_eq!(scene.abandon_recorded(3), Err(SceneRefusal::WrongPhase));
+
+        // An aborted recorded chain counts its passes
+        // abandoned and submits none of them.
+        scene.begin().expect("next chain");
+        scene.finish_prerender().expect("render");
+        scene.end_scene().expect("end");
+        scene.mark_recorded().expect("recorded");
+        scene.abandon_recorded(1).expect("abort before submit");
+        assert_eq!(scene.scenes_abandoned(), 1);
+        assert_eq!(scene.scenes_submitted(), 3);
     }
 }
 

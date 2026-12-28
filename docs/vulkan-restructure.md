@@ -2373,3 +2373,82 @@ landed, and the swap gate header states the wired
 loop as it stands. Pure organisation: speed gain
 zero, download no, and no old file deleted before
 the swap gates pass.
+
+Chain passes batch into one submission landed next,
+behind the same knob, closing the structural gap the
+workload bench named. Every pass records into its own
+pooled command pair beside its siblings and commits
+its retained surfaces at record with retirements in
+the graveyard, so the next pass plans against the
+store the pass before it left standing exactly as
+when every pass fenced alone; the whole chain then
+submits once behind one fence under one frame slot,
+the rings rewinding only at its finish, and a pass
+refusing or failing anywhere aborts the recorded
+chain unsubmitted and invalidates every surface it
+named. The pipeline cache clears only where no
+recorded work names it, at a chain's open or a single
+scene's build, standing past its cap for one chain
+alone. A texture upload's failures past its image's
+creation destroy the image, its memory, view and
+staging whole, where a sampler failure leaked the
+image before. Pixel-exact on lavapipe against the
+proven chain across the chain tests, four passes
+composing and sampling submitting once by the summary
+count, and a refused second pass submitting nothing
+with the next chain blending on the clear alone. The
+same six-pass workload, lavapipe release, a hundred
+rounds: the deferred record segment the present head
+pays fell from 0.90ms a chain to 0.29-0.35ms, the
+per-pass fence waits gone from the serial path, while
+the deferred total in this bench - which finishes
+with no guest frame between, so the finish pays the
+whole chain's GPU work the record segment used to
+wait out pass by pass - read 1.13-1.29ms against
+proven 1.17-1.51ms in the same noisy runs and 1.00ms
+deferred before; host software Vulkan only, no phone
+frame cost reads from it, and the gain that matters
+is the serial head and the overlap the hold already
+had. Swap gate: 0 pass, 8 partial, 2 blocked. Speed
+gain zero on a phone until it runs there, download
+no.
+
+A window over several retained surfaces landed next,
+behind the same knob, generalising the single-surface
+window copy into the overlay reconstruction. A plain
+descriptor at the retained surfaces' own row pitch now
+judges every surface whose tight rows touch its tight
+rows - a surface meeting only pitch padding claims no
+sampled texel and stands aside - and copies each one's
+rectangle into the texture's own image in record order
+at a barrier between overlapping destinations, so the
+later surface overwrites the earlier exactly where it
+wrote the guest bytes; an exact surface standing under
+a later neighbour copies the overlay instead of binding
+its stale whole, and the exact spelling now also names
+the descriptor's row pitch, as the proven direct
+judgement does. The crops stand capped at 64, cover the
+descriptor whole or the scene refuses inexact, and a
+tight neighbour in another base format, at a differing
+pitch, wrapping past the pitch, or naming the scene's
+own target refuses whole named: that rest of the
+overlay, a retained depth plane, mixed plane injection
+and self-window servings remain owed. Pixel-exact on
+lavapipe against the proven chain for a 4x4 window over
+two surfaces - green above from the first, blue below
+from the second, the stale captured yellow never
+painting - for the exact first surface under the second,
+and refusing whole two rows past both; the window test
+refused inexact before this slice. Full vitars-gpu
+suite 843 passed, 87 ignored; Clippy vitars-gpu
+--all-targets clean with -D warnings. The same six-pass
+workload, lavapipe release, a hundred rounds: deferred
+0.95ms a chain with a 0.29ms record segment, proven
+1.38ms in the same run, host software Vulkan only.
+Organisation: renderer/ stands at 64 files and about
+62.2k lines including tests, zero empty, no file added
+or deleted by this slice; the old tree stands untouched
+until the swap, whose deletion the snapshot route
+cannot carry and phone proof still gates. Swap gate:
+0 pass, 8 partial, 2 blocked. Speed gain zero on a
+phone until it runs there, download no.

@@ -7,14 +7,14 @@
 //! harvest, graveyard flush - owed at the next head
 //! instead of stalling the present that submitted it.
 //!
-//! The shape, stated exactly. Intermediate passes
-//! record and fence one at a time, as they always
-//! have: each pass plans against the retained store
-//! the pass before it committed, and one command pair
-//! records them. The final pass is the tail the hold
-//! defers: where the gate allows, it submits without
-//! waiting, commits its retained surfaces at
-//! submission with retirements in the graveyard, and
+//! The shape, stated exactly. Every pass records into
+//! its own command pair beside its siblings and
+//! commits its retained surfaces at record with
+//! retirements in the graveyard, so each pass plans
+//! against the retained store the pass before it left
+//! standing, and the whole chain submits once behind
+//! one fence under one frame slot. Where the gate
+//! allows, that submission stands without waiting and
 //! hands back a [`GuestPendingChain`] carrying the
 //! flight, the targets named so far and the predicted
 //! final image at its committed generation. The
@@ -145,11 +145,12 @@ pub struct GuestPendingChain {
     pub(super) fence_generation: Option<u64>,
     pub(super) draws: u64,
     pub(super) readback_owed: bool,
-    /// The final pass named a depth writeback whose
-    /// copy queued in its submission: harvested and
-    /// counted at the finish, held back whole where
-    /// the device spelled no exact copy.
-    pub(super) depth_named: bool,
+    /// Each pass named a depth writeback whose copy
+    /// queued in the chain's one submission, in guest
+    /// order: harvested and counted at the finish, held
+    /// back whole where the device spelled no exact
+    /// copy.
+    pub(super) depth_named: Vec<bool>,
     pub(super) submitted: std::time::Instant,
     pub(super) record_elapsed: std::time::Duration,
 }

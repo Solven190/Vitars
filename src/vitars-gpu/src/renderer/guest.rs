@@ -43,8 +43,9 @@
 //! unit's LOD bias in its own clip-block lane, a texture
 //! naming an earlier retained colour surface exact
 //! sampling that surface's image in place, one naming a
-//! window inside a single such surface at its row pitch
-//! copying that rectangle out of it, and one
+//! window over retained surfaces at their row pitch
+//! copying the overlay of their rectangles out of them
+//! in record order, and one
 //! meeting a retained surface inexactly, a retained
 //! depth plane or the scene's own target refusing whole
 //! named. The
@@ -71,16 +72,19 @@
 //! submits it when the recorder's fence completes, and
 //! rewinds the rings only after that completion, so the
 //! slot lifecycle the finished renderer pipelines on is
-//! the one exercised here. A whole chain records in
-//! submission order under the same slot discipline a
-//! pass at a time, strict as the proven chain: exact
+//! the one exercised here. A whole chain records pass
+//! by pass into their own command pairs under one slot,
+//! each committing its retained surfaces at record, and
+//! submits once behind one fence, strict as the proven
+//! chain: exact
 //! empty passes skip, inexact ones and a drawn pass
 //! naming no address refuse as `ChainShape`, an
 //! intermediate image clears transparent black and the
 //! final drawn pass to the chain clear, and a refused
-//! chain hands nothing back and invalidates every
-//! surface it named. A deferrable chain's final pass
-//! submits without waiting and holds across the guest's
+//! chain hands nothing back, aborts its recorded
+//! passes unsubmitted and invalidates every surface it
+//! named. A deferrable chain's one submission stands
+//! without waiting and holds across the guest's
 //! next frame (`chain_finish`): its predicted final
 //! image presents queued behind it, the finish drains
 //! the fence and harvests the named readbacks at the
@@ -116,10 +120,14 @@ use super::msaa::{
     seed_refuses,
 };
 use super::recorder::{
-    GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestFlight, GuestScenePlan,
-    GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, Recorder, RecorderError,
+    GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTextureCrop,
+    GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_TEXTURE_CROPS, Recorder,
+    RecorderError, crops_cover,
 };
-use super::retained::{ColourKey, DepthKey, DepthSource, TargetFacts, resolve_depth};
+use super::retained::{
+    ColourKey, DepthKey, DepthSource, MAX_INTERVALS, TargetFacts, intervals_intersect,
+    resolve_depth, tight_intervals,
+};
 use super::shader::{
     BindingShape, DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling, guest_bindings,
 };
@@ -391,20 +399,6 @@ fn painted_region_small(scenes: &[RenderScene], data_addr: u32, cap_texels: u32)
     small(span(xo, xs), span(yo, ys))
 }
 
-/// One chain pass submitted: its readback bytes
-/// where it finished synchronously, or its flight,
-/// frame slot and fence generation where the final
-/// pass deferred its finish across the guest frame.
-struct SceneSubmission {
-    pixels: Vec<u8>,
-    depth_writeback: Option<GuestDepthWriteback>,
-    depth_named: bool,
-    flight: Option<GuestFlight>,
-    slot: Option<super::frame_ring::SlotId>,
-    fence_generation: Option<u64>,
-    draws: u64,
-}
-
 /// The guest recorder: the device-owning recorder beside
 /// the frame slots and the governed plan state one scene
 /// plans against. Constructed only behind the knob.
@@ -526,6 +520,12 @@ impl GuestRecorder {
         self.pending_chain
     }
 
+    /// Guest queue submissions behind the fence: one a
+    /// chain, however many passes it carried.
+    pub fn guest_submissions(&self) -> u64 {
+        self.recorder.guest_submissions()
+    }
+
     pub fn chains_deferred(&self) -> u64 {
         self.chains_deferred
     }
@@ -558,7 +558,7 @@ impl GuestRecorder {
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              pending={} deferred={} finished_deferred={} deferred_readback={} \
-             defer_refused={}/{} depth_writeback={} depth_held={} \
+             defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
              graveyard={} pool={} pool_created={} pool_reused={} \
              host_pool={} host_created={} host_reused={} finish_wait_ms={:.1} \
              modules={} module_hits={} pipelines={} frames_held={} \
@@ -578,6 +578,7 @@ impl GuestRecorder {
             self.defer_refused[1],
             self.depth_writebacks,
             self.depth_writeback_held,
+            self.recorder.guest_submissions(),
             self.recorder.guest_graveyard_held(),
             pool_held,
             pool_created,
@@ -812,24 +813,29 @@ impl GuestRecorder {
     /// returns a drawn pass, bytes and final image named
     /// as [`GuestChainTarget`] spells: a plain final
     /// pass reads nothing back and hands back its final
-    /// GPU image to present in place. Intermediate
-    /// passes record and fence one at a time; the final
-    /// pass submits behind its fence without waiting
-    /// where the deferral gate allows, committing its
-    /// surfaces at submission with retirements in the
-    /// graveyard, so the caller presents the predicted
-    /// final image queued behind it and finishes the
-    /// chain at the next head, across the guest frame
-    /// between. Depth planes a pass owes queue their
-    /// copies in that pass and harvest at the finish,
-    /// so owing one never refuses the hold. A chain the
-    /// gate refuses - final not presentable, or the
-    /// commit could evict past the retained cap -
-    /// finishes
-    /// synchronously at submission, and its pending
-    /// value names the family. One unfinished chain at
-    /// a time, and nothing here is reachable without
-    /// the knob.
+    /// GPU image to present in place. Every pass records
+    /// into its own command pair and commits its
+    /// retained surfaces at record with retirements in
+    /// the graveyard, so the next pass plans against the
+    /// store the pass before it left standing, and the
+    /// whole chain submits once behind one fence under
+    /// one frame slot, the rings rewinding only at its
+    /// finish. Where the deferral gate allows, that
+    /// submission stands without waiting, so the caller
+    /// presents the predicted final image queued behind
+    /// it and finishes the chain at the next head,
+    /// across the guest frame between. Depth planes a
+    /// pass owes queue their copies in that pass and
+    /// harvest at the finish, so owing one never refuses
+    /// the hold. A chain the gate refuses - final not
+    /// presentable, or the commit could evict past the
+    /// retained cap - finishes synchronously at
+    /// submission, and its pending value names the
+    /// family. A pass refusing or failing anywhere
+    /// aborts the recorded chain unsubmitted and
+    /// invalidates every surface it named. One
+    /// unfinished chain at a time, and nothing here is
+    /// reachable without the knob.
     pub fn submit_chain(
         &mut self,
         scenes: &[RenderScene],
@@ -908,11 +914,33 @@ impl GuestRecorder {
                     .saturating_mul(4)
             })
             .fold(0u64, u64::saturating_add);
+        // One frame slot and one submission carry the
+        // whole chain: the slot submits with it and
+        // completes at its finish, and the rings rewind
+        // only there, so no placement a recorded pass
+        // names is reused under a sibling pass.
+        let Some(slot) = self.frames.acquire() else {
+            for scene in scenes {
+                self.invalidate_scene(scene);
+            }
+            self.chains_refused += 1;
+            return Err(unsupported("every frame slot is held"));
+        };
+        let mut recording = match self.recorder.begin_guest_chain() {
+            Ok(recording) => recording,
+            Err(why) => {
+                self.frames.abandon(slot);
+                for scene in scenes {
+                    self.invalidate_scene(scene);
+                }
+                self.chains_refused += 1;
+                return Err(why.into());
+            }
+        };
         let mut targets: Vec<GuestChainTarget> = Vec::new();
-        let mut flight: Option<GuestFlight> = None;
-        let mut flight_slot = None;
-        let mut flight_fence = None;
-        let mut flight_draws = 0u64;
+        let mut depth_named: Vec<bool> = Vec::new();
+        let mut readback_owed = false;
+        let mut draws_total = 0u64;
         let mut defer_refusal: Option<DeferRefusal> = None;
         for (at, scene) in scenes.iter().enumerate() {
             if !drawn[at] {
@@ -994,7 +1022,7 @@ impl GuestRecorder {
             // The hold is judged whole before the final
             // pass records, against the retained store
             // the intermediate passes left standing.
-            let defer = if at == final_drawn {
+            if at == final_drawn {
                 defer_refusal = judge_deferral(
                     presentable,
                     presentable,
@@ -1002,180 +1030,223 @@ impl GuestRecorder {
                     record_bytes,
                     DEFAULT_CAP_BYTES,
                 );
-                defer_refusal.is_none()
-            } else {
-                false
+            }
+            let depth_writeback = depth_plans.plans[at];
+            let planned = self
+                .plan_scene(scene, scene_clear, true, depth_writeback)
+                .and_then(|plan| {
+                    for _ in &plan.draws {
+                        self.frames.note_allocation(slot);
+                    }
+                    draws_total += plan.draws.len() as u64;
+                    self.recorder
+                        .record_guest_chain_pass(&mut recording, plan, named)
+                        .map_err(GuestError::from)
+                });
+            if let Err(why) = planned {
+                // The chain is strict: recorded passes
+                // abort unsubmitted and leave nothing
+                // standing, because the fallback writer
+                // redraws the whole frame over their
+                // surfaces.
+                self.recorder.abort_guest_chain(recording);
+                self.frames.abandon(slot);
+                self.geometry.rewind();
+                self.staging.rewind();
+                self.uniforms.rewind();
+                for scene in scenes {
+                    self.invalidate_scene(scene);
+                }
+                self.scenes_refused += 1;
+                self.chains_refused += 1;
+                return Err(why);
+            }
+            let Some(target) = target else {
+                self.recorder.abort_guest_chain(recording);
+                self.frames.abandon(slot);
+                self.geometry.rewind();
+                self.staging.rewind();
+                self.uniforms.rewind();
+                for scene in scenes {
+                    self.invalidate_scene(scene);
+                }
+                self.chains_refused += 1;
+                return Err(unsupported("drawn pass has no colour target"));
             };
-            match self.submit_scene_in(
-                scene,
-                scene_clear,
-                true,
-                named,
-                defer,
-                depth_plans.plans[at],
-            ) {
-                Ok(submission) => {
-                    let pixels = submission.pixels;
-                    let depth_writeback = submission.depth_writeback;
-                    if submission.flight.is_none() && submission.depth_named {
-                        // A synchronous pass harvested at
-                        // its own finish: counted here,
-                        // held back whole where the device
-                        // spelled no exact copy.
-                        if depth_writeback.is_some() {
-                            self.depth_writebacks += 1;
-                        } else {
-                            self.depth_writeback_held += 1;
-                        }
-                    }
-                    if submission.flight.is_some() {
-                        flight = submission.flight;
-                        flight_slot = submission.slot;
-                        flight_fence = submission.fence_generation;
-                        flight_draws = submission.draws;
-                    }
-                    let Some(target) = target else {
+            let final_image = if presentable {
+                let (stored_width, stored_height) =
+                    grid.expect("a presentable final names its stored extent");
+                let image = GuestFinalImage {
+                    data_addr: target.data_addr,
+                    width: target.width,
+                    height: target.height,
+                    stored_width,
+                    stored_height,
+                    stride_px: target.stride_px,
+                    format: target.format,
+                    gamma: target.gamma,
+                    generation: 0,
+                };
+                match self.recorder.guest_final_generation(image.key()) {
+                    Some(generation) => Some(GuestFinalImage {
+                        generation,
+                        ..image
+                    }),
+                    None => {
+                        // The predicted image does not
+                        // stand: abort the recorded chain
+                        // unsubmitted, then refuse whole
+                        // as a refused chain.
+                        self.recorder.abort_guest_chain(recording);
+                        self.frames.abandon(slot);
+                        self.geometry.rewind();
+                        self.staging.rewind();
+                        self.uniforms.rewind();
                         for scene in scenes {
                             self.invalidate_scene(scene);
                         }
                         self.chains_refused += 1;
-                        return Err(unsupported("drawn pass has no colour target"));
-                    };
-                    let final_image = if presentable {
-                        let (stored_width, stored_height) =
-                            grid.expect("a presentable final names its stored extent");
-                        let image = GuestFinalImage {
-                            data_addr: target.data_addr,
-                            width: target.width,
-                            height: target.height,
-                            stored_width,
-                            stored_height,
-                            stride_px: target.stride_px,
-                            format: target.format,
-                            gamma: target.gamma,
-                            generation: 0,
-                        };
-                        match self.recorder.guest_final_generation(image.key()) {
-                            Some(generation) => Some(GuestFinalImage {
-                                generation,
-                                ..image
-                            }),
-                            None => {
-                                // The predicted image does
-                                // not stand: drain the
-                                // flight before anything it
-                                // named retires, then refuse
-                                // whole as a refused chain.
-                                if let Some(flight) = flight.take() {
-                                    let _ = self.recorder.finish_guest(flight);
-                                    if let (Some(slot), Some(fence)) =
-                                        (flight_slot, flight_fence)
-                                    {
-                                        assert!(self.frames.complete(fence));
-                                        assert!(self.frames.may_rewind(slot));
-                                    }
-                                    self.geometry.rewind();
-                                    self.staging.rewind();
-                                    self.uniforms.rewind();
-                                }
-                                for scene in scenes {
-                                    self.invalidate_scene(scene);
-                                }
-                                self.chains_refused += 1;
-                                return Err(GuestError::Recorder(
-                                    RecorderError::PresentRefused(
-                                        super::present::PresentRefusal::FinalImageGone,
-                                    ),
-                                ));
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    targets.push(GuestChainTarget {
-                        data_addr: target.data_addr,
-                        width: target.width,
-                        height: target.height,
-                        stride_px: target.stride_px,
-                        format: target.format,
-                        gamma: target.gamma,
-                        raw_msaa,
-                        rgba: pixels,
-                        depth_writeback: depth_writeback.into_iter().collect(),
-                        final_image,
-                    });
-                }
-                Err(why) => {
-                    // The chain is strict: passes already
-                    // recorded leave nothing standing,
-                    // because the fallback writer redraws
-                    // the whole frame over their surfaces.
-                    for scene in scenes {
-                        self.invalidate_scene(scene);
+                        return Err(GuestError::Recorder(RecorderError::PresentRefused(
+                            super::present::PresentRefusal::FinalImageGone,
+                        )));
                     }
-                    self.chains_refused += 1;
-                    return Err(why);
                 }
-            }
+            } else {
+                None
+            };
+            readback_owed |= named || depth_writeback.is_some();
+            depth_named.push(depth_writeback.is_some());
+            targets.push(GuestChainTarget {
+                data_addr: target.data_addr,
+                width: target.width,
+                height: target.height,
+                stride_px: target.stride_px,
+                format: target.format,
+                gamma: target.gamma,
+                raw_msaa,
+                rgba: Vec::new(),
+                depth_writeback: Vec::new(),
+                final_image,
+            });
         }
         self.depth_writeback_held += depth_plans.held_back;
-        let depth_named = depth_plans.plans[final_drawn].is_some();
-        let readback_owed = targets
-            .iter()
-            .any(|target| !target.rgba.is_empty() || !target.depth_writeback.is_empty())
-            || (flight.is_some() && depth_named);
-        let predicted = if flight.is_some() {
-            targets.last().and_then(|target| target.final_image)
-        } else {
-            None
+        // The one submission: every recorded pair in
+        // guest order behind the one fence.
+        let flight = match self.recorder.submit_guest_chain(recording) {
+            Ok(flight) => flight,
+            Err(why) => {
+                self.frames.abandon(slot);
+                self.geometry.rewind();
+                self.staging.rewind();
+                self.uniforms.rewind();
+                for scene in scenes {
+                    self.invalidate_scene(scene);
+                }
+                self.chains_refused += 1;
+                return Err(why.into());
+            }
         };
+        let fence = self.frames.submit(slot).expect("recording slot submits");
+        let metas: Vec<ChainSceneMeta> = scenes.iter().map(Self::scene_meta).collect();
         match defer_refusal {
-            Some(refusal) => self.defer_refused[refusal.index()] += 1,
             None => {
                 self.pending_chain = true;
                 self.chains_deferred += 1;
                 if readback_owed {
                     self.chains_deferred_readback += 1;
                 }
+                let predicted = targets.last().and_then(|target| target.final_image);
+                Ok(GuestPendingChain {
+                    targets,
+                    flight: Some(flight),
+                    refusal: None,
+                    predicted,
+                    metas,
+                    slot: Some(slot),
+                    fence_generation: Some(fence),
+                    draws: draws_total,
+                    readback_owed,
+                    depth_named,
+                    submitted,
+                    record_elapsed: submitted.elapsed(),
+                })
+            }
+            Some(refusal) => {
+                self.defer_refused[refusal.index()] += 1;
+                // The gate refused the hold, so the chain
+                // finishes synchronously at submission and
+                // its pending value carries the harvested
+                // targets whole.
+                let mut pending = GuestPendingChain {
+                    targets,
+                    flight: Some(flight),
+                    refusal: Some(refusal),
+                    predicted: None,
+                    metas,
+                    slot: Some(slot),
+                    fence_generation: Some(fence),
+                    draws: draws_total,
+                    readback_owed,
+                    depth_named,
+                    submitted,
+                    record_elapsed: submitted.elapsed(),
+                };
+                let targets = self.finish_chain_inner(&mut pending)?;
+                Ok(GuestPendingChain {
+                    targets,
+                    flight: None,
+                    refusal: Some(refusal),
+                    predicted: None,
+                    metas: pending.metas,
+                    slot: None,
+                    fence_generation: None,
+                    draws: draws_total,
+                    readback_owed,
+                    depth_named: pending.depth_named,
+                    submitted,
+                    record_elapsed: pending.record_elapsed,
+                })
             }
         }
-        Ok(GuestPendingChain {
-            targets,
-            flight,
-            refusal: defer_refusal,
-            predicted,
-            metas: scenes.iter().map(Self::scene_meta).collect(),
-            slot: flight_slot,
-            fence_generation: flight_fence,
-            draws: flight_draws,
-            readback_owed,
-            depth_named,
-            submitted,
-            record_elapsed: submitted.elapsed(),
-        })
     }
 
-    /// Finish one submitted chain: drain its fence,
-    /// harvest the readback bytes its submission
-    /// queued, flush the graveyard and hand its
+    /// Finish one submitted chain: drain its one fence,
+    /// harvest the readback bytes its submission queued
+    /// pass by pass, flush the graveyard and hand its
     /// targets back whole. `deferred` states whether
     /// the caller held the chain across a guest frame,
-    /// for the summary counts. A chain the gate
-    /// refused already finished at submission, so its
-    /// finish hands the targets back at once. A drain
-    /// failure invalidates the chain's surfaces whole,
-    /// as a synchronous failure always has: another
-    /// writer draws that frame instead, and no target
-    /// is handed back.
+    /// for the summary counts. A chain the gate refused
+    /// already finished at submission, so its finish
+    /// hands the targets back at once. A drain failure
+    /// invalidates the chain's surfaces whole, as a
+    /// synchronous failure always has: another writer
+    /// draws that frame instead, and no target is
+    /// handed back.
     pub fn finish_chain(
         &mut self,
         mut pending: GuestPendingChain,
         deferred: bool,
     ) -> Result<Vec<GuestChainTarget>, GuestError> {
-        let Some(flight) = pending.flight.take() else {
+        if pending.flight.is_none() {
             self.chains_recorded += 1;
             return Ok(pending.targets);
-        };
+        }
+        let targets = self.finish_chain_inner(&mut pending)?;
+        self.chains_recorded += 1;
+        if deferred {
+            self.chains_finished_deferred += 1;
+        }
+        Ok(targets)
+    }
+
+    /// Drain one standing flight and harvest its
+    /// targets, without the chain counts the caller's
+    /// finish owns.
+    fn finish_chain_inner(
+        &mut self,
+        pending: &mut GuestPendingChain,
+    ) -> Result<Vec<GuestChainTarget>, GuestError> {
+        let flight = pending.flight.take().expect("standing flight finishes");
         let outcome = self.recorder.finish_guest(flight);
         self.pending_chain = false;
         if let (Some(slot), Some(fence)) = (pending.slot, pending.fence_generation) {
@@ -1186,51 +1257,50 @@ impl GuestRecorder {
         self.staging.rewind();
         self.uniforms.rewind();
         match outcome {
-            Ok((pixels, depth, wait)) => {
+            Ok((harvested, wait)) => {
                 self.finish_wait_total += wait;
-                self.scenes_recorded += 1;
+                self.scenes_recorded += pending.targets.len() as u64;
                 self.draws_recorded += pending.draws;
-                if pending.depth_named {
-                    if depth.is_some() {
-                        self.depth_writebacks += 1;
-                    } else {
-                        self.depth_writeback_held += 1;
-                    }
-                }
-                if let Some(last) = pending.targets.last_mut() {
-                    last.depth_writeback = depth.into_iter().collect();
-                    // The final pass named no readback
-                    // where it presented in place, so
-                    // these bytes stand empty beside its
-                    // final image; where bytes were
-                    // named, they harvest here exact.
-                    if last.rgba.is_empty() {
-                        last.rgba = pixels;
-                    }
-                    if let Some(image) = last.final_image
-                        && self.recorder.guest_final_generation(image.key())
-                            != Some(image.generation)
-                    {
-                        // The surface moved under the
-                        // hold, which the exclusion
-                        // forbids: refuse whole rather
-                        // than hand back another
-                        // picture's identity.
-                        let _ = self.wait_presented();
-                        for meta in &pending.metas {
-                            self.invalidate_meta(*meta);
+                for ((target, named), (pixels, depth)) in pending
+                    .targets
+                    .iter_mut()
+                    .zip(&pending.depth_named)
+                    .zip(harvested)
+                {
+                    if *named {
+                        if depth.is_some() {
+                            self.depth_writebacks += 1;
+                        } else {
+                            self.depth_writeback_held += 1;
                         }
-                        self.chains_refused += 1;
-                        return Err(GuestError::Recorder(RecorderError::PresentRefused(
-                            super::present::PresentRefusal::FinalImageGone,
-                        )));
+                    }
+                    target.depth_writeback = depth.into_iter().collect();
+                    // A pass that named no readback stands
+                    // empty beside its retained image;
+                    // where bytes were named, they harvest
+                    // here exact.
+                    if target.rgba.is_empty() {
+                        target.rgba = pixels;
                     }
                 }
-                self.chains_recorded += 1;
-                if deferred {
-                    self.chains_finished_deferred += 1;
+                if let Some(image) = pending.targets.last().and_then(|target| target.final_image)
+                    && self.recorder.guest_final_generation(image.key())
+                        != Some(image.generation)
+                {
+                    // The surface moved under the hold,
+                    // which the exclusion forbids: refuse
+                    // whole rather than hand back another
+                    // picture's identity.
+                    let _ = self.wait_presented();
+                    for meta in &pending.metas {
+                        self.invalidate_meta(*meta);
+                    }
+                    self.chains_refused += 1;
+                    return Err(GuestError::Recorder(RecorderError::PresentRefused(
+                        super::present::PresentRefusal::FinalImageGone,
+                    )));
                 }
-                Ok(pending.targets)
+                Ok(std::mem::take(&mut pending.targets))
             }
             Err(why) => {
                 // The present queued behind this chain
@@ -1269,34 +1339,28 @@ impl GuestRecorder {
         in_chain: bool,
         readback: bool,
     ) -> Result<Vec<u8>, GuestError> {
-        Ok(self
-            .submit_scene_in(scene, clear, in_chain, readback, false, None)?
-            .pixels)
+        self.submit_scene_in(scene, clear, in_chain, readback)
     }
 
     /// Plan one scene whole and submit it under a
-    /// frame slot. Synchronously, the fence drains
+    /// frame slot, synchronously: the fence drains
     /// here, the slot completes and the rings rewind.
-    /// Deferred - a chain's final pass under the gate -
-    /// the flight, slot and ring placements stand
-    /// until the chain finish drains them, and the
-    /// scene counts then, not now.
+    /// A chain records its passes beside each other
+    /// and submits once instead (`submit_chain`).
     fn submit_scene_in(
         &mut self,
         scene: &RenderScene,
         clear: [f32; 4],
         in_chain: bool,
         readback: bool,
-        defer: bool,
-        depth_writeback: Option<DepthWriteback>,
-    ) -> Result<SceneSubmission, GuestError> {
+    ) -> Result<Vec<u8>, GuestError> {
         // A refused plan invalidates its ranges and a
         // recorded pass overwrites or samples retained
         // images: the previous present's fence waits
         // before either, so nothing it sampled dies or
         // changes under it.
         self.wait_presented()?;
-        let plan = match self.plan_scene(scene, clear, in_chain, depth_writeback) {
+        let plan = match self.plan_scene(scene, clear, in_chain, None) {
             Ok(plan) => plan,
             Err(why) => {
                 // Placements a refused plan made rewind with
@@ -1329,37 +1393,13 @@ impl GuestRecorder {
             self.frames.note_allocation(slot);
         }
         let draws = plan.draws.len() as u64;
-        if defer {
-            return match self.recorder.submit_guest(plan, readback, true) {
-                Ok(flight) => {
-                    let fence = self.frames.submit(slot).expect("recording slot submits");
-                    Ok(SceneSubmission {
-                        pixels: Vec::new(),
-                        depth_writeback: None,
-                        depth_named: depth_writeback.is_some(),
-                        flight: Some(flight),
-                        slot: Some(slot),
-                        fence_generation: Some(fence),
-                        draws,
-                    })
-                }
-                Err(why) => {
-                    self.frames.abandon(slot);
-                    self.geometry.rewind();
-                    self.staging.rewind();
-                    self.uniforms.rewind();
-                    self.scenes_refused += 1;
-                    Err(why.into())
-                }
-            };
-        }
         let outcome = self.recorder.submit_guest(plan, readback, false).and_then(|flight| {
             self.recorder
                 .finish_guest(flight)
-                .map(|(pixels, depth, _wait)| (pixels, depth))
+                .map(|(mut harvested, _wait)| harvested.remove(0))
         });
         match outcome {
-            Ok((pixels, depth)) => {
+            Ok((pixels, _depth)) => {
                 // The recorder waited its fence, so the slot
                 // submits and completes in one step and the
                 // rings rewind only now.
@@ -1371,15 +1411,7 @@ impl GuestRecorder {
                 self.uniforms.rewind();
                 self.scenes_recorded += 1;
                 self.draws_recorded += draws;
-                Ok(SceneSubmission {
-                    pixels,
-                    depth_writeback: depth,
-                    depth_named: depth_writeback.is_some(),
-                    flight: None,
-                    slot: None,
-                    fence_generation: None,
-                    draws,
-                })
+                Ok(pixels)
             }
             Err(why) => {
                 self.frames.abandon(slot);
@@ -1982,19 +2014,22 @@ impl GuestRecorder {
         // In a chain, a texture naming an earlier
         // retained colour surface exact - address, extent,
         // tight pitch, plain format - samples that
-        // surface's image, and one naming a window inside
-        // a single such surface at that surface's own row
-        // pitch copies the window out of it; either way
-        // the stale captured bytes behind it never paint.
-        // One meeting a retained surface any other way, or
-        // a retained depth plane, or this scene's own
-        // target, reads pixels no upload spells and
-        // refuses whole named rather than guessing: the
-        // overlay of several surfaces, plane conversion,
-        // mixed and self-window servings are later slices.
-        // The guest span a pitched window names runs past
-        // its tight texels, so the meeting judgement
-        // prices the span, not the tight byte count.
+        // surface's image, and one naming a window over
+        // retained surfaces at their row pitch copies the
+        // overlay of their rectangles out of them in
+        // record order, the later surface overwriting the
+        // earlier where they overlap, as it overwrote the
+        // guest bytes; either way the stale captured bytes
+        // behind it never paint. One meeting a retained
+        // surface any other way, or a retained depth
+        // plane, or this scene's own target, reads pixels
+        // no upload spells and refuses whole named rather
+        // than guessing: another base format over a
+        // retained surface, a differing row pitch, plane
+        // conversion, mixed and self-window servings are
+        // later slices. The guest span a pitched window
+        // names runs past its tight texels, so the meeting
+        // judgement prices the span, not the tight count.
         let span = if tex.height == 0 {
             0
         } else {
@@ -2010,78 +2045,144 @@ impl GuestRecorder {
             // substitution is the chain's judgement.
             Vec::new()
         };
-        let source = meeting.iter().copied().find(|key| {
-            key.addr == tex.data_addr
+        // The plain RGBA8 spelling binds or copies the
+        // retained texels whole, its four-lane selector
+        // routing the view's components; another base
+        // format reads the surface converted, which is
+        // the serving still owed.
+        let plain = tex.base_format == 0x0c && tex.swizzle <= 3;
+        let exact = meeting.iter().copied().find(|key| {
+            plain
+                && key.addr == tex.data_addr
                 && key.width == tex.width
                 && key.height == tex.height
                 && key.stride_px == tex.width
+                && tex.row_bytes == key.stride_px * 4
                 && key.format == 0
                 && !key.gamma
-                // The plain RGBA8 spelling binds the
-                // retained view whole, its four-lane
-                // selector routing the view's components;
-                // another base format reads the surface
-                // converted, which is the overlay serving
-                // still owed.
-                && tex.base_format == 0x0c
-                && tex.swizzle <= 3
         });
-        if source == Some(own) {
+        if exact == Some(own) {
             return Err(unsupported("texture samples the scene's own target"));
         }
-        // A window inside one retained surface: plain
-        // format both sides, the descriptor at the
-        // surface's row pitch, its rectangle whole inside
-        // the surface's tight extent. Several surfaces
-        // meeting the window is the overlay judgement,
-        // still owed, and refuses inexact below.
-        let window = if source.is_none() && meeting.len() == 1 {
-            let key = meeting[0];
-            match tex.data_addr.checked_sub(key.addr) {
-                Some(offset)
-                    if key != own
-                        && key.format == 0
-                        && !key.gamma
-                        && tex.base_format == 0x0c
-                        && tex.swizzle <= 3
-                        && offset % 4 == 0
-                        && key.stride_px != 0
-                        && tex.row_bytes == key.stride_px * 4 =>
-                {
-                    let at = offset / 4;
-                    let (dx, dy) = (at % key.stride_px, at / key.stride_px);
-                    (dx.checked_add(tex.width).is_some_and(|end| end <= key.width)
-                        && dy
-                            .checked_add(tex.height)
-                            .is_some_and(|end| end <= key.height))
-                    .then_some((key, (dx, dy)))
-                }
-                _ => None,
-            }
-        } else {
+        // The overlay crops, where every surface whose
+        // tight rows touch the descriptor's spells a
+        // rectangle at the descriptor's row pitch: plain
+        // format both sides, texel-aligned addresses, no
+        // row wrapping past the pitch into the next. A
+        // surface meeting only pitch padding claims no
+        // sampled texel and stands aside; one touching
+        // tight rows any other way makes the overlay
+        // unspellable whole, never half-copied.
+        let crops = if meeting.is_empty() || !plain {
             None
+        } else if exact.is_some() && meeting.len() == 1 {
+            // The exact surface alone: no neighbour
+            // stands over it, so no overlay judgement.
+            Some(Vec::new())
+        } else {
+            let rows: Vec<(u128, u128, u32)> = (0..tex.height)
+                .map(|y| {
+                    let start =
+                        u128::from(tex.data_addr) + u128::from(y) * u128::from(tex.row_bytes);
+                    (start, start + u128::from(tex.width) * 4, y)
+                })
+                .collect();
+            let (lo, hi) = (
+                rows.first().map_or(0, |row| row.0),
+                rows.last().map_or(0, |row| row.1),
+            );
+            let mut judged: Option<Vec<GuestTextureCrop>> = Some(Vec::new());
+            for key in &meeting {
+                let mut budget = MAX_INTERVALS;
+                let Some(tight) = tight_intervals(key, None, lo, hi, &mut budget) else {
+                    judged = None;
+                    break;
+                };
+                if !intervals_intersect(&tight, &rows) {
+                    continue;
+                }
+                if *key == own {
+                    return Err(unsupported("texture samples the scene's own target"));
+                }
+                let pitch = tex.row_bytes / 4;
+                let offset = (i64::from(tex.data_addr) - i64::from(key.addr)) / 4;
+                let (dx, dy) = if pitch == 0 {
+                    (0, 0)
+                } else {
+                    (
+                        offset.rem_euclid(i64::from(pitch)),
+                        offset.div_euclid(i64::from(pitch)),
+                    )
+                };
+                let spellable = key.format == 0
+                    && !key.gamma
+                    && tex.data_addr.is_multiple_of(4)
+                    && key.addr.is_multiple_of(4)
+                    && tex.row_bytes.is_multiple_of(4)
+                    && tex.row_bytes >= tex.width * 4
+                    && key.stride_px == pitch
+                    && dx + i64::from(tex.width) <= i64::from(pitch);
+                if !spellable {
+                    judged = None;
+                    break;
+                }
+                // The rectangle where the descriptor's
+                // extent, translated into the surface,
+                // meets the surface's tight extent.
+                let x0 = dx.max(0);
+                let x1 = (dx + i64::from(tex.width)).min(i64::from(key.width));
+                let y0 = dy.max(0);
+                let y1 = (dy + i64::from(tex.height)).min(i64::from(key.height));
+                if x1 <= x0 || y1 <= y0 {
+                    // Tight rows touch but no rectangle
+                    // spells them: unspellable whole.
+                    judged = None;
+                    break;
+                }
+                let crops = judged.as_mut().expect("judging");
+                crops.push(GuestTextureCrop {
+                    key: *key,
+                    src_x: x0 as u32,
+                    src_y: y0 as u32,
+                    dst_x: (x0 - dx) as u32,
+                    dst_y: (y0 - dy) as u32,
+                    width: (x1 - x0) as u32,
+                    height: (y1 - y0) as u32,
+                });
+                if crops.len() > MAX_TEXTURE_CROPS {
+                    judged = None;
+                    break;
+                }
+            }
+            judged
         };
-        let (source, window) = match window {
-            Some((key, at)) => (Some(key), Some(at)),
-            None => (source, None),
+        // An exact surface with no other tight neighbour
+        // binds in place; an overlay covering the whole
+        // descriptor copies out, the exact surface under
+        // a later neighbour included, never binding the
+        // stale whole. Anything else meeting a surface
+        // refuses inexact rather than painting stale.
+        let (source, crops) = match (exact, crops) {
+            (Some(key), Some(crops)) if crops.len() <= 1 => (Some(key), Vec::new()),
+            (_, Some(crops)) if crops_cover(tex.width, tex.height, &crops) => (None, crops),
+            _ if meeting.is_empty() => (None, Vec::new()),
+            _ => {
+                return Err(unsupported("texture meets a retained surface inexactly"));
+            }
         };
-        if source.is_none() && !meeting.is_empty() {
-            return Err(unsupported(
-                "texture meets a retained surface inexactly",
-            ));
-        }
+        let retained = source.is_some() || !crops.is_empty();
         if in_chain
-            && source.is_none()
+            && !retained
             && self
                 .recorder
                 .guest_range_meets_retained_depth(tex.data_addr, span)
         {
             return Err(unsupported("texture samples a retained depth plane"));
         }
-        if source.is_none() && tex.row_bytes != tex.width * 4 {
+        if !retained && tex.row_bytes != tex.width * 4 {
             return Err(unsupported("texture rows are not tight"));
         }
-        if source.is_none() {
+        if !retained {
             self.staging
                 .place(shape.expected_bytes, 4)
                 .map_err(|refusal| GuestError::Refused {
@@ -2092,15 +2193,15 @@ impl GuestRecorder {
         Ok(GuestTexturePlan {
             width: tex.width,
             height: tex.height,
-            texels: if source.is_some() {
+            texels: if retained {
                 Vec::new()
             } else {
                 tex.rgba.to_vec()
             },
             sampler: judge_sampler(&descriptor, shape.levels, true, 1),
             source,
-            window,
-            swizzle: if source.is_some() { tex.swizzle } else { 0 },
+            crops,
+            swizzle: if retained { tex.swizzle } else { 0 },
         })
     }
 

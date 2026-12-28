@@ -44,12 +44,15 @@
 //! state word creation bakes, so a repeated scene rebinds
 //! instead of rebuilding; descriptor sets, uniform buffers
 //! and geometry are per-scene and die after the fence, as
-//! the spelled-shape path's objects do. One scene in
-//! flight is still the honest shape: a chain's final pass
-//! may stand submitted across a guest frame, its flight
-//! owning the command pair, fence and per-scene objects
-//! until the finish drains them, and the frame slot in
-//! `guest` governs that submission.
+//! the spelled-shape path's objects do. One submission
+//! in flight is still the honest shape: a chain records
+//! every pass into its own pooled command pair,
+//! committing retained surfaces at record with
+//! retirements in the graveyard, and submits once
+//! behind one fence; that submission may stand across
+//! a guest frame, its flight owning the pairs, fence
+//! and per-pass objects until the finish drains them,
+//! and the one frame slot in `guest` governs it.
 
 use std::sync::Arc;
 
@@ -62,8 +65,9 @@ use super::super::texture::AddressMode;
 use super::super::vertex::FetchFormat;
 use super::super::guest_depth::GuestDepthWriteback;
 use super::guest_pass::{
-    GuestAttributePlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan, MAX_GUEST_PIPELINES,
-    judge_guest_plan, judged_accesses, judged_layout, judged_stages, vertex_format,
+    GuestAttributePlan, GuestDrawPlan, GuestScenePlan, GuestTextureCrop, GuestTexturePlan,
+    MAX_GUEST_PIPELINES, judge_guest_plan, judged_accesses, judged_layout, judged_stages,
+    vertex_format,
 };
 use super::guest_surface::GuestAttachments;
 use super::{PlanRefusal, Recorder, RecorderError, colour_range};
@@ -185,11 +189,11 @@ struct GuestTextureObjects {
         vk::ImageView,
         Option<super::HostBuffer>,
     )>,
-    /// The retained image a window texture copies its
-    /// rectangle out of, with the rectangle's offset in
-    /// source texels; `None` where the texture uploads
-    /// or binds its source whole.
-    crop: Option<(vk::Image, u32, u32)>,
+    /// The retained images a window texture copies its
+    /// overlay rectangles out of, in record order;
+    /// empty where the texture uploads or binds its
+    /// source whole.
+    crops: Vec<(vk::Image, GuestTextureCrop)>,
     /// A component-routed view over a retained source,
     /// this scene's alone; the surface's own view
     /// stands untouched beside it.
@@ -198,23 +202,45 @@ struct GuestTextureObjects {
     sampler: vk::Sampler,
 }
 
-/// One guest scene submitted whole and not yet
-/// finished: its plan, attachments and per-draw
-/// objects stand until the finish fence, because the
-/// submission may still read every one of them. A
-/// deferred chain's final pass commits its retained
-/// surfaces at submission (retirements in the
-/// graveyard), so its predicted final image presents
-/// queued behind it; a synchronous scene commits at
-/// its finish, after the fence, as before. Dropping
-/// a flight unfinished strands the command pair, so
-/// the finish is owed on every path.
-pub struct GuestFlight {
+/// One guest submission standing whole and not yet
+/// finished: every pass it carried, with its plan,
+/// attachments and per-draw objects, stands until the
+/// finish fence, because the submission may still read
+/// every one of them. A chain's passes commit their
+/// retained surfaces as they record (retirements in
+/// the graveyard), so its predicted final image
+/// presents queued behind the one submission; a
+/// synchronous single scene commits at its finish,
+/// after the fence, as before. Dropping a flight
+/// unfinished strands the command pairs, so the finish
+/// is owed on every path.
+struct GuestPassFlight {
     plan: GuestScenePlan,
     attachments: GuestAttachments,
     objects: Vec<GuestObjects>,
     pool: vk::DescriptorPool,
+    /// This pass's own command pair where a chain
+    /// recorded it beside its sibling passes; `None`
+    /// where the recorder's standing pair recorded a
+    /// single scene.
+    buffers: Option<(vk::CommandBuffer, vk::CommandBuffer)>,
     committed: bool,
+}
+
+pub struct GuestFlight {
+    passes: Vec<GuestPassFlight>,
+}
+
+/// One guest chain standing recorded pass by pass, not
+/// yet submitted: each pass recorded into its own
+/// command pair and committed its retained surfaces
+/// with retirements in the graveyard, so the next pass
+/// planned against the store exactly as it did when
+/// every pass fenced alone. The chain's one submission
+/// carries every pair in guest order behind one fence;
+/// aborting it destroys the recorded work unsubmitted.
+pub struct GuestChainRecording {
+    passes: Vec<GuestPassFlight>,
 }
 
 fn address_mode(mode: AddressMode) -> vk::SamplerAddressMode {
@@ -249,6 +275,25 @@ impl Recorder {
         self.guest_pipelines.len()
     }
 
+    /// Clear the pipeline cache whole where it stands
+    /// past its cap and no recorded work names it: at a
+    /// single scene's build, or at a chain's open
+    /// before its first pass records.
+    fn clear_guest_pipelines_over_cap(&mut self) {
+        if self.guest_pipelines.len() < MAX_GUEST_PIPELINES {
+            return;
+        }
+        for entry in self.guest_pipelines.drain(..) {
+            unsafe {
+                self.device.destroy_pipeline(entry.pipeline, None);
+                self.device.destroy_pipeline_layout(entry.layout, None);
+                for set_layout in entry.set_layouts {
+                    self.device.destroy_descriptor_set_layout(set_layout, None);
+                }
+            }
+        }
+    }
+
     fn guest_pipeline(
         &mut self,
         plan: &GuestScenePlan,
@@ -256,18 +301,13 @@ impl Recorder {
         draw: &GuestDrawPlan,
     ) -> Result<usize, RecorderError> {
         // The cache is bounded: at the cap it clears whole
-        // between scenes (execution is synchronous, so no
-        // recorded work reads a cleared pipeline).
-        if self.guest_pipelines.len() >= MAX_GUEST_PIPELINES {
-            for entry in self.guest_pipelines.drain(..) {
-                unsafe {
-                    self.device.destroy_pipeline(entry.pipeline, None);
-                    self.device.destroy_pipeline_layout(entry.layout, None);
-                    for set_layout in entry.set_layouts {
-                        self.device.destroy_descriptor_set_layout(set_layout, None);
-                    }
-                }
-            }
+        // between scenes, where no recorded work reads a
+        // cleared pipeline. A chain recording pass by pass
+        // names earlier pipelines in unsubmitted pairs, so
+        // the clear waits for the chain's finish and the
+        // cache stands past its cap for that chain alone.
+        if !self.guest_chain_open {
+            self.clear_guest_pipelines_over_cap();
         }
         let key = GuestPipelineKey::of(plan, draw);
         if let Some(at) = self
@@ -566,7 +606,7 @@ impl Recorder {
         // no upload stands, and the captured texels are
         // stale. A source that no longer stands refuses
         // rather than sampling a guessed surface.
-        if let Some(key) = plan.source.filter(|_| plan.window.is_none()) {
+        if let Some(key) = plan.source.filter(|_| plan.crops.is_empty()) {
             let (image, view, _) = self
                 .guest_sample_source(key)
                 .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
@@ -602,32 +642,36 @@ impl Recorder {
             };
             return Ok(GuestTextureObjects {
                 owned: None,
-                crop: None,
+                crops: Vec::new(),
                 owned_view,
                 view,
                 sampler,
             });
         }
         // A window texture owns its image the same way
-        // and copies its rectangle out of the retained
-        // source at record; only an upload stages texels.
-        let crop = match (plan.source, plan.window) {
-            (Some(key), Some((dx, dy))) => {
-                let (image, _, _) = self
-                    .guest_sample_source(key)
-                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
-                Some((image, dx, dy))
-            }
-            _ => None,
-        };
-        let staging = if crop.is_some() {
+        // and copies its overlay rectangles out of the
+        // retained sources at record; only an upload
+        // stages texels. Every crop source resolves
+        // before anything is created, so a surface that
+        // no longer stands refuses whole.
+        let mut crops = Vec::with_capacity(plan.crops.len());
+        for crop in &plan.crops {
+            let (image, _, _) = self
+                .guest_sample_source(crop.key)
+                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+            crops.push((image, *crop));
+        }
+        let staging = if !crops.is_empty() {
             None
         } else {
             let staging = self.take_host_buffer(
                 plan.texels.len() as u64,
                 vk::BufferUsageFlags::TRANSFER_SRC,
             )?;
-            self.write_host(staging.memory, &plan.texels)?;
+            if let Err(why) = self.write_host(staging.memory, &plan.texels) {
+                self.release_host_buffer(staging);
+                return Err(why);
+            }
             Some(staging)
         };
         let image = unsafe {
@@ -648,28 +692,79 @@ impl Recorder {
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )
-        }?;
-        let image_memory = self.allocate(
-            unsafe { self.device.get_image_memory_requirements(image) },
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )?;
-        unsafe { self.device.bind_image_memory(image, image_memory, 0) }?;
-        let mut view_info = vk::ImageViewCreateInfo::default()
-            .image(image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(super::FORMAT)
-            .subresource_range(colour_range());
-        if let Some(components) = Self::routed_components(plan.swizzle) {
-            view_info = view_info.components(components);
+        };
+        let image = match image {
+            Ok(image) => image,
+            Err(why) => {
+                if let Some(staging) = staging {
+                    self.release_host_buffer(staging);
+                }
+                return Err(why.into());
+            }
+        };
+        // Every failure past the image's creation
+        // destroys what stands: a sampler, view, bind or
+        // allocation failure leaks neither the image nor
+        // its staging buffer.
+        let built = (|| -> Result<GuestTextureObjects, RecorderError> {
+            let image_memory = match self.allocate(
+                unsafe { self.device.get_image_memory_requirements(image) },
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            ) {
+                Ok(memory) => memory,
+                Err(why) => {
+                    unsafe { self.device.destroy_image(image, None) };
+                    return Err(why);
+                }
+            };
+            let bound = (|| -> Result<GuestTextureObjects, RecorderError> {
+                unsafe { self.device.bind_image_memory(image, image_memory, 0) }?;
+                let mut view_info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(super::FORMAT)
+                    .subresource_range(colour_range());
+                if let Some(components) = Self::routed_components(plan.swizzle) {
+                    view_info = view_info.components(components);
+                }
+                let view = unsafe { self.device.create_image_view(&view_info, None) }?;
+                let sampler = match self.guest_sampler(plan.sampler) {
+                    Ok(sampler) => sampler,
+                    Err(why) => {
+                        unsafe { self.device.destroy_image_view(view, None) };
+                        return Err(why);
+                    }
+                };
+                Ok(GuestTextureObjects {
+                    owned: Some((image, image_memory, view, None)),
+                    crops,
+                    owned_view: None,
+                    view,
+                    sampler,
+                })
+            })();
+            if bound.is_err() {
+                unsafe {
+                    self.device.destroy_image(image, None);
+                    self.device.free_memory(image_memory, None);
+                }
+            }
+            bound
+        })();
+        match built {
+            Ok(mut texture) => {
+                if let Some((_, _, _, slot)) = &mut texture.owned {
+                    *slot = staging;
+                }
+                Ok(texture)
+            }
+            Err(why) => {
+                if let Some(staging) = staging {
+                    self.release_host_buffer(staging);
+                }
+                Err(why)
+            }
         }
-        let view = unsafe { self.device.create_image_view(&view_info, None) }?;
-        Ok(GuestTextureObjects {
-            owned: Some((image, image_memory, view, staging)),
-            crop,
-            owned_view: None,
-            view,
-            sampler: self.guest_sampler(plan.sampler)?,
-        })
     }
 
     fn destroy_guest_texture(&mut self, texture: GuestTextureObjects) {
@@ -689,10 +784,138 @@ impl Recorder {
         }
     }
 
-    /// Record one judged guest scene into the command
-    /// pair and submit it behind the fence, without
-    /// waiting: the flight owns the plan, attachments
-    /// and per-draw objects until
+    /// Guest queue submissions behind the fence: one a
+    /// chain, however many passes it carried.
+    pub fn guest_submissions(&self) -> u64 {
+        self.guest_submissions
+    }
+
+    /// Open one guest chain recording: passes record
+    /// into their own command pairs beside each other
+    /// and submit once whole. One chain or flight at a
+    /// time; a second refuses by name before anything
+    /// records.
+    pub fn begin_guest_chain(&mut self) -> Result<GuestChainRecording, RecorderError> {
+        if self.guest_flight || self.guest_chain_open {
+            return Err(RecorderError::ChainPending);
+        }
+        self.clear_guest_pipelines_over_cap();
+        self.guest_chain_open = true;
+        Ok(GuestChainRecording { passes: Vec::new() })
+    }
+
+    /// Record one judged chain pass into its own
+    /// command pair beside the passes already recorded,
+    /// committing its retained surfaces at record with
+    /// retirements in the graveyard, so the next pass
+    /// plans against the store the pass before it left
+    /// standing, exactly as when every pass fenced
+    /// alone. Nothing submits here. A failed pass
+    /// cleans itself whole; the caller aborts the
+    /// recording, and no recorded pair ever submits.
+    pub fn record_guest_chain_pass(
+        &mut self,
+        recording: &mut GuestChainRecording,
+        plan: GuestScenePlan,
+        readback: bool,
+    ) -> Result<(), RecorderError> {
+        if !self.guest_chain_open {
+            return Err(RecorderError::ChainPending);
+        }
+        let buffers = self.allocate_guest_pair()?;
+        match self.build_guest_pass(plan, readback, Some(buffers), true) {
+            Ok(pass) => match self.scene.mark_recorded() {
+                Ok(()) => {
+                    recording.passes.push(pass);
+                    Ok(())
+                }
+                Err(why) => {
+                    self.destroy_guest_passes(vec![pass]);
+                    Err(why.into())
+                }
+            },
+            Err(why) => {
+                self.free_guest_pair(buffers);
+                Err(why)
+            }
+        }
+    }
+
+    /// Submit one recorded chain whole: every pass's
+    /// pair in guest order in one submission behind the
+    /// one fence, where each pass fenced alone before.
+    /// A submit failure idles the device, fails every
+    /// pass's surfaces and destroys the recorded work,
+    /// as a single scene's failure always has.
+    pub fn submit_guest_chain(
+        &mut self,
+        recording: GuestChainRecording,
+    ) -> Result<GuestFlight, RecorderError> {
+        self.guest_chain_open = false;
+        let passes = recording.passes;
+        if passes.is_empty() {
+            return Err(RecorderError::ChainPending);
+        }
+        let buffers: Vec<vk::CommandBuffer> = passes
+            .iter()
+            .flat_map(|pass| {
+                let (prerender, render) =
+                    pass.buffers.expect("a chain pass owns its pair");
+                [prerender, render]
+            })
+            .collect();
+        let submitted = unsafe {
+            self.device.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&buffers)],
+                self.fence,
+            )
+        };
+        match submitted {
+            Ok(()) => {
+                let count = passes.len() as u64;
+                self.scene.mark_chain_submitted(count)?;
+                self.guest_submissions += 1;
+                self.guest_flight = true;
+                Ok(GuestFlight { passes })
+            }
+            Err(why) => {
+                unsafe {
+                    let _ = self.device.device_wait_idle();
+                    let _ = self.device.reset_fences(&[self.fence]);
+                }
+                let count = passes.len() as u64;
+                for pass in &passes {
+                    self.fail_guest_surfaces(&pass.plan);
+                }
+                self.destroy_guest_passes(passes);
+                self.flush_guest_graveyard();
+                let _ = self.scene.abandon_recorded(count);
+                Err(why.into())
+            }
+        }
+    }
+
+    /// Abort one recorded chain before its submission:
+    /// the recorded pairs die unsubmitted, their objects
+    /// and attachments with them, and the graveyard
+    /// flushes because nothing submitted names what it
+    /// holds. The caller invalidates the surfaces the
+    /// chain named, as a refused chain always has.
+    pub fn abort_guest_chain(&mut self, recording: GuestChainRecording) {
+        self.guest_chain_open = false;
+        let count = recording.passes.len() as u64;
+        self.destroy_guest_passes(recording.passes);
+        self.flush_guest_graveyard();
+        if count > 0 {
+            let _ = self.scene.abandon_recorded(count);
+        }
+    }
+
+    /// Record one judged guest scene into the standing
+    /// command pair and submit it behind the fence,
+    /// without waiting: the flight owns the plan,
+    /// attachments and per-draw objects until
     /// [`Recorder::finish_guest`] drains the fence.
     /// Where `readback` stands, the stored picture's
     /// copy queues in the submission and its bytes
@@ -715,9 +938,55 @@ impl Recorder {
         readback: bool,
         defer_commit: bool,
     ) -> Result<GuestFlight, RecorderError> {
-        if self.guest_flight {
+        if self.guest_flight || self.guest_chain_open {
             return Err(RecorderError::ChainPending);
         }
+        let pass = self.build_guest_pass(plan, readback, None, defer_commit)?;
+        let submitted = unsafe {
+            self.device.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default()
+                    .command_buffers(&[self.prerender, self.render])],
+                self.fence,
+            )
+        };
+        match submitted {
+            Ok(()) => {
+                self.scene.mark_submitted()?;
+                self.guest_submissions += 1;
+                self.guest_flight = true;
+                Ok(GuestFlight { passes: vec![pass] })
+            }
+            Err(why) => {
+                unsafe {
+                    let _ = self.device.device_wait_idle();
+                    let _ = self.device.reset_fences(&[self.fence]);
+                }
+                self.fail_guest_surfaces(&pass.plan);
+                self.destroy_guest_passes(vec![pass]);
+                self.flush_guest_graveyard();
+                self.reset_guest_pair();
+                let _ = self.scene.abandon();
+                Err(why.into())
+            }
+        }
+    }
+
+    /// Prepare and record one judged guest pass whole,
+    /// into its own pair where a chain stands or the
+    /// standing pair where a single scene does, and
+    /// commit its retained surfaces at record where
+    /// `commit_at_record` stands. Nothing submits here.
+    /// A refused plan records nothing; a failed pass
+    /// idles the device, fails its surfaces and destroys
+    /// its objects whole.
+    fn build_guest_pass(
+        &mut self,
+        plan: GuestScenePlan,
+        readback: bool,
+        buffers: Option<(vk::CommandBuffer, vk::CommandBuffer)>,
+        commit_at_record: bool,
+    ) -> Result<GuestPassFlight, RecorderError> {
         judge_guest_plan(&plan, self.max_image_dimension_2d).map_err(RecorderError::Refused)?;
         let attachments = self.prepare_guest_attachments(&plan, readback)?;
         let pass = attachments.pass;
@@ -785,7 +1054,22 @@ impl Recorder {
                 }
             }
         }
-        let outcome = built.and_then(|()| self.record_guest(&plan, &attachments, &objects));
+        let outcome = built.and_then(|()| {
+            // Recording names the standing pair whole;
+            // a chain pass swaps its own pair in for the
+            // record and restores the standing pair, so
+            // every recorded command lands in the pass's
+            // buffers and no sibling's.
+            let standing = (self.prerender, self.render);
+            if let Some(pair) = buffers {
+                self.prerender = pair.0;
+                self.render = pair.1;
+            }
+            let recorded = self.record_guest(&plan, &attachments, &objects);
+            self.prerender = standing.0;
+            self.render = standing.1;
+            recorded
+        });
         if let Err(why) = outcome {
             unsafe {
                 let _ = self.device.device_wait_idle();
@@ -796,68 +1080,139 @@ impl Recorder {
                 self.device.destroy_descriptor_pool(pool, None);
             }
             self.destroy_guest_attachments(attachments);
-            self.reset_guest_pair();
+            if buffers.is_none() {
+                self.reset_guest_pair();
+            }
             return Err(why);
         }
-        if defer_commit {
+        if commit_at_record {
             // Retained order, layouts and invalidation
             // commit now, retirements held in the
-            // graveyard: the predicted final image
-            // presents at this generation queued behind
-            // the submission, and nothing it names dies
+            // graveyard: the next pass plans against this
+            // store, the predicted final image presents
+            // at its generation queued behind the chain's
+            // one submission, and nothing it names dies
             // before the finish fence.
             self.commit_guest_surfaces(&plan, true);
         }
-        self.guest_flight = true;
-        Ok(GuestFlight {
+        Ok(GuestPassFlight {
             plan,
             attachments,
             objects,
             pool,
-            committed: defer_commit,
+            buffers,
+            committed: commit_at_record,
         })
     }
 
-    /// Finish one submitted guest scene: wait its
-    /// fence, harvest the readback bytes its submission
-    /// queued, commit its retained surfaces where the
-    /// submission did not, flush the graveyard, and
-    /// only then destroy the per-scene objects and
-    /// reset the command pair. Answers the bytes and
-    /// how long the fence wait itself took, so a
-    /// deferred finish can prove the drain overlapped
-    /// the guest frame instead of stalling it. A wait
-    /// or harvest failure idles the device, leaves no
-    /// retained surface standing as the scene's result,
-    /// and still resets the pair for the next scene.
+    fn allocate_guest_pair(
+        &mut self,
+    ) -> Result<(vk::CommandBuffer, vk::CommandBuffer), RecorderError> {
+        if let Some(pair) = self.guest_pair_pool.pop() {
+            return Ok(pair);
+        }
+        let allocate = |pool: vk::CommandPool| unsafe {
+            self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+        };
+        let prerender = allocate(self.prerender_pool)?[0];
+        match allocate(self.render_pool) {
+            Ok(render) => Ok((prerender, render[0])),
+            Err(why) => {
+                unsafe {
+                    self.device
+                        .free_command_buffers(self.prerender_pool, &[prerender]);
+                }
+                Err(why.into())
+            }
+        }
+    }
+
+    /// Return one pair to the pool, reset whole, where
+    /// the pool stands under its cap; past it the pair
+    /// frees. The caller proved nothing submitted still
+    /// names it, as `destroy_guest_passes` spells.
+    fn free_guest_pair(&mut self, pair: (vk::CommandBuffer, vk::CommandBuffer)) {
+        const PAIR_POOL_CAP: usize = 16;
+        if self.guest_pair_pool.len() >= PAIR_POOL_CAP {
+            unsafe {
+                self.device
+                    .free_command_buffers(self.prerender_pool, &[pair.0]);
+                self.device.free_command_buffers(self.render_pool, &[pair.1]);
+            }
+            return;
+        }
+        unsafe {
+            let _ = self
+                .device
+                .reset_command_buffer(pair.0, vk::CommandBufferResetFlags::empty());
+            let _ = self
+                .device
+                .reset_command_buffer(pair.1, vk::CommandBufferResetFlags::empty());
+        }
+        self.guest_pair_pool.push(pair);
+    }
+
+    /// Destroy recorded or finished passes whole: their
+    /// objects, descriptor pools, attachments and own
+    /// command pairs. The caller proved nothing
+    /// submitted still names them: the finish fence
+    /// completed, the device idled, or they never
+    /// submitted.
+    fn destroy_guest_passes(&mut self, passes: Vec<GuestPassFlight>) {
+        for pass in passes {
+            self.destroy_guest_objects(pass.objects);
+            unsafe {
+                self.device.destroy_descriptor_pool(pass.pool, None);
+            }
+            self.destroy_guest_attachments(pass.attachments);
+            if let Some(pair) = pass.buffers {
+                self.free_guest_pair(pair);
+            }
+        }
+    }
+
+    /// Finish one submitted guest submission: wait its
+    /// one fence, harvest every pass's readback bytes
+    /// its submission queued, commit any retained
+    /// surfaces the submission did not, flush the
+    /// graveyard, and only then destroy the per-pass
+    /// objects and reset the standing pair. Answers
+    /// each pass's bytes in guest order and how long
+    /// the fence wait itself took, so a deferred finish
+    /// can prove the drain overlapped the guest frame
+    /// instead of stalling it. A wait or harvest
+    /// failure idles the device, leaves no retained
+    /// surface standing as the submission's result, and
+    /// still resets for the next scene.
     pub fn finish_guest(
         &mut self,
         flight: GuestFlight,
     ) -> Result<
         (
-            Vec<u8>,
-            Option<GuestDepthWriteback>,
+            Vec<(Vec<u8>, Option<GuestDepthWriteback>)>,
             std::time::Duration,
         ),
         RecorderError,
     > {
-        let GuestFlight {
-            plan,
-            attachments,
-            objects,
-            pool,
-            committed,
-        } = flight;
+        let passes = flight.passes;
         let wait_started = std::time::Instant::now();
         let waited = unsafe { self.device.wait_for_fences(&[self.fence], true, u64::MAX) };
         let wait = wait_started.elapsed();
         let outcome = match waited {
-            Ok(()) => self
-                .harvest_guest_readback(&attachments)
-                .and_then(|pixels| {
-                    self.harvest_depth_readback(&attachments)
-                        .map(|depth| (pixels, depth))
-                }),
+            Ok(()) => passes
+                .iter()
+                .map(|pass| {
+                    self.harvest_guest_readback(&pass.attachments).and_then(|pixels| {
+                        self.harvest_depth_readback(&pass.attachments)
+                            .map(|depth| (pixels, depth))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>(),
             Err(why) => {
                 unsafe {
                     let _ = self.device.device_wait_idle();
@@ -867,45 +1222,56 @@ impl Recorder {
         };
         match &outcome {
             Ok(_) => {
-                if !committed {
-                    // The fence completed, so retained
-                    // order, layouts and invalidation
-                    // commit now, before transient
-                    // objects die.
-                    self.commit_guest_surfaces(&plan, false);
+                for pass in &passes {
+                    if !pass.committed {
+                        // The fence completed, so retained
+                        // order, layouts and invalidation
+                        // commit now, before transient
+                        // objects die.
+                        self.commit_guest_surfaces(&pass.plan, false);
+                    }
                 }
             }
-            Err(_) => self.fail_guest_surfaces(&plan),
+            Err(_) => {
+                for pass in &passes {
+                    self.fail_guest_surfaces(&pass.plan);
+                }
+            }
         }
         self.flush_guest_graveyard();
-        self.destroy_guest_objects(objects);
-        unsafe {
-            self.device.destroy_descriptor_pool(pool, None);
+        let scenes = passes.len() as u64;
+        let draws: u64 = passes.iter().map(|pass| pass.plan.draws.len() as u64).sum();
+        let standing = passes.iter().any(|pass| pass.buffers.is_none());
+        self.destroy_guest_passes(passes);
+        if standing {
+            self.reset_guest_pair();
+        } else {
+            unsafe {
+                let _ = self.device.reset_fences(&[self.fence]);
+            }
         }
-        self.destroy_guest_attachments(attachments);
-        self.reset_guest_pair();
         self.guest_flight = false;
-        let (pixels, depth) = outcome?;
-        self.scenes_executed += 1;
-        self.draws_executed += plan.draws.len() as u64;
-        Ok((pixels, depth, wait))
+        let harvested = outcome?;
+        self.scenes_executed += scenes;
+        self.draws_executed += draws;
+        Ok((harvested, wait))
     }
 
     /// One judged guest scene recorded, submitted and
     /// finished synchronously: the submission and its
     /// finish in one step, exactly the fence discipline
-    /// a non-deferrable chain pass takes.
+    /// a non-deferrable single scene takes.
     pub fn execute_guest(
         &mut self,
         plan: GuestScenePlan,
         readback: bool,
     ) -> Result<Vec<u8>, RecorderError> {
         let flight = self.submit_guest(plan, readback, false)?;
-        Ok(self.finish_guest(flight)?.0)
+        Ok(self.finish_guest(flight)?.0.remove(0).0)
     }
 
-    /// Whether a guest scene stands submitted and
-    /// unfinished, owning the command pair and fence.
+    /// Whether a guest submission stands submitted and
+    /// unfinished, owning the fence.
     pub fn guest_flight_pending(&self) -> bool {
         self.guest_flight
     }
@@ -1592,7 +1958,7 @@ impl Recorder {
                         .chain(&draw.vertex_textures)
                     {
                         if let Some(key) =
-                            texture.source.filter(|_| texture.window.is_none())
+                            texture.source.filter(|_| texture.crops.is_empty())
                         {
                             let (image, _, layout) = self
                                 .guest_sample_source(key)
@@ -1646,33 +2012,36 @@ impl Recorder {
                         let Some((image, _, _, ref staging)) = texture.owned else {
                             continue;
                         };
-                        if let Some((source, dx, dy)) = texture.crop {
-                            // The window copies out of its
-                            // retained source whole before
-                            // any draw samples it, and the
-                            // source returns to the
-                            // shader-read layout commit
-                            // records for it.
-                            let key = texture_plan
-                                .source
-                                .expect("a crop names its source");
-                            let from = if shader_read.contains(&source) {
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                            } else {
-                                self.guest_sample_source(key)
-                                    .ok_or(RecorderError::Refused(
-                                        PlanRefusal::GuestShape,
-                                    ))?
-                                    .2
-                            };
-                            self.device.cmd_pipeline_barrier(
-                                self.prerender,
-                                vk::PipelineStageFlags::ALL_COMMANDS,
-                                vk::PipelineStageFlags::TRANSFER,
-                                vk::DependencyFlags::empty(),
-                                &[],
-                                &[],
-                                &[
+                        if !texture.crops.is_empty() {
+                            // The window copies its overlay
+                            // rectangles out of their retained
+                            // sources whole, in record order,
+                            // before any draw samples it, and
+                            // each source returns to the
+                            // shader-read layout commit records
+                            // for it. Overlapping destinations
+                            // keep plan order at a barrier
+                            // between them, so the latest
+                            // surface wins only where it covers.
+                            let mut sources: Vec<vk::Image> = Vec::new();
+                            for &(source, _) in &texture.crops {
+                                if !sources.contains(&source) {
+                                    sources.push(source);
+                                }
+                            }
+                            let mut transitions: Vec<vk::ImageMemoryBarrier> = Vec::new();
+                            for &(source, crop) in &texture.crops {
+                                if transitions.iter().any(|barrier| barrier.image == source) {
+                                    continue;
+                                }
+                                let from = if shader_read.contains(&source) {
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                                } else {
+                                    self.guest_sample_source(crop.key)
+                                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?
+                                        .2
+                                };
+                                transitions.push(
                                     colour_barrier(
                                         source,
                                         from,
@@ -1683,13 +2052,24 @@ impl Recorder {
                                             | vk::AccessFlags::MEMORY_WRITE,
                                     )
                                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
-                                    colour_barrier(
-                                        image,
-                                        vk::ImageLayout::UNDEFINED,
-                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                    )
-                                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
-                                ],
+                                );
+                            }
+                            transitions.push(
+                                colour_barrier(
+                                    image,
+                                    vk::ImageLayout::UNDEFINED,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                )
+                                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+                            );
+                            self.device.cmd_pipeline_barrier(
+                                self.prerender,
+                                vk::PipelineStageFlags::ALL_COMMANDS,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &transitions,
                             );
                             let layers = vk::ImageSubresourceLayers {
                                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1697,26 +2077,84 @@ impl Recorder {
                                 base_array_layer: 0,
                                 layer_count: 1,
                             };
-                            self.device.cmd_copy_image(
-                                self.prerender,
-                                source,
-                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                                image,
-                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                &[vk::ImageCopy::default()
-                                    .src_subresource(layers)
-                                    .src_offset(vk::Offset3D {
-                                        x: dx as i32,
-                                        y: dy as i32,
-                                        z: 0,
-                                    })
-                                    .dst_subresource(layers)
-                                    .extent(vk::Extent3D {
-                                        width: texture_plan.width,
-                                        height: texture_plan.height,
-                                        depth: 1,
-                                    })],
-                            );
+                            let mut written: Vec<(u32, u32, u32, u32)> = Vec::new();
+                            for &(source, crop) in &texture.crops {
+                                let rect = (
+                                    crop.dst_x,
+                                    crop.dst_y,
+                                    crop.dst_x + crop.width,
+                                    crop.dst_y + crop.height,
+                                );
+                                if written.iter().any(|&(x0, y0, x1, y1)| {
+                                    rect.0 < x1 && x0 < rect.2 && rect.1 < y1 && y0 < rect.3
+                                }) {
+                                    self.device.cmd_pipeline_barrier(
+                                        self.prerender,
+                                        vk::PipelineStageFlags::TRANSFER,
+                                        vk::PipelineStageFlags::TRANSFER,
+                                        vk::DependencyFlags::empty(),
+                                        &[],
+                                        &[],
+                                        &[colour_barrier(
+                                            image,
+                                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                        )
+                                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
+                                    );
+                                    written.clear();
+                                }
+                                written.push(rect);
+                                self.device.cmd_copy_image(
+                                    self.prerender,
+                                    source,
+                                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                    image,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    &[vk::ImageCopy::default()
+                                        .src_subresource(layers)
+                                        .src_offset(vk::Offset3D {
+                                            x: crop.src_x as i32,
+                                            y: crop.src_y as i32,
+                                            z: 0,
+                                        })
+                                        .dst_subresource(layers)
+                                        .dst_offset(vk::Offset3D {
+                                            x: crop.dst_x as i32,
+                                            y: crop.dst_y as i32,
+                                            z: 0,
+                                        })
+                                        .extent(vk::Extent3D {
+                                            width: crop.width,
+                                            height: crop.height,
+                                            depth: 1,
+                                        })],
+                                );
+                            }
+                            let mut restores: Vec<vk::ImageMemoryBarrier> = vec![
+                                colour_barrier(
+                                    image,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                )
+                                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                            ];
+                            for &source in &sources {
+                                restores.push(
+                                    colour_barrier(
+                                        source,
+                                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    )
+                                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                                );
+                                if !shader_read.contains(&source) {
+                                    shader_read.push(source);
+                                }
+                            }
                             self.device.cmd_pipeline_barrier(
                                 self.prerender,
                                 vk::PipelineStageFlags::TRANSFER,
@@ -1725,26 +2163,8 @@ impl Recorder {
                                 vk::DependencyFlags::empty(),
                                 &[],
                                 &[],
-                                &[
-                                    colour_barrier(
-                                        image,
-                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                    )
-                                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
-                                    colour_barrier(
-                                        source,
-                                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                    )
-                                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
-                                ],
+                                &restores,
                             );
-                            if !shader_read.contains(&source) {
-                                shader_read.push(source);
-                            }
                             self.scene.note_prerender_op()?;
                             continue;
                         }
@@ -2265,16 +2685,10 @@ impl Recorder {
                 self.device.end_command_buffer(self.render)?;
             }
             self.scene.end_scene()?;
-            let order = self.scene.submit_order()?;
-            debug_assert_eq!(order.len(), 2);
-            unsafe {
-                self.device.queue_submit(
-                    self.queue,
-                    &[vk::SubmitInfo::default().command_buffers(&[self.prerender, self.render])],
-                    self.fence,
-                )?;
-            }
-            self.scene.mark_submitted()?;
+            // Recording ends here: the caller submits
+            // the pair, alone for a single scene or
+            // beside its sibling passes in the chain's
+            // one submission.
             Ok(())
         })();
         if let Err(why) = recorded {

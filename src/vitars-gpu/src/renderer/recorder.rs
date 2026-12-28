@@ -363,6 +363,18 @@ pub struct Recorder {
     /// owning the command pair and fence until its
     /// finish drains them.
     guest_flight: bool,
+    /// A guest chain stands recording pass by pass into
+    /// its own command pairs, not yet submitted: caches
+    /// recorded work names must not clear under it, and
+    /// no other scene records beside it.
+    guest_chain_open: bool,
+    /// Guest queue submissions behind the fence: one a
+    /// chain, however many passes it carried.
+    guest_submissions: u64,
+    /// Command pairs a finished or aborted chain
+    /// returned, reused by later chain passes instead
+    /// of allocating a pair a pass a chain.
+    guest_pair_pool: Vec<(vk::CommandBuffer, vk::CommandBuffer)>,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, capped by count and bytes.
     host_pool: Vec<HostBuffer>,
@@ -860,6 +872,9 @@ impl Recorder {
             present_resolved: None,
             present_command: None,
             guest_flight: false,
+            guest_chain_open: false,
+            guest_submissions: 0,
+            guest_pair_pool: Vec::new(),
             host_pool: Vec::new(),
             host_pool_created: 0,
             host_pool_reused: 0,
@@ -1339,7 +1354,7 @@ impl Recorder {
     /// predicted final image is the one present allowed
     /// beside it, queued behind it on the same queue.
     pub(super) fn refuse_while_guest_flight(&self) -> Result<(), RecorderError> {
-        if self.guest_flight {
+        if self.guest_flight || self.guest_chain_open {
             return Err(RecorderError::ChainPending);
         }
         Ok(())
@@ -1787,10 +1802,11 @@ mod present_quad;
 mod present_swapchain;
 
 pub use guest_pass::{
-    GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTexturePlan,
-    GuestWindowFill, MAX_GUEST_DRAWS, judge_guest_plan,
+    GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTextureCrop,
+    GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_TEXTURE_CROPS, crops_cover,
+    judge_guest_plan,
 };
-pub use guest_record::GuestFlight;
+pub use guest_record::{GuestChainRecording, GuestFlight};
 
 #[cfg(test)]
 #[path = "recorder_test.rs"]

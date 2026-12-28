@@ -40,11 +40,38 @@ use super::super::vertex::{FetchFormat, FetchKind};
 use super::guest_surface::{GuestImage, ImageShape};
 use super::{PlanRefusal, Recorder, RecorderError};
 
+/// The most retained-surface crops one texture's
+/// overlay reconstruction records: past it the scene
+/// refuses whole rather than enumerating first.
+pub const MAX_TEXTURE_CROPS: usize = 64;
+
+/// One rectangle of a retained colour surface copied
+/// into a texture's own image, in texels: where it
+/// stands in its source, where it lands in the
+/// texture, and its extent. Crops stand in the
+/// surfaces' record order, so a later crop overwrites
+/// an earlier one where they overlap, as the later
+/// pass overwrote the guest bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestTextureCrop {
+    pub key: ColourKey,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// One bound texture as the texture plan judged it: the
 /// texels to upload whole and the sampler spelling, or
 /// the retained colour surface standing exact at the
 /// texture's guest address, whose image binds in place
 /// and whose captured texels are stale and never upload.
+/// A texture naming a window over retained surfaces
+/// instead carries the crops reconstructing it whole,
+/// copied into its own image before any draw samples
+/// it, and no captured texels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestTexturePlan {
     pub width: u32,
@@ -52,17 +79,62 @@ pub struct GuestTexturePlan {
     pub texels: Vec<u8>,
     pub sampler: SamplerState,
     pub source: Option<ColourKey>,
-    /// Where the texture stands inside its retained
-    /// source, in source texels, where it names a window
-    /// of that surface rather than the surface whole:
-    /// recording copies that rectangle into the texture's
-    /// own image before any draw samples it.
-    pub window: Option<(u32, u32)>,
+    pub crops: Vec<GuestTextureCrop>,
     /// The four-lane channel selector a retained source
     /// samples through, zero for the plain spelling; an
     /// uploaded texture's texels already stand decoded
     /// through it, so it spells nothing there.
     pub swizzle: u32,
+}
+
+impl GuestTexturePlan {
+    /// Every retained surface this texture reads, the
+    /// exact source or each crop's surface in order.
+    pub fn retained_keys(&self) -> impl Iterator<Item = ColourKey> + '_ {
+        self.source
+            .into_iter()
+            .chain(self.crops.iter().map(|crop| crop.key))
+    }
+}
+
+/// Whether `crops` cover every texel of a `width` by
+/// `height` texture: the union of their destination
+/// rectangles is the whole extent, so no texel samples
+/// bytes no crop wrote. Judged over the crops' own
+/// row edges, never texel by texel.
+pub fn crops_cover(width: u32, height: u32, crops: &[GuestTextureCrop]) -> bool {
+    if width == 0 || height == 0 || crops.is_empty() {
+        return false;
+    }
+    let mut edges: Vec<u32> = vec![0, height];
+    for crop in crops {
+        edges.push(crop.dst_y.min(height));
+        edges.push(crop.dst_y.saturating_add(crop.height).min(height));
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    edges.windows(2).all(|band| {
+        let (top, bottom) = (band[0], band[1]);
+        if top >= bottom {
+            return true;
+        }
+        let mut spans: Vec<(u32, u32)> = crops
+            .iter()
+            .filter(|crop| {
+                crop.dst_y <= top && crop.dst_y.saturating_add(crop.height) >= bottom
+            })
+            .map(|crop| (crop.dst_x, crop.dst_x.saturating_add(crop.width)))
+            .collect();
+        spans.sort_unstable();
+        let mut covered_to = 0u32;
+        for (start, end) in spans {
+            if start > covered_to {
+                return false;
+            }
+            covered_to = covered_to.max(end);
+        }
+        covered_to >= width
+    })
 }
 
 /// One attribute as the packed row spells it: its
@@ -412,30 +484,49 @@ pub fn judge_guest_plan(
             let wanted = u64::from(texture.width)
                 .checked_mul(u64::from(texture.height))
                 .and_then(|count| count.checked_mul(4));
+            let retained = texture.source.is_some() || !texture.crops.is_empty();
             if texture.width == 0
                 || texture.height == 0
-                || (texture.source.is_none() && wanted != Some(texture.texels.len() as u64))
-                || (texture.source.is_some() && !texture.texels.is_empty())
+                || (!retained && wanted != Some(texture.texels.len() as u64))
+                || (retained && !texture.texels.is_empty())
+                || (texture.source.is_some() && !texture.crops.is_empty())
+                || texture.crops.len() > MAX_TEXTURE_CROPS
+                || texture.swizzle > 3
                 || texture.source.is_some_and(|key| {
                     key.format != 0
                         || key.gamma
-                        || match texture.window {
-                            // A window stands whole inside
-                            // its source's tight extent.
-                            Some((dx, dy)) => {
-                                dx.checked_add(texture.width)
-                                    .is_none_or(|end| end > key.width)
-                                    || dy
-                                        .checked_add(texture.height)
-                                        .is_none_or(|end| end > key.height)
-                            }
-                            None => {
-                                key.width != texture.width
-                                    || key.height != texture.height
-                                    || key.stride_px != texture.width
-                            }
-                        }
+                        || key.width != texture.width
+                        || key.height != texture.height
+                        || key.stride_px != texture.width
                 })
+                // Every crop stands whole inside its
+                // source's tight extent and the texture,
+                // and together they cover the texture, so
+                // no texel samples unwritten bytes.
+                || texture.crops.iter().any(|crop| {
+                    crop.key.format != 0
+                        || crop.key.gamma
+                        || crop.width == 0
+                        || crop.height == 0
+                        || crop
+                            .src_x
+                            .checked_add(crop.width)
+                            .is_none_or(|end| end > crop.key.width)
+                        || crop
+                            .src_y
+                            .checked_add(crop.height)
+                            .is_none_or(|end| end > crop.key.height)
+                        || crop
+                            .dst_x
+                            .checked_add(crop.width)
+                            .is_none_or(|end| end > texture.width)
+                        || crop
+                            .dst_y
+                            .checked_add(crop.height)
+                            .is_none_or(|end| end > texture.height)
+                })
+                || (!texture.crops.is_empty()
+                    && !crops_cover(texture.width, texture.height, &texture.crops))
             {
                 return Err(PlanRefusal::TexelCount);
             }

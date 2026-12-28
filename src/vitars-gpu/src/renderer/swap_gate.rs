@@ -192,21 +192,32 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    a refused chain handing nothing back \
                    and invalidating every surface it \
                    named, pixel-exact against the proven \
-                   chain on lavapipe, passes fencing one \
-                   at a time; an exact retained source under \
+                   chain on lavapipe, every pass recording \
+                   into its own pair and committing at record \
+                   so the chain submits once behind one fence \
+                   under one frame slot, a refused pass \
+                   aborting the recorded chain unsubmitted; \
+                   an exact retained source under \
                    a four-lane channel selector samples \
                    through a component-routed view, the \
                    routed values asserted explicit where \
                    the proven chain binds it plain and \
                    returns the unrouted colour, and a \
-                   window inside one retained surface at \
-                   its row pitch copies that rectangle \
-                   out of it, pixel-exact against the \
-                   proven chain, a window crossing the \
-                   edge refusing whole",
+                   window over retained surfaces at \
+                   their row pitch copies the overlay of \
+                   their rectangles out of them in record \
+                   order, pixel-exact against the proven \
+                   chain for one surface, for two surfaces \
+                   with the later overwriting the earlier \
+                   where they overlap, and for an exact \
+                   surface standing under a later \
+                   neighbour, a window past the overlay \
+                   or crossing an edge refusing whole",
         owed: "the rest of the guest shape, and the overlay \
-               beyond the channel selector and the \
-               single-surface window, mixed and \
+               beyond the channel selector and the plain \
+               same-pitch window overlay - another base \
+               format, a differing row pitch and a \
+               retained depth plane - mixed and \
                self-window sampled servings; the \
                Android frame loop wires the shape that stands \
                behind the knob alone, holding a deferrable \
@@ -255,10 +266,11 @@ pub const SWAP_GATES: &[SwapGate] = &[
         name: "chain finish and deferral",
         status: GateStatus::Partial,
         evidence: "a pending chain holds a deferrable final pass \
-                   across the guest frame: intermediate passes fence \
-                   one at a time, the final submits without waiting \
-                   and commits at submission with retirements in the \
-                   graveyard, its predicted final image presents in \
+                   across the guest frame: every pass records into \
+                   its own pair and commits at record with \
+                   retirements in the graveyard, the chain submits \
+                   once behind one fence without waiting, its \
+                   predicted final image presents in \
                    place queued behind it pixel-exact on lavapipe \
                    before any drain, a small colour readback crosses \
                    at the finish exact, one unfinished chain refuses \
@@ -346,8 +358,15 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    same runs after guest host buffers pooled \
                    by exact shape (5 created, 4819 reused), \
                    the record segment down from 1.19ms; \
-                   host software Vulkan, no phone frame \
-                   cost read from it",
+                   chain passes then batched into one \
+                   submission behind one fence, the deferred \
+                   record segment falling to 0.29-0.35ms a \
+                   chain from 0.90ms, the deferred total \
+                   1.13-1.29ms against proven 1.17-1.51ms \
+                   in the same runs where the finish pays \
+                   the whole chain with no guest frame \
+                   between; host software Vulkan, no phone \
+                   frame cost read from it",
         owed: "a real guest workload's per-frame cost ledger \
                compared, then phone frame times; host and \
                lavapipe numbers never stand in",

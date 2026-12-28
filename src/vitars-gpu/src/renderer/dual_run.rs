@@ -64,8 +64,8 @@ pub const REMAINING: &[&str] = &[
     "refusal detail-word spelling against the proven log (its outcome carries \
      only the family; extracted details are pinned by extraction tests alone)",
     "guest shapes outside the recorded shape: cube, mip-chained, gamma and \
-     non-RGBA8 textures, another base format over a retained surface, the \
-     overlay of several surfaces, mixed plane injection and self-window \
+     non-RGBA8 textures, another base format over a retained surface, a \
+     differing row pitch over one, mixed plane injection and self-window \
      sampled servings refuse whole named instead of dual-running",
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
      families as single-scene verdict shapes (device, link, knob-cache and \
