@@ -4034,3 +4034,53 @@ where no such draw stands; where one does, the chain
 records on the GPU instead of refusing to software or
 painting triangles. Swap gate: 0 pass, 8 partial,
 2 blocked.
+
+Plain uploaded textures now stay resident whole. A
+plain texture was created, uploaded and destroyed per
+draw per chain, its sampler created and destroyed
+beside it, where the proven chain keeps the image in
+a decode-identity cache and rebinds it. The plan now
+carries the proven identity - texture and decode
+identity, the guest chain's decode identity, the
+guest bytes named, and the level spelling - and the
+recorder keys the resident image by that identity
+with format, extent, layers, cube view, level count
+and staged length, the gamma and float spellings in
+the format word whole. A decode identity proves a
+hit without reading texels; where none stands, or a
+guest chain's levels carry none, the staged texels
+pin beside the entry and compare whole, so changed
+contents under one identity upload fresh. Retention
+is least-recently-used under the proven 256 MiB cap,
+one chain's set protected to half again, pending
+entries never evicted; a miss stands pending until
+its fence proves the upload landed, an aborted or
+failed chain drops its pending entries whole, and a
+retained colour or depth surface written over the
+texture's guest bytes invalidates the resident copy,
+evicted and invalidated images waiting in the
+graveyard for the finish fence. Samplers cache by
+exact state under the proven cap, trimmed at a
+chain's open. The summary counts tex_hits,
+tex_misses, tex_uploads, tex_cached, tex_bytes,
+tex_evicted, tex_invalidated and samplers whole.
+Fail-before: no counters stood and every draw
+uploaded. After: eight draws naming one texture
+upload once and hit seven times, the next chain hits
+eight more with no upload, changed texels and a
+gamma respelling each miss once, a retained write
+over the guest address invalidates all three copies,
+pixels exact against the proven chain on lavapipe.
+Bench, lavapipe only: one 256x256 texture sampled by
+64 draws at 960x544 fell from 91.6 to 61.3 ms a
+chain, the proven chain 44.0 then 35.8 across the
+same runs; the heavy retained chain stood 1726.8
+then 1664.7 ms, inside run variance, carrying no
+plain texture. Full vitars-gpu suite 905 passed, 89
+ignored, baseline 904 and 88; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and Boost
+setup. Organisation: no new file, no file deleted;
+the old tree and wgpu deletion stay gated on phone
+proof, Dynarmic untouched. Swap gate: 0 pass, 8
+partial, 2 blocked.

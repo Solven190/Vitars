@@ -1403,6 +1403,16 @@ impl GuestRecorder {
         let (presented, suboptimal, out_of_date) = self.recorder.present_outcomes();
         let (pool_held, pool_created, pool_reused) = self.recorder.guest_pool_summary();
         let (host_held, host_created, host_reused) = self.recorder.guest_host_pool_summary();
+        let (
+            tex_hits,
+            tex_misses,
+            tex_uploads,
+            tex_cached,
+            tex_bytes,
+            tex_evicted,
+            tex_invalidated,
+            samplers,
+        ) = self.recorder.guest_texture_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} \
@@ -1410,6 +1420,8 @@ impl GuestRecorder {
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
              graveyard={} pool={} pool_created={} pool_reused={} \
              host_pool={} host_created={} host_reused={} dummy_binds={} finish_wait_ms={:.1} \
+             tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
+             tex_evicted={} tex_invalidated={} samplers={} \
              modules={} module_hits={} pipelines={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
@@ -1445,6 +1457,14 @@ impl GuestRecorder {
             host_reused,
             self.dummy_binds,
             self.finish_wait_total.as_secs_f64() * 1000.0,
+            tex_hits,
+            tex_misses,
+            tex_uploads,
+            tex_cached,
+            tex_bytes,
+            tex_evicted,
+            tex_invalidated,
+            samplers,
             self.modules.len(),
             self.modules.hits(),
             self.recorder.guest_pipelines_cached(),
@@ -3518,6 +3538,25 @@ impl GuestRecorder {
             unit: 0,
             dummy: false,
             depth: None,
+            resident: Some(super::recorder::GuestResidentIdentity {
+                identity: tex.key,
+                decode_id: tex.rgba.decode_id(),
+                mips_decode_id: tex
+                    .guest_mips
+                    .as_ref()
+                    .map_or(0, |mips| mips.texels.decode_id()),
+                addr: tex.data_addr,
+                span: guest_span(descriptor),
+                spelling: if verdict.guest_chain && shape.levels > 1 {
+                    2
+                } else if verdict.cpu_chain(shape.levels) {
+                    3
+                } else if verdict.generate {
+                    1
+                } else {
+                    0
+                },
+            }),
         })
     }
 
@@ -3978,6 +4017,7 @@ impl GuestRecorder {
                             && (tex.width != key.width || tex.height != key.height),
                         format_word,
                     }),
+                    resident: None,
                 });
             }
             recycled_plane = true;
@@ -4707,6 +4747,7 @@ impl GuestRecorder {
             unit: 0,
             dummy: false,
             depth: None,
+            resident: None,
         })
     }
 
@@ -4840,6 +4881,7 @@ impl GuestRecorder {
             unit: 0,
             dummy: false,
             depth: None,
+            resident: None,
         })
     }
 
@@ -4886,6 +4928,7 @@ impl GuestRecorder {
             unit: 0,
             dummy: false,
             depth: None,
+            resident: None,
         }
     }
 

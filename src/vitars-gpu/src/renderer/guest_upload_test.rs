@@ -12,7 +12,7 @@
 //! `VITARS_REQUIRE_VULKAN` requires one.
 
 use super::*;
-use super::tests::eligible;
+use super::tests::{at_addr, eligible};
 use crate::vulkan::oracle_fixtures::{
     draw, knob_read_lock, open_device, scene, textured_draw,
 };
@@ -453,4 +453,156 @@ fn a_captured_float_upload_over_a_committed_plane_paints_exact() {
         }
         other => panic!("float window into plane stands: {other:?}"),
     }
+}
+
+/// A plain uploaded texture stays resident: one upload
+/// serves every draw naming it in a chain and every
+/// later chain, the sampler beside it created once,
+/// while changed texels under the same identity and a
+/// gamma respelling of the same texels each upload
+/// fresh, and a retained surface written over its
+/// guest bytes invalidates the resident copy whole.
+#[test]
+fn a_plain_texture_uploads_once_and_hits_across_chains() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let chain = |draw: GxmDraw| vec![scene((0..8).map(|_| draw.clone()).collect())];
+    let plain = eligible(textured_draw(2, 0.25, 0.75));
+    let first = guest
+        .execute_chain(&chain(plain.clone()), CLEAR, 64)
+        .expect("first chain");
+    let after_first = guest.summary();
+    assert_eq!(count(&after_first, "tex_misses="), 1, "{after_first}");
+    assert_eq!(count(&after_first, "tex_uploads="), 1, "{after_first}");
+    assert_eq!(count(&after_first, "tex_hits="), 7, "{after_first}");
+    assert_eq!(count(&after_first, "samplers="), 1, "{after_first}");
+    let second = guest
+        .execute_chain(&chain(plain.clone()), CLEAR, 64)
+        .expect("second chain");
+    let after_second = guest.summary();
+    assert_eq!(first[0].rgba, second[0].rgba, "resident pixels");
+    assert_eq!(count(&after_second, "tex_misses="), 1, "{after_second}");
+    assert_eq!(count(&after_second, "tex_uploads="), 1, "{after_second}");
+    assert_eq!(count(&after_second, "tex_hits="), 15, "{after_second}");
+    // The proven chain paints the same pixels.
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = match renderer
+        .draw_chain(&device, &chain(plain.clone()), CLEAR, 64)
+        .expect("proven")
+    {
+        GxmChainOutcome::Drawn(targets) => targets,
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("proven refused resident shape: {}", reason.as_str())
+        }
+    };
+    assert_eq!(second[0].rgba, &*proven[0].rgba, "proven pixels");
+    // Changed texels under the same identity upload
+    // fresh and paint the new colour, never the stale
+    // resident copy.
+    let mut changed = plain.clone();
+    tex_mut(&mut changed).rgba = Texels::ready(vec![0, 0, 255, 255, 0, 0, 255, 255]);
+    let third = guest
+        .execute_chain(&chain(changed), CLEAR, 64)
+        .expect("changed chain");
+    let after_third = guest.summary();
+    assert_eq!(count(&after_third, "tex_misses="), 2, "{after_third}");
+    assert_eq!(count(&after_third, "tex_uploads="), 2, "{after_third}");
+    assert_ne!(third[0].rgba, first[0].rgba, "changed pixels");
+    // A gamma respelling of the original texels is its
+    // own resident image beside the plain one.
+    let mut gamma = plain.clone();
+    tex_mut(&mut gamma).gamma = true;
+    guest
+        .execute_chain(&chain(gamma), CLEAR, 64)
+        .expect("gamma chain");
+    let after_gamma = guest.summary();
+    assert_eq!(count(&after_gamma, "tex_misses="), 3, "{after_gamma}");
+    assert_eq!(count(&after_gamma, "tex_cached="), 3, "{after_gamma}");
+    // A retained surface written over the texture's
+    // guest address invalidates every resident copy of
+    // those bytes, plain, changed and gamma alike.
+    let writer = at_addr(
+        scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]),
+        0x2000,
+    );
+    guest
+        .execute_chain(&[writer], CLEAR, 64)
+        .expect("writer chain");
+    let after_writer = guest.summary();
+    assert_eq!(
+        count(&after_writer, "tex_invalidated="),
+        3,
+        "{after_writer}"
+    );
+    assert_eq!(count(&after_writer, "tex_cached="), 0, "{after_writer}");
+}
+
+/// Plain-texture speed shape, run explicitly: one
+/// 256x256 texture sampled by 64 draws a pass at
+/// 960x544, the shape a gameplay pass carries, through
+/// both renderers whole. Lavapipe only: it bounds host
+/// recording, upload and submission cost and says
+/// nothing about phone frame time.
+#[test]
+#[ignore = "bench: run with --ignored"]
+fn bench_plain_texture_chain_against_proven() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    let tex = tex_mut(&mut sample);
+    tex.data_addr = 0x400_0000;
+    tex.width = 256;
+    tex.height = 256;
+    tex.row_bytes = 256 * 4;
+    tex.rgba = Texels::ready(
+        (0..256 * 256)
+            .flat_map(|at| [(at % 251) as u8, (at % 241) as u8, 128, 255])
+            .collect(),
+    );
+    let mut shape = scene((0..64).map(|_| sample.clone()).collect());
+    let target = shape.target.as_mut().expect("target");
+    target.width = 960;
+    target.height = 544;
+    target.stride_px = 960;
+    for draw in &mut shape.draws {
+        draw.viewport = [480.0, 480.0, 272.0, -272.0, 0.5, 0.5];
+        if let Some(gxp) = draw.gxp.as_mut() {
+            gxp.viewport = draw.viewport;
+        }
+    }
+    let chain = vec![shape];
+    let rounds = 20;
+    guest.execute_chain(&chain, CLEAR, 64).expect("warmup");
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest.execute_chain(&chain, CLEAR, 64).expect("bench guest");
+    }
+    let guest_elapsed = start.elapsed();
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let _ = renderer.draw_chain(&device, &chain, CLEAR, 64);
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        let _ = renderer.draw_chain(&device, &chain, CLEAR, 64);
+    }
+    let proven_elapsed = start.elapsed();
+    eprintln!(
+        "plain texture chain x{rounds} (lavapipe only, 960x544, 64 draws, \
+         one 256x256 texture): refounded {:?} ({:?}/chain), proven {:?} \
+         ({:?}/chain); {}",
+        guest_elapsed,
+        guest_elapsed / rounds,
+        proven_elapsed,
+        proven_elapsed / rounds,
+        guest.summary()
+    );
 }

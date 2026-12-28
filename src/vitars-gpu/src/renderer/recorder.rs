@@ -569,6 +569,22 @@ pub struct Recorder {
     vertex_capacity: u64,
     scene: SceneRecorder,
     guest_pipelines: Vec<guest_record::GuestPipeline>,
+    /// Plain uploaded textures kept resident across
+    /// scenes, and the evicted or invalidated ones
+    /// awaiting the finish fence in the graveyard.
+    guest_textures: Vec<guest_record::ResidentTexture>,
+    guest_texture_graveyard: Vec<guest_record::ResidentTexture>,
+    guest_texture_bytes: u64,
+    guest_texture_epoch: u64,
+    guest_texture_clock: u64,
+    guest_texture_hits: u64,
+    guest_texture_misses: u64,
+    guest_texture_uploads: u64,
+    guest_texture_evicted: u64,
+    guest_texture_invalidated: u64,
+    /// Samplers kept by their exact state, with the
+    /// clock of their last use for the cap's eviction.
+    guest_samplers: Vec<(super::texture::SamplerState, vk::Sampler, u64)>,
     present: Option<present_swapchain::PresentState>,
     present_quad: Option<present_quad::PresentQuad>,
     present_offscreen: Option<present_offscreen::PresentOffscreen>,
@@ -1097,6 +1113,17 @@ impl Recorder {
             vertex_capacity: 0,
             scene: SceneRecorder::new(),
             guest_pipelines: Vec::new(),
+            guest_textures: Vec::new(),
+            guest_texture_graveyard: Vec::new(),
+            guest_texture_bytes: 0,
+            guest_texture_epoch: 0,
+            guest_texture_clock: 0,
+            guest_texture_hits: 0,
+            guest_texture_misses: 0,
+            guest_texture_uploads: 0,
+            guest_texture_evicted: 0,
+            guest_texture_invalidated: 0,
+            guest_samplers: Vec::new(),
             present: None,
             present_quad: None,
             present_offscreen: None,
@@ -2120,6 +2147,18 @@ impl Drop for Recorder {
                 self.device.destroy_buffer(self.vertex_buffer, None);
                 self.device.free_memory(self.vertex_memory, None);
             }
+            for entry in self
+                .guest_textures
+                .drain(..)
+                .chain(self.guest_texture_graveyard.drain(..))
+            {
+                self.device.destroy_image_view(entry.view, None);
+                self.device.destroy_image(entry.image, None);
+                self.device.free_memory(entry.memory, None);
+            }
+            for (_, sampler, _) in self.guest_samplers.drain(..) {
+                self.device.destroy_sampler(sampler, None);
+            }
             for entry in self.guest_pipelines.drain(..) {
                 self.device.destroy_pipeline(entry.pipeline, None);
                 self.device.destroy_pipeline_layout(entry.layout, None);
@@ -2168,7 +2207,8 @@ mod present_swapchain;
 
 pub use guest_pass::{
     GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
-    GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop, GuestTexturePlan,
+    GuestResidentIdentity, GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop,
+    GuestTexturePlan,
     GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS, byte_segments_cover,
     crops_cover, judge_guest_plan,
 };

@@ -835,14 +835,13 @@ impl Recorder {
     }
 
     /// The cache occupancy extraction prices its hard
-    /// caps against: guest pipelines held, no sampler
-    /// cache standing beside the bound textures priced
-    /// per scene, and the auxiliary conversion pipelines
-    /// as the depth-convert occupancy.
+    /// caps against: guest pipelines and samplers held,
+    /// and the auxiliary conversion pipelines as the
+    /// depth-convert occupancy.
     pub(crate) fn extraction_resources(&self) -> ResourceState {
         ResourceState {
             pipeline_cache: self.guest_pipelines.len(),
-            sampler_cache: 0,
+            sampler_cache: self.guest_samplers.len(),
             depth_converts: self.guest_surfaces.aux_pipelines.len()
                 + self.guest_surfaces.depth_aux_pipelines.len()
                 + self.guest_surfaces.patch_pipelines.len(),
@@ -965,6 +964,9 @@ impl Recorder {
         for image in std::mem::take(&mut self.guest_surfaces.graveyard) {
             self.recycle_guest_image(image);
         }
+        for entry in std::mem::take(&mut self.guest_texture_graveyard) {
+            self.destroy_texture_image(entry.image, entry.memory, entry.view);
+        }
     }
 
     /// Graveyard images awaiting the finish fence.
@@ -983,6 +985,7 @@ impl Recorder {
         depth: &[(u32, u64)],
     ) {
         if let Some((addr, range)) = colour {
+            self.invalidate_resident_textures(addr, range);
             let held = self.held_colour();
             let at = invalidate_colour(&held, addr, range, None);
             self.retire_colour(&at);
@@ -994,6 +997,7 @@ impl Recorder {
             if addr == 0 {
                 continue;
             }
+            self.invalidate_resident_textures(addr, range);
             let held = self.held_depth();
             let at = invalidate_depth(&held, addr, range, None);
             self.retire_depth(&at);
@@ -1823,6 +1827,27 @@ impl Recorder {
                 }
             }
             self.retire_colour(&at);
+        }
+        // A retained surface written over a resident
+        // texture's guest bytes invalidates the cached
+        // copy whole: the captured texels no longer
+        // stand as what the guest memory holds, and a
+        // later plain binding uploads fresh or reads
+        // the retained surface as planning judges.
+        if !plan.depth_only {
+            self.invalidate_resident_textures(plan.colour_key.addr, plan.colour_key.bytes());
+        }
+        if let Some(depth) = plan.depth
+            && let Some(store) = depth.store
+            && !depth.sample_store
+        {
+            self.invalidate_resident_textures(store.addr, store.depth_guest_bytes());
+            if depth.stencil_addr != 0 {
+                self.invalidate_resident_textures(
+                    depth.stencil_addr,
+                    store.stencil_guest_bytes(),
+                );
+            }
         }
         self.sweep_guest_surfaces(plan);
         self.guest_surfaces.defer_retire = false;

@@ -48,7 +48,20 @@
 //! state word creation bakes, so a repeated scene rebinds
 //! instead of rebuilding; descriptor sets, uniform buffers
 //! and geometry are per-scene and die after the fence, as
-//! the spelled-shape path's objects do. One submission
+//! the spelled-shape path's objects do. A plain uploaded
+//! texture stays resident under its proven identity -
+//! content and decode identity, format, extent, layers,
+//! levels and the mip and gamma spelling whole - in a
+//! least-recently-used cache under a byte cap, its sampler
+//! cached by exact state beside it, so a repeated draw or
+//! chain binds instead of creating, uploading and
+//! destroying the image again. A miss stands pending
+//! until its submission's fence proves the upload landed;
+//! an aborted or failed chain drops its pending entries
+//! whole, and a retained surface written over the
+//! texture's guest bytes invalidates the resident copy,
+//! evicted and invalidated images alike waiting in the
+//! graveyard for the finish fence. One submission
 //! in flight is still the honest shape: a chain records
 //! every pass into its own pooled command pair,
 //! committing retained surfaces at record with
@@ -189,6 +202,58 @@ impl GuestPipelineKey {
     }
 }
 
+/// One plain texture kept resident: its image in the
+/// shader-read layout its upload left it in, the guest
+/// bytes it names for retained-overwrite invalidation,
+/// and the staged texels pinned beside it where no
+/// decode identity proves a later hit - an identity-less
+/// decode, or a guest chain whose levels carry none -
+/// so changed texels under one identity upload fresh
+/// instead of sampling stale pixels.
+pub(super) struct ResidentTexture {
+    key: ResidentKey,
+    addr: u32,
+    span: u64,
+    pub(super) image: vk::Image,
+    pub(super) memory: vk::DeviceMemory,
+    pub(super) view: vk::ImageView,
+    bytes: u64,
+    last_used: u64,
+    epoch: u64,
+    pending: bool,
+    pinned: Option<Vec<u8>>,
+}
+
+/// What one resident image answers for, whole: the
+/// proven identity and decode identities, the upload
+/// format (the gamma and float spellings included),
+/// extent, layers, cube view, level count and level
+/// spelling, and the staged length they produced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ResidentKey {
+    identity: u64,
+    decode_id: u64,
+    mips_decode_id: u64,
+    width: u32,
+    height: u32,
+    format: i32,
+    levels: u32,
+    layers: u32,
+    cube: bool,
+    spelling: u8,
+    texels_len: usize,
+}
+
+/// Resident texture bytes held, the proven cache's cap
+/// whole: the uploaded chain priced over every level
+/// and layer. One chain's own set may pass it to half
+/// again, as there; past that ceiling its least
+/// recently used entries evict too.
+const RESIDENT_TEXTURE_CAP_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Sampler spellings held, the proven cache's cap.
+const GUEST_SAMPLER_CAP: usize = 256;
+
 /// One draw's per-scene objects; all die after the fence.
 struct GuestObjects {
     pipeline: usize,
@@ -244,6 +309,12 @@ struct GuestTextureObjects {
     overlay_patch: Option<GuestBytePatch>,
     view: vk::ImageView,
     sampler: vk::Sampler,
+    /// The owned image is the resident cache's, pending
+    /// its fence: this scene uploads it and only its
+    /// staging dies after the fence. `false` where the
+    /// image is this scene's own, and beside a resident
+    /// hit, which owns nothing here.
+    resident: bool,
 }
 
 /// One packed-format conversion's per-scene objects:
@@ -713,10 +784,24 @@ impl Recorder {
         Ok(self.guest_pipelines.len() - 1)
     }
 
+    /// The sampler one exact state spells, cached
+    /// across scenes: a repeated spelling rebinds the
+    /// held sampler instead of creating and destroying
+    /// one a texture a draw.
     fn guest_sampler(
-        &self,
+        &mut self,
         sampler: super::super::texture::SamplerState,
     ) -> Result<vk::Sampler, RecorderError> {
+        self.guest_texture_clock += 1;
+        let clock = self.guest_texture_clock;
+        if let Some(entry) = self
+            .guest_samplers
+            .iter_mut()
+            .find(|entry| entry.0 == sampler)
+        {
+            entry.2 = clock;
+            return Ok(entry.1);
+        }
         let filter = |linear: bool| {
             if linear {
                 vk::Filter::LINEAR
@@ -724,7 +809,7 @@ impl Recorder {
                 vk::Filter::NEAREST
             }
         };
-        Ok(unsafe {
+        let created = unsafe {
             self.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
                     .mag_filter(filter(sampler.mag_linear))
@@ -744,7 +829,161 @@ impl Recorder {
                     .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK),
                 None,
             )
-        }?)
+        }?;
+        self.guest_samplers.push((sampler, created, clock));
+        Ok(created)
+    }
+
+    /// Evict the least recently used quarter of the
+    /// sampler cache where it stands past its cap, at a
+    /// chain's open or a single scene's submit, where no
+    /// recorded work names a sampler yet.
+    fn trim_guest_samplers(&mut self) {
+        if self.guest_samplers.len() <= GUEST_SAMPLER_CAP {
+            return;
+        }
+        let evict = self.guest_samplers.len() - GUEST_SAMPLER_CAP * 3 / 4;
+        let mut order: Vec<usize> = (0..self.guest_samplers.len()).collect();
+        order.sort_by_key(|&at| self.guest_samplers[at].2);
+        let doomed: Vec<usize> = order[..evict].to_vec();
+        let mut kept = Vec::with_capacity(self.guest_samplers.len() - evict);
+        for (at, entry) in self.guest_samplers.drain(..).enumerate() {
+            if doomed.contains(&at) {
+                unsafe { self.device.destroy_sampler(entry.1, None) };
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.guest_samplers = kept;
+    }
+
+    /// The resident key one plain upload answers under,
+    /// `None` where the plan uploads no captured texels
+    /// whole.
+    fn resident_key(plan: &GuestTexturePlan) -> Option<ResidentKey> {
+        let resident = plan.resident?;
+        Some(ResidentKey {
+            identity: resident.identity,
+            decode_id: resident.decode_id,
+            mips_decode_id: resident.mips_decode_id,
+            width: plan.width,
+            height: plan.height,
+            format: vk_upload_format(plan.format).as_raw(),
+            levels: plan.levels,
+            layers: plan.layers,
+            cube: plan.cube,
+            spelling: resident.spelling,
+            texels_len: plan.texels.len(),
+        })
+    }
+
+    /// The GPU bytes one resident image holds: every
+    /// level at its halving extent, every layer, at the
+    /// upload format's texel width.
+    fn resident_bytes(plan: &GuestTexturePlan) -> u64 {
+        let texel = plan.format.staging_bytes() as u64;
+        (0..plan.levels.max(1))
+            .map(|level| {
+                u64::from((plan.width >> level).max(1))
+                    * u64::from((plan.height >> level).max(1))
+                    * texel
+            })
+            .sum::<u64>()
+            * u64::from(plan.layers.max(1))
+    }
+
+    /// Evict least recently used resident textures to
+    /// the cap after one insert, sparing this chain's
+    /// own set under the ceiling and every pending
+    /// entry whole; the evicted wait in the graveyard
+    /// for the finish fence, as a recorded pass may
+    /// still name them.
+    fn evict_resident_textures(&mut self) {
+        let ceiling = RESIDENT_TEXTURE_CAP_BYTES + RESIDENT_TEXTURE_CAP_BYTES / 2;
+        while self.guest_texture_bytes > RESIDENT_TEXTURE_CAP_BYTES {
+            let over_ceiling = self.guest_texture_bytes > ceiling;
+            let Some(at) = self
+                .guest_textures
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    !entry.pending
+                        && (over_ceiling || entry.epoch != self.guest_texture_epoch)
+                })
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(at, _)| at)
+            else {
+                break;
+            };
+            let entry = self.guest_textures.remove(at);
+            self.guest_texture_bytes -= entry.bytes;
+            self.guest_texture_evicted += 1;
+            self.guest_texture_graveyard.push(entry);
+        }
+    }
+
+    /// Drop every pending resident entry whole: its
+    /// chain aborted or failed before the fence proved
+    /// the upload landed, so no later hit may bind
+    /// contents the GPU never received. The images wait
+    /// in the graveyard for the caller's flush, where
+    /// nothing recorded names them any more.
+    fn drop_pending_textures(&mut self) {
+        let mut kept = Vec::with_capacity(self.guest_textures.len());
+        for entry in self.guest_textures.drain(..) {
+            if entry.pending {
+                self.guest_texture_bytes -= entry.bytes;
+                self.guest_texture_graveyard.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.guest_textures = kept;
+    }
+
+    /// Invalidate every resident texture whose guest
+    /// bytes a retained surface now overwrites: the
+    /// captured texels no longer stand as what the
+    /// guest memory holds. The images wait in the
+    /// graveyard for the finish fence.
+    pub(super) fn invalidate_resident_textures(&mut self, addr: u32, span: u64) {
+        if addr == 0 || span == 0 {
+            return;
+        }
+        let end = u64::from(addr).saturating_add(span);
+        let mut kept = Vec::with_capacity(self.guest_textures.len());
+        for entry in self.guest_textures.drain(..) {
+            let entry_end = u64::from(entry.addr).saturating_add(entry.span);
+            if entry.addr != 0
+                && entry.span != 0
+                && u64::from(entry.addr) < end
+                && u64::from(addr) < entry_end
+            {
+                self.guest_texture_bytes -= entry.bytes;
+                self.guest_texture_invalidated += 1;
+                self.guest_texture_graveyard.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.guest_textures = kept;
+    }
+
+    /// Resident texture and sampler counts whole, for
+    /// the summary line: hits, misses and uploads
+    /// counted, entries and bytes held, evictions and
+    /// retained-overwrite invalidations, samplers held.
+    pub(crate) fn guest_texture_summary(&self) -> (u64, u64, u64, usize, u64, u64, u64, usize) {
+        (
+            self.guest_texture_hits,
+            self.guest_texture_misses,
+            self.guest_texture_uploads,
+            self.guest_textures.len(),
+            self.guest_texture_bytes,
+            self.guest_texture_evicted,
+            self.guest_texture_invalidated,
+            self.guest_samplers.len(),
+        )
     }
 
     /// The component mapping one four-lane selector
@@ -868,7 +1107,7 @@ impl Recorder {
         }
     }
 
-    fn destroy_texture_image(
+    pub(super) fn destroy_texture_image(
         &self,
         image: vk::Image,
         memory: vk::DeviceMemory,
@@ -895,6 +1134,128 @@ impl Recorder {
             Some(RetainedSpelling::Routed(selector)) => selector,
             _ => 0,
         };
+        // A plain upload answers from the resident
+        // cache where its proven identity stands: the
+        // decode identity proves the hit without reading
+        // the texels, and where no identity stands the
+        // pinned texels compare whole, so changed
+        // contents under one identity miss. A hit binds
+        // the resident image and cached sampler and
+        // records no upload; a miss creates the image
+        // pending its fence, uploads once in the
+        // prerender half as any owned texture does, and
+        // every later draw or chain naming it hits. A
+        // texture too large for the cap alone uploads
+        // per scene as it always has.
+        if let Some(key) = Self::resident_key(plan) {
+            let identity = plan.resident.expect("resident key judged");
+            self.guest_texture_clock += 1;
+            let clock = self.guest_texture_clock;
+            if let Some(at) = self.guest_textures.iter().position(|entry| {
+                entry.key == key
+                    && entry
+                        .pinned
+                        .as_ref()
+                        .is_none_or(|pinned| pinned.as_slice() == plan.texels.as_slice())
+            }) {
+                self.guest_textures[at].last_used = clock;
+                self.guest_textures[at].epoch = self.guest_texture_epoch;
+                // The same decode bound at a new guest
+                // address names those bytes now: a
+                // retained write over them invalidates
+                // this copy, not the address it first
+                // uploaded from.
+                self.guest_textures[at].addr = identity.addr;
+                self.guest_textures[at].span = identity.span;
+                let view = self.guest_textures[at].view;
+                let sampler = self.guest_sampler(plan.sampler)?;
+                self.guest_texture_hits += 1;
+                return Ok(GuestTextureObjects {
+                    owned: None,
+                    crops: Vec::new(),
+                    owned_view: None,
+                    convert: None,
+                    depth_convert: None,
+                    patch: None,
+                    overlay_patch: None,
+                    view,
+                    sampler,
+                    resident: false,
+                });
+            }
+            self.guest_texture_misses += 1;
+            self.guest_texture_uploads += 1;
+            let bytes = Self::resident_bytes(plan);
+            if bytes <= RESIDENT_TEXTURE_CAP_BYTES {
+                let staging = self.take_host_buffer(
+                    plan.texels.len() as u64,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                )?;
+                if let Err(why) = self.write_host(staging.memory, &plan.texels) {
+                    self.release_host_buffer(staging);
+                    return Err(why);
+                }
+                let sampler = match self.guest_sampler(plan.sampler) {
+                    Ok(sampler) => sampler,
+                    Err(why) => {
+                        self.release_host_buffer(staging);
+                        return Err(why);
+                    }
+                };
+                // Generation blits each level down from
+                // the one below it, so the resident image
+                // carries both transfer directions
+                // whichever spelling first uploaded it.
+                let (image, image_memory, view) = match self.guest_texture_image(
+                    plan.width,
+                    plan.height,
+                    plan.levels,
+                    plan.layers,
+                    plan.cube,
+                    vk_upload_format(plan.format),
+                    vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                    None,
+                ) {
+                    Ok(owned) => owned,
+                    Err(why) => {
+                        self.release_host_buffer(staging);
+                        return Err(why);
+                    }
+                };
+                let pinned = (identity.decode_id == 0
+                    || (identity.spelling == 2 && identity.mips_decode_id == 0))
+                    .then(|| plan.texels.clone());
+                self.guest_textures.push(ResidentTexture {
+                    key,
+                    addr: identity.addr,
+                    span: identity.span,
+                    image,
+                    memory: image_memory,
+                    view,
+                    bytes,
+                    last_used: clock,
+                    epoch: self.guest_texture_epoch,
+                    pending: true,
+                    pinned,
+                });
+                self.guest_texture_bytes += bytes;
+                self.evict_resident_textures();
+                return Ok(GuestTextureObjects {
+                    owned: Some((image, image_memory, view, Some(staging))),
+                    crops: Vec::new(),
+                    owned_view: None,
+                    convert: None,
+                    depth_convert: None,
+                    patch: None,
+                    overlay_patch: None,
+                    view,
+                    sampler,
+                    resident: true,
+                });
+            }
+        }
         // A retained plane converts exact into its own
         // image in the prerender half: the aspect views
         // this scene makes over the retained image, the
@@ -1009,6 +1370,7 @@ impl Recorder {
                         overlay_patch: None,
                         view,
                         sampler,
+                        resident: false,
                     }),
                     Err(why) => {
                         self.destroy_texture_image(image, image_memory, view);
@@ -1016,9 +1378,6 @@ impl Recorder {
                     }
                 }
             })();
-            if built.is_err() {
-                unsafe { self.device.destroy_sampler(sampler, None) };
-            }
             return built;
         }
         // An exact retained source binds its own image:
@@ -1074,6 +1433,7 @@ impl Recorder {
                 overlay_patch: None,
                 view,
                 sampler,
+                resident: false,
             });
         }
         // A window texture owns its image the same way
@@ -1141,7 +1501,7 @@ impl Recorder {
                     // from the one below it.
                     vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC
                 };
-            let (image, image_memory, view) = match self.guest_texture_image(
+            let (image, image_memory, view) = self.guest_texture_image(
                 plan.width,
                 plan.height,
                 plan.levels,
@@ -1150,13 +1510,7 @@ impl Recorder {
                 vk_upload_format(plan.format),
                 owned_usage,
                 Self::routed_components(selector),
-            ) {
-                Ok(owned) => owned,
-                Err(why) => {
-                    unsafe { self.device.destroy_sampler(sampler, None) };
-                    return Err(why);
-                }
-            };
+            )?;
             let convert = match convert_spelling {
                 None => None,
                 Some((base_format, selector)) => {
@@ -1236,7 +1590,6 @@ impl Recorder {
                         Ok(convert) => Some(convert),
                         Err(why) => {
                             self.destroy_texture_image(image, image_memory, view);
-                            unsafe { self.device.destroy_sampler(sampler, None) };
                             return Err(why);
                         }
                     }
@@ -1258,7 +1611,6 @@ impl Recorder {
                         );
                     }
                     self.destroy_texture_image(image, image_memory, view);
-                    unsafe { self.device.destroy_sampler(sampler, None) };
                     return Err(why);
                 }
             };
@@ -1287,7 +1639,6 @@ impl Recorder {
                         );
                     }
                     self.destroy_texture_image(image, image_memory, view);
-                    unsafe { self.device.destroy_sampler(sampler, None) };
                     return Err(why);
                 }
             };
@@ -1301,6 +1652,7 @@ impl Recorder {
                 overlay_patch,
                 view,
                 sampler,
+                resident: false,
             })
         })();
         match built {
@@ -2616,7 +2968,6 @@ impl Recorder {
 
     fn destroy_guest_texture(&mut self, texture: GuestTextureObjects) {
         unsafe {
-            self.device.destroy_sampler(texture.sampler, None);
             if let Some(view) = texture.owned_view {
                 self.device.destroy_image_view(view, None);
             }
@@ -2640,7 +2991,11 @@ impl Recorder {
                 self.destroy_byte_patch(patch);
             }
             if let Some((image, image_memory, view, staging)) = texture.owned {
-                self.destroy_texture_image(image, image_memory, view);
+                // A resident image is the cache's: only
+                // its staging dies with this scene.
+                if !texture.resident {
+                    self.destroy_texture_image(image, image_memory, view);
+                }
                 if let Some(staging) = staging {
                     self.release_host_buffer(staging);
                 }
@@ -2664,6 +3019,8 @@ impl Recorder {
             return Err(RecorderError::ChainPending);
         }
         self.clear_guest_pipelines_over_cap();
+        self.trim_guest_samplers();
+        self.guest_texture_epoch += 1;
         self.begin_guest_chain_surfaces();
         self.guest_chain_open = true;
         Ok(GuestChainRecording { passes: Vec::new() })
@@ -2753,6 +3110,7 @@ impl Recorder {
                     self.fail_guest_surfaces(&pass.plan);
                 }
                 self.destroy_guest_passes(passes);
+                self.drop_pending_textures();
                 self.flush_guest_graveyard();
                 let _ = self.scene.abandon_recorded(count);
                 Err(why.into())
@@ -2770,6 +3128,7 @@ impl Recorder {
         self.guest_chain_open = false;
         let count = recording.passes.len() as u64;
         self.destroy_guest_passes(recording.passes);
+        self.drop_pending_textures();
         self.flush_guest_graveyard();
         if count > 0 {
             let _ = self.scene.abandon_recorded(count);
@@ -2805,7 +3164,16 @@ impl Recorder {
         if self.guest_flight || self.guest_chain_open {
             return Err(RecorderError::ChainPending);
         }
-        let pass = self.build_guest_pass(plan, readback, None, defer_commit)?;
+        self.trim_guest_samplers();
+        self.guest_texture_epoch += 1;
+        let pass = match self.build_guest_pass(plan, readback, None, defer_commit) {
+            Ok(pass) => pass,
+            Err(why) => {
+                self.drop_pending_textures();
+                self.flush_guest_graveyard();
+                return Err(why);
+            }
+        };
         let submitted = unsafe {
             self.device.queue_submit(
                 self.queue,
@@ -2827,6 +3195,7 @@ impl Recorder {
                 }
                 self.fail_guest_surfaces(&pass.plan);
                 self.destroy_guest_passes(vec![pass]);
+                self.drop_pending_textures();
                 self.flush_guest_graveyard();
                 self.reset_guest_pair();
                 let _ = self.scene.abandon();
@@ -3183,6 +3552,14 @@ impl Recorder {
         };
         match &outcome {
             Ok(_) => {
+                // The fence proves every pending upload
+                // landed: the resident entries stand
+                // whole for the next chain, less any the
+                // commit below invalidates over their
+                // guest bytes.
+                for entry in &mut self.guest_textures {
+                    entry.pending = false;
+                }
                 for pass in &passes {
                     if !pass.committed {
                         // The fence completed, so retained
@@ -3197,6 +3574,7 @@ impl Recorder {
                 for pass in &passes {
                     self.fail_guest_surfaces(&pass.plan);
                 }
+                self.drop_pending_textures();
             }
         }
         self.flush_guest_graveyard();

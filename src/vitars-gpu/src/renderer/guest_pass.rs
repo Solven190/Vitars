@@ -132,6 +132,28 @@ pub struct GuestPlaneInjection {
     pub segments: Vec<(usize, usize, usize)>,
 }
 
+/// The proven identity one plain upload carries into
+/// the resident cache: the texture identity and decode
+/// identity the builder minted, the guest chain's own
+/// decode identity beside them, the guest bytes the
+/// descriptor names whole for retained-overwrite
+/// invalidation, and how the levels below level 0
+/// stand - 0 level 0 alone, 1 generated on the GPU,
+/// 2 the guest's own chain, 3 built on the CPU - so
+/// two spellings of one identity never serve each
+/// other. `None` beside every retained, window,
+/// conversion or dummy serving, which uploads no
+/// captured texels whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestResidentIdentity {
+    pub identity: u64,
+    pub decode_id: u64,
+    pub mips_decode_id: u64,
+    pub addr: u32,
+    pub span: u64,
+    pub spelling: u8,
+}
+
 /// One bound texture as the texture plan judged it: the
 /// texels to upload whole and the sampler spelling, or
 /// the retained colour surface standing exact at the
@@ -249,6 +271,10 @@ pub struct GuestTexturePlan {
     /// No texture stood bound at the unit: the plan is
     /// the transparent-black dummy, counted whole.
     pub dummy: bool,
+    /// The resident identity, where this plan uploads
+    /// captured texels whole and nothing retained
+    /// stands beside them.
+    pub resident: Option<GuestResidentIdentity>,
 }
 
 impl GuestTexturePlan {
@@ -1062,7 +1088,19 @@ pub fn judge_guest_plan(
                             && texture.overlay_bytes.len() == 1
                             && texture.overlay_bytes[0].key == plan.colour_key
                             && plan.colour_key.format != 0)));
+            let resident_spelled = texture.resident.is_none()
+                || (texture.source.is_none()
+                    && texture.crops.is_empty()
+                    && texture.overlay_bytes.is_empty()
+                    && texture.retained.is_none()
+                    && texture.depth.is_none()
+                    && texture.injections.is_empty()
+                    && !texture.self_live
+                    && !texture.zero_base
+                    && !texture.dummy
+                    && !texture.upload_copies.is_empty());
             if !self_live_spelled
+                || !resident_spelled
                 || !upload_spelled
                 || !matches!(texture.layers, 1 | 6)
                 || (texture.cube
