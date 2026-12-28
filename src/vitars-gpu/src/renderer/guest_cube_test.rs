@@ -372,6 +372,40 @@ fn cube_shapes_no_spelling_serves_refuse_whole() {
     }
     refuse_scene(&mut guest, &device, &scene(vec![own]), "own-target cube");
 
+    // An earlier pass writing the same bytes answers
+    // no cube either: a cube naming its own target
+    // over the earlier surface refuses whole under
+    // Texture on both, never painting the earlier red.
+    let mut own_earlier = eligible(cube_draw([1.0, 0.0, 0.0]));
+    {
+        let tex = tex_mut(&mut own_earlier);
+        tex.data_addr = 0x1000;
+        tex.width = 4;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 0, 255, 255].repeat(96));
+    }
+    let chain = [
+        scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]),
+        scene(vec![own_earlier]),
+    ];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    match renderer.draw_chain(&device, &chain, CLEAR, 64).expect("proven") {
+        GxmChainOutcome::Ineligible(reason) => {
+            assert_eq!(reason, IneligibleReason::Texture, "own cube earlier proven")
+        }
+        GxmChainOutcome::Drawn(_) => panic!("own cube earlier proven drew"),
+    }
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    match guest.execute_chain(&chain, CLEAR, 64) {
+        Err(GuestError::Refused { reason, .. }) => {
+            assert_eq!(reason, IneligibleReason::Texture, "own cube earlier refounded")
+        }
+        other => panic!("own cube earlier stands: {other:?}"),
+    }
+
     // The claim prices the cube whole: a writer over a
     // later face or the pitch padding alone, a depth
     // plane over a later face, the reader's own target

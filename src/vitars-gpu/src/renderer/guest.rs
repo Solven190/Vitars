@@ -3872,11 +3872,13 @@ impl GuestRecorder {
                 "texture samples a retained depth plane away from a colour base",
             ));
         }
-        // The own-target refusal stands below, where no
-        // earlier retained answer spells the descriptor:
-        // a gamma or mip window over a surface an
-        // earlier pass wrote answers from that surface
-        // even where this pass writes the same address.
+        // The own-target refusal stands below: only the
+        // exact window, gamma and mip-chained included,
+        // answers from a surface an earlier pass wrote
+        // where this pass writes the same address; a
+        // descriptor naming the own target at no window
+        // spelling refuses whole however whole the
+        // earlier answer under it stands.
         // In a chain, a texture naming an earlier
         // retained colour surface exact - address, extent,
         // tight pitch, four byte lanes - samples that
@@ -4268,12 +4270,21 @@ impl GuestRecorder {
                 "texture samples a retained depth plane over an overlay no crop spells",
             ));
         }
-        if self_rect.is_none() && own_overlap && meeting.is_empty() {
-            // No earlier surface answers and no window
-            // spells the own target: the grace anchored
-            // on the pass's own surface is no answer. A
-            // mip-chained window refuses under Texture,
-            // as the proven chain names it.
+        if self_rect.is_none()
+            && own_overlap
+            && !(self_mip_refusal && !meeting.is_empty())
+        {
+            // No window spells the own target: an earlier
+            // surface's answer stands only for the exact
+            // window, mip-chained included, and the grace
+            // anchored on the pass's own surface is no
+            // answer. A differing pitch, another texel
+            // width, a multisampled target or a rectangle
+            // crossing the edge refuses whole named even
+            // where an earlier pass wrote the same bytes,
+            // as the proven chain refuses it. A
+            // mip-chained window with no earlier answer
+            // refuses under Texture, as there.
             if self_mip_refusal {
                 return Err(plane_refusal(
                     IneligibleReason::Texture,

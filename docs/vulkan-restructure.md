@@ -3771,3 +3771,28 @@ default run constructs none. This wiring deletes
 nothing: the old Vulkan tree and wgpu stay until the
 phone proves the new default, refusals are counted
 there, and the batch-deletion push route exists.
+
+An own target at no window spelling now refuses whole
+over an earlier answer too. Probing the proven chain
+first pinned the divergence: a differing pitch either
+way, another texel width, a multisampled target, a
+rectangle crossing the edge, the grace row past the
+target and a split texel each refused under Texture
+there beside the writer where an earlier pass wrote
+the same bytes, while the refounded guest copied the
+earlier red out of the retained overlay and drew. The
+exact window alone answers from the earlier surface,
+mip-chained included, as the gamma, wide and mip
+shapes already proved; the refusal now stands before
+the retained answer wherever no window spells the own
+target, the vertex stage and a cube naming its own
+target over the earlier surface refusing whole named
+beside them. Full vitars-gpu suite 895 passed, 87
+ignored on lavapipe; Clippy vitars-gpu --all-targets
+clean with -D warnings, workspace Clippy blocked
+locally by the Dynarmic pin and Boost setup.
+Organisation: no new file, the judgement standing in
+guest beside the retained answer it precedes; no file
+deleted. Speed gain zero on a phone until it runs
+there, download no. Swap gate: 0 pass, 8 partial,
+2 blocked.

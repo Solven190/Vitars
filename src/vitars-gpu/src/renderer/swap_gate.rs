@@ -146,7 +146,12 @@ pub const SWAP_GATES: &[SwapGate] = &[
                guest-memory windows in either stage, filling \
                from an earlier retained surface where one \
                stands, sampler units in either stage, and \
-               attribute formats and component counts); \
+               attribute formats and component counts, and \
+               an own target at no window spelling refusing \
+               whole over an earlier answer: differing pitch \
+               either way, another texel width, multisampled, \
+               crossing the edge, the grace row, a split \
+               texel, the vertex stage and a cube); \
                the rest \
                of the guest shape is not yet compared",
     },

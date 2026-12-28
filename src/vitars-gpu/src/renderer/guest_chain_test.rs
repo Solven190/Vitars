@@ -2954,6 +2954,88 @@ fn a_self_window_samples_its_own_target() {
             "{name} refounded refuses named"
         );
     }
+
+    // An earlier pass writing the same bytes answers
+    // only the exact window: the same unspellable
+    // shapes refuse whole named beside the writer
+    // however whole the earlier red under them stands,
+    // in either stage, as the proven chain refuses
+    // them. The exact window beside the writer draws
+    // the earlier red whole above.
+    let mut msaa_earlier = at_addr(
+        scene(vec![
+            writer([0.0, 0.0, 1.0, 1.0], 4.0, 4.0),
+            right(reader(0x1000, 4, 2, 32, 0x0c)),
+        ]),
+        0x1000,
+    );
+    {
+        let target = msaa_earlier.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    let mut vertex_pitch = right(reader(0x1000, 4, 2, 16, 0x0c));
+    {
+        let gxp = vertex_pitch.gxp.as_mut().expect("gxp");
+        gxp.vprog = sampler_vertex_program().into();
+        gxp.fprog = colour_fragment().into();
+        gxp.vertex_textures = gxp.textures.clone();
+        gxp.textures = std::sync::Arc::from([]);
+    }
+    let beside = |sample: GxmDraw| {
+        vec![
+            earlier(),
+            at_addr(
+                scene(vec![writer([0.0, 0.0, 1.0, 1.0], 4.0, 4.0), sample]),
+                0x1000,
+            ),
+        ]
+    };
+    for (name, chain) in [
+        (
+            "differing pitch earlier",
+            beside(right(reader(0x1000, 4, 2, 16, 0x0c))),
+        ),
+        (
+            "wide pitch earlier",
+            beside(right(reader(0x1000, 4, 2, 48, 0x0c))),
+        ),
+        (
+            "another texel width earlier",
+            beside(right(reader(0x1000, 8, 2, 32, 0x09))),
+        ),
+        ("multisampled earlier", vec![earlier(), msaa_earlier]),
+        (
+            "crossing the edge earlier",
+            beside(right(reader(0x1000 + 24, 4, 2, 32, 0x0c))),
+        ),
+        (
+            "grace row earlier",
+            beside(right(reader(0x1000, 8, 5, 32, 0x0c))),
+        ),
+        (
+            "split texel earlier",
+            beside(right(reader(0x1000 + 2, 4, 2, 32, 0x0c))),
+        ),
+        ("vertex differing pitch earlier", beside(vertex_pitch)),
+    ] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        assert_eq!(
+            proven_chain(&mut renderer, &device, &chain, clear, 64),
+            GxmChainOutcome::Ineligible(IneligibleReason::Texture),
+            "{name} proven refuses"
+        );
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        assert!(
+            matches!(
+                guest.execute_chain(&chain, clear, 64),
+                Err(GuestError::Unsupported(
+                    "texture samples the scene's own target"
+                ))
+            ),
+            "{name} refounded refuses named"
+        );
+    }
 }
 
 #[test]
