@@ -7,10 +7,14 @@
 //! the Android default, wgpu stays fallback, the software
 //! path serves refused chains, and Dynarmic is untouched.
 //!
-//! The shape, stated exactly. A scene with a tight RGBA8
-//! colour target (no gamma; multisampled where the stored
-//! picture is the resolve or the raw sample grid, at the
-//! count the anti-aliasing setting judges) and up to
+//! The shape, stated exactly. A scene with a tight colour
+//! target of any kind - plain, gamma, packed,
+//! alpha-single, float or raw64, multisampled where the
+//! stored picture is the resolve or the raw sample grid
+//! at the count the anti-aliasing setting judges, raw64
+//! always single-sample - or a depth-only pass at its
+//! stated depth extent with no colour attachment, and up
+//! to
 //! [`MAX_GUEST_DRAWS`] draws, each a guest-shader triangle
 //! list whose state the attachments spell whole: fragment
 //! program enabled, judged depth test, write and bias and
@@ -177,12 +181,10 @@ use vitars_platform::knobs::MsaaMode;
 use super::chain_finish::{ChainSceneMeta, DeferRefusal, GuestPendingChain, judge_deferral};
 use super::clip::{ClipFeed, FeedDraw};
 use super::eligibility::judge_final;
-use super::facts::{
-    ExtractionContext, draw_effective, draw_rasterises, extract,
-};
+use super::facts::{ExtractionContext, draw_effective, draw_rasterises, extract};
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
-use super::guest_depth::judge_chain_depth;
 pub use super::guest_depth::GuestDepthWriteback;
+use super::guest_depth::judge_chain_depth;
 use super::guest_window::{judge_windows, window_meets};
 use super::input::{InputGate, OPT_OUT_KNOB, enabled as input_enabled};
 use super::msaa::{
@@ -197,28 +199,26 @@ use super::recorder::{
 };
 use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, PlaneWriter, SampleDescriptor,
-    Seam, SelfDecision, SelfWindowSource, TargetFacts, classify_self_window,
-    SeedNeed, descriptor_bytes, descriptor_tight_intersects_range, intervals_intersect,
-    mixed_overlay_plan, overlay_covers, overlay_shape, plane_intersects, rect_covers_window,
-    resolve_depth, seed_need, surface_tight_intersects_descriptor,
-    self_window_may_convert,
-    self_window_rect, self_window_wins, tight_intervals,
+    Seam, SeedNeed, SelfDecision, SelfWindowSource, TargetFacts, classify_self_window,
+    descriptor_bytes, descriptor_tight_intersects_range, guest_bytes_per_pixel,
+    intervals_intersect, mixed_overlay_plan, overlay_covers, overlay_shape, plane_intersects,
+    rect_covers_window, resolve_depth, seed_need, self_window_may_convert, self_window_rect,
+    self_window_wins, surface_tight_intersects_descriptor, tight_intervals,
 };
 use super::shader::{
     BindingShape, DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling, guest_bindings,
 };
 use super::state::{
     ColourKind, DepthFormat, DepthIntentFacts, DestBlend, DestFactor, DestTerm, DestVerdict,
-    DrawStencil, GuestState, SceneState, StencilNeed, choose_depth_format, colour_write_mask,
-    depth_clear, depth_intent, depth_sample_store_stands, draw_needs_depth, dual_source_asked,
-    judge_destination, judge_state, stencil_needed,
+    DrawStencil, GuestState, SceneState, StencilNeed, alpha_single_write_mask, choose_depth_format,
+    colour_write_mask, depth_clear, depth_intent, depth_sample_store_stands, draw_needs_depth,
+    dual_source_asked, judge_destination, judge_state, stencil_needed,
 };
 use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
-    Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing,
-    UploadFormat, anisotropy_cap, convert_is_wide, depth_spelling, filter_linear,
-    judge_descriptor, judge_format, judge_mips, judge_sampler, plan_upload,
-    retained_spelling, stage_into,
+    Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing, UploadFormat, anisotropy_cap,
+    convert_is_wide, depth_spelling, filter_linear, judge_descriptor, judge_format, judge_mips,
+    judge_sampler, plan_upload, retained_spelling, stage_into,
 };
 use super::transform::{GuestGeometry, Orientation, SceneTransform, judge as judge_transform};
 use super::uniforms::{SaStage, UniformLimits, UniformRing, judge_sa, sa_range};
@@ -353,6 +353,9 @@ struct WindowRanges {
     samples: u32,
     clear: [f32; 4],
     load_colour: bool,
+    depth_only: bool,
+    colour_kind: ColourKind,
+    alpha_single: bool,
 }
 
 /// What one draw's self-window bindings judge against:
@@ -478,8 +481,7 @@ fn depth_store_acts(scene: &RenderScene) -> bool {
 /// One target's guest byte range at its stored extent:
 /// the pitch its stride or width spells, its height,
 /// and the raw sample grid's scale where it stores
-/// samples, four bytes a texel as every plain target
-/// here stands.
+/// samples, at the guest format's own texel width.
 fn target_range_bytes(target: &vitars_platform::gpu::RttTarget) -> u64 {
     let samples = match target.multisample {
         1 => 2,
@@ -489,7 +491,7 @@ fn target_range_bytes(target: &vitars_platform::gpu::RttTarget) -> u64 {
     let stored = if target.msaa_downscale { 1 } else { samples };
     u64::from(target.stride_px.max(target.width))
         .saturating_mul(u64::from(target.height))
-        .saturating_mul(4)
+        .saturating_mul(guest_bytes_per_pixel(target.format).unwrap_or(4) as u64)
         .saturating_mul(stored)
 }
 
@@ -551,11 +553,8 @@ fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
                                     let tex = &bound.tex;
                                     ranges_meet(
                                         tex.data_addr,
-                                        u64::from(
-                                            tex.row_bytes
-                                                .max(tex.width.saturating_mul(4)),
-                                        )
-                                        .saturating_mul(u64::from(tex.height)),
+                                        u64::from(tex.row_bytes.max(tex.width.saturating_mul(4)))
+                                            .saturating_mul(u64::from(tex.height)),
                                         target.data_addr,
                                         bytes,
                                     )
@@ -564,9 +563,7 @@ fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
                                     .mem_windows
                                     .iter()
                                     .chain(gxp.frag_mem_windows.iter())
-                                    .any(|window| {
-                                        window_meets(window, target.data_addr, bytes)
-                                    })
+                                    .any(|window| window_meets(window, target.data_addr, bytes))
                         })
             })
         })
@@ -578,21 +575,21 @@ fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
 /// pass at all, whatever surface or depth bits it
 /// names, unless a later pass samples its depth plane
 /// exact and it names no colour target: that depth-only
-/// clear is the one shape here no plan spells yet, and
-/// it refuses whole named instead of skipping a side
-/// effect. A pass whose draws all skip likewise paints
-/// and samples nothing: it records its start where a
-/// later pass reads its colour surface, skips exact
-/// where nothing does, and refuses whole where a depth
-/// store or a later depth sample would have read the
-/// attachment it cleared or loaded. A pass drawing
-/// into no named surface paints a surface nothing can
-/// sample, compose onto or write back, so skipping it
-/// is exact while it stores no depth, writes no guest
-/// memory through a store window, and no later pass
-/// samples its depth; a depth-only pass whose store or
-/// sample stands refuses named as above. Every other
-/// shape draws.
+/// clear draws at its stated extent. A pass whose draws
+/// all skip likewise paints and samples nothing: it
+/// records its start where a later pass reads its
+/// colour surface, draws its depth clear, load or store
+/// where it is depth-only and a store or later sample
+/// stands, skips exact where nothing reads it, and
+/// refuses whole where a colour pass's depth store or
+/// later depth sample would have read the attachment it
+/// cleared or loaded. A pass drawing into no named
+/// surface paints a surface nothing can sample, compose
+/// onto or write back, so skipping it is exact while it
+/// stores no depth, writes no guest memory through a
+/// store window, and no later pass samples its depth; a
+/// depth-only pass whose store or sample stands draws.
+/// Every other shape draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChainPass {
     Draw,
@@ -607,32 +604,26 @@ impl ChainPass {
     }
 }
 
-fn chain_pass(
-    scene: &RenderScene,
-    retain_depth: bool,
-    colour_read: bool,
-) -> ChainPass {
+fn chain_pass(scene: &RenderScene, retain_depth: bool, colour_read: bool) -> ChainPass {
     if scene.draws.is_empty() {
         if retain_depth
             && scene.target.is_none()
             && (scene.depth_addr != 0 || scene.stencil_addr != 0)
         {
-            return ChainPass::Refuse(
-                "empty depth-only pass a later pass samples its plane exact",
-            );
+            return if depth_only_extent(scene).is_some() {
+                ChainPass::Draw
+            } else {
+                ChainPass::Refuse("empty depth-only pass a later pass samples its plane exact")
+            };
         }
         return ChainPass::Skip;
     }
     if !scene_rasterises(scene) {
-        if depth_only_extent(scene).is_some()
-            && (depth_store_acts(scene) || retain_depth)
-        {
-            return ChainPass::Refuse("depth-only pass whose draws all skip");
+        if depth_only_extent(scene).is_some() && (depth_store_acts(scene) || retain_depth) {
+            return ChainPass::Draw;
         }
         if depth_store_acts(scene) {
-            return ChainPass::Refuse(
-                "pass whose draws all skip carries a depth store",
-            );
+            return ChainPass::Refuse("pass whose draws all skip carries a depth store");
         }
         if retain_depth {
             return ChainPass::Refuse(
@@ -657,28 +648,22 @@ fn chain_pass(
                 draw_rasterises(draw, extent)
                     && draw.gxp.as_ref().is_some_and(|gxp| {
                         !gxp.frag_store_windows.is_empty()
-                            || !vitars_shader::store_windows_for_fragment_blob(
-                                &gxp.fprog,
-                            )
-                            .is_empty()
+                            || !vitars_shader::store_windows_for_fragment_blob(&gxp.fprog)
+                                .is_empty()
                     })
             });
             if store_window {
-                ChainPass::Refuse(
-                    "unnamed drawn pass writes through a store window",
-                )
+                ChainPass::Refuse("unnamed drawn pass writes through a store window")
             } else if depth_only_extent(scene).is_some() {
                 if depth_store_acts(scene) || retain_depth {
-                    ChainPass::Refuse("depth-only drawn pass")
+                    ChainPass::Draw
                 } else {
                     ChainPass::Skip
                 }
             } else if depth_store_acts(scene) {
                 ChainPass::Refuse("unnamed drawn pass carries a depth store")
             } else if retain_depth {
-                ChainPass::Refuse(
-                    "unnamed drawn pass a later pass samples its plane exact",
-                )
+                ChainPass::Refuse("unnamed drawn pass a later pass samples its plane exact")
             } else {
                 ChainPass::Skip
             }
@@ -750,16 +735,16 @@ fn plane_writer_of(scene: &RenderScene, samples: u32) -> Option<PlaneWriter> {
         0x0006_6000 | 0x000E_E000 | 0x0002_2000 if scene.stencil_addr != 0 => {}
         _ => return None,
     }
-    let target = scene.target.as_ref()?;
-    if target.width == 0 || target.height == 0 || samples != 1 {
+    let (width, height) = scene_extent(scene)?;
+    if width == 0 || height == 0 || samples != 1 {
         return None;
     }
     Some(PlaneWriter {
         depth_addr: scene.depth_addr,
         stencil_addr: scene.stencil_addr,
-        width: target.width,
-        height: target.height,
-        stride_samples: ((((scene.zls_control >> 3) & 0xff) + 1) * 32).max(target.width),
+        width,
+        height,
+        stride_samples: ((((scene.zls_control >> 3) & 0xff) + 1) * 32).max(width),
         guest_format,
         tiled,
     })
@@ -814,15 +799,18 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
             let plane = |addr: u32, stencil_plane: bool| {
                 addr != 0
                     && addr != colour_addr
-                    && extents
-                        .iter()
-                        .any(|&(width, height)| later.contains(&(addr, width, height, stencil_plane)))
+                    && extents.iter().any(|&(width, height)| {
+                        later.contains(&(addr, width, height, stencil_plane))
+                    })
             };
             flags[index] = plane(scene.depth_addr, false) || plane(scene.stencil_addr, true);
             let samples = SceneSampleFacts {
                 draws_anything: !scene.draws.is_empty(),
                 depth_only: scene.target.is_none(),
-                raw64: false,
+                raw64: scene
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| vitars_platform::gpu::raw64_color_format(target.format)),
                 guest_mode,
                 downscale,
             }
@@ -841,7 +829,9 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
                         earlier.target.as_ref().is_some_and(|target| {
                             let bytes = u64::from(target.stride_px.max(target.width))
                                 .saturating_mul(u64::from(target.height))
-                                .saturating_mul(4);
+                                .saturating_mul(
+                                    guest_bytes_per_pixel(target.format).unwrap_or(4) as u64
+                                );
                             u64::from(descriptor.addr)
                                 < u64::from(target.data_addr).saturating_add(bytes)
                                 && u64::from(target.data_addr)
@@ -1011,7 +1001,6 @@ fn overlay_crops(
         // range whole, so it seeds and samples at that
         // pitch like any tight writer.
         let spellable = key.format == 0
-            && !key.gamma
             && key.width > 0
             && key.height > 0
             && addr.is_multiple_of(4)
@@ -1150,7 +1139,7 @@ fn overlay_segments(
         if !intervals_intersect(&tight, &rows) {
             continue;
         }
-        if key.format != 0 || key.gamma || key.width == 0 || key.height == 0 {
+        if key.format != 0 || key.width == 0 || key.height == 0 {
             return None;
         }
         // Each descriptor row meets the tight rows it
@@ -1567,9 +1556,7 @@ impl GuestRecorder {
 
     /// The display extent and orientation presented
     /// under, where a swapchain stands.
-    pub fn present_display(
-        &self,
-    ) -> Option<((u32, u32), super::transform::Orientation)> {
+    pub fn present_display(&self) -> Option<((u32, u32), super::transform::Orientation)> {
         self.recorder.present_display()
     }
 
@@ -1626,9 +1613,9 @@ impl GuestRecorder {
     /// its bits name, and a pass sampling an earlier
     /// target exact binds its retained image. One entry
     /// returns a drawn pass, bytes and final image named
-    /// as [`GuestChainTarget`] spells: a plain final
-    /// pass reads nothing back and hands back its final
-    /// GPU image to present in place. Every pass records
+    /// as [`GuestChainTarget`] spells: a presentable
+    /// final pass reads nothing back and hands back
+    /// its final GPU image to present in place. Every pass records
     /// into its own command pair and commits its
     /// retained surfaces at record with retirements in
     /// the graveyard, so the next pass plans against the
@@ -1693,23 +1680,26 @@ impl GuestRecorder {
             reason: IneligibleReason::ChainShape,
             detail: detail.to_string(),
         };
-        let mut refusal: Option<GuestError> =
-            passes.iter().find_map(|pass| match pass {
-                ChainPass::Refuse(detail) => Some(shape_refusal(detail)),
-                _ => None,
-            });
+        let mut refusal: Option<GuestError> = passes.iter().find_map(|pass| match pass {
+            ChainPass::Refuse(detail) => Some(shape_refusal(detail)),
+            _ => None,
+        });
         if refusal.is_none() && final_drawn.is_none() {
             refusal = Some(shape_refusal("chain has no drawn pass"));
         }
         let presented = final_drawn.and_then(|at| scenes[at].target.as_ref());
         if refusal.is_none() {
             let final_at = final_drawn.expect("drawn pass judged");
-            for scene in &scenes[final_at + 1..] {
+            for (offset, scene) in scenes[final_at + 1..].iter().enumerate() {
                 let unnamed = scene
                     .target
                     .as_ref()
                     .is_none_or(|target| target.data_addr == 0);
-                if unnamed && scene.draws.iter().any(draw_effective) {
+                if unnamed
+                    && scene.draws.iter().any(draw_effective)
+                    && !(depth_only_extent(scene).is_some()
+                        && passes[final_at + 1 + offset].records())
+                {
                     refusal = Some(shape_refusal(
                         "trailing unnamed pass draws into no named surface",
                     ));
@@ -1750,9 +1740,18 @@ impl GuestRecorder {
             .filter(|(_, drawn)| **drawn)
             .filter_map(|(scene, _)| scene.target.as_ref())
             .map(|target| {
+                let kind = ColourKey {
+                    addr: target.data_addr,
+                    width: target.width,
+                    height: target.height,
+                    stride_px: target.stride_px,
+                    format: target.format,
+                    gamma: target.gamma,
+                }
+                .kind();
                 u64::from(target.width)
                     .saturating_mul(u64::from(target.height))
-                    .saturating_mul(4)
+                    .saturating_mul(kind.bytes())
             })
             .fold(0u64, u64::saturating_add);
         // One frame slot and one submission carry the
@@ -1780,6 +1779,34 @@ impl GuestRecorder {
         };
         let mut targets: Vec<GuestChainTarget> = Vec::new();
         let mut depth_named: Vec<bool> = Vec::new();
+        let colour_entries = scenes
+            .iter()
+            .zip(&drawn)
+            .filter(|(scene, drawn)| {
+                **drawn
+                    && scene
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| target.data_addr != 0)
+            })
+            .count();
+        let mut target_at: Vec<usize> = Vec::new();
+        let mut next_entry = 0usize;
+        for (scene, drawn) in scenes.iter().zip(&drawn) {
+            if !drawn {
+                continue;
+            }
+            if scene
+                .target
+                .as_ref()
+                .is_some_and(|target| target.data_addr != 0)
+            {
+                target_at.push(next_entry);
+                next_entry += 1;
+            } else {
+                target_at.push(colour_entries - 1);
+            }
+        }
         let mut readback_owed = false;
         let mut draws_total = 0u64;
         let mut defer_refusal: Option<DeferRefusal> = None;
@@ -1810,8 +1837,11 @@ impl GuestRecorder {
             // an unnamed picture and a final image that
             // presents in place pay no readback at all.
             let target = scene.target.as_ref();
-            let raw_msaa =
-                target.is_some_and(|target| target.multisample != 0 && !target.msaa_downscale);
+            let raw_msaa = target.is_some_and(|target| {
+                target.multisample != 0
+                    && !target.msaa_downscale
+                    && !vitars_platform::gpu::raw64_color_format(target.format)
+            });
             let latest = target.is_some_and(|target| {
                 !scenes[at + 1..].iter().any(|later| {
                     later
@@ -1823,8 +1853,9 @@ impl GuestRecorder {
             let texels = target.map_or(0, |target| {
                 u64::from(target.width).saturating_mul(u64::from(target.height))
             });
-            // A plain final presents its retained picture
-            // in place whatever guest pitch its key
+            // A presentable final presents its retained
+            // picture in place whatever guest pitch its
+            // key
             // spells, the picture standing tight; a raw
             // final presents its stored grid resolved on
             // the GPU, so its stride names the grid width
@@ -1836,7 +1867,7 @@ impl GuestRecorder {
                     height: target.height,
                     guest_mode: target.multisample,
                     downscale: target.msaa_downscale,
-                    raw64: target.format == 64,
+                    raw64: vitars_platform::gpu::raw64_color_format(target.format),
                     setting: self.msaa_setting(),
                 }
                 .stored_extent()
@@ -1847,19 +1878,26 @@ impl GuestRecorder {
                     height: target.height,
                     guest_mode: target.multisample,
                     downscale: target.msaa_downscale,
-                    raw64: target.format == 64,
+                    raw64: vitars_platform::gpu::raw64_color_format(target.format),
                     setting: self.msaa_setting(),
                 }
                 .raw()
             });
             let presentable = at == final_drawn
                 && target.is_some_and(|target| {
+                    let kind = ColourKey {
+                        addr: target.data_addr,
+                        width: target.width,
+                        height: target.height,
+                        stride_px: target.stride_px,
+                        format: target.format,
+                        gamma: target.gamma,
+                    }
+                    .kind();
                     target.data_addr != 0
-                        && target.format == 0
-                        && !target.gamma
-                        && grid.is_some_and(|grid| {
-                            !raw_grid || target.stride_px == grid.0
-                        })
+                        && kind != ColourKind::Raw64
+                        && self.recorder.colour_sampled_at(kind, 1)
+                        && grid.is_some_and(|grid| !raw_grid || target.stride_px == grid.0)
                 });
             // A small final a writeback could name - the
             // target whole, or the region its last draw
@@ -1875,9 +1913,9 @@ impl GuestRecorder {
                         painted_region_small(scenes, target.data_addr, writeback_texels)
                     }));
             let presentable = presentable && (raw_grid || !small_writeback);
-            let named = !presentable
-                && (at == final_drawn
-                    || (latest && !raw_msaa && small_writeback));
+            let named = target.is_some()
+                && !presentable
+                && (at == final_drawn || (latest && !raw_msaa && small_writeback));
             // The hold is judged whole before the final
             // pass records, against the retained store
             // the intermediate passes left standing.
@@ -1929,16 +1967,12 @@ impl GuestRecorder {
                 return Err(why);
             }
             let Some(target) = target else {
-                self.recorder.abort_guest_chain(recording);
-                self.frames.abandon(slot);
-                self.geometry.rewind();
-                self.staging.rewind();
-                self.uniforms.rewind();
-                for scene in scenes {
-                    self.invalidate_scene(scene);
-                }
-                self.chains_refused += 1;
-                return Err(unsupported("drawn pass has no colour target"));
+                // A depth-only pass returns no entry of
+                // its own; its writeback rides the
+                // presented entry at the finish.
+                readback_owed |= depth_writeback.is_some();
+                depth_named.push(depth_writeback.is_some());
+                continue;
             };
             let final_image = if presentable {
                 let (stored_width, stored_height) =
@@ -2034,6 +2068,7 @@ impl GuestRecorder {
                     draws: draws_total,
                     readback_owed,
                     depth_named,
+                    target_at,
                     submitted,
                     record_elapsed: submitted.elapsed(),
                 })
@@ -2055,6 +2090,7 @@ impl GuestRecorder {
                     draws: draws_total,
                     readback_owed,
                     depth_named,
+                    target_at,
                     submitted,
                     record_elapsed: submitted.elapsed(),
                 };
@@ -2070,6 +2106,7 @@ impl GuestRecorder {
                     draws: draws_total,
                     readback_owed,
                     depth_named: pending.depth_named,
+                    target_at: pending.target_at,
                     submitted,
                     record_elapsed: pending.record_elapsed,
                 })
@@ -2129,12 +2166,12 @@ impl GuestRecorder {
         match outcome {
             Ok((harvested, wait)) => {
                 self.finish_wait_total += wait;
-                self.scenes_recorded += pending.targets.len() as u64;
+                self.scenes_recorded += pending.depth_named.len() as u64;
                 self.draws_recorded += pending.draws;
-                for ((target, named), (pixels, depth)) in pending
-                    .targets
-                    .iter_mut()
-                    .zip(&pending.depth_named)
+                for ((named, at), (pixels, depth)) in pending
+                    .depth_named
+                    .iter()
+                    .zip(&pending.target_at)
                     .zip(harvested)
                 {
                     if *named {
@@ -2144,18 +2181,18 @@ impl GuestRecorder {
                             self.depth_writeback_held += 1;
                         }
                     }
-                    target.depth_writeback = depth.into_iter().collect();
+                    let target = &mut pending.targets[*at];
+                    target.depth_writeback.extend(depth);
                     // A pass that named no readback stands
                     // empty beside its retained image;
                     // where bytes were named, they harvest
                     // here exact.
-                    if target.rgba.is_empty() {
+                    if target.rgba.is_empty() && !pixels.is_empty() {
                         target.rgba = pixels;
                     }
                 }
                 if let Some(image) = pending.targets.last().and_then(|target| target.final_image)
-                    && self.recorder.guest_final_generation(image.key())
-                        != Some(image.generation)
+                    && self.recorder.guest_final_generation(image.key()) != Some(image.generation)
                 {
                     // The surface moved under the hold,
                     // which the exclusion forbids: refuse
@@ -2316,7 +2353,7 @@ impl GuestRecorder {
                 target.data_addr,
                 u64::from(target.stride_px.max(target.width))
                     .saturating_mul(u64::from(target.height))
-                    .saturating_mul(4)
+                    .saturating_mul(guest_bytes_per_pixel(target.format).unwrap_or(4) as u64)
                     .saturating_mul(stored),
             )
         });
@@ -2456,31 +2493,50 @@ impl GuestRecorder {
                 detail: format!("extracted fact detail {:?}", extracted.facts.fact(reason)),
             });
         }
-        let Some(target) = scene.target.as_ref() else {
+        let target = scene.target.as_ref();
+        let depth_only = target.is_none();
+        let Some((width, height)) = extent else {
             return Err(unsupported("scene has no colour target"));
         };
-        if target.format != 0 || target.gamma {
-            return Err(unsupported("target is not plain RGBA8 colour"));
-        }
-        if scene.depth_extent.is_some() && scene.draws.is_empty() {
-            return Err(unsupported("scene is a depth-only pass"));
-        }
-        if scene
-            .depth_extent
-            .is_some_and(|extent| extent != (target.width, target.height))
+        if target.is_some()
+            && scene
+                .depth_extent
+                .is_some_and(|extent| extent != (width, height))
         {
             return Err(unsupported("depth extent differs from the colour target"));
         }
+        let (target_addr, target_format, target_gamma, guest_mode, downscale, stride_px) =
+            match target {
+                Some(target) => (
+                    target.data_addr,
+                    target.format,
+                    target.gamma,
+                    target.multisample,
+                    target.msaa_downscale,
+                    target.stride_px,
+                ),
+                None => (0, 0, false, 0, false, width),
+            };
+        let colour_kind = ColourKey {
+            addr: target_addr,
+            width,
+            height,
+            stride_px,
+            format: target_format,
+            gamma: target_gamma,
+        }
+        .kind();
+        let raw64 = colour_kind == ColourKind::Raw64;
         // The sample count whole, in the proven order:
         // extraction already judged the diagnostic knob,
         // so the count judgement reads the setting alone.
         let setting = self.msaa_setting();
         let samples = SceneSampleFacts {
-            draws_anything,
-            depth_only: false,
-            raw64: false,
-            guest_mode: target.multisample,
-            downscale: target.msaa_downscale,
+            draws_anything: draws_anything || depth_only,
+            depth_only,
+            raw64,
+            guest_mode,
+            downscale,
         }
         .judge(|| false, || setting)
         .map_err(|refusal| GuestError::Refused {
@@ -2501,9 +2557,9 @@ impl GuestRecorder {
         let (per_stage, per_set) = self.recorder.input_attachment_limits();
         let device_dual = self.recorder.decision().features.dual_source_blend;
         let gate = InputGate {
-            depth_only: false,
+            depth_only,
             samples,
-            raw_colour: false,
+            raw_colour: raw64,
             per_stage_input_attachments: per_stage,
             set_input_attachments: per_set,
         };
@@ -2512,7 +2568,7 @@ impl GuestRecorder {
         // still allows, exactly as `allows` judges it.
         let mut dest_input = gate.allows(
             dest_input_enabled,
-            || self.recorder.dest_input_format_offered(),
+            || self.recorder.dest_input_format_offered(colour_kind),
             || true,
         );
         #[cfg(test)]
@@ -2544,26 +2600,26 @@ impl GuestRecorder {
         // its stored width whole or refuses below, as
         // the proven chain refuses it.
         let grid = TargetGrid {
-            width: target.width,
-            height: target.height,
-            guest_mode: target.multisample,
-            downscale: target.msaa_downscale,
-            raw64: false,
+            width,
+            height,
+            guest_mode,
+            downscale,
+            raw64,
             setting,
         };
-        let retain_colour = draws_anything;
+        let retain_colour = draws_anything && !depth_only;
         let raw = grid.raw() && retain_colour;
         let mut colour_key = ColourKey::of_target(&TargetFacts {
-            addr: target.data_addr,
-            width: target.width,
-            height: target.height,
-            stride_px: target.stride_px,
-            format: target.format,
-            gamma: target.gamma,
+            addr: target_addr,
+            width,
+            height,
+            stride_px,
+            format: target_format,
+            gamma: target_gamma,
             raw,
-            guest_mode: target.multisample,
+            guest_mode,
         });
-        if retain_colour && target.data_addr == 0 {
+        if retain_colour && target_addr == 0 {
             return Err(unsupported("colour target names no guest address"));
         }
         if !retain_colour {
@@ -2607,9 +2663,14 @@ impl GuestRecorder {
         let mut seed_zero = false;
         if in_chain && retain_colour {
             let earlier = self.recorder.guest_chain_colour_keys();
+            if seed_need(colour_key, &earlier) == SeedNeed::Required && colour_key.format != 0 {
+                return Err(unsupported(
+                    "overlay seed over a non-plain retained surface",
+                ));
+            }
             if seed_need(colour_key, &earlier) == SeedNeed::Required {
                 let descriptor = SampleDescriptor {
-                    addr: target.data_addr,
+                    addr: target_addr,
                     width: colour_key.width,
                     height: colour_key.height,
                     faces: 1,
@@ -2633,7 +2694,7 @@ impl GuestRecorder {
                     .then(|| {
                         overlay_crops(
                             &earlier,
-                            target.data_addr,
+                            target_addr,
                             colour_key.width,
                             colour_key.height,
                             descriptor.row_bytes,
@@ -2657,7 +2718,7 @@ impl GuestRecorder {
                             .then(|| {
                                 overlay_segments(
                                     &earlier,
-                                    target.data_addr,
+                                    target_addr,
                                     colour_key.width,
                                     colour_key.height,
                                     descriptor.row_bytes,
@@ -2669,10 +2730,7 @@ impl GuestRecorder {
                                 reason: IneligibleReason::ChainShape,
                                 detail: format!(
                                     "required overlay seed unavailable target {:#x} {}x{} stride {}",
-                                    target.data_addr,
-                                    target.width,
-                                    target.height,
-                                    target.stride_px
+                                    target_addr, width, height, stride_px
                                 ),
                             });
                         };
@@ -2687,13 +2745,13 @@ impl GuestRecorder {
                 load_colour = true;
             }
         }
-        if retain_colour && raw && target.stride_px > colour_key.width {
+        if retain_colour && raw && stride_px > colour_key.width {
             return Err(if in_chain {
                 GuestError::Refused {
                     reason: IneligibleReason::ChainShape,
                     detail: format!(
                         "raw grid stride {} over its stored width {}",
-                        target.stride_px, colour_key.width
+                        stride_px, colour_key.width
                     ),
                 }
             } else {
@@ -2706,7 +2764,7 @@ impl GuestRecorder {
                 detail: "raw grid load seed needs sample-rate shading".to_string(),
             });
         }
-        if raw && !self.recorder.colour_sampled_at(samples) {
+        if raw && !self.recorder.colour_sampled_at(colour_kind, samples) {
             return Err(GuestError::Refused {
                 reason: IneligibleReason::TargetMsaa,
                 detail: format!("colour format does not sample at {samples} samples"),
@@ -2725,12 +2783,9 @@ impl GuestRecorder {
         // its depth off as named; in a chain only a
         // recording pass does, and a clear pass loads
         // alone, its store refused at disposition.
-        let depth_acts =
-            !scene.draws.is_empty() && (draws_anything || !in_chain);
-        let hand_off = zls_on
-            && scene.depth_addr != 0
-            && depth_acts
-            && scene.zls_control & 0x6 != 0;
+        let depth_acts = depth_only || (!scene.draws.is_empty() && (draws_anything || !in_chain));
+        let hand_off =
+            zls_on && scene.depth_addr != 0 && depth_acts && scene.zls_control & 0x6 != 0;
         let stencil = stencil_needed(
             &StencilNeed {
                 stencil_named: scene.stencil_addr != 0,
@@ -2756,7 +2811,7 @@ impl GuestRecorder {
                         .map(|gxp| (gxp.depth_func, gxp.depth_write)),
                 )
             });
-        let depthless = !depth_needed && !stencil && !hand_off;
+        let depthless = !depth_only && !depth_needed && !stencil && !hand_off;
         // The format chooses whole even where the pass
         // stands depthless, as the proven planner orders
         // it: the framebuffer gate reads its stencil plane
@@ -2773,7 +2828,7 @@ impl GuestRecorder {
         let retained_format = (hand_off && scene.zls_control & 0x2 != 0)
             .then(|| {
                 self.recorder
-                    .guest_depth_candidates(load_addr, target.width, target.height)
+                    .guest_depth_candidates(load_addr, width, height)
                     .into_iter()
                     .filter(|key| key.samples == samples)
                     .find_map(|key| {
@@ -2802,7 +2857,7 @@ impl GuestRecorder {
         judge_framebuffer(
             samples,
             depth_format.has_stencil(),
-            || self.recorder.colour_sample_counts(),
+            || self.recorder.colour_sample_counts(colour_kind),
             fb_colour,
             fb_depth,
             fb_stencil,
@@ -2822,8 +2877,8 @@ impl GuestRecorder {
             depth_load_addr: scene.depth_load_addr,
             zls_control: scene.zls_control,
             has_draws: depth_acts,
-            width: target.width,
-            height: target.height,
+            width,
+            height,
             format: depth_format,
             samples,
         });
@@ -2839,7 +2894,7 @@ impl GuestRecorder {
         let committed: Vec<super::retained::HeldDepth> = match intent.load {
             Some(load) => self
                 .recorder
-                .guest_depth_candidates(load.addr, target.width, target.height)
+                .guest_depth_candidates(load.addr, width, height)
                 .into_iter()
                 .map(|key| super::retained::HeldDepth {
                     key,
@@ -2856,12 +2911,12 @@ impl GuestRecorder {
             retain_depth_sample,
             intent.store.is_some(),
             scene.depth_addr != 0,
-        ) && !scene.draws.is_empty();
+        ) && (depth_only || !scene.draws.is_empty());
         let store_key = depth_key(intent.store).or_else(|| {
             sample_store.then_some(DepthKey {
                 addr: scene.depth_addr,
-                width: target.width,
-                height: target.height,
+                width,
+                height,
                 format_word: depth_format.word() as i32,
                 samples,
             })
@@ -2910,13 +2965,11 @@ impl GuestRecorder {
                 dual_source: *dual_source,
             })
             .collect();
-        let decision = self
-            .clip
-            .decide(Some((target.data_addr, target.width, target.height)), &feed);
+        let decision = self.clip.decide(Some((target_addr, width, height)), &feed);
 
         let context = SceneTransform {
             orientation: Orientation::Identity,
-            guest_extent: (target.width, target.height),
+            guest_extent: (width, height),
             scale: 1,
         };
         // The guest ranges a memory window may not read
@@ -2931,12 +2984,12 @@ impl GuestRecorder {
             4 => (2, 2),
             _ => (1, 1),
         };
-        let plane_stride = ((((scene.zls_control >> 3) & 0xff) + 1) * 32)
-            .max(target.width.saturating_mul(scale_x));
+        let plane_stride =
+            ((((scene.zls_control >> 3) & 0xff) + 1) * 32).max(width.saturating_mul(scale_x));
         let plane_rows = |sample: u64| {
             u64::from(plane_stride)
                 .saturating_mul(sample)
-                .saturating_mul(u64::from(target.height) * u64::from(scale_y))
+                .saturating_mul(u64::from(height) * u64::from(scale_y))
         };
         let (depth_sample, stencil_plane) = match scene.zls_control & 0x07EE_E000 {
             0x0002_2000 => (0, true),
@@ -2947,7 +3000,7 @@ impl GuestRecorder {
         };
         let ranges = WindowRanges {
             own: colour_key,
-            colour: (target.data_addr, colour_key.bytes()),
+            colour: (target_addr, if depth_only { 0 } else { colour_key.bytes() }),
             depth: [
                 (scene.depth_addr, plane_rows(depth_sample)),
                 (
@@ -2955,10 +3008,13 @@ impl GuestRecorder {
                     if stencil_plane { plane_rows(1) } else { 0 },
                 ),
             ],
-            extent: (target.width, target.height),
+            extent: (width, height),
             samples,
             clear,
             load_colour,
+            depth_only,
+            colour_kind,
+            alpha_single: colour_key.alpha_single(),
         };
         let mut draws = Vec::with_capacity(rasterising.len());
         // The rectangles the draws planned so far wrote,
@@ -2981,7 +3037,7 @@ impl GuestRecorder {
             )?;
             if !draw
                 .region_clip
-                .rect_in(target.width, target.height)
+                .rect_in(width, height)
                 .is_some_and(|(_, _, width, height)| width == 0 || height == 0)
             {
                 let scale = context.scale.max(1) as f32;
@@ -3001,8 +3057,12 @@ impl GuestRecorder {
         // nothing binds.
         let dest_input = dest_input && draws.iter().any(|draw| draw.needs_dest);
         Ok(GuestScenePlan {
-            width: target.width,
-            height: target.height,
+            depth_only,
+            colour_kind,
+            alpha_single: colour_key.alpha_single(),
+            alpha_fix: colour_key.alpha_fix(),
+            width,
+            height,
             clear,
             samples,
             colour_key,
@@ -3069,17 +3129,11 @@ impl GuestRecorder {
             detail: format!("texture format detail {}", refusal.detail),
         })?;
         let guest_len = tex.guest_mips.as_ref().map(|mips| mips.texels.len());
-        let upload = plan_upload(
-            &mut self.staging,
-            descriptor,
-            shape,
-            verdict,
-            guest_len,
-        )
-        .map_err(|refusal| GuestError::Refused {
-            reason: refusal.reason,
-            detail: format!("staging detail {}", refusal.detail),
-        })?;
+        let upload = plan_upload(&mut self.staging, descriptor, shape, verdict, guest_len)
+            .map_err(|refusal| GuestError::Refused {
+                reason: refusal.reason,
+                detail: format!("staging detail {}", refusal.detail),
+            })?;
         // The pieces stand in the ring at its head; the
         // plan's texels carry them from zero, copies and
         // pieces shifted whole by the first placement.
@@ -3122,12 +3176,7 @@ impl GuestRecorder {
             width: tex.width,
             height: tex.height,
             texels,
-            sampler: judge_sampler(
-                descriptor,
-                shape.levels,
-                features.filter_linear,
-                anisotropy,
-            ),
+            sampler: judge_sampler(descriptor, shape.levels, features.filter_linear, anisotropy),
             source: None,
             crops: Vec::new(),
             overlay_bytes: Vec::new(),
@@ -3184,14 +3233,13 @@ impl GuestRecorder {
         // claim beside the first, while one flat face
         // replicated over a cube names one face alone.
         let priced_span = u64::from(tex.row_bytes)
-            .max(
-                u64::from(tex.width)
-                    .saturating_mul(tex.texel.bytes_per_texel() as u64),
-            )
+            .max(u64::from(tex.width).saturating_mul(tex.texel.bytes_per_texel() as u64))
             .saturating_mul(u64::from(tex.height.max(1)))
             .saturating_mul(u64::from(tex.faces.max(1)));
-        let chain_plane_claim =
-            in_chain && self.recorder.guest_chain_plane_claim(tex.data_addr, priced_span);
+        let chain_plane_claim = in_chain
+            && self
+                .recorder
+                .guest_chain_plane_claim(tex.data_addr, priced_span);
         let plane_spelling = depth_spelling(tex.base_format, tex.swizzle);
         let sample_descriptor = SampleDescriptor {
             addr: tex.data_addr,
@@ -3230,16 +3278,14 @@ impl GuestRecorder {
         let tight_touch = tex.height as usize <= MAX_INTERVALS
             && standing
                 .iter()
-                .any(|key| {
-                    surface_tight_intersects_descriptor(&sample_descriptor, key)
-                });
+                .any(|key| surface_tight_intersects_descriptor(&sample_descriptor, key));
         // A standing surface meeting the priced span
         // whole, pitch padding included: the claim a
         // cube refuses on, where no spelling serves six
         // faces from a retained picture.
-        let priced_touch = standing.iter().any(|key| {
-            ranges_meet(key.addr, key.bytes(), tex.data_addr, priced_span)
-        });
+        let priced_touch = standing
+            .iter()
+            .any(|key| ranges_meet(key.addr, key.bytes(), tex.data_addr, priced_span));
         let at_colour_base = standing.iter().any(|key| key.addr == tex.data_addr);
         let descriptor = Descriptor {
             width: tex.width,
@@ -3266,11 +3312,9 @@ impl GuestRecorder {
         // generated chains on, each with its diagnostic
         // arm back to the older spelling.
         let knobs = MipKnobs {
-            guest_levels: vitars_platform::knobs::var(
-                "VITARS_GXP_MIPS_GUEST_LEVELS",
-            )
-            .ok()
-            .as_deref()
+            guest_levels: vitars_platform::knobs::var("VITARS_GXP_MIPS_GUEST_LEVELS")
+                .ok()
+                .as_deref()
                 != Some("0"),
             generated: vitars_platform::knobs::var("VITARS_GXP_MIPS")
                 .ok()
@@ -3368,9 +3412,9 @@ impl GuestRecorder {
         // all, as the proven chain refuses it.
         let spelling = retained_spelling(tex.base_format, tex.swizzle);
         let raw_width = match spelling {
-            Some(RetainedSpelling::Convert { .. }) => {
-                u32::try_from(tight_row.div_ceil(4)).unwrap_or(u32::MAX).max(1)
-            }
+            Some(RetainedSpelling::Convert { .. }) => u32::try_from(tight_row.div_ceil(4))
+                .unwrap_or(u32::MAX)
+                .max(1),
             _ => tex.width,
         };
         // A gamma spelling reads the copied or decoded
@@ -3389,7 +3433,9 @@ impl GuestRecorder {
             spelling,
             Some(RetainedSpelling::Convert { base_format, .. }) if convert_is_wide(base_format)
         );
-        let self_shape = desc_bpp == 4
+        let self_shape = !ranges.depth_only
+            && ranges.colour_kind == ColourKind::Unorm8
+            && desc_bpp == 4
             && (tex.texel == TexelSeam::Rgba8
                 || (wide_convert && tex.texel == TexelSeam::Rgba16Float))
             && spelling.is_some()
@@ -3399,8 +3445,8 @@ impl GuestRecorder {
             && self_window_may_convert(
                 crate::gpu_state::self_window_sampling(),
                 ranges.samples,
-                false,
-                ColourKind::Unorm8,
+                cube_sampler,
+                ranges.colour_kind,
             );
         let self_rect = if self_shape && (tex.levels == 1 || tex.texel != TexelSeam::Rgba8) {
             self_window_rect(tex.data_addr, tex.width, tex.height, tex.row_bytes, &own)
@@ -3562,17 +3608,9 @@ impl GuestRecorder {
                 ));
             }
             if self_rect.is_none() && own_overlap {
-                return Err(unsupported(
-                    "texture samples the scene's own target",
-                ));
+                return Err(unsupported("texture samples the scene's own target"));
             }
-            return self.upload_plan(
-                tex,
-                &descriptor,
-                &shape,
-                verdict,
-                anisotropy,
-            );
+            return self.upload_plan(tex, &descriptor, &shape, verdict, anisotropy);
         }
         if plane_spelling.is_some() && !at_colour_base && tight_touch {
             // A plane-shaped descriptor is a colour
@@ -3676,7 +3714,6 @@ impl GuestRecorder {
                     && key.stride_px == tex.width
                     && tex.row_bytes == key.stride_px * 4
                     && key.format == 0
-                    && !key.gamma
             });
         if exact_shape && shape.levels > 1 && !verdict.guest_chain {
             return Err(plane_refusal(
@@ -3693,7 +3730,6 @@ impl GuestRecorder {
                 && key.stride_px == tex.width
                 && tex.row_bytes == key.stride_px * 4
                 && key.format == 0
-                && !key.gamma
         });
         // The mixed judgement, where an earlier plane's
         // bytes stand in the descriptor's tight rows: the
@@ -3744,15 +3780,12 @@ impl GuestRecorder {
                 .recorder
                 .guest_range_meets_plane_ranges(tex.data_addr, span)
         {
-            let (standing, writers) = self.recorder.guest_byte_writers(
-                tex.data_addr,
-                span,
-                tex.guest_bytes_unwritten,
-            );
+            let (standing, writers) =
+                self.recorder
+                    .guest_byte_writers(tex.data_addr, span, tex.guest_bytes_unwritten);
             if plane_intersects(&overlay_descriptor, span, &writers) {
                 let plane_shaped = depth_spelling(tex.base_format, tex.swizzle).is_some();
-                let at_colour_base =
-                    standing.iter().any(|key| key.addr == tex.data_addr);
+                let at_colour_base = standing.iter().any(|key| key.addr == tex.data_addr);
                 if plane_shaped && !at_colour_base {
                     return Err(plane_refusal(
                         IneligibleReason::Texture,
@@ -3865,10 +3898,22 @@ impl GuestRecorder {
             // writes.
             Some(Vec::new())
         } else {
-            overlay_crops(&meeting, tex.data_addr, raw_width, tex.height, tex.row_bytes)
+            overlay_crops(
+                &meeting,
+                tex.data_addr,
+                raw_width,
+                tex.height,
+                tex.row_bytes,
+            )
         };
         let byte_groups = if crops.is_none() && !meeting.is_empty() && spelling.is_some() {
-            overlay_segments(&meeting, tex.data_addr, raw_width, tex.height, tex.row_bytes)
+            overlay_segments(
+                &meeting,
+                tex.data_addr,
+                raw_width,
+                tex.height,
+                tex.row_bytes,
+            )
         } else {
             None
         };
@@ -4063,13 +4108,7 @@ impl GuestRecorder {
             // captured texels upload whole at whatever
             // pitch it spells, the pitch naming guest
             // layout no retained surface stands behind.
-            return self.upload_plan(
-                tex,
-                &descriptor,
-                &shape,
-                verdict,
-                anisotropy,
-            );
+            return self.upload_plan(tex, &descriptor, &shape, verdict, anisotropy);
         }
         // A retained serving spells its image as the
         // descriptor asks: a packed conversion decodes
@@ -4144,26 +4183,18 @@ impl GuestRecorder {
         let mut upload_copies = Vec::new();
         if guest_chain {
             let Some(mips) = tex.guest_mips.as_ref() else {
-                return Err(unsupported(
-                    "guest mip chain stands without its texels",
-                ));
+                return Err(unsupported("guest mip chain stands without its texels"));
             };
             if mips.texels.len() != mips.bytes {
                 return Err(GuestError::Refused {
                     reason: IneligibleReason::Texture,
-                    detail: format!(
-                        "guest mip texels {} of {}",
-                        mips.texels.len(),
-                        mips.bytes
-                    ),
+                    detail: format!("guest mip texels {} of {}", mips.texels.len(), mips.bytes),
                 });
             }
             let mut at = 0usize;
             for level in 1..levels {
-                let (width, height) =
-                    ((tex.width >> level).max(1), (tex.height >> level).max(1));
-                let bytes =
-                    width as usize * height as usize * format.staging_bytes();
+                let (width, height) = ((tex.width >> level).max(1), (tex.height >> level).max(1));
+                let bytes = width as usize * height as usize * format.staging_bytes();
                 upload_copies.push(super::texture::Copy {
                     offset: (texels.len() + at) as u64,
                     width,
@@ -4176,23 +4207,18 @@ impl GuestRecorder {
             texels.extend_from_slice(&mips.texels[..at.min(mips.texels.len())]);
         }
         if !texels.is_empty() {
-            self.staging.place(texels.len(), 4).map_err(|refusal| {
-                GuestError::Refused {
+            self.staging
+                .place(texels.len(), 4)
+                .map_err(|refusal| GuestError::Refused {
                     reason: refusal.reason,
                     detail: format!("staging detail {}", refusal.detail),
-                }
-            })?;
+                })?;
         }
         Ok(GuestTexturePlan {
             width: tex.width,
             height: tex.height,
             texels,
-            sampler: judge_sampler(
-                &descriptor,
-                levels,
-                features.filter_linear,
-                anisotropy,
-            ),
+            sampler: judge_sampler(&descriptor, levels, features.filter_linear, anisotropy),
             source,
             crops,
             overlay_bytes,
@@ -4384,6 +4410,12 @@ impl GuestRecorder {
             .iter()
             .map(|attr| (u32::from(attr.reg_index), attr.gxm_format, attr.components))
             .collect();
+        let written_mask = if ranges.alpha_single {
+            alpha_single_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
+        } else {
+            colour_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
+        };
+        let raw64 = ranges.colour_kind == ColourKind::Raw64;
         let linked = vitars_shader::link_programs_memo_arc(
             &gxp.vprog,
             &gxp.fprog,
@@ -4392,13 +4424,12 @@ impl GuestRecorder {
                 // the second source in the unit, with no
                 // pass split or attachment read; a
                 // multisampled read names its sample.
-                dual_source: dual_source_asked(asked, device_dual, false),
+                dual_source: dual_source_asked(asked, device_dual, raw64) && !ranges.depth_only,
                 dest_multisampled: samples > 1 && self.reads_dest(&gxp.fprog),
                 guest_attrs,
-                colour_output_masked_off: colour_write_mask(
-                    gxp.blend_state[0],
-                    gxp.fragment_program_enabled,
-                ) == 0,
+                colour_output_masked_off: ranges.depth_only || written_mask == 0,
+                raw64_output: raw64 && !ranges.depth_only,
+                alpha_to_red: ranges.alpha_single && !ranges.depth_only,
                 ..Default::default()
             },
         )
@@ -4447,23 +4478,33 @@ impl GuestRecorder {
         // the copy whole at this sample count; where it
         // cannot, the destination family refuses by name
         // rather than reading a guessed surface.
-        let needs_dest = linked.reads_dest_color;
+        let fragment_elided = (ranges.depth_only || written_mask == 0)
+            && !linked.wgsl.contains("discard")
+            && !linked.wgsl.contains("frag_depth")
+            && !linked.wgsl.contains("gxp_store_word")
+            && !linked.wgsl.contains("gxp_fst");
+        let needs_dest = linked.reads_dest_color && !fragment_elided;
         judge_destination(&DestVerdict {
-            depth_only: false,
-            reads_dest: needs_dest,
-            fragment_elided: false,
+            depth_only: ranges.depth_only,
+            reads_dest: linked.reads_dest_color,
+            fragment_elided,
             dual_source: linked.dual_source,
             device_dual_source: device_dual,
             samples,
             device_sample_rate_shading: self.recorder.sample_rate_shading(),
             dest_input,
-            colour_samples_and_transfers: self.recorder.colour_samples_and_transfers(),
+            colour_samples_and_transfers: self
+                .recorder
+                .colour_samples_and_transfers(ranges.colour_kind),
         })
         .map_err(|refusal| GuestError::Refused {
             reason: refusal.reason,
             detail: format!("destination detail {}", refusal.detail),
         })?;
-        if needs_dest && !dest_input && !self.recorder.dest_copy_offered(samples) {
+        if needs_dest
+            && !dest_input
+            && !self.recorder.dest_copy_offered(ranges.colour_kind, samples)
+        {
             return Err(GuestError::Refused {
                 reason: IneligibleReason::DestinationBlend,
                 detail: format!(
@@ -4634,7 +4675,7 @@ impl GuestRecorder {
         let device = ShaderDevice::from(self.recorder.decision().features);
         let spelling = Spelling::judge(
             device,
-            false,
+            fragment_elided,
             DestInput::judge(needs_dest, dest_input, samples),
         );
         let words = self
@@ -4669,10 +4710,10 @@ impl GuestRecorder {
                 two_sided: gxp.two_sided,
             },
             &SceneState {
-                colour: ColourKind::Unorm8,
-                alpha_single: false,
+                colour: ranges.colour_kind,
+                alpha_single: ranges.alpha_single,
                 depth_format,
-                depth_only: false,
+                depth_only: ranges.depth_only,
                 depthless,
                 dual_source: linked.dual_source,
                 dest_blend: dest_blend_of(linked.dest_blend),
@@ -4683,7 +4724,7 @@ impl GuestRecorder {
             reason: refusal.reason,
             detail: format!("state detail {}", refusal.detail),
         })?;
-        if state.blend.is_none() {
+        if state.blend.is_none() && !ranges.depth_only {
             return Err(unsupported("state has no blend attachment"));
         }
 
@@ -4972,6 +5013,7 @@ impl GuestRecorder {
             scissor: transform.scissor,
             state,
             needs_dest,
+            fragment_elided,
         })
     }
 }
@@ -4981,41 +5023,41 @@ impl GuestRecorder {
 mod window_tests;
 
 #[cfg(test)]
-#[path = "guest_dest_test.rs"]
-mod dest_tests;
-#[cfg(test)]
-#[path = "guest_sampler_test.rs"]
-mod sampler_tests;
-#[cfg(test)]
 #[path = "guest_attribute_test.rs"]
 mod attribute_tests;
-#[cfg(test)]
-#[path = "guest_retained_test.rs"]
-mod retained_tests;
 #[cfg(test)]
 #[path = "guest_chain_test.rs"]
 mod chain_tests;
 #[cfg(test)]
-#[path = "guest_depth_test.rs"]
-mod depth_tests;
-#[cfg(test)]
-#[path = "guest_verdict_test.rs"]
-mod verdict_tests;
-#[cfg(test)]
-#[path = "guest_seed_test.rs"]
-mod seed_tests;
-#[cfg(test)]
-#[path = "guest_depth_window_test.rs"]
-mod depth_window_tests;
-#[cfg(test)]
-#[path = "guest_upload_test.rs"]
-mod upload_tests;
+#[path = "guest_convert_test.rs"]
+mod convert_tests;
 #[cfg(test)]
 #[path = "guest_cube_test.rs"]
 mod cube_tests;
 #[cfg(test)]
-#[path = "guest_convert_test.rs"]
-mod convert_tests;
+#[path = "guest_depth_test.rs"]
+mod depth_tests;
+#[cfg(test)]
+#[path = "guest_depth_window_test.rs"]
+mod depth_window_tests;
+#[cfg(test)]
+#[path = "guest_dest_test.rs"]
+mod dest_tests;
+#[cfg(test)]
+#[path = "guest_retained_test.rs"]
+mod retained_tests;
+#[cfg(test)]
+#[path = "guest_sampler_test.rs"]
+mod sampler_tests;
+#[cfg(test)]
+#[path = "guest_seed_test.rs"]
+mod seed_tests;
+#[cfg(test)]
+#[path = "guest_upload_test.rs"]
+mod upload_tests;
+#[cfg(test)]
+#[path = "guest_verdict_test.rs"]
+mod verdict_tests;
 
 #[cfg(test)]
 #[path = "guest_test.rs"]

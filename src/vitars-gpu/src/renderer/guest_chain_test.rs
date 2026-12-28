@@ -10,8 +10,8 @@
 
 use super::*;
 use crate::vulkan::oracle_fixtures::{
-    colour_fragment, dest_fragment, draw, knob_read_lock, open_device, sampler_vertex_program,
-    scene, textured_draw, vertices_at,
+    colour_fragment, dest_fragment, dest_kill_fragment, draw, knob_read_lock, open_device,
+    sampler_vertex_program, scene, textured_draw, vertices_at,
 };
 use crate::vulkan::{Device, GxmChainOutcome, GxmChainTarget, GxmSceneRenderer};
 use vitars_platform::gpu::{GxmDraw, Texels};
@@ -370,10 +370,8 @@ fn chains_skip_exact_empty_passes_and_refuse_inexact_ones() {
     // alike.
     let sample_at = |addr: u32| {
         let mut sample = eligible(textured_draw(2, 0.25, 0.75));
-        let tex = &mut std::sync::Arc::make_mut(
-            &mut sample.gxp.as_mut().expect("gxp").textures,
-        )[0]
-        .tex;
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
         tex.data_addr = addr;
         tex.width = 8;
         tex.height = 4;
@@ -1048,7 +1046,10 @@ fn final_image_presents_in_place_and_refuses_stale() {
     // A later chain writing the same surface moves its
     // generation: the stale identity refuses by name
     // and counts nothing, the fresh one presents.
-    let chain = vec![at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x1000)];
+    let chain = vec![at_addr(
+        scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]),
+        0x1000,
+    )];
     let targets = guest.execute_chain(&chain, clear, 0).expect("rewrite");
     let fresh = targets[0].final_image.expect("fresh final image");
     assert_ne!(fresh.generation, image.generation, "generation moved");
@@ -1798,8 +1799,22 @@ fn a_retained_depth_plane_samples_as_a_texture() {
             mode: vitars_platform::gpu::RegionClip::INSIDE,
             rect: [0, 0, 3, 3],
         };
-        strip.gxp.as_mut().expect("gxp").stencil =
-            [7 << 25, 0, 0, 2, 0xff, 0xff, 0xff, 7 << 25, 0, 0, 2, 0xff, 0xff, 0xff];
+        strip.gxp.as_mut().expect("gxp").stencil = [
+            7 << 25,
+            0,
+            0,
+            2,
+            0xff,
+            0xff,
+            0xff,
+            7 << 25,
+            0,
+            0,
+            2,
+            0xff,
+            0xff,
+            0xff,
+        ];
         let mut writer = at_addr(scene(vec![strip]), 0x1000);
         writer.depth_addr = 0x4000;
         writer.stencil_addr = 0x5000;
@@ -1835,9 +1850,33 @@ fn a_retained_depth_plane_samples_as_a_texture() {
     // against the proven chain.
     for store in [true, false] {
         for (base, selector, addr, row, left, right, what) in [
-            (0x15, 0, 0x4000, 32, [255, 128, 0, 255], [0, 255, 0, 255], "x8u24 sd"),
-            (0x15, 1, 0x4000, 32, [128, 255, 0, 255], [255, 0, 0, 255], "x8u24 ds"),
-            (0x09, 0, 0x4000, 16, [128, 0, 0, 255], [255, 0, 0, 255], "u16"),
+            (
+                0x15,
+                0,
+                0x4000,
+                32,
+                [255, 128, 0, 255],
+                [0, 255, 0, 255],
+                "x8u24 sd",
+            ),
+            (
+                0x15,
+                1,
+                0x4000,
+                32,
+                [128, 255, 0, 255],
+                [255, 0, 0, 255],
+                "x8u24 ds",
+            ),
+            (
+                0x09,
+                0,
+                0x4000,
+                16,
+                [128, 0, 0, 255],
+                [255, 0, 0, 255],
+                "u16",
+            ),
             (
                 0x09,
                 3,
@@ -1847,7 +1886,15 @@ fn a_retained_depth_plane_samples_as_a_texture() {
                 [255, 255, 255, 255],
                 "u16 grey",
             ),
-            (0x00, 0, 0x5000, 8, [255, 0, 0, 255], [0, 0, 0, 255], "u8 stencil"),
+            (
+                0x00,
+                0,
+                0x5000,
+                8,
+                [255, 0, 0, 255],
+                [0, 0, 0, 255],
+                "u8 stencil",
+            ),
             (
                 0x00,
                 5,
@@ -1859,7 +1906,15 @@ fn a_retained_depth_plane_samples_as_a_texture() {
             ),
             // A wider row pitch is the surface's own
             // stride spelling; the texel grid is exact.
-            (0x15, 0, 0x4000, 64, [255, 128, 0, 255], [0, 255, 0, 255], "wide pitch"),
+            (
+                0x15,
+                0,
+                0x4000,
+                64,
+                [255, 128, 0, 255],
+                [0, 255, 0, 255],
+                "wide pitch",
+            ),
         ] {
             let chain = vec![writer(store), reader(addr, 8, 4, row, base, selector)];
             let mut guest = GuestRecorder::open().expect("guest opens");
@@ -1965,7 +2020,12 @@ fn a_retained_depth_plane_samples_as_a_texture() {
         let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
         let ours = guest.execute_chain(&chain, clear, 64).expect("own plane");
         assert_same_targets(&ours, &proven, "own plane");
-        halves(&ours[1].rgba, [255, 128, 0, 255], [0, 255, 0, 255], "own plane");
+        halves(
+            &ours[1].rgba,
+            [255, 128, 0, 255],
+            [0, 255, 0, 255],
+            "own plane",
+        );
     }
 
     // Linear filtering interpolates the converted lane
@@ -2004,15 +2064,35 @@ fn a_retained_depth_plane_samples_as_a_texture() {
     // retained for the sample alone ends with its
     // chain the same way.
     for (store, unwritten, left, right, what) in [
-        (true, true, [255, 128, 0, 255], [0, 255, 0, 255], "committed"),
-        (true, false, [255, 255, 0, 255], [255, 255, 0, 255], "recycled"),
-        (false, true, [255, 255, 0, 255], [255, 255, 0, 255], "sampled ends"),
+        (
+            true,
+            true,
+            [255, 128, 0, 255],
+            [0, 255, 0, 255],
+            "committed",
+        ),
+        (
+            true,
+            false,
+            [255, 255, 0, 255],
+            [255, 255, 0, 255],
+            "recycled",
+        ),
+        (
+            false,
+            true,
+            [255, 255, 0, 255],
+            [255, 255, 0, 255],
+            "sampled ends",
+        ),
     ] {
         let mut guest = GuestRecorder::open().expect("guest opens");
         let mut renderer = GxmSceneRenderer::new(&device);
         let first = vec![writer(store)];
         let proven = drawn(proven_chain(&mut renderer, &device, &first, clear, 64));
-        let ours = guest.execute_chain(&first, clear, 64).expect("writer chain");
+        let ours = guest
+            .execute_chain(&first, clear, 64)
+            .expect("writer chain");
         assert_same_targets(&ours, &proven, what);
         let mut sample = reader(0x4000, 8, 4, 32, 0x15, 0);
         std::sync::Arc::make_mut(&mut sample.draws[0].gxp.as_mut().expect("gxp").textures)[0]
@@ -2040,7 +2120,10 @@ fn a_retained_depth_plane_samples_as_a_texture() {
         (0x4000, 8, 4, 8, 0x00, 0, "stencil at depth"),
         (0x4000, 8, 2, 32, 0x15, 0, "extent mismatch"),
     ] {
-        let chain = vec![writer(true), reader(addr, width, height, row, base, selector)];
+        let chain = vec![
+            writer(true),
+            reader(addr, width, height, row, base, selector),
+        ];
         let mut guest = GuestRecorder::open().expect("guest opens");
         let refused = guest
             .execute_chain(&chain, clear, 64)
@@ -2082,8 +2165,22 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
             mode: vitars_platform::gpu::RegionClip::INSIDE,
             rect: [0, 0, 3, 3],
         };
-        strip.gxp.as_mut().expect("gxp").stencil =
-            [7 << 25, 0, 0, 2, 0xff, 0xff, 0xff, 7 << 25, 0, 0, 2, 0xff, 0xff, 0xff];
+        strip.gxp.as_mut().expect("gxp").stencil = [
+            7 << 25,
+            0,
+            0,
+            2,
+            0xff,
+            0xff,
+            0xff,
+            7 << 25,
+            0,
+            0,
+            2,
+            0xff,
+            0xff,
+            0xff,
+        ];
         let mut writer = at_addr(scene(vec![strip]), 0x1000);
         writer.depth_addr = depth_addr;
         writer.stencil_addr = stencil_addr;
@@ -2180,7 +2277,12 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
     // never the surface whole and stale under the plane.
     for (v, left, right, what) in [
         (0.625f32, [0, 0, 0, 63], [0, 0, 128, 63], "overwritten row"),
-        (0.875, [255, 0, 0, 255], [0, 255, 0, 255], "colour row below"),
+        (
+            0.875,
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            "colour row below",
+        ),
     ] {
         let chain = vec![
             colour(),
@@ -2214,7 +2316,12 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
             .execute_chain(&chain, clear, 64)
             .expect("colour written last chain");
         assert_same_targets(&ours, &proven, "colour written last");
-        halves(&ours[2].rgba, [255, 0, 0, 255], [0, 255, 0, 255], "colour last");
+        halves(
+            &ours[2].rgba,
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            "colour last",
+        );
     }
 
     // A packed spelling over the mixed reconstruction
@@ -2234,7 +2341,12 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
             .execute_chain(&chain, clear, 64)
             .expect("packed mixed chain");
         assert_same_targets(&ours, &proven, "packed mixed");
-        halves(&ours[2].rgba, [63, 0, 0, 255], [63, 128, 0, 255], "x8u24 plane row");
+        halves(
+            &ours[2].rgba,
+            [63, 0, 0, 255],
+            [63, 128, 0, 255],
+            "x8u24 plane row",
+        );
     }
 
     // A differing pitch walks diagonally into the plane:
@@ -2908,32 +3020,24 @@ fn a_sampled_overlay_past_the_crop_cap_paints_in_guest_bytes() {
     // last and no texel crop spells the meeting
     // segments whole.
     let writers = || {
-        vec![
-            at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
-        ]
+        vec![at_addr(
+            scene(vec![eligible(textured_draw(2, 0.25, 0.75))]),
+            0x4000,
+        )]
     };
     let mut chain = writers();
-    chain.push(at_addr(
-        scene(vec![reader(0x4000, 5, 4, 10, 0x09)]),
-        0x8000,
-    ));
+    chain.push(at_addr(scene(vec![reader(0x4000, 5, 4, 10, 0x09)]), 0x8000));
     compare(&chain, 64, "narrow row splitting a word");
 
     // A routed descriptor at a pitch splitting a word:
     // eight texels a row walking thirty-four bytes.
     let mut chain = writers();
-    chain.push(at_addr(
-        scene(vec![reader(0x4000, 8, 4, 34, 0x0c)]),
-        0x8000,
-    ));
+    chain.push(at_addr(scene(vec![reader(0x4000, 8, 4, 34, 0x0c)]), 0x8000));
     compare(&chain, 64, "routed pitch splitting a word");
 
     // A routed descriptor two bytes into the surface.
     let mut chain = writers();
-    chain.push(at_addr(
-        scene(vec![reader(0x4002, 8, 4, 32, 0x0c)]),
-        0x8000,
-    ));
+    chain.push(at_addr(scene(vec![reader(0x4002, 8, 4, 32, 0x0c)]), 0x8000));
     compare(&chain, 64, "routed descriptor splitting a word");
 
     // Two surfaces under a word-splitting pitch stand
@@ -2955,16 +3059,10 @@ fn a_sampled_overlay_past_the_crop_cap_paints_in_guest_bytes() {
     // A conversion two bytes into a word and a routed
     // descriptor one byte in stand byte-shifted alike.
     let mut chain = writers();
-    chain.push(at_addr(
-        scene(vec![reader(0x4002, 8, 4, 32, 0x0f)]),
-        0x8000,
-    ));
+    chain.push(at_addr(scene(vec![reader(0x4002, 8, 4, 32, 0x0f)]), 0x8000));
     compare(&chain, 64, "conversion splitting a word");
     let mut chain = writers();
-    chain.push(at_addr(
-        scene(vec![reader(0x4001, 8, 4, 32, 0x0c)]),
-        0x8000,
-    ));
+    chain.push(at_addr(scene(vec![reader(0x4001, 8, 4, 32, 0x0c)]), 0x8000));
     compare(&chain, 64, "routed descriptor one byte in");
 
     // An exact surface under a later neighbour, read
@@ -2972,7 +3070,10 @@ fn a_sampled_overlay_past_the_crop_cap_paints_in_guest_bytes() {
     // guest bytes in record order rather than binding
     // the stale whole.
     let mut neighbour = sized(
-        at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x4000 + 1640),
+        at_addr(
+            scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]),
+            0x4000 + 1640,
+        ),
         20,
         20,
     );
@@ -3073,8 +3174,22 @@ fn a_sampled_overlay_past_the_crop_cap_paints_in_guest_bytes() {
         mode: vitars_platform::gpu::RegionClip::INSIDE,
         rect: [0, 0, 3, 3],
     };
-    strip.gxp.as_mut().expect("gxp").stencil =
-        [7 << 25, 0, 0, 2, 0xff, 0xff, 0xff, 7 << 25, 0, 0, 2, 0xff, 0xff, 0xff];
+    strip.gxp.as_mut().expect("gxp").stencil = [
+        7 << 25,
+        0,
+        0,
+        2,
+        0xff,
+        0xff,
+        0xff,
+        7 << 25,
+        0,
+        0,
+        2,
+        0xff,
+        0xff,
+        0xff,
+    ];
     let mut plane = at_addr(scene(vec![strip]), 0x1000);
     plane.depth_addr = 0x4080;
     plane.stencil_addr = 0x5000;
@@ -3130,4 +3245,527 @@ fn a_sampled_overlay_past_the_crop_cap_paints_in_guest_bytes() {
         guest.execute_chain(&chain, clear, 4096).is_err(),
         "past grace refounded refuses"
     );
+}
+
+#[test]
+fn depth_only_passes_draw_store_sample_and_refuse_exact() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.25, 0.5, 0.75, 0.5];
+    let colour = |addr: u32, rgba: [f32; 4]| at_addr(scene(vec![eligible(draw(rgba))]), addr);
+    let depth_only = |draws: Vec<GxmDraw>, bits: u32| {
+        let mut shape = scene(draws);
+        shape.target = None;
+        shape.depth_addr = 0x4000;
+        shape.stencil_addr = 0x5000;
+        shape.depth_extent = Some((8, 4));
+        shape.depth_clear = 0.25;
+        shape.zls_control = 0x0006_6000 | bits;
+        shape
+    };
+    let marking = || {
+        let mut mark = draw([1.0, 0.0, 0.0, 1.0]);
+        mark.region_clip = vitars_platform::gpu::RegionClip {
+            mode: vitars_platform::gpu::RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        mark
+    };
+    let skipping = || {
+        let mut skip = eligible(draw([0.0, 1.0, 0.0, 1.0]));
+        skip.gxp.as_mut().expect("gxp").index_count = 0;
+        skip
+    };
+    let plane_reader = || {
+        let mut sample = eligible(textured_draw(2, 0.0625, 0.9375));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x15;
+        tex.swizzle = 0;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(32));
+        at_addr(scene(vec![sample]), 0x8000)
+    };
+
+    // A single depth-only scene draws its depth work and
+    // hands back no colour bytes, empty, all-skip and
+    // drawn alike.
+    for (what, shape) in [
+        ("empty", depth_only(vec![], 0x6)),
+        ("all skip", depth_only(vec![skipping()], 0x6)),
+        ("drawn", depth_only(vec![marking()], 0x6)),
+    ] {
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let bytes = guest
+            .execute_scene(&shape, clear)
+            .unwrap_or_else(|why| panic!("{what} depth-only single: {why:?}"));
+        assert!(bytes.is_empty(), "{what} depth-only bytes");
+    }
+
+    // In a chain the depth-only pass creates no colour
+    // target. Its writeback rides the presented target,
+    // in scene order, whether it stands before, between
+    // or after the colour passes; where nothing stores
+    // or samples its plane it skips exact.
+    for (what, chain, targets, writebacks) in [
+        (
+            "store between",
+            vec![
+                colour(0x1000, [1.0, 0.0, 0.0, 1.0]),
+                depth_only(vec![marking()], 0x4),
+                colour(0x8000, [0.0, 0.0, 1.0, 1.0]),
+            ],
+            2,
+            1,
+        ),
+        (
+            "no store between",
+            vec![
+                colour(0x1000, [1.0, 0.0, 0.0, 1.0]),
+                depth_only(vec![marking()], 0),
+                colour(0x8000, [0.0, 0.0, 1.0, 1.0]),
+            ],
+            2,
+            0,
+        ),
+        (
+            "all skip store",
+            vec![
+                depth_only(vec![skipping()], 0x4),
+                colour(0x8000, [0.0, 0.0, 1.0, 1.0]),
+            ],
+            1,
+            1,
+        ),
+        (
+            "trailing store",
+            vec![
+                colour(0x1000, [1.0, 0.0, 0.0, 1.0]),
+                depth_only(vec![marking()], 0x4),
+            ],
+            1,
+            1,
+        ),
+        (
+            "empty exact sample",
+            vec![depth_only(vec![], 0), plane_reader()],
+            1,
+            0,
+        ),
+        (
+            "drawn exact sample",
+            vec![depth_only(vec![marking()], 0), plane_reader()],
+            1,
+            0,
+        ),
+        (
+            "all skip exact sample",
+            vec![depth_only(vec![skipping()], 0), plane_reader()],
+            1,
+            0,
+        ),
+        (
+            "load and store between",
+            vec![
+                colour(0x1000, [1.0, 0.0, 0.0, 1.0]),
+                depth_only(vec![marking()], 0x6),
+                colour(0x8000, [0.0, 0.0, 1.0, 1.0]),
+            ],
+            2,
+            1,
+        ),
+    ] {
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+        assert_eq!(ours.len(), targets, "{what} colour targets");
+        assert_eq!(
+            ours.iter()
+                .map(|target| target.depth_writeback.len())
+                .sum::<usize>(),
+            writebacks,
+            "{what} depth writebacks"
+        );
+        if writebacks > 0 {
+            assert_eq!(
+                ours.last().expect("presented").depth_writeback.len(),
+                1,
+                "{what} writeback rides presented target"
+            );
+        }
+    }
+
+    // A depth-only chain with no presented colour pass,
+    // and a trailing depth-only pass storing nothing,
+    // refuse ChainShape whole on both chains.
+    for (what, chain) in [
+        ("depth only alone", vec![depth_only(vec![marking()], 0x4)]),
+        (
+            "trailing no store",
+            vec![
+                colour(0x1000, [1.0, 0.0, 0.0, 1.0]),
+                depth_only(vec![marking()], 0),
+            ],
+        ),
+    ] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        assert_eq!(
+            proven_chain(&mut renderer, &device, &chain, clear, 64),
+            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+            "{what} proven"
+        );
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        assert!(
+            matches!(
+                guest.execute_chain(&chain, clear, 64),
+                Err(GuestError::Refused {
+                    reason: IneligibleReason::ChainShape,
+                    ..
+                })
+            ),
+            "{what} refounded"
+        );
+    }
+
+    // The blend equation is judged before the pass
+    // discards it. A pure destination reader draws
+    // fragment-elided, its read landing nowhere; one
+    // whose fragment can discard refuses whole.
+    let mut dest = eligible(draw([0.0, 1.0, 0.0, 0.0]));
+    dest.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    let chain = vec![
+        colour(0x1000, [1.0, 0.0, 0.0, 1.0]),
+        depth_only(vec![dest], 0x4),
+    ];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("pure destination reader elides");
+    assert_same_targets(&ours, &proven, "pure destination reader");
+    let mut bad_blend = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    bad_blend.gxp.as_mut().expect("gxp").blend_state = [15, 9, 0, 0, 0, 0, 0];
+    let mut dest_kill = eligible(draw([0.0, 1.0, 0.0, 0.0]));
+    dest_kill.gxp.as_mut().expect("gxp").fprog = dest_kill_fragment().into();
+    for (what, shape, reason) in [
+        (
+            "bad blend",
+            depth_only(vec![bad_blend], 0x4),
+            IneligibleReason::BlendState,
+        ),
+        (
+            "destination reader with discard",
+            depth_only(vec![dest_kill], 0x4),
+            IneligibleReason::DestinationBlend,
+        ),
+    ] {
+        let chain = vec![colour(0x1000, [1.0, 0.0, 0.0, 1.0]), shape];
+        let mut renderer = GxmSceneRenderer::new(&device);
+        assert_eq!(
+            proven_chain(&mut renderer, &device, &chain, clear, 64),
+            GxmChainOutcome::Ineligible(reason),
+            "{what} proven"
+        );
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        assert!(
+            matches!(
+                guest.execute_chain(&chain, clear, 64),
+                Err(GuestError::Refused { reason: got, .. }) if got == reason
+            ),
+            "{what} refounded"
+        );
+    }
+}
+
+#[test]
+fn non_plain_targets_draw_present_compose_and_sample() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.25, 0.5, 0.75, 0.5];
+    let shaped = |addr: u32, format: u32, gamma: bool, draws: Vec<GxmDraw>| {
+        let mut shape = at_addr(scene(draws), addr);
+        let target = shape.target.as_mut().expect("target");
+        target.format = format;
+        target.gamma = gamma;
+        shape
+    };
+    let run = |what: &str, chain: &[RenderScene], cap: u32| {
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, chain, clear, cap));
+        let ours = guest
+            .execute_chain(chain, clear, cap)
+            .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+        (guest, ours)
+    };
+
+    // Every colour kind draws solid, blended and empty
+    // exact against the proven chain, at its own
+    // readback width: byte kinds four bytes a texel,
+    // float and raw64 eight.
+    for (what, format, gamma, bytes) in [
+        ("gamma", 0, true, 128),
+        ("packed", 0x3000_0000, false, 128),
+        ("gamma packed", 0x3000_0000, true, 128),
+        ("alpha single", 0x8090_0000, false, 128),
+        ("u8", 0x8080_0000, false, 128),
+        ("unknown", 0x2000_0000, false, 128),
+        ("f11", 0x2100_0000, false, 256),
+        ("se5", 0x3100_0000, false, 256),
+        ("f16", 0xF000_0000, false, 256),
+        ("raw64", 0x0100_0000, false, 256),
+        ("raw64 gamma", 0x0100_0000, true, 256),
+    ] {
+        for (shape, draws) in [
+            ("solid", vec![eligible(draw(clear))]),
+            ("blend", vec![blended([1.0, 0.0, 0.0, 0.5])]),
+        ] {
+            let chain = vec![shaped(0x1000, format, gamma, draws)];
+            let (_, ours) = run(&format!("{what} {shape}"), &chain, 64);
+            assert_eq!(ours[0].rgba.len(), bytes, "{what} {shape} readback");
+            assert!(ours[0].final_image.is_none(), "{what} {shape} small final");
+        }
+        // An empty single scene returns its clear whole:
+        // gamma decoded so the stored bytes spell the
+        // clear, raw64 zero, float at half width with
+        // the alpha lane whole where none is stored.
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let empty = guest
+            .execute_scene(&shaped(0x1000, format, gamma, Vec::new()), clear)
+            .unwrap_or_else(|why| panic!("{what} empty: {why:?}"));
+        assert_eq!(empty.len(), bytes, "{what} empty readback");
+        let first: &[u8] = if format == 0xF000_0000 {
+            &[0, 52, 0, 56, 0, 58, 0, 56]
+        } else if bytes == 256 && format != 0x0100_0000 {
+            &[0, 52, 0, 56, 0, 58, 0, 60]
+        } else if format == 0x0100_0000 {
+            &[0; 8]
+        } else if gamma {
+            &[64, 127, 191, 128]
+        } else {
+            &[64, 128, 191, 128]
+        };
+        assert_eq!(&empty[..first.len()], first, "{what} empty clear");
+    }
+
+    // A presentable non-plain final presents in place;
+    // raw64 keeps its bytes and hands back no image.
+    for (what, format, gamma, first) in [
+        ("gamma final", 0, true, Some([137, 188, 224, 255])),
+        (
+            "packed final",
+            0x3000_0000,
+            false,
+            Some([64, 128, 191, 255]),
+        ),
+        (
+            "alpha final",
+            0x8090_0000,
+            false,
+            Some([128, 128, 191, 255]),
+        ),
+        ("float final", 0x2100_0000, false, Some([64, 128, 191, 255])),
+        ("raw64 final", 0x0100_0000, false, None),
+    ] {
+        let chain = vec![shaped(0x1000, format, gamma, vec![eligible(draw(clear))])];
+        let (mut guest, ours) = run(what, &chain, 0);
+        match first {
+            Some(first) => {
+                assert!(ours[0].rgba.is_empty(), "{what} bytes dropped");
+                let presented = final_pixels(&mut guest, &ours[0]);
+                assert_eq!(&presented[..4], &first, "{what} presented texel");
+            }
+            None => {
+                assert_eq!(ours[0].rgba.len(), 256, "{what} bytes kept");
+                assert!(ours[0].final_image.is_none(), "{what} no final image");
+            }
+        }
+    }
+
+    // Exact compose loads the retained picture of the
+    // same kind; a same-extent reformat clears or loads
+    // its own identity and never seeds from the earlier
+    // kind's bytes.
+    for (what, first, second) in [
+        (
+            "gamma compose",
+            shaped(0x1000, 0, true, vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]),
+            shaped(0x1000, 0, true, vec![blended([0.0, 0.0, 1.0, 0.5])]),
+        ),
+        (
+            "packed compose",
+            shaped(
+                0x1000,
+                0x3000_0000,
+                false,
+                vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))],
+            ),
+            shaped(
+                0x1000,
+                0x3000_0000,
+                false,
+                vec![blended([0.0, 0.0, 1.0, 0.5])],
+            ),
+        ),
+        (
+            "float compose",
+            shaped(
+                0x1000,
+                0x2100_0000,
+                false,
+                vec![eligible(draw([2.0, 0.0, 0.0, 1.0]))],
+            ),
+            shaped(
+                0x1000,
+                0x2100_0000,
+                false,
+                vec![blended([0.0, 0.0, 1.0, 0.5])],
+            ),
+        ),
+        (
+            "raw64 compose",
+            shaped(
+                0x1000,
+                0x0100_0000,
+                false,
+                vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))],
+            ),
+            shaped(
+                0x1000,
+                0x0100_0000,
+                false,
+                vec![eligible(draw([0.0, 0.0, 1.0, 0.5]))],
+            ),
+        ),
+        (
+            "gamma to plain reformat",
+            shaped(0x1000, 0, true, vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]),
+            shaped(0x1000, 0, false, vec![blended([0.0, 0.0, 1.0, 0.5])]),
+        ),
+        (
+            "plain to gamma reformat",
+            shaped(0x1000, 0, false, vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]),
+            shaped(0x1000, 0, true, vec![blended([0.0, 0.0, 1.0, 0.5])]),
+        ),
+        (
+            "packed to plain reformat",
+            shaped(
+                0x1000,
+                0x3000_0000,
+                false,
+                vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))],
+            ),
+            shaped(0x1000, 0, false, vec![blended([0.0, 0.0, 1.0, 0.5])]),
+        ),
+    ] {
+        run(what, &[first, second], 64);
+    }
+
+    // An exact sample binds the retained byte picture
+    // through the descriptor's own spelling: gamma
+    // bytes read plain, gamma bytes decoded, and plain
+    // bytes decoded as gamma.
+    let reader = |gamma: bool| {
+        let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.gamma = gamma;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([9, 9, 9, 255].repeat(32));
+        at_addr(scene(vec![sample]), 0x8000)
+    };
+    for (what, writer, gamma) in [
+        (
+            "gamma writer plain sample",
+            shaped(0x4000, 0, true, vec![eligible(draw(clear))]),
+            false,
+        ),
+        (
+            "gamma writer gamma sample",
+            shaped(0x4000, 0, true, vec![eligible(draw(clear))]),
+            true,
+        ),
+        (
+            "plain writer gamma sample",
+            shaped(0x4000, 0, false, vec![eligible(draw(clear))]),
+            true,
+        ),
+    ] {
+        run(what, &[writer, reader(gamma)], 64);
+    }
+
+    // A destination reader stands on every kind: in
+    // place where the gate allows, by copy where raw
+    // words name no input spelling.
+    for (what, format, gamma) in [
+        ("gamma destination", 0, true),
+        ("float destination", 0x2100_0000, false),
+        ("raw64 destination", 0x0100_0000, false),
+    ] {
+        let mut dest = eligible(draw([0.0, 1.0, 0.0, 0.0]));
+        dest.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+        run(what, &[shaped(0x1000, format, gamma, vec![dest])], 64);
+    }
+
+    // Multisample counts judge by kind on this device:
+    // gamma and float downscale draw or refuse
+    // TargetMsaa exactly as the proven chain judges
+    // the framebuffer count, and raw64 rasterises
+    // single-sample whatever mode it names.
+    for (what, format, gamma) in [("gamma msaa", 0, true), ("float msaa", 0x2100_0000, false)] {
+        let mut shape = shaped(0x1000, format, gamma, vec![eligible(draw(clear))]);
+        let target = shape.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+        let chain = vec![shape];
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = proven_chain(&mut renderer, &device, &chain, clear, 64);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        match proven {
+            GxmChainOutcome::Drawn(proven) => {
+                let ours = guest
+                    .execute_chain(&chain, clear, 64)
+                    .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+                assert_same_targets(&ours, &proven, what);
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                assert_eq!(reason, IneligibleReason::TargetMsaa, "{what} proven");
+                assert!(
+                    matches!(
+                        guest.execute_chain(&chain, clear, 64),
+                        Err(GuestError::Refused {
+                            reason: IneligibleReason::TargetMsaa,
+                            ..
+                        })
+                    ),
+                    "{what} refounded"
+                );
+            }
+        }
+    }
+    let mut raw = shaped(0x1000, 0x0100_0000, false, vec![eligible(draw(clear))]);
+    {
+        let target = raw.target.as_mut().expect("target");
+        target.multisample = 1;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+    }
+    let (_, ours) = run("raw64 multisample mode", &[raw], 64);
+    assert!(!ours[0].raw_msaa, "raw64 stores no sample grid");
+    assert_eq!(ours[0].rgba.len(), 256, "raw64 single-sample bytes");
 }

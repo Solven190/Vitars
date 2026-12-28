@@ -3362,3 +3362,56 @@ the cube claim in the texture judgement beside
 the tight-row claim; no file deleted. Speed gain
 zero on a phone until it runs there, download no.
 Swap gate: 0 pass, 8 partial, 2 blocked.
+
+Depth-only passes and non-plain targets now draw
+where the proven chain draws them. A depth-only pass
+records no colour attachment: empty where a later
+pass samples its plane exact, all-skip or drawn
+where its store acts or a later sample stands, and
+skipping exact where neither does; its depth
+writeback rides the presented colour entry in scene
+order, a trailing store draws, a trailing pass
+storing nothing and a chain with no presented colour
+pass refuse ChainShape whole, the blend equation is
+judged before the pass discards it, a pure
+destination reader draws fragment-elided and one
+whose fragment can discard refuses DestinationBlend.
+Every colour kind rasterises into its own attachment
+format - plain, gamma, packed and alpha-single byte
+kinds, float, and raw64 single-sample whatever mode
+it names - with the gamma clear decoded so the
+stored bytes spell the clear, the raw64 clear zero,
+the alpha lane whole where a float format stores
+none, destination reads in place or by copy by kind,
+exact compose loading its own retained picture, a
+same-extent reformat clearing or loading its own
+identity and never seeding from the earlier kind's
+bytes, and an exact gamma sample binding through the
+descriptor's own view. Gamma, packed, alpha-single
+and float finals present in place; a raw64 final
+keeps its bytes. Byte kinds read back four bytes a
+texel, float and raw64 eight. Pixel-exact and
+refusal-exact on lavapipe against the proven chain
+for every kind solid, blended and empty, presentable
+and small finals, exact compose and reformat,
+gamma exact samples, destination readers, the
+multisample count each kind's framebuffer spells,
+and the depth-only dispositions above. What remains
+named: a seed, overlay or exact sample over a
+packed, float or raw64 retained surface, a self
+window or memory-window fill over a non-plain
+target, and mixed plane injection over a non-plain
+colour reconstruction refuse named where the proven
+chain draws some of them, and a cube claim over a
+compressed or mip-chained descriptor, a superseded
+surface, or a retained surface in a single scene
+stands uncompared. Full vitars-gpu suite 872 passed,
+87 ignored; Clippy vitars-gpu --all-targets clean
+with -D warnings, workspace Clippy blocked locally
+by the Dynarmic pin and Boost setup. Organisation:
+no new file, the kind standing on the scene plan
+beside the depth-only fact and the writeback riding
+the presented entry at the chain finish; no file
+deleted. Speed gain zero on a phone until it runs
+there, download no. Swap gate: 0 pass, 8 partial,
+2 blocked.

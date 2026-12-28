@@ -31,7 +31,7 @@ use super::super::texture::{
     DepthSpelling, colour_patch_wgsl, convert_is_wide, depth_convert_wgsl, plane_patch_wgsl,
     retained_convert_wgsl,
 };
-use super::{Recorder, RecorderError};
+use super::{Recorder, RecorderError, colour_format};
 
 /// Which auxiliary pass one spelling stands. A
 /// conversion stands by its descriptor's base format
@@ -39,10 +39,18 @@ use super::{Recorder, RecorderError};
 /// judgement named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AuxKind {
-    Seed,
-    Expand,
+    Seed {
+        colour: ColourKind,
+        alpha_fix: bool,
+    },
+    Expand {
+        colour: ColourKind,
+    },
     Resolve,
-    Convert { base_format: u32, selector: u32 },
+    Convert {
+        base_format: u32,
+        selector: u32,
+    },
     /// A retained plane converted exact: its spelling,
     /// the source sample count and stored-grid
     /// expansion, and the converted format word the
@@ -119,7 +127,11 @@ pub(super) struct PatchDraw {
 }
 
 impl Recorder {
-    pub(super) fn aux_pass(&mut self, kind: AuxKind, samples: u32) -> Result<vk::RenderPass, RecorderError> {
+    pub(super) fn aux_pass(
+        &mut self,
+        kind: AuxKind,
+        samples: u32,
+    ) -> Result<vk::RenderPass, RecorderError> {
         if let Some(held) = self
             .guest_surfaces
             .aux_passes
@@ -132,6 +144,7 @@ impl Recorder {
         // image whole; every other auxiliary pass
         // writes the plain byte spelling.
         let format = match kind {
+            AuxKind::Seed { colour, .. } | AuxKind::Expand { colour } => colour_format(colour),
             AuxKind::Convert { base_format, .. } if convert_is_wide(base_format) => {
                 vk::Format::R16G16B16A16_SFLOAT
             }
@@ -174,14 +187,17 @@ impl Recorder {
         raw: bool,
         pass: vk::RenderPass,
     ) -> Result<usize, RecorderError> {
-        if let Some(at) = self.guest_surfaces.aux_pipelines.iter().position(|held| {
-            held.kind == kind && held.samples == samples && held.raw == raw
-        }) {
+        if let Some(at) = self
+            .guest_surfaces
+            .aux_pipelines
+            .iter()
+            .position(|held| held.kind == kind && held.samples == samples && held.raw == raw)
+        {
             return Ok(at);
         }
         let wgsl = match kind {
-            AuxKind::Seed => contract_wgsl(samples, raw, ColourKind::Unorm8, false),
-            AuxKind::Expand => expand_wgsl(samples),
+            AuxKind::Seed { colour, alpha_fix } => contract_wgsl(samples, raw, colour, alpha_fix),
+            AuxKind::Expand { .. } => expand_wgsl(samples),
             AuxKind::Resolve => resolve_wgsl(samples),
             AuxKind::Convert {
                 base_format,
@@ -195,8 +211,8 @@ impl Recorder {
             } => depth_convert_wgsl(spelling, source_samples, expand),
         };
         let spelling = match kind {
-            AuxKind::Seed => contract_spelling(samples, raw),
-            AuxKind::Expand
+            AuxKind::Seed { .. } => contract_spelling(samples, raw),
+            AuxKind::Expand { .. }
             | AuxKind::Resolve
             | AuxKind::Convert { .. }
             | AuxKind::DepthConvert { .. } => expand_spelling(),
@@ -236,14 +252,7 @@ impl Recorder {
         spelling: MultisampleSpelling,
         pass: vk::RenderPass,
         bindings: &[u32],
-    ) -> Result<
-        (
-            vk::DescriptorSetLayout,
-            vk::PipelineLayout,
-            vk::Pipeline,
-        ),
-        RecorderError,
-    > {
+    ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), RecorderError> {
         let layout_bindings: Vec<vk::DescriptorSetLayoutBinding> = bindings
             .iter()
             .map(|binding| {
@@ -381,8 +390,8 @@ impl Recorder {
         height: u32,
     ) -> Result<AuxDraw, RecorderError> {
         let pass_samples = match kind {
-            AuxKind::Seed => samples,
-            AuxKind::Expand
+            AuxKind::Seed { .. } => samples,
+            AuxKind::Expand { .. }
             | AuxKind::Resolve
             | AuxKind::Convert { .. }
             | AuxKind::DepthConvert { .. } => 1,

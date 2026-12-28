@@ -17,18 +17,18 @@
 
 use ash::vk;
 
-use super::super::retained::{
-    ByteWriter, ColourKey, ColourStart, DepthKey, HeldColour, HeldDepth, PlaneWriter,
-    colour_start, depth_store_retires, invalidate_colour, invalidate_depth,
-};
-use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::super::guest_window::{
     FillCopy, FillSurface, Refusal as WindowRefusal, judge_window_fill,
 };
+use super::super::retained::{
+    ByteWriter, ColourKey, ColourStart, DepthKey, HeldColour, HeldDepth, PlaneWriter, colour_start,
+    depth_store_retires, invalidate_colour, invalidate_depth,
+};
+use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
 use super::guest_pass::GuestScenePlan;
 use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline, PatchPipeline};
-use super::{Recorder, RecorderError};
+use super::{Recorder, RecorderError, colour_format};
 
 /// One guest image's exact shape: a pooled image is
 /// reused whole only where every field agrees, so a
@@ -42,6 +42,7 @@ pub(super) struct ImageShape {
     pub(super) samples: u32,
     pub(super) usage: vk::ImageUsageFlags,
     pub(super) aspect: vk::ImageAspectFlags,
+    pub(super) mutable: bool,
 }
 
 impl ImageShape {
@@ -60,6 +61,11 @@ pub(super) struct GuestImage {
     pub(super) image: vk::Image,
     pub(super) memory: vk::DeviceMemory,
     pub(super) view: vk::ImageView,
+    /// The plain view a gamma picture presents through,
+    /// so its stored bytes reach the quad undecoded;
+    /// `None` where the image's own view already spells
+    /// the presented texels.
+    pub(super) present_view: Option<vk::ImageView>,
     pub(super) shape: ImageShape,
 }
 
@@ -178,13 +184,13 @@ pub(super) struct GuestAttachments {
     pub(super) dest_copy_image: Option<vk::Image>,
     pub(super) dest_copy_view: Option<vk::ImageView>,
     pub(super) framebuffer: vk::Framebuffer,
-    pub(super) colour_image: vk::Image,
-    pub(super) colour_view: vk::ImageView,
+    pub(super) colour_image: Option<vk::Image>,
+    pub(super) colour_view: Option<vk::ImageView>,
     pub(super) colour_layout: vk::ImageLayout,
     pub(super) resolve_image: Option<vk::Image>,
     pub(super) depth_image: Option<vk::Image>,
     pub(super) depth_layout: vk::ImageLayout,
-    pub(super) picture_image: vk::Image,
+    pub(super) picture_image: Option<vk::Image>,
     pub(super) picture_width: u32,
     pub(super) picture_height: u32,
     pub(super) seed: Option<AuxDraw>,
@@ -284,6 +290,20 @@ impl Recorder {
     ) -> Result<Vec<(ColourKey, FillCopy)>, WindowRefusal> {
         if self.guest_surfaces.colour.is_empty() || bytes == 0 {
             return Ok(Vec::new());
+        }
+        if let Some(surface) = self
+            .guest_surfaces
+            .colour
+            .iter()
+            .find(|surface| surface.key.format != 0 && surface.key.overlaps_range(addr, bytes))
+        {
+            return Err(WindowRefusal {
+                reason: crate::vulkan::refusal::IneligibleReason::MemoryWindow,
+                detail: format!(
+                    "window overlaps retained non-plain surface {:#x} format {:#x}",
+                    surface.key.addr, surface.key.format
+                ),
+            });
         }
         let surfaces: Vec<FillSurface> = self
             .guest_surfaces
@@ -406,13 +426,9 @@ impl Recorder {
             .iter()
             .rev()
             .find(|surface| surface.writer == Some(writer))?;
-        let written = surface.written_chain == self.guest_surfaces.chain
-            && self.guest_surfaces.chain != 0;
-        (written || unwritten).then_some((
-            surface.key,
-            surface.sample_only,
-            surface.sampleable,
-        ))
+        let written =
+            surface.written_chain == self.guest_surfaces.chain && self.guest_surfaces.chain != 0;
+        (written || unwritten).then_some((surface.key, surface.sample_only, surface.sampleable))
     }
 
     /// The retained depth surface one exact plane
@@ -507,10 +523,7 @@ impl Recorder {
     /// from, with the layout it stands in, by the identity
     /// planning named. `None` where it no longer stands,
     /// which recording refuses rather than guessing.
-    pub(super) fn guest_fill_source(
-        &self,
-        key: ColourKey,
-    ) -> Option<(vk::Image, vk::ImageLayout)> {
+    pub(super) fn guest_fill_source(&self, key: ColourKey) -> Option<(vk::Image, vk::ImageLayout)> {
         self.guest_surfaces
             .colour
             .iter()
@@ -585,6 +598,26 @@ impl Recorder {
             .iter()
             .find(|surface| surface.key == key)
             .map(|surface| (surface.image.image, surface.image.view, surface.layout))
+    }
+
+    /// The retained colour image under its plain view:
+    /// byte work reads stored texels whole, never the
+    /// gamma decode its own view spells.
+    pub(super) fn guest_plain_source(
+        &self,
+        key: ColourKey,
+    ) -> Option<(vk::Image, vk::ImageView, vk::ImageLayout)> {
+        self.guest_surfaces
+            .colour
+            .iter()
+            .find(|surface| surface.key == key)
+            .map(|surface| {
+                (
+                    surface.image.image,
+                    surface.image.present_view.unwrap_or(surface.image.view),
+                    surface.layout,
+                )
+            })
     }
 
     /// Retained counts and accounted bytes, for the
@@ -741,7 +774,10 @@ impl Recorder {
         }
     }
 
-    fn retained_colour_at(&mut self, plan: &GuestScenePlan) -> Result<Option<usize>, RecorderError> {
+    fn retained_colour_at(
+        &mut self,
+        plan: &GuestScenePlan,
+    ) -> Result<Option<usize>, RecorderError> {
         if !plan.retain_colour {
             return Ok(None);
         }
@@ -762,13 +798,13 @@ impl Recorder {
         // stands whole either way: an overlapping chain
         // pass seeds its picture by copying the overlay
         // crops into it.
-        let input_usage = if self.dest_input_format_offered() {
+        let input_usage = if self.dest_input_format_offered(plan.colour_kind) {
             vk::ImageUsageFlags::INPUT_ATTACHMENT
         } else {
             vk::ImageUsageFlags::empty()
         };
         let image = self.guest_image(
-            super::FORMAT,
+            colour_format(plan.colour_kind),
             width,
             height,
             1,
@@ -778,6 +814,10 @@ impl Recorder {
                 | vk::ImageUsageFlags::TRANSFER_DST
                 | input_usage,
             vk::ImageAspectFlags::COLOR,
+            matches!(
+                plan.colour_kind,
+                super::super::state::ColourKind::Unorm8 | super::super::state::ColourKind::Srgb8
+            ),
         )?;
         self.guest_surfaces.colour.push(RetainedColour {
             key: plan.colour_key,
@@ -822,6 +862,7 @@ impl Recorder {
                 | vk::ImageUsageFlags::TRANSFER_DST
                 | sampled,
             vk::ImageAspectFlags::from_raw(depth.format.aspect_word()),
+            false,
         )?;
         self.guest_surfaces.depth.push(RetainedDepth {
             key,
@@ -887,9 +928,11 @@ impl Recorder {
             // image resolving into it or expanding onto its
             // grid, or a transient image for an empty scene
             // that retains nothing.
-            let (colour_image, colour_view, colour_layout) = if plan.samples > 1 || !plan.retain_colour {
+            let (colour_image, colour_view, colour_layout) = if plan.depth_only {
+                (None, None, vk::ImageLayout::UNDEFINED)
+            } else if plan.samples > 1 || !plan.retain_colour {
                 let image = self.guest_image(
-                    super::FORMAT,
+                    colour_format(plan.colour_kind),
                     plan.width,
                     plan.height,
                     plan.samples,
@@ -897,13 +940,26 @@ impl Recorder {
                         | vk::ImageUsageFlags::SAMPLED
                         | vk::ImageUsageFlags::TRANSFER_SRC,
                     vk::ImageAspectFlags::COLOR,
+                    matches!(
+                        plan.colour_kind,
+                        super::super::state::ColourKind::Unorm8
+                            | super::super::state::ColourKind::Srgb8
+                    ),
                 )?;
-                let named = (image.image, image.view, vk::ImageLayout::UNDEFINED);
+                let named = (
+                    Some(image.image),
+                    Some(image.view),
+                    vk::ImageLayout::UNDEFINED,
+                );
                 transient.push(image);
                 named
             } else {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
-                (surface.image.image, surface.image.view, surface.layout)
+                (
+                    Some(surface.image.image),
+                    Some(surface.image.view),
+                    surface.layout,
+                )
             };
             let resolve = if plan.samples > 1 && !plan.raw {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
@@ -911,9 +967,11 @@ impl Recorder {
             } else {
                 None
             };
-            let picture = if plan.retain_colour {
+            let picture = if plan.depth_only {
+                (None, 0, 0)
+            } else if plan.retain_colour {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
-                (surface.image.image, stored_width, stored_height)
+                (Some(surface.image.image), stored_width, stored_height)
             } else {
                 (colour_image, plan.width, plan.height)
             };
@@ -950,6 +1008,7 @@ impl Recorder {
                             | vk::ImageUsageFlags::TRANSFER_DST
                             | sampled,
                         vk::ImageAspectFlags::from_raw(depth.format.aspect_word()),
+                        false,
                     )?;
                     let named = (
                         Some(image.image),
@@ -983,7 +1042,10 @@ impl Recorder {
                 _ => (None, vk::ImageLayout::UNDEFINED),
             };
 
-            let mut views = vec![colour_view];
+            let mut views = Vec::new();
+            if let Some(view) = colour_view {
+                views.push(view);
+            }
             if let Some(view) = depth_view {
                 views.push(view);
             }
@@ -1010,12 +1072,17 @@ impl Recorder {
             };
             let (dest_copy_image, dest_copy_view) = if plan.dest_copy() {
                 let image = self.guest_image(
-                    super::FORMAT,
+                    colour_format(plan.colour_kind),
                     plan.width,
                     plan.height,
                     plan.samples,
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                     vk::ImageAspectFlags::COLOR,
+                    matches!(
+                        plan.colour_kind,
+                        super::super::state::ColourKind::Unorm8
+                            | super::super::state::ColourKind::Srgb8
+                    ),
                 )?;
                 let named = (Some(image.image), Some(image.view));
                 transient.push(image);
@@ -1052,11 +1119,14 @@ impl Recorder {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
                 Some(self.prepare_aux(
                     pool.expect("aux pool"),
-                    AuxKind::Seed,
+                    AuxKind::Seed {
+                        colour: plan.colour_kind,
+                        alpha_fix: plan.alpha_fix,
+                    },
                     plan.samples,
                     plan.raw,
                     surface.image.view,
-                    colour_view,
+                    colour_view.expect("colour pass"),
                     plan.width,
                     plan.height,
                 )?)
@@ -1076,10 +1146,12 @@ impl Recorder {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
                 Some(self.prepare_aux(
                     pool.expect("aux pool"),
-                    AuxKind::Expand,
+                    AuxKind::Expand {
+                        colour: plan.colour_kind,
+                    },
                     plan.samples,
                     true,
-                    colour_view,
+                    colour_view.expect("colour pass"),
                     surface.image.view,
                     stored_width,
                     stored_height,
@@ -1091,9 +1163,9 @@ impl Recorder {
                 framebuffers.push(expand.framebuffer);
             }
 
-            let readback = if readback {
+            let readback = if readback && picture.0.is_some() {
                 Some(self.host_buffer(
-                    u64::from(picture.1) * u64::from(picture.2) * 4,
+                    u64::from(picture.1) * u64::from(picture.2) * plan.colour_kind.bytes(),
                     vk::BufferUsageFlags::TRANSFER_DST,
                 )?)
             } else {
@@ -1369,12 +1441,7 @@ impl Recorder {
         if plan.retain_colour {
             let held = self.held_depth();
             let except = plan.depth.and_then(|depth| depth.store);
-            let at = invalidate_depth(
-                &held,
-                plan.colour_key.addr,
-                plan.colour_key.bytes(),
-                except,
-            );
+            let at = invalidate_depth(&held, plan.colour_key.addr, plan.colour_key.bytes(), except);
             self.retire_depth(&at);
         }
         if let Some(depth) = plan.depth
@@ -1397,20 +1464,13 @@ impl Recorder {
                     .depth
                     .iter()
                     .enumerate()
-                    .filter(|(index, surface)| {
-                        surface.key == store && Some(*index) != newest
-                    })
+                    .filter(|(index, surface)| surface.key == store && Some(*index) != newest)
                     .map(|(index, _)| index),
             );
             self.retire_depth(&at);
             let held = self.held_colour();
             let keep = plan.retain_colour.then_some(plan.colour_key.addr);
-            let mut at = invalidate_colour(
-                &held,
-                store.addr,
-                store.depth_guest_bytes(),
-                keep,
-            );
+            let mut at = invalidate_colour(&held, store.addr, store.depth_guest_bytes(), keep);
             if depth.stencil_addr != 0 {
                 at.extend(invalidate_colour(
                     &held,
@@ -1568,9 +1628,7 @@ impl Recorder {
                 .depth
                 .iter()
                 .enumerate()
-                .filter(|(_, surface)| {
-                    sampled_depth.contains(&(surface.key, surface.sample_only))
-                })
+                .filter(|(_, surface)| sampled_depth.contains(&(surface.key, surface.sample_only)))
                 .map(|(at, _)| at)
                 .collect();
             self.retire_depth(&at);

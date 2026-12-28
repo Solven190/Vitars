@@ -306,11 +306,16 @@ fn extract_draw(
     extract_stencil(context, gxp, out);
     if depth_only
         && gxp.fragment_program_enabled
-        && gxp.blend_state[0] != 0
         && vitars_shader::fragment_reads_dest_color(&gxp.fprog)
+        && (vitars_shader::fragment_uses_discard(&gxp.fprog)
+            || vitars_shader::fragment_replaces_depth(&gxp.fprog)
+            || !gxp.frag_store_windows.is_empty()
+            || !vitars_shader::store_windows_for_fragment_blob(&gxp.fprog).is_empty())
     {
-        // No colour attachment stands for the destination
-        // read to name, in place or copied.
+        // A pure destination read elides where no colour
+        // lands; one whose fragment can discard, replace
+        // depth or store cannot, and no colour attachment
+        // stands for its read to name.
         set_first(
             &mut out.facts.destination_blend,
             u64::from(scene.depth_addr),
@@ -538,15 +543,11 @@ pub(super) fn draw_effective(draw: &GxmDraw) -> bool {
         .map_or(draw.index_count, |gxp| gxp.index_count);
     count != 0
         && !draw.gxp.as_ref().is_some_and(|gxp| {
-            primitive_multiple(gxp.primitive)
-                .is_some_and(|multiple| count - count % multiple == 0)
+            primitive_multiple(gxp.primitive).is_some_and(|multiple| count - count % multiple == 0)
         })
 }
 
-pub(super) fn draw_rasterises(
-    draw: &GxmDraw,
-    extent: Option<(u32, u32)>,
-) -> bool {
+pub(super) fn draw_rasterises(draw: &GxmDraw, extent: Option<(u32, u32)>) -> bool {
     if !draw_effective(draw) {
         return false;
     }

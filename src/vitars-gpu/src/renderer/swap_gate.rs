@@ -393,16 +393,28 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    chain committed claiming only the \
                    unwritten witness - pixel-exact and \
                    refusal-exact against the proven \
-                   chain",
-        owed: "the rest of the guest shape: a depth-only \
-               pass refusing named where the proven chain draws \
-               it, a non-plain target format or gamma refusing \
-               named, and a cube claim over a compressed or \
-               mip-chained descriptor, a superseded surface, or \
-               a retained surface in a single scene uncompared; \
-               the Android frame loop wires the shape that \
-               stands behind the knob alone, holding a \
-               deferrable chain across the guest frame",
+                   chain; a depth-only pass draws empty, \
+                   all-skip and drawn, stores and samples \
+                   its plane exact and rides its writeback \
+                   on the presented entry, and every \
+                   colour kind - gamma, packed, \
+                   alpha-single, float and raw64 - draws, \
+                   composes, reformats at the same extent \
+                   without seeding, reads its destination \
+                   and presents or keeps its bytes exact \
+                   against the proven chain",
+        owed: "the rest of the guest shape: a seed, overlay \
+               or exact sample over a packed, float or raw64 \
+               retained surface, a self window or \
+               memory-window fill over a non-plain target, \
+               mixed plane injection over a non-plain colour \
+               reconstruction, and a cube claim over a \
+               compressed or mip-chained descriptor, a \
+               superseded surface, or a retained surface in \
+               a single scene uncompared; the Android frame \
+               loop wires the shape that stands behind the \
+               knob alone, holding a deferrable chain across \
+               the guest frame",
     },
     SwapGate {
         name: "present",
@@ -435,7 +447,11 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    resolved picture on the GPU at present, \
                    pixel-exact against the proven chain's \
                    resolved bytes on a diagonal edge whose \
-                   samples disagree",
+                   samples disagree; gamma, packed, \
+                   alpha-single and float finals present in \
+                   place through the plain view of their \
+                   retained image, and a raw64 final keeps \
+                   its bytes and hands back no image",
         owed: "a real surface cycle and phone proof; \
                headless lavapipe cannot exercise acquire \
                and present against a surface, so the wired \
@@ -497,9 +513,12 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    its final image and no bytes, its grid \
                    resolving at present, and only an \
                    unpresentable raw final keeps its stored \
-                   grid bytes",
-        owed: "colour readback by the other surface kinds \
-               and materialisation where the CPU must \
+                   grid bytes; byte kinds read back four \
+                   bytes a texel and float and raw64 eight, \
+                   the alpha lane whole where the float \
+                   format stores none, exact against the \
+                   proven chain",
+        owed: "materialisation where the CPU must \
                read a surface",
     },
     SwapGate {

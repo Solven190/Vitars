@@ -21,10 +21,10 @@
 //! later pass overwrites - colour or a depth store,
 //! either plane against either, judged by the
 //! `retained` superseded rule - owes guest memory
-//! nothing and queues no copy. A depth-only pass still
-//! refuses whole at the guest shape boundary, so no
-//! plan rides another pass's entry here yet; every
-//! plan names its own drawn pass. What the device
+//! nothing and queues no copy. A depth-only pass owes
+//! its planes the same way, its plan riding the
+//! presented colour entry at the chain finish. What
+//! the device
 //! cannot spell exact at harvest - a stencil plane its
 //! depth format does not carry, a multisample expansion
 //! it cannot sample or attach - is held back whole and
@@ -36,7 +36,9 @@ use super::msaa::{
     DepthWriteback, Setting, Writeback, WritebackFacts, WritebackTarget, judge_writeback,
     priced_samples,
 };
-use super::retained::{LaterWrite, WritebackPlanes, depth_writeback_superseded};
+use super::retained::{
+    LaterWrite, WritebackPlanes, depth_writeback_superseded, guest_bytes_per_pixel,
+};
 
 /// One drawn pass's stored depth-stencil planes read
 /// back for guest memory, tight rows in the guest
@@ -81,12 +83,7 @@ fn store_stands(scene: &RenderScene, zls_on: bool) -> bool {
 /// at the stored extent where it draws, and its depth
 /// store planes at their own stride and sample width
 /// where the store stands.
-fn later_write(
-    scene: &RenderScene,
-    drawn: bool,
-    zls_on: bool,
-    setting: Setting,
-) -> LaterWrite {
+fn later_write(scene: &RenderScene, drawn: bool, zls_on: bool, setting: Setting) -> LaterWrite {
     let colour = scene.target.as_ref().map(|target| {
         let samples = match target.multisample {
             1 => 2,
@@ -98,7 +95,7 @@ fn later_write(
             target.data_addr,
             u64::from(target.stride_px.max(target.width))
                 .saturating_mul(u64::from(target.height))
-                .saturating_mul(4)
+                .saturating_mul(guest_bytes_per_pixel(target.format).unwrap_or(4) as u64)
                 .saturating_mul(stored),
         )
     });
@@ -107,7 +104,7 @@ fn later_write(
             Some(target) => (
                 (target.width, target.height),
                 priced_samples(
-                    target.format == 64,
+                    vitars_platform::gpu::raw64_color_format(target.format),
                     target.multisample,
                     target.msaa_downscale,
                     setting,
@@ -181,7 +178,7 @@ pub fn judge_chain_depth(
                     height: target.height,
                     guest_mode: target.multisample,
                     downscale: target.msaa_downscale,
-                    raw64: target.format == 64,
+                    raw64: vitars_platform::gpu::raw64_color_format(target.format),
                 }),
                 depth_only_extent: scene.depth_extent,
                 setting,

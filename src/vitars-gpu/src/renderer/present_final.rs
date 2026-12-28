@@ -524,6 +524,11 @@ impl Recorder {
                     && surface.last_used == generation
                     && surface.layout == vk::ImageLayout::TRANSFER_SRC_OPTIMAL
             })
-            .map(|surface| (surface.image.image, surface.image.view))
+            .map(|surface| {
+                (
+                    surface.image.image,
+                    surface.image.present_view.unwrap_or(surface.image.view),
+                )
+            })
     }
 }

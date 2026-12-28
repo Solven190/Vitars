@@ -217,6 +217,22 @@ impl ColourKey {
         }
     }
 
+    /// Whether the guest format stores alpha alone in
+    /// the host red lane: the one-component formats
+    /// with the alpha swizzle bit set.
+    pub fn alpha_single(self) -> bool {
+        matches!(self.format & 0xf180_0000, 0x8080_0000 | 0x9080_0000)
+            && self.format & 0x0010_0000 != 0
+    }
+
+    /// Whether the float format stores no alpha lane,
+    /// so readback and seed spellings force it to one:
+    /// the packed F11 and SE5 families.
+    pub fn alpha_fix(self) -> bool {
+        self.kind() == ColourKind::Float16
+            && matches!(self.format & 0xff80_0000, 0x2100_0000 | 0x3100_0000)
+    }
+
     pub fn range(self) -> GuestRange {
         GuestRange::new(self.addr, self.bytes())
     }
@@ -284,18 +300,20 @@ pub fn colour_start(key: ColourKey, held: &[HeldColour], clear_every_frame: bool
 /// What a chain pass's start owes the surfaces earlier
 /// passes in its chain wrote: nothing, where no such
 /// surface wrote into its tight rows past the exact
-/// image, or the overlay seed where one did. A writer
-/// the latest exact surface already composed over is
-/// held by that image; a neighbour overlapping in pitch
-/// padding alone wrote nothing the pass reads. The
-/// same-extent reformat the proven judgement exempts
-/// cannot stand here: format and gamma name the key,
-/// and a target spelling either refuses before this
-/// judgement reads it.
+/// image, the overlay seed where one did, or the
+/// same-extent reformat exemption where every tight
+/// writer names this address, extent and pitch under
+/// another format or gamma. A writer the latest exact
+/// surface already composed over is held by that image;
+/// a neighbour overlapping in pitch padding alone wrote
+/// nothing the pass reads. An exempt pass clears or
+/// loads its own identity whole; it never composes onto
+/// the earlier kind's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeedNeed {
     None,
     Required,
+    Exempt,
 }
 
 /// Judge a chain pass's seed need over the surfaces
@@ -324,8 +342,9 @@ pub fn seed_need(key: ColourKey, earlier: &[ColourKey]) -> SeedNeed {
     if key.height as usize > MAX_INTERVALS {
         return SeedNeed::Required;
     }
-    let pitch = u128::from(key.pitch_px()) * 4;
-    let tight = u128::from(key.width) * 4;
+    let bpp = guest_bytes_per_pixel(key.format).unwrap_or(4) as u128;
+    let pitch = u128::from(key.pitch_px()) * bpp;
+    let tight = u128::from(key.width) * bpp;
     let rows: Vec<(u128, u128, u32)> = (0..key.height)
         .map(|y| {
             let start = u128::from(key.addr) + u128::from(y) * pitch;
@@ -336,16 +355,29 @@ pub fn seed_need(key: ColourKey, earlier: &[ColourKey]) -> SeedNeed {
         rows.first().map_or(0, |row| row.0),
         rows.last().map_or(0, |row| row.1),
     );
+    let mut exempt = false;
     for held in candidates {
         let mut budget = MAX_INTERVALS;
         let Some(intervals) = tight_intervals(held, None, lo, hi, &mut budget) else {
             return SeedNeed::Required;
         };
         if intervals_intersect(&intervals, &rows) {
-            return SeedNeed::Required;
+            let reformat = held.addr == key.addr
+                && held.width == key.width
+                && held.height == key.height
+                && held.stride_px == key.stride_px
+                && (held.format != key.format || held.gamma != key.gamma);
+            if !reformat {
+                return SeedNeed::Required;
+            }
+            exempt = true;
         }
     }
-    SeedNeed::None
+    if exempt {
+        SeedNeed::Exempt
+    } else {
+        SeedNeed::None
+    }
 }
 
 /// Every held surface overlapping a sample's guest

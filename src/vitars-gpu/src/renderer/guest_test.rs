@@ -119,7 +119,9 @@ fn guest_scenes_record_pixel_exact_against_the_proven() {
     let shapes: Vec<(&str, RenderScene, [f32; 4])> = shapes
         .into_iter()
         .enumerate()
-        .map(|(at, (name, shape, clear))| (name, at_addr(shape, 0x1000 + at as u32 * 0x1000), clear))
+        .map(|(at, (name, shape, clear))| {
+            (name, at_addr(shape, 0x1000 + at as u32 * 0x1000), clear)
+        })
         .collect();
     for (name, shape, clear) in &shapes {
         let proven = proven_pixels(&device, shape, *clear);
@@ -167,14 +169,18 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
 
-    // A depth-only pass is past this slice, named, and
-    // no slot or scene stands for it.
-    let mut depth_only = scene(vec![]);
-    depth_only.depth_extent = Some((8, 4));
-    assert!(matches!(
-        guest.execute_scene(&depth_only, [0.0; 4]),
-        Err(GuestError::Unsupported("scene is a depth-only pass"))
-    ));
+    // An empty scene naming a colour target beside a
+    // same-extent depth plane draws its colour clear
+    // whole, exact against the proven scene.
+    let mut depth_extent = scene(vec![]);
+    depth_extent.depth_extent = Some((8, 4));
+    let recorded = guest
+        .execute_scene(&depth_extent, [0.0, 0.0, 1.0, 1.0])
+        .expect("empty colour clear records");
+    assert_eq!(
+        recorded,
+        proven_pixels(&device, &depth_extent, [0.0, 0.0, 1.0, 1.0])
+    );
     // An unknown multisample mode refuses under the
     // eligibility contract's own family.
     let mut unknown = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -211,8 +217,8 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
             ..
         })
     ));
-    assert_eq!(guest.scenes_recorded(), 0);
-    assert_eq!(guest.scenes_refused(), 4);
+    assert_eq!(guest.scenes_recorded(), 1);
+    assert_eq!(guest.scenes_refused(), 3);
     assert_eq!(guest.frames_held(), 0);
 
     // The recorder still records the next eligible scene
@@ -222,7 +228,7 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
         .execute_scene(&shape, [0.0; 4])
         .expect("after refusals");
     assert_eq!(recorded, proven_pixels(&device, &shape, [0.0; 4]));
-    assert_eq!(guest.scenes_recorded(), 1);
+    assert_eq!(guest.scenes_recorded(), 2);
 }
 
 /// Depth, stencil and MSAA guest scenes, byte for byte
@@ -424,10 +430,7 @@ fn depth_stencil_and_msaa_scenes_record_pixel_exact_against_the_proven() {
             "msaa 2x resolve",
             scene(vec![eligible(diagonal([1.0, 0.0, 0.0, 1.0]))]),
         ),
-        (
-            "msaa 2x depth",
-            scene(vec![diagonal([1.0, 0.0, 0.0, 1.0])]),
-        ),
+        ("msaa 2x depth", scene(vec![diagonal([1.0, 0.0, 0.0, 1.0])])),
     ] {
         let mut shape = at_addr(shape, 0x9000);
         {

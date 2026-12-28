@@ -28,23 +28,21 @@ use ash::vk;
 
 use super::super::guest_window::WindowBlock;
 use super::super::input::{Accesses, Layout, PassSpelling, Stages};
-use super::super::msaa::{
-    DepthWriteback, colour_attachments, grid_scale, sample_flag_word,
-};
+use super::super::msaa::{DepthWriteback, colour_attachments, grid_scale, sample_flag_word};
 use super::super::retained::{
     ColourKey, DepthKey, MIXED_PLANE_MAX_BYTES, MIXED_PLANE_MAX_SEGMENTS, PlaneWriter,
     descriptor_bytes,
 };
 use super::super::state::{
-    DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
+    ColourKind, DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
 };
 use super::super::texture::{
-    Copy, DepthSpelling, RetainedSpelling, SamplerState, UploadFormat,
-    depth_spelling, retained_spelling,
+    Copy, DepthSpelling, RetainedSpelling, SamplerState, UploadFormat, depth_spelling,
+    retained_spelling,
 };
 use super::super::vertex::{FetchFormat, FetchKind};
 use super::guest_surface::{GuestImage, ImageShape};
-use super::{PlanRefusal, Recorder, RecorderError};
+use super::{PlanRefusal, Recorder, RecorderError, colour_format};
 
 /// The most retained-surface crops one texture's
 /// overlay reconstruction records: past it the scene
@@ -298,9 +296,7 @@ pub fn crops_cover(width: u32, height: u32, crops: &[GuestTextureCrop]) -> bool 
         }
         let mut spans: Vec<(u32, u32)> = crops
             .iter()
-            .filter(|crop| {
-                crop.dst_y <= top && crop.dst_y.saturating_add(crop.height) >= bottom
-            })
+            .filter(|crop| crop.dst_y <= top && crop.dst_y.saturating_add(crop.height) >= bottom)
             .map(|crop| (crop.dst_x, crop.dst_x.saturating_add(crop.width)))
             .collect();
         spans.sort_unstable();
@@ -401,6 +397,12 @@ pub struct GuestDrawPlan {
     /// recovered-blend lowering reads nothing here: the
     /// blend unit serves it and this stands false.
     pub needs_dest: bool,
+    /// The fragment body is elided whole: no colour
+    /// reaches an attachment and no discard, depth
+    /// write or store window stands in it, so the
+    /// pipeline binds the trivial fragment and depth
+    /// and stencil are the draw's whole effect.
+    pub fragment_elided: bool,
 }
 
 /// One retained colour surface copy into a packed window
@@ -467,14 +469,22 @@ pub struct GuestDepthPlan {
 /// stands), whether that surface loads instead of
 /// clearing and whether this scene retains its result,
 /// the depth-stencil attachment where the scene stands
-/// one, and draws in submission order. An empty scene
-/// retains nothing and disturbs no retained surface.
+/// one, and draws in submission order. A depth-only
+/// scene stands no colour attachment or retained colour
+/// at all: its key is the synthetic extent identity
+/// alone and its depth plan always stands. An empty
+/// colour scene retains nothing and disturbs no retained
+/// surface.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestScenePlan {
     pub width: u32,
     pub height: u32,
     pub clear: [f32; 4],
     pub samples: u32,
+    pub depth_only: bool,
+    pub colour_kind: ColourKind,
+    pub alpha_single: bool,
+    pub alpha_fix: bool,
     pub colour_key: ColourKey,
     pub raw: bool,
     pub load_colour: bool,
@@ -615,8 +625,26 @@ pub fn judge_guest_plan(
         (Some(plan.width), Some(plan.height))
     };
     if (plan.retain_colour && plan.colour_key.addr == 0)
-        || plan.colour_key.format != 0
-        || plan.colour_key.gamma
+        || (plan.depth_only
+            && (plan.samples != 1
+                || plan.raw
+                || plan.retain_colour
+                || plan.load_colour
+                || plan.dest_input
+                || plan.colour_kind != ColourKind::Unorm8
+                || plan.alpha_single
+                || plan.alpha_fix
+                || plan.colour_key.addr != 0
+                || plan.colour_key.format != 0
+                || plan.colour_key.gamma
+                || plan.colour_key.stride_px != plan.width
+                || plan.depth.is_none()))
+        || (!plan.depth_only
+            && (plan.colour_kind != plan.colour_key.kind()
+                || plan.alpha_single != plan.colour_key.alpha_single()
+                || plan.alpha_fix != plan.colour_key.alpha_fix()))
+        || ((!plan.seed_crops.is_empty() || !plan.seed_bytes.is_empty())
+            && plan.colour_key.format != 0)
         || stored.0 != Some(plan.colour_key.width)
         || stored.1 != Some(plan.colour_key.height)
         || plan.colour_key.width > max_image_dimension_2d
@@ -638,7 +666,6 @@ pub fn judge_guest_plan(
         || plan.seed_bytes.iter().any(|group| {
             group.key == plan.colour_key
                 || group.key.format != 0
-                || group.key.gamma
                 || group.key.width == 0
                 || group.key.height == 0
                 || group.segments.is_empty()
@@ -656,6 +683,7 @@ pub fn judge_guest_plan(
         })
         || plan.seed_crops.iter().any(|crop| {
             crop.key == plan.colour_key
+                || crop.key.format != 0
                 || crop.width == 0
                 || crop.height == 0
                 || crop
@@ -678,6 +706,7 @@ pub fn judge_guest_plan(
         || (plan.dest_input
             && (plan.samples != 1
                 || plan.raw
+                || plan.colour_kind.is_raw64()
                 || !plan.retain_colour
                 || !plan.draws.iter().any(|draw| draw.needs_dest)))
         || (plan.draws.is_empty() && plan.dest_input)
@@ -708,13 +737,14 @@ pub fn judge_guest_plan(
         // least one plane writes.
         if let Some(writeback) = &plan.depth_writeback {
             let (scale_x, scale_y) = grid_scale(plan.samples);
-            if depth.store.is_none_or(|store| store.addr != writeback.depth_addr)
+            if depth
+                .store
+                .is_none_or(|store| store.addr != writeback.depth_addr)
                 || writeback.samples != plan.samples
                 || writeback.width != plan.width.saturating_mul(scale_x)
                 || writeback.height != plan.height.saturating_mul(scale_y)
                 || writeback.stride_samples < writeback.width
                 || (!writeback.write_depth && !writeback.write_stencil)
-                || plan.draws.is_empty()
             {
                 return Err(PlanRefusal::GuestShape);
             }
@@ -731,7 +761,11 @@ pub fn judge_guest_plan(
                 !state.depth.test_enable && !state.depth.write_enable && !state.stencil.test_enable
             }
         };
-        if !depth_spelled || state.blend.is_none() {
+        if !depth_spelled
+            || state.blend.is_none() != plan.depth_only
+            || (draw.fragment_elided && draw.needs_dest)
+            || (plan.depth_only && draw.needs_dest)
+        {
             return Err(PlanRefusal::GuestShape);
         }
         if draw.words.is_empty()
@@ -778,7 +812,8 @@ pub fn judge_guest_plan(
             let span = u64::from(fill.rows.saturating_sub(1))
                 .checked_mul(u64::from(fill.row_pitch_px) * 4)
                 .and_then(|rows| rows.checked_add(u64::from(fill.width) * 4));
-            if fill.width == 0
+            if fill.key.format != 0
+                || fill.width == 0
                 || fill.rows == 0
                 || fill.row_pitch_px < fill.width
                 || fill
@@ -860,6 +895,8 @@ pub fn judge_guest_plan(
             // bytes, and nothing else beside it.
             let self_live_spelled = !texture.self_live
                 || (plan.samples == 1
+                    && !plan.depth_only
+                    && plan.colour_kind == ColourKind::Unorm8
                     && !plan.raw
                     && plan.retain_colour
                     && texture.source.is_none()
@@ -945,7 +982,6 @@ pub fn judge_guest_plan(
                             ))
                         || texture.overlay_bytes.iter().any(|group| {
                             group.key.format != 0
-                                || group.key.gamma
                                 || group.key.width == 0
                                 || group.key.height == 0
                                 || group.segments.is_empty()
@@ -1026,7 +1062,6 @@ pub fn judge_guest_plan(
                 }
                 || texture.source.is_some_and(|key| {
                     key.format != 0
-                        || key.gamma
                         || key.width != texture.width
                         || key.height != texture.height
                         || key.stride_px != texture.width
@@ -1038,7 +1073,6 @@ pub fn judge_guest_plan(
                 // texel samples unwritten bytes.
                 || texture.crops.iter().any(|crop| {
                     crop.key.format != 0
-                        || crop.key.gamma
                         || crop.width == 0
                         || crop.height == 0
                         || crop
@@ -1134,68 +1168,70 @@ pub fn judge_guest_plan(
 /// can name, so a plan carrying one refuses whole.
 pub(super) fn vertex_format(format: FetchFormat) -> Option<vk::Format> {
     use vk::Format as F;
-    Some(match (format.kind, format.component_bytes, format.components) {
-        (FetchKind::ScaledUnsigned, 1, 1) => F::R8_USCALED,
-        (FetchKind::ScaledUnsigned, 1, 2) => F::R8G8_USCALED,
-        (FetchKind::ScaledUnsigned, 1, 3) => F::R8G8B8_USCALED,
-        (FetchKind::ScaledUnsigned, 1, 4) => F::R8G8B8A8_USCALED,
-        (FetchKind::ScaledUnsigned, 2, 1) => F::R16_USCALED,
-        (FetchKind::ScaledUnsigned, 2, 2) => F::R16G16_USCALED,
-        (FetchKind::ScaledUnsigned, 2, 3) => F::R16G16B16_USCALED,
-        (FetchKind::ScaledUnsigned, 2, 4) => F::R16G16B16A16_USCALED,
-        (FetchKind::ScaledSigned, 1, 1) => F::R8_SSCALED,
-        (FetchKind::ScaledSigned, 1, 2) => F::R8G8_SSCALED,
-        (FetchKind::ScaledSigned, 1, 3) => F::R8G8B8_SSCALED,
-        (FetchKind::ScaledSigned, 1, 4) => F::R8G8B8A8_SSCALED,
-        (FetchKind::ScaledSigned, 2, 1) => F::R16_SSCALED,
-        (FetchKind::ScaledSigned, 2, 2) => F::R16G16_SSCALED,
-        (FetchKind::ScaledSigned, 2, 3) => F::R16G16B16_SSCALED,
-        (FetchKind::ScaledSigned, 2, 4) => F::R16G16B16A16_SSCALED,
-        (FetchKind::Unorm, 1, 1) => F::R8_UNORM,
-        (FetchKind::Unorm, 1, 2) => F::R8G8_UNORM,
-        (FetchKind::Unorm, 1, 3) => F::R8G8B8_UNORM,
-        (FetchKind::Unorm, 1, 4) => F::R8G8B8A8_UNORM,
-        (FetchKind::Unorm, 2, 1) => F::R16_UNORM,
-        (FetchKind::Unorm, 2, 2) => F::R16G16_UNORM,
-        (FetchKind::Unorm, 2, 3) => F::R16G16B16_UNORM,
-        (FetchKind::Unorm, 2, 4) => F::R16G16B16A16_UNORM,
-        (FetchKind::Snorm, 1, 1) => F::R8_SNORM,
-        (FetchKind::Snorm, 1, 2) => F::R8G8_SNORM,
-        (FetchKind::Snorm, 1, 3) => F::R8G8B8_SNORM,
-        (FetchKind::Snorm, 1, 4) => F::R8G8B8A8_SNORM,
-        (FetchKind::Snorm, 2, 1) => F::R16_SNORM,
-        (FetchKind::Snorm, 2, 2) => F::R16G16_SNORM,
-        (FetchKind::Snorm, 2, 3) => F::R16G16B16_SNORM,
-        (FetchKind::Snorm, 2, 4) => F::R16G16B16A16_SNORM,
-        (FetchKind::Float16, 2, 1) => F::R16_SFLOAT,
-        (FetchKind::Float16, 2, 2) => F::R16G16_SFLOAT,
-        (FetchKind::Float16, 2, 3) => F::R16G16B16_SFLOAT,
-        (FetchKind::Float16, 2, 4) => F::R16G16B16A16_SFLOAT,
-        (FetchKind::Float32, 4, 1) => F::R32_SFLOAT,
-        (FetchKind::Float32, 4, 2) => F::R32G32_SFLOAT,
-        (FetchKind::Float32, 4, 3) => F::R32G32B32_SFLOAT,
-        (FetchKind::Float32, 4, 4) => F::R32G32B32A32_SFLOAT,
-        (FetchKind::Uint, 1, 1) => F::R8_UINT,
-        (FetchKind::Uint, 1, 2) => F::R8G8_UINT,
-        (FetchKind::Uint, 1, 3) => F::R8G8B8_UINT,
-        (FetchKind::Uint, 1, 4) => F::R8G8B8A8_UINT,
-        (FetchKind::Uint, 2, 1) => F::R16_UINT,
-        (FetchKind::Uint, 2, 2) => F::R16G16_UINT,
-        (FetchKind::Uint, 2, 3) => F::R16G16B16_UINT,
-        (FetchKind::Uint, 2, 4) => F::R16G16B16A16_UINT,
-        (FetchKind::Sint, 1, 1) => F::R8_SINT,
-        (FetchKind::Sint, 1, 2) => F::R8G8_SINT,
-        (FetchKind::Sint, 1, 3) => F::R8G8B8_SINT,
-        (FetchKind::Sint, 1, 4) => F::R8G8B8A8_SINT,
-        (FetchKind::Sint, 2, 1) => F::R16_SINT,
-        (FetchKind::Sint, 2, 2) => F::R16G16_SINT,
-        (FetchKind::Sint, 2, 3) => F::R16G16B16_SINT,
-        (FetchKind::Sint, 2, 4) => F::R16G16B16A16_SINT,
-        (FetchKind::RepackedFloat, 4, 4) => F::R32G32B32A32_SFLOAT,
-        (FetchKind::RepackedUint, 4, 4) => F::R32G32B32A32_UINT,
-        (FetchKind::RepackedSint, 4, 4) => F::R32G32B32A32_SINT,
-        _ => return None,
-    })
+    Some(
+        match (format.kind, format.component_bytes, format.components) {
+            (FetchKind::ScaledUnsigned, 1, 1) => F::R8_USCALED,
+            (FetchKind::ScaledUnsigned, 1, 2) => F::R8G8_USCALED,
+            (FetchKind::ScaledUnsigned, 1, 3) => F::R8G8B8_USCALED,
+            (FetchKind::ScaledUnsigned, 1, 4) => F::R8G8B8A8_USCALED,
+            (FetchKind::ScaledUnsigned, 2, 1) => F::R16_USCALED,
+            (FetchKind::ScaledUnsigned, 2, 2) => F::R16G16_USCALED,
+            (FetchKind::ScaledUnsigned, 2, 3) => F::R16G16B16_USCALED,
+            (FetchKind::ScaledUnsigned, 2, 4) => F::R16G16B16A16_USCALED,
+            (FetchKind::ScaledSigned, 1, 1) => F::R8_SSCALED,
+            (FetchKind::ScaledSigned, 1, 2) => F::R8G8_SSCALED,
+            (FetchKind::ScaledSigned, 1, 3) => F::R8G8B8_SSCALED,
+            (FetchKind::ScaledSigned, 1, 4) => F::R8G8B8A8_SSCALED,
+            (FetchKind::ScaledSigned, 2, 1) => F::R16_SSCALED,
+            (FetchKind::ScaledSigned, 2, 2) => F::R16G16_SSCALED,
+            (FetchKind::ScaledSigned, 2, 3) => F::R16G16B16_SSCALED,
+            (FetchKind::ScaledSigned, 2, 4) => F::R16G16B16A16_SSCALED,
+            (FetchKind::Unorm, 1, 1) => F::R8_UNORM,
+            (FetchKind::Unorm, 1, 2) => F::R8G8_UNORM,
+            (FetchKind::Unorm, 1, 3) => F::R8G8B8_UNORM,
+            (FetchKind::Unorm, 1, 4) => F::R8G8B8A8_UNORM,
+            (FetchKind::Unorm, 2, 1) => F::R16_UNORM,
+            (FetchKind::Unorm, 2, 2) => F::R16G16_UNORM,
+            (FetchKind::Unorm, 2, 3) => F::R16G16B16_UNORM,
+            (FetchKind::Unorm, 2, 4) => F::R16G16B16A16_UNORM,
+            (FetchKind::Snorm, 1, 1) => F::R8_SNORM,
+            (FetchKind::Snorm, 1, 2) => F::R8G8_SNORM,
+            (FetchKind::Snorm, 1, 3) => F::R8G8B8_SNORM,
+            (FetchKind::Snorm, 1, 4) => F::R8G8B8A8_SNORM,
+            (FetchKind::Snorm, 2, 1) => F::R16_SNORM,
+            (FetchKind::Snorm, 2, 2) => F::R16G16_SNORM,
+            (FetchKind::Snorm, 2, 3) => F::R16G16B16_SNORM,
+            (FetchKind::Snorm, 2, 4) => F::R16G16B16A16_SNORM,
+            (FetchKind::Float16, 2, 1) => F::R16_SFLOAT,
+            (FetchKind::Float16, 2, 2) => F::R16G16_SFLOAT,
+            (FetchKind::Float16, 2, 3) => F::R16G16B16_SFLOAT,
+            (FetchKind::Float16, 2, 4) => F::R16G16B16A16_SFLOAT,
+            (FetchKind::Float32, 4, 1) => F::R32_SFLOAT,
+            (FetchKind::Float32, 4, 2) => F::R32G32_SFLOAT,
+            (FetchKind::Float32, 4, 3) => F::R32G32B32_SFLOAT,
+            (FetchKind::Float32, 4, 4) => F::R32G32B32A32_SFLOAT,
+            (FetchKind::Uint, 1, 1) => F::R8_UINT,
+            (FetchKind::Uint, 1, 2) => F::R8G8_UINT,
+            (FetchKind::Uint, 1, 3) => F::R8G8B8_UINT,
+            (FetchKind::Uint, 1, 4) => F::R8G8B8A8_UINT,
+            (FetchKind::Uint, 2, 1) => F::R16_UINT,
+            (FetchKind::Uint, 2, 2) => F::R16G16_UINT,
+            (FetchKind::Uint, 2, 3) => F::R16G16B16_UINT,
+            (FetchKind::Uint, 2, 4) => F::R16G16B16A16_UINT,
+            (FetchKind::Sint, 1, 1) => F::R8_SINT,
+            (FetchKind::Sint, 1, 2) => F::R8G8_SINT,
+            (FetchKind::Sint, 1, 3) => F::R8G8B8_SINT,
+            (FetchKind::Sint, 1, 4) => F::R8G8B8A8_SINT,
+            (FetchKind::Sint, 2, 1) => F::R16_SINT,
+            (FetchKind::Sint, 2, 2) => F::R16G16_SINT,
+            (FetchKind::Sint, 2, 3) => F::R16G16B16_SINT,
+            (FetchKind::Sint, 2, 4) => F::R16G16B16A16_SINT,
+            (FetchKind::RepackedFloat, 4, 4) => F::R32G32B32A32_SFLOAT,
+            (FetchKind::RepackedUint, 4, 4) => F::R32G32B32A32_UINT,
+            (FetchKind::RepackedSint, 4, 4) => F::R32G32B32A32_SINT,
+            _ => return None,
+        },
+    )
 }
 
 /// One guest pass spelling, cached by the attachments it
@@ -1205,6 +1241,8 @@ pub(super) fn vertex_format(format: FetchFormat) -> Option<vk::Format> {
 /// and discarded).
 pub(super) struct GuestPass {
     pub(super) samples: u32,
+    pub(super) depth_only: bool,
+    pub(super) colour_kind: ColourKind,
     pub(super) depth_format: Option<DepthFormat>,
     pub(super) raw: bool,
     pub(super) load_colour: bool,
@@ -1306,8 +1344,8 @@ impl Recorder {
     /// The counts the colour format attaches at, as the
     /// mask `msaa::judge_framebuffer` reads, or `None`
     /// where the device cannot attach it at all.
-    pub(crate) fn colour_sample_counts(&self) -> Option<u32> {
-        self.image_sample_counts(super::FORMAT, vk::ImageUsageFlags::COLOR_ATTACHMENT)
+    pub(crate) fn colour_sample_counts(&self, kind: ColourKind) -> Option<u32> {
+        self.image_sample_counts(colour_format(kind), vk::ImageUsageFlags::COLOR_ATTACHMENT)
     }
 
     /// The framebuffer sample-count masks (colour, depth,
@@ -1321,16 +1359,16 @@ impl Recorder {
     /// the sampled feature, and the count the image query
     /// carries where multisampled. The raw expansion
     /// loads samples through it.
-    pub(crate) fn colour_sampled_at(&self, samples: u32) -> bool {
+    pub(crate) fn colour_sampled_at(&self, kind: ColourKind, samples: u32) -> bool {
         let features = unsafe {
             self.instance
-                .get_physical_device_format_properties(self.physical, super::FORMAT)
+                .get_physical_device_format_properties(self.physical, colour_format(kind))
         }
         .optimal_tiling_features;
         features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
             && (samples == 1
                 || self
-                    .image_sample_counts(super::FORMAT, vk::ImageUsageFlags::SAMPLED)
+                    .image_sample_counts(colour_format(kind), vk::ImageUsageFlags::SAMPLED)
                     .is_some_and(|mask| mask & (1 << samples) != 0))
     }
 
@@ -1365,11 +1403,11 @@ impl Recorder {
     /// already has, asked whole: a format that cannot
     /// carry them together keeps the reader off the
     /// in-place path however well it carries each alone.
-    pub(crate) fn dest_input_format_offered(&self) -> bool {
+    pub(crate) fn dest_input_format_offered(&self, kind: ColourKind) -> bool {
         unsafe {
             self.instance.get_physical_device_image_format_properties(
                 self.physical,
-                super::FORMAT,
+                colour_format(kind),
                 vk::ImageType::TYPE_2D,
                 vk::ImageTiling::OPTIMAL,
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
@@ -1387,10 +1425,10 @@ impl Recorder {
     /// both ways, as a destination copy would need; the
     /// destination verdict refuses by name where it
     /// cannot, before this slice's copy boundary.
-    pub(crate) fn colour_samples_and_transfers(&self) -> bool {
+    pub(crate) fn colour_samples_and_transfers(&self, kind: ColourKind) -> bool {
         let features = unsafe {
             self.instance
-                .get_physical_device_format_properties(self.physical, super::FORMAT)
+                .get_physical_device_format_properties(self.physical, colour_format(kind))
         }
         .optimal_tiling_features;
         features.contains(
@@ -1407,9 +1445,9 @@ impl Recorder {
     /// in carries sampled and transfer-destination use at
     /// that count, so a multisampled reader reads its own
     /// sample and a single-sample reader the texel.
-    pub(crate) fn dest_copy_offered(&self, samples: u32) -> bool {
+    pub(crate) fn dest_copy_offered(&self, kind: ColourKind, samples: u32) -> bool {
         let offered = |usage: vk::ImageUsageFlags| {
-            self.image_sample_counts(super::FORMAT, usage)
+            self.image_sample_counts(colour_format(kind), usage)
                 .is_some_and(|mask| mask & (1 << samples) != 0)
         };
         offered(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
@@ -1483,6 +1521,8 @@ impl Recorder {
             || plan.depth.is_some_and(|depth| depth.store.is_some());
         if let Some(held) = self.guest_passes.iter().find(|held| {
             held.samples == plan.samples
+                && held.depth_only == plan.depth_only
+                && held.colour_kind == plan.colour_kind
                 && held.depth_format == depth_format
                 && held.raw == plan.raw
                 && held.load_colour == load_colour
@@ -1499,33 +1539,35 @@ impl Recorder {
             load_colour,
             true,
             plan.raw || plan.segment_split(),
-            false,
+            plan.depth_only,
             depth_format.is_none(),
-        )
-        .expect("colour pass");
+        );
         let depth_ops = depth_attachment(&DepthAttachmentFacts {
-            depth_only: false,
+            depth_only: plan.depth_only,
             depthless: depth_format.is_none(),
             load_depth,
             store_depth,
             preserve: false,
         });
         let samples = vk::SampleCountFlags::from_raw(sample_flag_word(plan.samples));
-        let mut attachments = vec![
-            vk::AttachmentDescription::default()
-                .format(super::FORMAT)
-                .samples(samples)
-                .load_op(load_op(colour.colour.load))
-                .store_op(store_op(colour.colour.store))
-                .stencil_load_op(load_op(colour.colour.stencil_load))
-                .stencil_store_op(store_op(colour.colour.stencil_store))
-                .initial_layout(if colour.colour.initial_attachment_layout {
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-                } else {
-                    vk::ImageLayout::UNDEFINED
-                })
-                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
-        ];
+        let mut attachments = Vec::new();
+        if let Some(colour) = &colour {
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(colour_format(plan.colour_kind))
+                    .samples(samples)
+                    .load_op(load_op(colour.colour.load))
+                    .store_op(store_op(colour.colour.store))
+                    .stencil_load_op(load_op(colour.colour.stencil_load))
+                    .stencil_store_op(store_op(colour.colour.stencil_store))
+                    .initial_layout(if colour.colour.initial_attachment_layout {
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    })
+                    .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            );
+        }
         if let (Some(format), Some(ops)) = (depth_format, depth_ops) {
             attachments.push(
                 vk::AttachmentDescription::default()
@@ -1543,12 +1585,16 @@ impl Recorder {
                     .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
             );
         }
-        let resolve = if plan.raw { None } else { colour.resolve };
+        let resolve = if plan.raw {
+            None
+        } else {
+            colour.and_then(|colour| colour.resolve)
+        };
         if let Some(resolve) = resolve {
             debug_assert_eq!(resolve.index as usize, attachments.len());
             attachments.push(
                 vk::AttachmentDescription::default()
-                    .format(super::FORMAT)
+                    .format(colour_format(plan.colour_kind))
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .load_op(load_op(resolve.ops.load))
                     .store_op(store_op(resolve.ops.store))
@@ -1578,16 +1624,18 @@ impl Recorder {
             }]
         });
         let depth_ref = vk::AttachmentReference {
-            attachment: 1,
+            attachment: u32::from(!plan.depth_only),
             layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         };
         let resolve_ref = [vk::AttachmentReference {
             attachment: attachments.len() as u32 - 1,
             layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         }];
-        let mut subpass = vk::SubpassDescription::default()
-            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-            .color_attachments(&colour_ref);
+        let mut subpass =
+            vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS);
+        if !plan.depth_only {
+            subpass = subpass.color_attachments(&colour_ref);
+        }
         if depth_format.is_some() {
             subpass = subpass.depth_stencil_attachment(&depth_ref);
         }
@@ -1632,6 +1680,8 @@ impl Recorder {
         }?;
         self.guest_passes.push(GuestPass {
             samples: plan.samples,
+            depth_only: plan.depth_only,
+            colour_kind: plan.colour_kind,
             depth_format,
             raw: plan.raw,
             load_colour,
@@ -1660,6 +1710,7 @@ impl Recorder {
         samples: u32,
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
+        mutable: bool,
     ) -> Result<GuestImage, RecorderError> {
         let shape = ImageShape {
             format,
@@ -1668,6 +1719,7 @@ impl Recorder {
             samples,
             usage,
             aspect,
+            mutable,
         };
         if let Some(at) = self
             .guest_surfaces
@@ -1682,6 +1734,11 @@ impl Recorder {
         let image = unsafe {
             self.device.create_image(
                 &vk::ImageCreateInfo::default()
+                    .flags(if mutable {
+                        vk::ImageCreateFlags::MUTABLE_FORMAT
+                    } else {
+                        vk::ImageCreateFlags::empty()
+                    })
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(format)
                     .extent(vk::Extent3D {
@@ -1725,11 +1782,37 @@ impl Recorder {
                     None,
                 )
             });
-        match bound {
-            Ok(view) => Ok(GuestImage {
+        let built = bound.and_then(|view| {
+            if !mutable || format != vk::Format::R8G8B8A8_SRGB {
+                return Ok((view, None));
+            }
+            unsafe {
+                self.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(super::FORMAT)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }),
+                    None,
+                )
+            }
+            .map(|present_view| (view, Some(present_view)))
+            .inspect_err(|_| unsafe {
+                self.device.destroy_image_view(view, None);
+            })
+        });
+        match built {
+            Ok((view, present_view)) => Ok(GuestImage {
                 image,
                 memory,
                 view,
+                present_view,
                 shape,
             }),
             Err(why) => {
@@ -1744,6 +1827,9 @@ impl Recorder {
 
     pub(super) fn destroy_guest_image(&self, image: GuestImage) {
         unsafe {
+            if let Some(view) = image.present_view {
+                self.device.destroy_image_view(view, None);
+            }
             self.device.destroy_image_view(image.view, None);
             self.device.destroy_image(image.image, None);
             self.device.free_memory(image.memory, None);

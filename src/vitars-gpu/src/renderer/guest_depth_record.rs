@@ -157,13 +157,15 @@ impl Recorder {
             .map(|format| {
                 (
                     format.as_raw() as u32,
-                    features(*format)
-                        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+                    features(*format).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
                 )
             })
     }
 
-    pub(super) fn depth_aux_pass(&mut self, format_word: u32) -> Result<vk::RenderPass, RecorderError> {
+    pub(super) fn depth_aux_pass(
+        &mut self,
+        format_word: u32,
+    ) -> Result<vk::RenderPass, RecorderError> {
         if let Some(held) = self
             .guest_surfaces
             .depth_aux_passes
@@ -311,6 +313,7 @@ impl Recorder {
                 1,
                 vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
                 vk::ImageAspectFlags::COLOR,
+                false,
             )?;
             let dest = (image.image, image.view);
             transient.push(image);

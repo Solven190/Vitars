@@ -305,6 +305,15 @@ impl ColourKind {
     pub fn is_raw64(self) -> bool {
         self == ColourKind::Raw64
     }
+
+    /// Attachment bytes a texel: the byte kinds store
+    /// four lanes, float and raw words eight.
+    pub fn bytes(self) -> u64 {
+        match self {
+            ColourKind::Unorm8 | ColourKind::Srgb8 => 4,
+            ColourKind::Float16 | ColourKind::Raw64 => 8,
+        }
+    }
 }
 
 /// The guest colour write mask as Vulkan component bits

@@ -151,6 +151,11 @@ pub struct GuestPendingChain {
     /// back whole where the device spelled no exact
     /// copy.
     pub(super) depth_named: Vec<bool>,
+    /// The target entry each recording pass harvests
+    /// into, in guest order: a colour pass its own
+    /// entry, a depth-only pass the presented entry
+    /// its writeback rides.
+    pub(super) target_at: Vec<usize>,
     pub(super) submitted: std::time::Instant,
     pub(super) record_elapsed: std::time::Duration,
 }

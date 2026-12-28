@@ -62,23 +62,31 @@ use std::sync::Arc;
 
 use ash::vk;
 
+use super::super::guest_depth::GuestDepthWriteback;
 use super::super::input::{PassSpelling, reader_barrier};
 use super::super::msaa::sample_flag_word;
-use super::super::shader::{BindingShape, DescriptorKind, Stage, guest_bindings};
+use super::super::shader::{
+    BindingShape, DescriptorKind, Stage, TRIVIAL_FRAGMENT_WGSL, guest_bindings, translate,
+};
 use super::super::texture::{AddressMode, RetainedSpelling};
 use super::super::vertex::FetchFormat;
-use super::super::guest_depth::GuestDepthWriteback;
 use super::guest_pass::{
     GuestAttributePlan, GuestDrawPlan, GuestScenePlan, GuestSeedBytes, GuestTextureCrop,
-    GuestTexturePlan,
-    MAX_GUEST_PIPELINES, judge_guest_plan, judged_accesses, judged_layout, judged_stages,
-    vertex_format,
+    GuestTexturePlan, MAX_GUEST_PIPELINES, judge_guest_plan, judged_accesses, judged_layout,
+    judged_stages, vertex_format,
 };
 use super::guest_surface::GuestAttachments;
 use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw, PatchKind};
-use super::{
-    PlanRefusal, Recorder, RecorderError, colour_range, vk_upload_format,
-};
+use super::{PlanRefusal, Recorder, RecorderError, colour_format, colour_range, vk_upload_format};
+
+fn srgb_decode(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
 
 /// One cached guest pipeline with the set layouts it was
 /// created against. The words' `Arc` stands in the entry
@@ -116,11 +124,14 @@ struct GuestPipelineKey {
     stencil_faces: [[u32; 6]; 2],
     needs_dest: bool,
     dest_input: bool,
+    colour_format: u32,
+    depth_only: bool,
+    fragment_elided: bool,
 }
 
 impl GuestPipelineKey {
     fn of(plan: &GuestScenePlan, draw: &GuestDrawPlan) -> Self {
-        let blend = draw.state.blend.expect("judged plan");
+        let blend = draw.state.blend;
         let depth = draw.state.depth;
         let face = |face: super::super::state::StencilFace| {
             [
@@ -145,9 +156,9 @@ impl GuestPipelineKey {
             attributes: draw.attributes.clone(),
             cull_word: draw.state.cull.word(),
             clamp_enable: draw.state.depth.clamp_enable,
-            blend_enable: blend.enable,
+            blend_enable: blend.is_some_and(|blend| blend.enable),
             blend_words: draw.state.blend_words(),
-            write_mask: blend.write_mask,
+            write_mask: blend.map_or(0, |blend| blend.write_mask),
             samples: plan.samples,
             depth_word: plan.depth.map_or(0, |depth| depth.format.word()),
             depth_words: [
@@ -168,6 +179,9 @@ impl GuestPipelineKey {
             ],
             needs_dest: draw.needs_dest,
             dest_input: plan.dest_input,
+            colour_format: plan.colour_kind.format_word(),
+            depth_only: plan.depth_only,
+            fragment_elided: draw.fragment_elided,
         }
     }
 }
@@ -513,7 +527,30 @@ impl Recorder {
                 return Err(why.into());
             }
         };
-        let blend = draw.state.blend.expect("judged plan");
+        let fragment_module = if draw.fragment_elided {
+            let words = match translate(TRIVIAL_FRAGMENT_WGSL, None) {
+                Ok(words) => words,
+                Err(_) => {
+                    unsafe { self.device.destroy_shader_module(module, None) };
+                    destroy_layouts(self, layout);
+                    return Err(RecorderError::Refused(PlanRefusal::GuestShape));
+                }
+            };
+            match unsafe {
+                self.device
+                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+            } {
+                Ok(fragment) => Some(fragment),
+                Err(why) => {
+                    unsafe { self.device.destroy_shader_module(module, None) };
+                    destroy_layouts(self, layout);
+                    return Err(why.into());
+                }
+            }
+        } else {
+            None
+        };
+        let blend = draw.state.blend;
         let bindings_in = [vk::VertexInputBindingDescription::default()
             .binding(0)
             .stride(draw.stride)
@@ -536,7 +573,7 @@ impl Recorder {
                 .name(c"vs_main"),
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(module)
+                .module(fragment_module.unwrap_or(module))
                 .name(c"fs_main"),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
@@ -568,15 +605,28 @@ impl Recorder {
         let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(
             vk::SampleCountFlags::from_raw(sample_flag_word(plan.samples)),
         );
-        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(blend.enable)
-            .src_color_blend_factor(vk::BlendFactor::from_raw(blend.colour.src.word() as i32))
-            .dst_color_blend_factor(vk::BlendFactor::from_raw(blend.colour.dst.word() as i32))
-            .color_blend_op(vk::BlendOp::from_raw(blend.colour.op.word() as i32))
-            .src_alpha_blend_factor(vk::BlendFactor::from_raw(blend.alpha.src.word() as i32))
-            .dst_alpha_blend_factor(vk::BlendFactor::from_raw(blend.alpha.dst.word() as i32))
-            .alpha_blend_op(vk::BlendOp::from_raw(blend.alpha.op.word() as i32))
-            .color_write_mask(vk::ColorComponentFlags::from_raw(blend.write_mask))];
+        let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = blend
+            .map(|blend| {
+                vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(blend.enable)
+                    .src_color_blend_factor(vk::BlendFactor::from_raw(
+                        blend.colour.src.word() as i32
+                    ))
+                    .dst_color_blend_factor(vk::BlendFactor::from_raw(
+                        blend.colour.dst.word() as i32
+                    ))
+                    .color_blend_op(vk::BlendOp::from_raw(blend.colour.op.word() as i32))
+                    .src_alpha_blend_factor(
+                        vk::BlendFactor::from_raw(blend.alpha.src.word() as i32),
+                    )
+                    .dst_alpha_blend_factor(
+                        vk::BlendFactor::from_raw(blend.alpha.dst.word() as i32),
+                    )
+                    .alpha_blend_op(vk::BlendOp::from_raw(blend.alpha.op.word() as i32))
+                    .color_write_mask(vk::ColorComponentFlags::from_raw(blend.write_mask))
+            })
+            .into_iter()
+            .collect();
         let colour_blend =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
         let face = |face: super::super::state::StencilFace| {
@@ -619,7 +669,12 @@ impl Recorder {
             self.device
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
         };
-        unsafe { self.device.destroy_shader_module(module, None) };
+        unsafe {
+            self.device.destroy_shader_module(module, None);
+            if let Some(fragment) = fragment_module {
+                self.device.destroy_shader_module(fragment, None);
+            }
+        }
         let pipeline = match created {
             Ok(pipelines) => pipelines[0],
             Err((pipelines, why)) => {
@@ -855,7 +910,11 @@ impl Recorder {
                     let mut views = Vec::new();
                     let mut sources = Vec::new();
                     let aspects = [
-                        (sample.spelling.needs_depth(), 0, vk::ImageAspectFlags::DEPTH),
+                        (
+                            sample.spelling.needs_depth(),
+                            0,
+                            vk::ImageAspectFlags::DEPTH,
+                        ),
                         (
                             sample.spelling.needs_stencil(),
                             u32::from(sample.spelling.needs_depth()),
@@ -965,22 +1024,21 @@ impl Recorder {
             // moves.
             let components = Self::routed_components(selector);
             let format = vk_upload_format(plan.format);
-            let (view, owned_view) =
-                if components.is_none() && format == super::FORMAT {
-                    (view, None)
-                } else {
-                    let mut info = vk::ImageViewCreateInfo::default()
-                        .image(image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(format)
-                        .subresource_range(colour_range());
-                    if let Some(components) = components {
-                        info = info.components(components);
-                    }
-                    let routed =
-                        unsafe { self.device.create_image_view(&info, None) }?;
-                    (routed, Some(routed))
-                };
+            let (view, owned_view) = if components.is_none() && format == colour_format(key.kind())
+            {
+                (view, None)
+            } else {
+                let mut info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(colour_range());
+                if let Some(components) = components {
+                    info = info.components(components);
+                }
+                let routed = unsafe { self.device.create_image_view(&info, None) }?;
+                (routed, Some(routed))
+            };
             let sampler = match self.guest_sampler(plan.sampler) {
                 Ok(sampler) => sampler,
                 Err(why) => {
@@ -1441,7 +1499,7 @@ impl Recorder {
             for group in byte_groups {
                 let built_group = (|| -> Result<GuestByteGroup, RecorderError> {
                     let (_, view, _) = self
-                        .guest_sample_source(group.key)
+                        .guest_plain_source(group.key)
                         .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
                     // The segment entries whole:
                     // destination byte, source byte,
@@ -1780,9 +1838,7 @@ impl Recorder {
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 )
-                .src_access_mask(
-                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                )
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
             );
             self.device.cmd_copy_image_to_buffer(
@@ -1801,9 +1857,7 @@ impl Recorder {
                 vk::DependencyFlags::empty(),
                 &[vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(
-                        vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                    )],
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)],
                 &[],
                 &[],
             );
@@ -1828,9 +1882,7 @@ impl Recorder {
                         vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                         group.aspect,
                     )
-                    .src_access_mask(
-                        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                    )
+                    .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                 );
                 if !converted_depth.contains(&group.source) {
@@ -1935,24 +1987,17 @@ impl Recorder {
             base_array_layer: 0,
             layer_count: layers.max(1),
         };
-        let barrier =
-            |level: u32, from: vk::ImageLayout, to: vk::ImageLayout| {
-                vk::ImageMemoryBarrier::default()
-                    .old_layout(from)
-                    .new_layout(to)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(image)
-                    .subresource_range(range(level))
-                    .src_access_mask(
-                        vk::AccessFlags::MEMORY_READ
-                            | vk::AccessFlags::MEMORY_WRITE,
-                    )
-                    .dst_access_mask(
-                        vk::AccessFlags::MEMORY_READ
-                            | vk::AccessFlags::MEMORY_WRITE,
-                    )
-            };
+        let barrier = |level: u32, from: vk::ImageLayout, to: vk::ImageLayout| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(from)
+                .new_layout(to)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range(level))
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+        };
         unsafe {
             let mut transitions = vec![barrier(
                 0,
@@ -2067,30 +2112,23 @@ impl Recorder {
         staging: vk::Buffer,
         copies: &[super::super::texture::Copy],
     ) {
-        let barrier =
-            |level: u32, from: vk::ImageLayout, to: vk::ImageLayout| {
-                vk::ImageMemoryBarrier::default()
-                    .old_layout(from)
-                    .new_layout(to)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(image)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: level,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .src_access_mask(
-                        vk::AccessFlags::MEMORY_READ
-                            | vk::AccessFlags::MEMORY_WRITE,
-                    )
-                    .dst_access_mask(
-                        vk::AccessFlags::MEMORY_READ
-                            | vk::AccessFlags::MEMORY_WRITE,
-                    )
-            };
+        let barrier = |level: u32, from: vk::ImageLayout, to: vk::ImageLayout| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(from)
+                .new_layout(to)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: level,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+        };
         unsafe {
             let transitions: Vec<_> = copies
                 .iter()
@@ -2475,9 +2513,7 @@ impl Recorder {
                         2
                     }
                     Some(_) => 1,
-                    None if matches!(texture.retained, Some(RetainedSpelling::Convert { .. })) => {
-                        1
-                    }
+                    None if matches!(texture.retained, Some(RetainedSpelling::Convert { .. })) => 1,
                     None => 0,
                 };
                 // A patch group binds its plane's aspects:
@@ -2501,9 +2537,7 @@ impl Recorder {
             .draws
             .iter()
             .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
-            .map(|texture| {
-                (texture.injections.len() + texture.overlay_bytes.len()) as u32 * 2
-            })
+            .map(|texture| (texture.injections.len() + texture.overlay_bytes.len()) as u32 * 2)
             .sum::<u32>()
             + seed_groups * 2;
         let mut pool_sizes = vec![
@@ -2735,10 +2769,11 @@ impl Recorder {
             Ok(()) => passes
                 .iter()
                 .map(|pass| {
-                    self.harvest_guest_readback(&pass.attachments).and_then(|pixels| {
-                        self.harvest_depth_readback(&pass.attachments)
-                            .map(|depth| (pixels, depth))
-                    })
+                    self.harvest_guest_readback(&pass.plan, &pass.attachments)
+                        .and_then(|pixels| {
+                            self.harvest_depth_readback(&pass.attachments)
+                                .map(|depth| (pixels, depth))
+                        })
                 })
                 .collect::<Result<Vec<_>, _>>(),
             Err(why) => {
@@ -2834,13 +2869,16 @@ impl Recorder {
     /// mapped exact; empty where no bytes were named.
     fn harvest_guest_readback(
         &self,
+        plan: &GuestScenePlan,
         attachments: &GuestAttachments,
     ) -> Result<Vec<u8>, RecorderError> {
         let Some((_, readback_memory)) = attachments.readback else {
             return Ok(Vec::new());
         };
-        let size = (attachments.picture_width * attachments.picture_height * 4) as usize;
-        let pixels = unsafe {
+        let size = (u64::from(attachments.picture_width)
+            * u64::from(attachments.picture_height)
+            * plan.colour_kind.bytes()) as usize;
+        let mut pixels = unsafe {
             let mapped = self.device.map_memory(
                 readback_memory,
                 0,
@@ -2851,6 +2889,14 @@ impl Recorder {
             self.device.unmap_memory(readback_memory);
             pixels
         };
+        if plan.alpha_fix {
+            // The guest format stores no alpha lane: the
+            // half-float lane reads one whole.
+            for texel in pixels.chunks_exact_mut(8) {
+                texel[6] = 0x00;
+                texel[7] = 0x3c;
+            }
+        }
         Ok(pixels)
     }
 
@@ -2954,7 +3000,9 @@ impl Recorder {
             // layout the copy barrier leaves it in.
             let (view, layout, kind) = if plan.dest_input {
                 (
-                    attachments.colour_view,
+                    attachments
+                        .colour_view
+                        .expect("destination reader stands colour"),
                     judged_layout(PassSpelling::judge(true).dest_descriptor_layout),
                     vk::DescriptorType::INPUT_ATTACHMENT,
                 )
@@ -3100,6 +3148,9 @@ impl Recorder {
         let copy_image = attachments
             .dest_copy_image
             .expect("copy-split reader stands a copy image");
+        let colour_image = attachments
+            .colour_image
+            .expect("destination reader stands colour");
         let barrier = |image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout| {
             vk::ImageMemoryBarrier::default()
                 .old_layout(from)
@@ -3126,22 +3177,24 @@ impl Recorder {
                 &[],
                 &[
                     barrier(
-                        attachments.colour_image,
+                        colour_image,
                         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     )
                     .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
-                    barrier(copy_image, copy_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                        .src_access_mask(
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        )
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+                    barrier(
+                        copy_image,
+                        copy_layout,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    )
+                    .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
                 ],
             );
             self.device.cmd_copy_image(
                 self.render,
-                attachments.colour_image,
+                colour_image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 copy_image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -3171,7 +3224,7 @@ impl Recorder {
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ),
                     barrier(
-                        attachments.colour_image,
+                        colour_image,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     )
@@ -3217,6 +3270,9 @@ impl Recorder {
             base_array_layer: 0,
             layer_count: 1,
         };
+        let colour_image = attachments
+            .colour_image
+            .expect("live self window stands colour");
         for (texture_plan, texture) in draw
             .fragment_textures
             .iter()
@@ -3247,7 +3303,7 @@ impl Recorder {
                     &[],
                     &[
                         barrier(
-                            attachments.colour_image,
+                            colour_image,
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         )
@@ -3263,7 +3319,7 @@ impl Recorder {
                 );
                 self.device.cmd_copy_image(
                     self.render,
-                    attachments.colour_image,
+                    colour_image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     copy_image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -3299,7 +3355,7 @@ impl Recorder {
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                         .dst_access_mask(vk::AccessFlags::SHADER_READ),
                         barrier(
-                            attachments.colour_image,
+                            colour_image,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         )
@@ -3626,7 +3682,7 @@ impl Recorder {
             // exact-source, window and attachment
             // transitions below read from.
             if let Some(seed_patch) = seed_patch {
-                let picture = attachments.picture_image;
+                let picture = attachments.picture_image.expect("seed stands colour");
                 let (_, _, picture_layout) = self
                     .guest_sample_source(plan.colour_key)
                     .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
@@ -3644,7 +3700,7 @@ impl Recorder {
                 self.scene.note_prerender_op()?;
             }
             if !plan.seed_crops.is_empty() {
-                let picture = attachments.picture_image;
+                let picture = attachments.picture_image.expect("seed stands colour");
                 let (_, _, picture_layout) = self
                     .guest_sample_source(plan.colour_key)
                     .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
@@ -4182,11 +4238,7 @@ impl Recorder {
                                 self.scene.note_prerender_op()?;
                             }
                             if let Some(convert) = &texture.convert {
-                                self.record_guest_convert(
-                                    self.prerender,
-                                    image,
-                                    convert,
-                                );
+                                self.record_guest_convert(self.prerender, image, convert);
                                 self.scene.note_prerender_op()?;
                             }
                             if !texture_plan.upload_copies.is_empty()
@@ -4230,32 +4282,26 @@ impl Recorder {
                         // the decoded image copies or
                         // generates after the decode, never
                         // into the raw image.
-                        let staged_levels = if texture_plan.generate_mips
-                            || texture.convert.is_some()
-                        {
-                            1
-                        } else {
-                            texture_plan.levels
-                        };
+                        let staged_levels =
+                            if texture_plan.generate_mips || texture.convert.is_some() {
+                                1
+                            } else {
+                                texture_plan.levels
+                            };
                         let range = vk::ImageSubresourceRange {
                             level_count: staged_levels.max(1),
                             layer_count: texture_plan.layers.max(1),
                             ..colour_range()
                         };
-                        let level_barrier =
-                            |from: vk::ImageLayout, to: vk::ImageLayout| {
-                                vk::ImageMemoryBarrier::default()
-                                    .old_layout(from)
-                                    .new_layout(to)
-                                    .src_queue_family_index(
-                                        vk::QUEUE_FAMILY_IGNORED,
-                                    )
-                                    .dst_queue_family_index(
-                                        vk::QUEUE_FAMILY_IGNORED,
-                                    )
-                                    .image(copy_image)
-                                    .subresource_range(range)
-                            };
+                        let level_barrier = |from: vk::ImageLayout, to: vk::ImageLayout| {
+                            vk::ImageMemoryBarrier::default()
+                                .old_layout(from)
+                                .new_layout(to)
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .image(copy_image)
+                                .subresource_range(range)
+                        };
                         self.device.cmd_pipeline_barrier(
                             self.prerender,
                             vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -4269,70 +4315,57 @@ impl Recorder {
                             )
                             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
                         );
-                        let copies: Vec<vk::BufferImageCopy> = if texture.convert.is_some()
-                            || texture_plan.upload_copies.is_empty()
-                        {
-                            vec![
-                                vk::BufferImageCopy::default()
-                                    .image_subresource(
-                                        vk::ImageSubresourceLayers {
-                                            aspect_mask:
-                                                vk::ImageAspectFlags::COLOR,
+                        let copies: Vec<vk::BufferImageCopy> =
+                            if texture.convert.is_some() || texture_plan.upload_copies.is_empty() {
+                                vec![
+                                    vk::BufferImageCopy::default()
+                                        .image_subresource(vk::ImageSubresourceLayers {
+                                            aspect_mask: vk::ImageAspectFlags::COLOR,
                                             mip_level: 0,
                                             base_array_layer: 0,
                                             layer_count: 1,
-                                        },
-                                    )
-                                    .image_extent(vk::Extent3D {
-                                        width: texture_plan.raw_width(),
-                                        height: texture_plan.height,
-                                        depth: 1,
-                                    }),
-                            ]
-                        } else {
-                            let mut copies: Vec<vk::BufferImageCopy> =
-                                Vec::new();
-                            if texture_plan.zero_base {
-                                copies.push(
-                                    vk::BufferImageCopy::default()
-                                        .image_subresource(
-                                            vk::ImageSubresourceLayers {
-                                                aspect_mask:
-                                                    vk::ImageAspectFlags::COLOR,
-                                                mip_level: 0,
-                                                base_array_layer: 0,
-                                                layer_count: 1,
-                                            },
-                                        )
+                                        })
                                         .image_extent(vk::Extent3D {
                                             width: texture_plan.raw_width(),
                                             height: texture_plan.height,
                                             depth: 1,
                                         }),
-                                );
-                            }
-                            copies.extend(
-                                texture_plan.upload_copies.iter().map(|copy| {
+                                ]
+                            } else {
+                                let mut copies: Vec<vk::BufferImageCopy> = Vec::new();
+                                if texture_plan.zero_base {
+                                    copies.push(
+                                        vk::BufferImageCopy::default()
+                                            .image_subresource(vk::ImageSubresourceLayers {
+                                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                                mip_level: 0,
+                                                base_array_layer: 0,
+                                                layer_count: 1,
+                                            })
+                                            .image_extent(vk::Extent3D {
+                                                width: texture_plan.raw_width(),
+                                                height: texture_plan.height,
+                                                depth: 1,
+                                            }),
+                                    );
+                                }
+                                copies.extend(texture_plan.upload_copies.iter().map(|copy| {
                                     vk::BufferImageCopy::default()
                                         .buffer_offset(copy.offset)
-                                        .image_subresource(
-                                            vk::ImageSubresourceLayers {
-                                                aspect_mask:
-                                                    vk::ImageAspectFlags::COLOR,
-                                                mip_level: copy.level,
-                                                base_array_layer: copy.layer,
-                                                layer_count: 1,
-                                            },
-                                        )
+                                        .image_subresource(vk::ImageSubresourceLayers {
+                                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                                            mip_level: copy.level,
+                                            base_array_layer: copy.layer,
+                                            layer_count: 1,
+                                        })
                                         .image_extent(vk::Extent3D {
                                             width: copy.width,
                                             height: copy.height,
                                             depth: 1,
                                         })
-                                }),
-                            );
-                            copies
-                        };
+                                }));
+                                copies
+                            };
                         self.device.cmd_copy_buffer_to_image(
                             self.prerender,
                             staging,
@@ -4362,19 +4395,13 @@ impl Recorder {
                                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 )
-                                .src_access_mask(
-                                    vk::AccessFlags::TRANSFER_WRITE,
-                                )
+                                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                                 .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                             );
                         }
                         self.scene.note_prerender_op()?;
                         if let Some(convert) = &texture.convert {
-                            self.record_guest_convert(
-                                self.prerender,
-                                image,
-                                convert,
-                            );
+                            self.record_guest_convert(self.prerender, image, convert);
                             self.scene.note_prerender_op()?;
                             if !texture_plan.upload_copies.is_empty() {
                                 self.record_guest_levels(
@@ -4439,7 +4466,7 @@ impl Recorder {
                         &[],
                         &[],
                         &[colour_barrier(
-                            attachments.colour_image,
+                            attachments.colour_image.expect("seed stands colour"),
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         )
@@ -4450,7 +4477,7 @@ impl Recorder {
                         )],
                     );
                     self.scene.note_prerender_op()?;
-                } else {
+                } else if let Some(colour_image) = attachments.colour_image {
                     // A cleared attachment starts undefined
                     // whatever it held; a single-sample load
                     // transitions its retained layout whole.
@@ -4459,7 +4486,7 @@ impl Recorder {
                     // in the prerender half, it stands
                     // shader-read there instead, whatever
                     // layout recording began in.
-                    let from = if shader_read.contains(&attachments.colour_image) {
+                    let from = if shader_read.contains(&colour_image) {
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                     } else if plan.load_colour {
                         attachments.colour_layout
@@ -4474,7 +4501,7 @@ impl Recorder {
                         &[],
                         &[],
                         &[colour_barrier(
-                            attachments.colour_image,
+                            colour_image,
                             from,
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         )
@@ -4612,11 +4639,32 @@ impl Recorder {
                 self.device
                     .begin_command_buffer(self.render, &vk::CommandBufferBeginInfo::default())?;
             }
-            let mut clears = vec![vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: plan.clear,
-                },
-            }];
+            let mut clears: Vec<vk::ClearValue> = Vec::new();
+            if !plan.depth_only {
+                clears.push(vk::ClearValue {
+                    color: match plan.colour_kind {
+                        super::super::state::ColourKind::Raw64 => {
+                            vk::ClearColorValue { uint32: [0; 4] }
+                        }
+                        super::super::state::ColourKind::Srgb8 => vk::ClearColorValue {
+                            float32: [
+                                srgb_decode(plan.clear[0]),
+                                srgb_decode(plan.clear[1]),
+                                srgb_decode(plan.clear[2]),
+                                plan.clear[3],
+                            ],
+                        },
+                        super::super::state::ColourKind::Float16 if plan.alpha_fix => {
+                            vk::ClearColorValue {
+                                float32: [plan.clear[0], plan.clear[1], plan.clear[2], 1.0],
+                            }
+                        }
+                        _ => vk::ClearColorValue {
+                            float32: plan.clear,
+                        },
+                    },
+                });
+            }
             if let Some(depth) = &plan.depth {
                 clears.push(vk::ClearValue {
                     depth_stencil: vk::ClearDepthStencilValue {
@@ -4625,7 +4673,7 @@ impl Recorder {
                     },
                 });
             }
-            if plan.samples > 1 && !plan.raw {
+            if !plan.depth_only && plan.samples > 1 && !plan.raw {
                 // The resolve overwrites every texel;
                 // its clear value is never read.
                 clears.push(vk::ClearValue {
@@ -4792,7 +4840,7 @@ impl Recorder {
                         &[],
                         &[],
                         &[colour_barrier(
-                            attachments.colour_image,
+                            attachments.colour_image.expect("expansion stands colour"),
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         )
@@ -4862,25 +4910,29 @@ impl Recorder {
                 // back whole where its bytes were named,
                 // or presented in place from there where
                 // they were not.
-                self.device.cmd_pipeline_barrier(
-                    self.render,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[colour_barrier(
-                        attachments.picture_image,
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    )
-                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
-                );
-                if let Some((readback, _)) = attachments.readback {
+                if let Some(picture_image) = attachments.picture_image {
+                    self.device.cmd_pipeline_barrier(
+                        self.render,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[colour_barrier(
+                            picture_image,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        )
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
+                    );
+                }
+                if let (Some(picture_image), Some((readback, _))) =
+                    (attachments.picture_image, attachments.readback)
+                {
                     self.device.cmd_copy_image_to_buffer(
                         self.render,
-                        attachments.picture_image,
+                        picture_image,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         readback,
                         &[vk::BufferImageCopy::default()

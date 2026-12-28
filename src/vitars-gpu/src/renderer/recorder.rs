@@ -65,6 +65,7 @@ use super::device::{
 };
 use super::guest_window::WindowLimits;
 use super::scene::SceneRecorder;
+use super::state::ColourKind;
 use super::texture::{FormatFeatures, TextureLimits, UploadFormat};
 use super::vertex::VertexLimits;
 use super::{RendererChoice, select_renderer};
@@ -218,6 +219,12 @@ pub fn judge_plan(plan: &RecordPlan, max_image_dimension_2d: u32) -> Result<(), 
 }
 
 const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
+/// The attachment format one colour kind rasterises
+/// into, retained and transient alike.
+pub(super) fn colour_format(kind: ColourKind) -> vk::Format {
+    vk::Format::from_raw(kind.format_word() as i32)
+}
 
 /// The Vulkan spelling of one judged upload format.
 pub(super) fn vk_upload_format(format: UploadFormat) -> vk::Format {
@@ -481,11 +488,7 @@ impl Recorder {
         };
         // The surface is destroyed inside on every
         // error path, before the instance can drop.
-        let mut recorder = Self::open_on(
-            entry,
-            instance,
-            Some((surface_loader.clone(), surface)),
-        )?;
+        let mut recorder = Self::open_on(entry, instance, Some((surface_loader.clone(), surface)))?;
         recorder.attach_present(surface_loader, surface, width, height)?;
         Ok(recorder)
     }
@@ -1029,22 +1032,16 @@ impl Recorder {
     /// What one upload format's optimal tiling carries
     /// on this device, as the plain values the texture
     /// judgement reads.
-    pub(crate) fn upload_format_features(
-        &self,
-        format: UploadFormat,
-    ) -> FormatFeatures {
+    pub(crate) fn upload_format_features(&self, format: UploadFormat) -> FormatFeatures {
         let flags = unsafe {
-            self.instance.get_physical_device_format_properties(
-                self.physical,
-                vk_upload_format(format),
-            )
+            self.instance
+                .get_physical_device_format_properties(self.physical, vk_upload_format(format))
         }
         .optimal_tiling_features;
         FormatFeatures {
             sampled: flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
             transfer_dst: flags.contains(vk::FormatFeatureFlags::TRANSFER_DST),
-            filter_linear: flags
-                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+            filter_linear: flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
             blit_src: flags.contains(vk::FormatFeatureFlags::BLIT_SRC),
             blit_dst: flags.contains(vk::FormatFeatureFlags::BLIT_DST),
         }
@@ -1882,6 +1879,8 @@ impl Drop for Recorder {
     }
 }
 
+#[path = "guest_depth_record.rs"]
+mod guest_depth_record;
 #[path = "guest_pass.rs"]
 mod guest_pass;
 #[path = "guest_record.rs"]
@@ -1890,28 +1889,26 @@ mod guest_record;
 mod guest_surface;
 #[path = "guest_surface_aux.rs"]
 mod guest_surface_aux;
-#[path = "guest_depth_record.rs"]
-mod guest_depth_record;
-#[path = "present_offscreen.rs"]
-mod present_offscreen;
 #[path = "present_final.rs"]
 mod present_final;
+#[path = "present_offscreen.rs"]
+mod present_offscreen;
 #[path = "present_quad.rs"]
 mod present_quad;
 #[path = "present_swapchain.rs"]
 mod present_swapchain;
 
 pub use guest_pass::{
-    GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestScenePlan,
-    GuestPlaneInjection, GuestSeedBytes, GuestTextureCrop, GuestTexturePlan, GuestWindowFill,
+    GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
+    GuestScenePlan, GuestSeedBytes, GuestTextureCrop, GuestTexturePlan, GuestWindowFill,
     MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS, byte_segments_cover, crops_cover,
     judge_guest_plan,
 };
 pub use guest_record::{GuestChainRecording, GuestFlight};
 
 #[cfg(test)]
-#[path = "recorder_test.rs"]
-mod tests;
-#[cfg(test)]
 #[path = "present_test.rs"]
 mod present_tests;
+#[cfg(test)]
+#[path = "recorder_test.rs"]
+mod tests;
