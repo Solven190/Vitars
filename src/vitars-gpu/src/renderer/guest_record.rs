@@ -231,6 +231,12 @@ struct GuestTextureConvert {
     raw_image: vk::Image,
     raw_memory: vk::DeviceMemory,
     raw_view: vk::ImageView,
+    /// The owned image's level-0 view the decode
+    /// renders into: the plain spelling under a gamma
+    /// image, whose sRGB view the sampler reads, and
+    /// one level whole where the owned image carries
+    /// a chain below it.
+    dest_view: vk::ImageView,
     draw: AuxDraw,
 }
 
@@ -689,14 +695,24 @@ impl Recorder {
         usage: vk::ImageUsageFlags,
         components: Option<vk::ComponentMapping>,
     ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), RecorderError> {
+        // A gamma image stands mutable: its decode
+        // renders through the plain view of the same
+        // texels the sampler reads as sRGB.
+        let mutable = format == vk::Format::R8G8B8A8_SRGB;
         let image = unsafe {
             self.device.create_image(
                 &vk::ImageCreateInfo::default()
-                    .flags(if cube {
-                        vk::ImageCreateFlags::CUBE_COMPATIBLE
-                    } else {
-                        vk::ImageCreateFlags::empty()
-                    })
+                    .flags(
+                        (if cube {
+                            vk::ImageCreateFlags::CUBE_COMPATIBLE
+                        } else {
+                            vk::ImageCreateFlags::empty()
+                        }) | if mutable {
+                            vk::ImageCreateFlags::MUTABLE_FORMAT
+                        } else {
+                            vk::ImageCreateFlags::empty()
+                        },
+                    )
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(format)
                     .extent(vk::Extent3D {
@@ -999,7 +1015,15 @@ impl Recorder {
             };
             let owned_usage = vk::ImageUsageFlags::SAMPLED
                 | if convert_spelling.is_some() {
+                    // The decode renders level 0; a chain
+                    // below it receives the guest's levels
+                    // or blits down from the level above.
                     vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | if plan.levels > 1 {
+                            vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST
+                        } else {
+                            vk::ImageUsageFlags::empty()
+                        }
                 } else if plan.injections.is_empty() && !plan.generate_mips {
                     vk::ImageUsageFlags::TRANSFER_DST
                 } else {
@@ -1007,8 +1031,7 @@ impl Recorder {
                     // rows through its scratch both ways,
                     // and generation blits each level down
                     // from the one below it.
-                    vk::ImageUsageFlags::TRANSFER_DST
-                        | vk::ImageUsageFlags::TRANSFER_SRC
+                    vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC
                 };
             let (image, image_memory, view) = match self.guest_texture_image(
                 plan.width,
@@ -1047,6 +1070,31 @@ impl Recorder {
                             raw_usage,
                             None,
                         )?;
+                        // The decode renders level 0 through
+                        // its own view: the plain spelling
+                        // under a gamma image, one level
+                        // whole under a chain.
+                        let dest_format = if plan.format.is_srgb() {
+                            super::FORMAT
+                        } else {
+                            vk_upload_format(plan.format)
+                        };
+                        let dest_view = match unsafe {
+                            self.device.create_image_view(
+                                &vk::ImageViewCreateInfo::default()
+                                    .image(image)
+                                    .view_type(vk::ImageViewType::TYPE_2D)
+                                    .format(dest_format)
+                                    .subresource_range(colour_range()),
+                                None,
+                            )
+                        } {
+                            Ok(dest_view) => dest_view,
+                            Err(why) => {
+                                self.destroy_texture_image(raw_image, raw_memory, raw_view);
+                                return Err(why.into());
+                            }
+                        };
                         let draw = match self.prepare_aux(
                             pool,
                             AuxKind::Convert {
@@ -1056,12 +1104,13 @@ impl Recorder {
                             1,
                             false,
                             raw_view,
-                            view,
+                            dest_view,
                             plan.width,
                             plan.height,
                         ) {
                             Ok(draw) => draw,
                             Err(why) => {
+                                unsafe { self.device.destroy_image_view(dest_view, None) };
                                 self.destroy_texture_image(raw_image, raw_memory, raw_view);
                                 return Err(why);
                             }
@@ -1070,6 +1119,7 @@ impl Recorder {
                             raw_image,
                             raw_memory,
                             raw_view,
+                            dest_view,
                             draw,
                         })
                     })();
@@ -1090,6 +1140,7 @@ impl Recorder {
                         unsafe {
                             self.device
                                 .destroy_framebuffer(convert.draw.framebuffer, None);
+                            self.device.destroy_image_view(convert.dest_view, None);
                         }
                         self.destroy_texture_image(
                             convert.raw_image,
@@ -1781,6 +1832,7 @@ impl Recorder {
             if let Some(convert) = texture.convert {
                 self.device
                     .destroy_framebuffer(convert.draw.framebuffer, None);
+                self.device.destroy_image_view(convert.dest_view, None);
                 self.destroy_texture_image(convert.raw_image, convert.raw_memory, convert.raw_view);
             }
             if let Some(convert) = texture.depth_convert {
@@ -3713,7 +3765,14 @@ impl Recorder {
                         // stand as the one level-0 copy.
                         // Generation leaves the levels below
                         // undefined for its own transitions.
-                        let staged_levels = if texture_plan.generate_mips {
+                        // A conversion's raw rows stand at
+                        // level 0 alone: the chain below
+                        // the decoded image copies or
+                        // generates after the decode, never
+                        // into the raw image.
+                        let staged_levels = if texture_plan.generate_mips
+                            || texture.convert.is_some()
+                        {
                             1
                         } else {
                             texture_plan.levels
@@ -3750,9 +3809,8 @@ impl Recorder {
                             )
                             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
                         );
-                        let copies: Vec<vk::BufferImageCopy> = if texture_plan
-                            .upload_copies
-                            .is_empty()
+                        let copies: Vec<vk::BufferImageCopy> = if texture.convert.is_some()
+                            || texture_plan.upload_copies.is_empty()
                         {
                             vec![
                                 vk::BufferImageCopy::default()
@@ -3822,7 +3880,7 @@ impl Recorder {
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             &copies,
                         );
-                        if texture_plan.generate_mips {
+                        if texture_plan.generate_mips && texture.convert.is_none() {
                             self.record_mip_generation(
                                 copy_image,
                                 texture_plan.width,
@@ -3858,6 +3916,25 @@ impl Recorder {
                                 convert,
                             );
                             self.scene.note_prerender_op()?;
+                            if !texture_plan.upload_copies.is_empty() {
+                                self.record_guest_levels(
+                                    image,
+                                    staging,
+                                    &texture_plan.upload_copies,
+                                );
+                                self.scene.note_prerender_op()?;
+                            }
+                            if texture_plan.generate_mips {
+                                self.record_mip_generation(
+                                    image,
+                                    texture_plan.width,
+                                    texture_plan.height,
+                                    texture_plan.levels,
+                                    texture_plan.layers,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                );
+                                self.scene.note_prerender_op()?;
+                            }
                         }
                     }
                 }

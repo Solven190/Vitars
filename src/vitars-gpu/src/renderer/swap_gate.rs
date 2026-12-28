@@ -330,7 +330,25 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    non-square cube, three faces, a cube \
                    over retained colour and a cube naming \
                    its own target refusing Texture on \
-                   both, pixel-exact and refusal-exact \
+                   both, and conversion spellings under \
+                   gamma and mip chains whole: a self \
+                   window under gamma routed and packed \
+                   and under every wide float spelling on \
+                   either seam, live, at the start and \
+                   beside an earlier answer, a mip-chained \
+                   self window refusing Texture where no \
+                   earlier answer stands and the earlier \
+                   chain standing where one does, gamma \
+                   and a mip chain over every packed \
+                   conversion of a retained window and \
+                   the exact surface, the guest's levels \
+                   below the decode or a generated chain \
+                   gamma or not, the zero grace under \
+                   both, and every wide spelling over \
+                   retained colour decoding into the \
+                   float image with its chain generating \
+                   whether the guest authored levels or \
+                   not, pixel-exact and refusal-exact \
                    against the proven chain",
         owed: "the rest of the guest shape: a texel-unaligned \
                overlapping composition refusing ChainShape where \
@@ -341,8 +359,7 @@ pub const SWAP_GATES: &[SwapGate] = &[
                seed writer refusing where the proven chain \
                seeds over it, an overlay past the crop cap \
                refusing where the proven CPU seed spells it, \
-               gamma or a mip chain over a packed \
-               conversion spelling, a narrow descriptor \
+               a narrow descriptor \
                row or crop segment splitting a word, a cube \
                claim past its first face's priced span, and a raw grid \
                blending over transparent texels \

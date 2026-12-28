@@ -185,8 +185,46 @@ pub fn retained_spelling(base_format: u32, swizzle: u32) -> Option<RetainedSpell
             base_format,
             selector,
         },
+        // The wide four-byte spellings: signed and
+        // float lanes a byte image would clamp away,
+        // decoded whole into the float image. The
+        // four-lane signed spelling routes by the
+        // four-lane selector, the two-lane spellings
+        // by the two-lane selector, the one-lane
+        // spellings by the one-lane selector, and the
+        // packed float spellings swap their outer
+        // lanes at selector 1 alone.
+        0x0d => RetainedSpelling::Convert {
+            base_format,
+            selector: if selector <= 3 { selector } else { 0 },
+        },
+        0x10 | 0x11 => RetainedSpelling::Convert {
+            base_format,
+            selector: if selector <= 5 { selector } else { 0 },
+        },
+        0x18 => RetainedSpelling::Convert {
+            base_format,
+            selector,
+        },
+        0x19 | 0x1a | 0x9a => RetainedSpelling::Convert {
+            base_format,
+            selector: u32::from(selector == 1),
+        },
         _ => return None,
     })
+}
+
+/// Whether one conversion spelling decodes into the
+/// float image whole: the wide four-byte bases, whose
+/// signed and float lanes no byte image carries. The
+/// packed byte spellings and the narrower plane
+/// spellings decode to the byte image instead, gamma
+/// reading it through the sRGB spelling.
+pub fn convert_is_wide(base_format: u32) -> bool {
+    matches!(
+        base_format,
+        0x0d | 0x10 | 0x11 | 0x12 | 0x13 | 0x18 | 0x19 | 0x1a | 0x9a
+    )
 }
 
 /// The conversion shader for one packed spelling: a
@@ -284,12 +322,14 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32) -> String {
         0x09 => "vec2<i32>(i32(pos.x) / 2, i32(pos.y))",
         _ => "vec2<i32>(pos.xy)",
     };
-    let returned = if matches!(base_format, 0x12 | 0x13) {
-        // The float lane whole, routed as the one-lane
-        // selector spells it; a word no float stands
-        // in lands as the attachment stores it.
-        let lane = "bitcast<f32>(w)";
-        match selector {
+    // The wide spellings decode whole in float: the
+    // one-, two- and four-lane routings over their
+    // signed and float lanes, the packed float lanes
+    // under their shared or own exponent. Gamma names
+    // no sRGB float spelling, so a gamma descriptor
+    // over a wide spelling reads the float lanes as
+    // they stand.
+    let swizzle1f = |lane: &str| match selector {
             0 => format!("vec4<f32>({lane}, 0.0, 0.0, 1.0)"),
             1 => format!("vec4<f32>({lane}, 0.0, 0.0, 0.0)"),
             2 => format!("vec4<f32>({lane}, 1.0, 1.0, 1.0)"),
@@ -298,9 +338,118 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32) -> String {
             5 => format!("vec4<f32>({lane}, {lane}, {lane}, 1.0)"),
             6 => format!("vec4<f32>(0.0, 0.0, 0.0, {lane})"),
             _ => format!("vec4<f32>(1.0, 1.0, 1.0, {lane})"),
+    };
+    let swizzle2f = |r: &str, g: &str| match selector {
+        1 => format!("vec4<f32>({r}, {g}, 0.0, 0.0)"),
+        2 => format!("vec4<f32>({r}, {r}, {r}, {g})"),
+        3 => format!("vec4<f32>({g}, {g}, {g}, {r})"),
+        4 => format!("vec4<f32>({r}, {g}, {r}, {g})"),
+        5 => format!("vec4<f32>({g}, {r}, 0.0, 0.0)"),
+        _ => format!("vec4<f32>({r}, {g}, 0.0, 1.0)"),
+    };
+    let (helper, returned) = match base_format {
+        // F32 whole, F32M by magnitude, S32 over its
+        // whole signed range, one lane routed whole.
+        0x12 => (helper, swizzle1f("bitcast<f32>(w)")),
+        0x13 => (helper, swizzle1f("abs(bitcast<f32>(w))")),
+        0x18 => (
+            helper,
+            swizzle1f("max(f32(bitcast<i32>(w)) / 2147483647.0, -1.0)"),
+        ),
+        // S8S8S8S8: signed bytes under the four-lane
+        // routing.
+        0x0d => {
+            let lane = |sh: u32| format!("snorm8((w >> {sh}u) & 0xffu)");
+            let lanes = [lane(0), lane(8), lane(16), lane(24)];
+            let routed = match selector {
+                1 => [2, 1, 0, 3],
+                2 => [3, 2, 1, 0],
+                3 => [1, 2, 3, 0],
+                _ => [0, 1, 2, 3],
+            };
+            (
+                "fn snorm8(b: u32) -> f32 {\n\
+                 \x20   let s = select(f32(b), f32(b) - 256.0, b >= 128u);\n\
+                 \x20   return max(s / 127.0, -1.0);\n\
+                 }\n",
+                format!(
+                    "vec4<f32>({}, {}, {}, {})",
+                    lanes[routed[0]], lanes[routed[1]], lanes[routed[2]], lanes[routed[3]]
+                ),
+            )
         }
+        // S16S16 signed halfwords, F16F16 half lanes,
+        // two lanes routed whole.
+        0x10 => (
+            "fn snorm16(h: u32) -> f32 {\n\
+             \x20   let s = select(f32(h), f32(h) - 65536.0, h >= 32768u);\n\
+             \x20   return max(s / 32767.0, -1.0);\n\
+             }\n",
+            swizzle2f("snorm16(w & 0xffffu)", "snorm16(w >> 16u)"),
+        ),
+        0x11 => (
+            helper,
+            swizzle2f("unpack2x16float(w).x", "unpack2x16float(w).y"),
+        ),
+        // SE5M9M9M9 under its shared exponent, opaque,
+        // selector 1 swapping the outer lanes.
+        0x19 => {
+            let scale = "bitcast<f32>(((w >> 27u) + 103u) << 23u)";
+            let lane = |sh: u32| format!("f32((w >> {sh}u) & 0x1ffu) * {scale}");
+            let decode = if selector == 1 {
+                format!("vec4<f32>({}, {}, {}, 1.0)", lane(18), lane(9), lane(0))
+            } else {
+                format!("vec4<f32>({}, {}, {}, 1.0)", lane(0), lane(9), lane(18))
+            };
+            (helper, decode)
+        }
+        // F11F11F10 opaque and U2F10F10F10 under its
+        // 2-bit alpha, selector 1 swapping the outer
+        // lanes. The top exponent stands as the large
+        // normal its bits spell, saturating where the
+        // sample lands, never a NaN.
+        0x1a | 0x9a => {
+            let small = "fn small_float(v: u32, mant: u32) -> f32 {\n\
+                 \x20   let exp = v >> mant;\n\
+                 \x20   let frac = v & ((1u << mant) - 1u);\n\
+                 \x20   if exp == 0u {\n\
+                 \x20       return f32(frac) * exp2(-14.0 - f32(mant));\n\
+                 \x20   }\n\
+                 \x20   return bitcast<f32>(((exp + 112u) << 23u) | (frac << (23u - mant)));\n\
+                 }\n";
+            let decode = if base_format == 0x1a {
+                let lanes = [
+                    "small_float(w & 0x7ffu, 6u)",
+                    "small_float((w >> 11u) & 0x7ffu, 6u)",
+                    "small_float((w >> 22u) & 0x3ffu, 5u)",
+                ];
+                if selector == 1 {
+                    format!("vec4<f32>({}, {}, {}, 1.0)", lanes[2], lanes[1], lanes[0])
     } else {
-        format!("vec4<f32>({decode}) / 255.0")
+                    format!("vec4<f32>({}, {}, {}, 1.0)", lanes[0], lanes[1], lanes[2])
+                }
+            } else {
+                let lane = |sh: u32| format!("small_float((w >> {sh}u) & 0x3ffu, 5u)");
+                let alpha = "f32((w >> 30u) & 0x3u) / 3.0";
+                if selector == 1 {
+                    format!(
+                        "vec4<f32>({}, {}, {}, {alpha})",
+                        lane(20),
+                        lane(10),
+                        lane(0)
+                    )
+                } else {
+                    format!(
+                        "vec4<f32>({}, {}, {}, {alpha})",
+                        lane(0),
+                        lane(10),
+                        lane(20)
+                    )
+                }
+            };
+            (small, decode)
+        }
+        _ => (helper, format!("vec4<f32>({decode}) / 255.0")),
     };
     format!(
         "@group(0) @binding(0) var raw_src: texture_2d<f32>;\n\

@@ -53,8 +53,9 @@
 //! surface's image in place, through the sRGB view
 //! where gamma stands and under the guest's own mip
 //! levels where it authored them, a declared chain
-//! nobody authored over retained colour refusing whole
-//! under Texture as the proven chain refuses it, one
+//! nobody authored over a routed retained serving
+//! refusing whole under Texture as the proven chain
+//! refuses it, one
 //! naming a
 //! window over retained surfaces copying the overlay
 //! of their meeting row segments out of them in record
@@ -66,7 +67,12 @@
 //! descriptor in another base format at the surface's
 //! own texel width routing its four byte lanes whole
 //! or decoding its packed lanes per texel over that
-//! reconstruction, a plane spelling - X8U24, U16, U8
+//! reconstruction, gamma reading a packed decode
+//! through the sRGB spelling and a declared chain
+//! generating below either decode, the guest's own
+//! levels below a packed decode where it authored
+//! them, a wide spelling decoding whole into the
+//! float image, a plane spelling - X8U24, U16, U8
 //! or the float lane - at a standing colour base
 //! decoding the reconstructed bytes at its own width
 //! over the overlay, the grace row and the plane
@@ -79,9 +85,12 @@
 //! attachment as the pass found it under its own
 //! pixels or where nothing earlier answers, what the
 //! earlier draws wrote beside the reader refilled in
-//! the segment split, and an earlier retained or mixed
-//! answer standing where the pass neither wrote the
-//! window nor reads under it, a descriptor meeting a
+//! the segment split, gamma and wide spellings over
+//! the window spelling as over retained colour, a
+//! mip-chained window refusing whole under Texture
+//! where no earlier answer stands, and an earlier
+//! retained or mixed answer standing where the pass
+//! neither wrote the window nor reads under it, a descriptor meeting a
 //! plane an earlier pass in its chain wrote inexactly
 //! - a window inside it, a differing pitch, several
 //! planes meeting, the grace row past its end, a
@@ -199,7 +208,7 @@ use super::state::{
 use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
     Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing,
-    UploadFormat, anisotropy_cap, depth_spelling, filter_linear,
+    UploadFormat, anisotropy_cap, convert_is_wide, depth_spelling, filter_linear,
     judge_descriptor, judge_format, judge_mips, judge_sampler, plan_upload,
     retained_spelling, stage_into,
 };
@@ -2887,14 +2896,25 @@ impl GuestRecorder {
             }
             _ => tex.width,
         };
-        // A gamma, mip-chained or float spelling over
-        // the own target is no self window here: it
-        // meets the own-surface refusal below whole, as
-        // the named remainder spells it.
-        let self_rect = if desc_bpp == 4
-            && tex.texel == TexelSeam::Rgba8
-            && !tex.gamma
-            && tex.levels == 1
+        // A gamma spelling reads the copied or decoded
+        // texels through the sRGB spelling, and a wide
+        // float spelling decodes the attachment words
+        // whole into the float image, on either seam
+        // its descriptor carries. A mip-chained byte
+        // descriptor is no self window: its attachment
+        // window generates no chain, so it meets the
+        // own-surface refusal below whole under
+        // Texture where no earlier answer stands, as
+        // the proven chain refuses it; a float seam's
+        // declared chain stands at the one level the
+        // window converts, as there.
+        let wide_convert = matches!(
+            spelling,
+            Some(RetainedSpelling::Convert { base_format, .. }) if convert_is_wide(base_format)
+        );
+        let self_shape = desc_bpp == 4
+            && (tex.texel == TexelSeam::Rgba8
+                || (wide_convert && tex.texel == TexelSeam::Rgba16Float))
             && spelling.is_some()
             && tex.compressed.is_none()
             && tex.raw.is_none()
@@ -2904,11 +2924,17 @@ impl GuestRecorder {
                 ranges.samples,
                 false,
                 ColourKind::Unorm8,
-            ) {
+            );
+        let self_rect = if self_shape && (tex.levels == 1 || tex.texel != TexelSeam::Rgba8) {
             self_window_rect(tex.data_addr, tex.width, tex.height, tex.row_bytes, &own)
         } else {
             None
         };
+        let self_mip_refusal = self_shape
+            && tex.levels > 1
+            && tex.texel == TexelSeam::Rgba8
+            && self_window_rect(tex.data_addr, tex.width, tex.height, tex.row_bytes, &own)
+                .is_some();
         let self_written = self_rect.is_some_and(|(x, y)| {
             self_read
                 .written
@@ -3042,7 +3068,7 @@ impl GuestRecorder {
             }
             recycled_plane = true;
         }
-        if float_plane && !at_colour_base {
+        if float_plane && !at_colour_base && self_rect.is_none() {
             // The float lane decodes reconstructed
             // colour bytes only at the base it names;
             // away from it touching standing colour, or
@@ -3428,7 +3454,15 @@ impl GuestRecorder {
         if self_rect.is_none() && own_overlap && meeting.is_empty() {
             // No earlier surface answers and no window
             // spells the own target: the grace anchored
-            // on the pass's own surface is no answer.
+            // on the pass's own surface is no answer. A
+            // mip-chained window refuses under Texture,
+            // as the proven chain names it.
+            if self_mip_refusal {
+                return Err(plane_refusal(
+                    IneligibleReason::Texture,
+                    "mip-chained texture samples a window of its own target",
+                ));
+            }
             return Err(unsupported("texture samples the scene's own target"));
         }
         let (source, crops, zero_base) = match (exact, crops) {
@@ -3470,6 +3504,12 @@ impl GuestRecorder {
                     return Err(plane_refusal(
                         IneligibleReason::Texture,
                         "texture samples a retained depth plane inexactly",
+                    ));
+                }
+                if self_mip_refusal {
+                    return Err(plane_refusal(
+                        IneligibleReason::Texture,
+                        "mip-chained texture samples a window of its own target",
                     ));
                 }
                 return Err(unsupported("texture meets a retained surface inexactly"));
@@ -3526,38 +3566,47 @@ impl GuestRecorder {
             );
         }
         // A retained serving spells its image as the
-        // descriptor asks: gamma through the sRGB
-        // spelling, a declared chain generated from the
-        // reconstruction once it stands whole. A packed
-        // conversion under gamma or a chain is the named
-        // remainder: its decode writes the byte image
-        // alone here.
-        if matches!(spelling, Some(RetainedSpelling::Convert { .. }))
-            && (tex.gamma || shape.levels > 1)
-        {
-            return Err(unsupported(
-                "gamma or mip-chained packed conversion over retained surfaces",
-            ));
-        }
+        // descriptor asks: a packed conversion decodes
+        // into the byte image, gamma reading it through
+        // the sRGB spelling, and a wide conversion
+        // decodes whole into the float image, where
+        // gamma names no spelling. A declared chain
+        // over a conversion generates from the decoded
+        // image once it stands whole, the guest's own
+        // levels standing below a packed decode where
+        // it authored them and a wide decode generating
+        // regardless, as the proven chain spells both;
+        // a routed serving keeps the guest's levels
+        // alone, a chain nobody authored over retained
+        // colour refusing whole under Texture there,
+        // exact surface and window alike, rather than
+        // generating over pixels the guest chain did
+        // not spell.
+        let convert = matches!(spelling, Some(RetainedSpelling::Convert { .. }));
         let format = match spelling {
+            Some(RetainedSpelling::Convert { .. }) if wide_convert => UploadFormat::Rgba16Float,
+            Some(RetainedSpelling::Convert { .. }) if tex.gamma => UploadFormat::Rgba8Srgb,
             Some(RetainedSpelling::Convert { .. }) => UploadFormat::Rgba8Unorm,
             _ => shape.format,
         };
         let levels = if source.is_some() { 1 } else { shape.levels };
         let features = self.recorder.upload_format_features(format);
-        // The guest's own chain uploads below the
-        // reconstruction where it authored one, as the
-        // proven chain spells it; a declared chain
-        // nobody authored over retained colour refuses
-        // whole under Texture there, exact surface and
-        // window alike, rather than generating over
-        // pixels the guest chain did not spell.
-        let guest_chain = levels > 1 && verdict.guest_chain;
-        let generate_mips = false;
-        if levels > 1 && !guest_chain {
+        let guest_chain = levels > 1 && verdict.guest_chain && !wide_convert;
+        let generate_mips = levels > 1 && !guest_chain && convert;
+        if levels > 1 && !guest_chain && !generate_mips {
             return Err(plane_refusal(
                 IneligibleReason::Texture,
                 "mip descriptor over retained colour without a guest chain",
+            ));
+        }
+        if generate_mips && !features.generates_mips() {
+            // A chain this device cannot blit down in
+            // the decoded format refuses whole under
+            // Texture, as the proven conversion refuses
+            // a chain it cannot generate.
+            return Err(plane_refusal(
+                IneligibleReason::Texture,
+                "mip conversion over retained colour cannot generate on this device",
             ));
         }
         if source.is_none() {
@@ -3673,7 +3722,7 @@ impl GuestRecorder {
         &mut self,
         tex: &vitars_platform::gpu::GxmTexture,
         descriptor: &Descriptor,
-        shape: &super::texture::Shape,
+        _shape: &super::texture::Shape,
         spelling: Option<RetainedSpelling>,
         rect: (u32, u32),
         source: SelfWindowSource,
@@ -3692,29 +3741,51 @@ impl GuestRecorder {
             SelfWindowSource::Live => (vec![crop], Vec::new(), true),
             SelfWindowSource::Start if ranges.load_colour => (vec![crop], Vec::new(), false),
             SelfWindowSource::Start => {
+                // The clear stands as one guest word a
+                // texel whatever seam the descriptor
+                // carries: the spelling then routes or
+                // decodes those words whole.
                 let clear: [u8; 4] = ranges
                     .clear
                     .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+                let words = tex.width as usize * tex.height as usize;
                 self.staging
-                    .place(shape.expected_bytes, 4)
+                    .place(words * 4, 4)
                     .map_err(|refusal| GuestError::Refused {
                         reason: refusal.reason,
                         detail: format!("staging detail {}", refusal.detail),
                     })?;
-                (Vec::new(), clear.repeat(shape.expected_bytes / 4), false)
+                (Vec::new(), clear.repeat(words), false)
             }
+        };
+        // Gamma reads the window through the sRGB
+        // spelling and a wide spelling decodes it into
+        // the float image, as a retained serving spells
+        // both; the sampler filters where the format
+        // carries it on this device.
+        let format = match spelling {
+            Some(RetainedSpelling::Convert { base_format, .. }) if convert_is_wide(base_format) => {
+                UploadFormat::Rgba16Float
+            }
+            _ if tex.gamma => UploadFormat::Rgba8Srgb,
+            _ => UploadFormat::Rgba8Unorm,
         };
         Ok(GuestTexturePlan {
             width: tex.width,
             height: tex.height,
             texels,
-            sampler: judge_sampler(descriptor, 1, true, 1),
+            sampler: judge_sampler(
+                descriptor,
+                1,
+                self.recorder.upload_format_features(format).filter_linear,
+                1,
+            ),
             source: None,
             crops,
             retained: spelling,
             injections: Vec::new(),
             self_live,
-            format: UploadFormat::Rgba8Unorm,
+            format,
             levels: 1,
             generate_mips: false,
             upload_copies: Vec::new(),
@@ -4434,6 +4505,9 @@ mod upload_tests;
 #[cfg(test)]
 #[path = "guest_cube_test.rs"]
 mod cube_tests;
+#[cfg(test)]
+#[path = "guest_convert_test.rs"]
+mod convert_tests;
 
 #[cfg(test)]
 #[path = "guest_test.rs"]

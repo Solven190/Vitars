@@ -25,7 +25,7 @@ use super::super::msaa::{
 };
 use super::super::state::ColourKind;
 use super::super::texture::{
-    DepthSpelling, depth_convert_wgsl, plane_patch_wgsl, retained_convert_wgsl,
+    DepthSpelling, convert_is_wide, depth_convert_wgsl, plane_patch_wgsl, retained_convert_wgsl,
 };
 use super::{Recorder, RecorderError};
 
@@ -115,6 +115,15 @@ impl Recorder {
         {
             return Ok(held.pass);
         }
+        // A wide conversion decodes into the float
+        // image whole; every other auxiliary pass
+        // writes the plain byte spelling.
+        let format = match kind {
+            AuxKind::Convert { base_format, .. } if convert_is_wide(base_format) => {
+                vk::Format::R16G16B16A16_SFLOAT
+            }
+            _ => super::FORMAT,
+        };
         let colour_ref = [vk::AttachmentReference {
             attachment: 0,
             layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
@@ -123,7 +132,7 @@ impl Recorder {
             self.device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
                     .attachments(&[vk::AttachmentDescription::default()
-                        .format(super::FORMAT)
+                        .format(format)
                         .samples(vk::SampleCountFlags::from_raw(sample_flag_word(samples)))
                         .load_op(vk::AttachmentLoadOp::DONT_CARE)
                         .store_op(vk::AttachmentStoreOp::STORE)

@@ -3130,3 +3130,71 @@ texture plan and the cube image in the recorder
 beside the upload it completes. Speed gain zero
 on a phone until it runs there, download no.
 Swap gate: 0 pass, 8 partial, 2 blocked.
+
+Conversion spellings now stand whole under gamma and
+mip chains where the cube slice named them outside
+the recorded shape. Probing the proven chain first
+pinned the semantics: a self window under gamma
+reads the attachment through the sRGB spelling,
+routed and packed alike, live, at the scene start
+and beside an earlier answer; every wide four-byte
+spelling decodes the attachment words whole into
+the float image on either seam its descriptor
+carries, gamma naming no float spelling beside it;
+a mip-chained byte descriptor over its own target
+refuses whole under Texture, the guest's own levels
+or none, because its attachment window generates no
+chain, while an earlier pass's chain stands whole
+where one answers the descriptor and a float seam's
+declared chain stands at the one level the window
+converts. Over retained colour, gamma reads a
+packed decode through the sRGB spelling, the
+guest's own levels stand below the decode where it
+authored them, a chain nobody authored generates
+from the decoded image gamma or not, window and
+exact surface alike, and every wide spelling
+decodes into the float image with its chain
+generating whether the guest authored levels below
+it or not. The conversion shader now spells the
+wide lanes whole - signed bytes and halfwords, half
+lanes, the float lane by magnitude under F32M, the
+shared-exponent and small-float packings saturating
+at their top exponent - the decode rendering level
+0 through its own view, the plain spelling under a
+gamma image and one level whole under a chain, and
+the guest levels or the generated chain standing
+below it in the prerender half, the zero grace
+under both included. Pixel-exact on lavapipe
+against the proven chain for gamma self windows
+point and linear, every wide spelling live, at the
+start, under its selectors and beside an earlier
+answer, gamma and mip chains over every packed
+spelling of a window and the exact surface, guest
+and generated, a generated gamma chain over a
+gradient, the grace under gamma and a chain, and
+every wide spelling over retained colour under
+gamma and a chain, and refusal-exact for the
+mip-chained self window where no earlier answer
+stands, where this chain refused every one unnamed
+before this slice. The divergences that remain
+named: a cube claim standing past its first face's
+priced span, a narrow descriptor row or crop
+segment splitting a word, an overlay past the crop
+cap, the texel-unaligned seed, a pass whose draws
+all skip at an inexact address, a narrower-stride
+seed writer, and a raw grid blending over
+transparent texels landing at half alpha where the
+proven chain lands opaque. Full vitars-gpu suite
+869 passed, 87 ignored; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and
+Boost setup. Organisation: one new test file,
+`guest_convert_test.rs`, beside the upload and cube
+tests it spells the family through, because the
+conversion shapes stand as their own family and no
+existing file held them; no file deleted, the wide
+spelling and its decode standing in the texture
+judgement and the chain below the decode in the
+recorder beside the copies it completes. Speed
+gain zero on a phone until it runs there, download
+no. Swap gate: 0 pass, 8 partial, 2 blocked.
