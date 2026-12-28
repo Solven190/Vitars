@@ -141,10 +141,14 @@ pub struct GuestPlaneInjection {
 /// stand - 0 level 0 alone, 1 generated on the GPU,
 /// 2 the guest's own chain, 3 built on the CPU - so
 /// two spellings of one identity never serve each
-/// other. `None` beside every retained, window,
-/// conversion or dummy serving, which uploads no
-/// captured texels whole.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// other. The decode handles stand beside the
+/// identities whole: where a decode carries no
+/// identity, the held handle itself proves a later
+/// binding names the same decode, without reading a
+/// texel either way. `None` beside every retained,
+/// window, conversion or dummy serving, which uploads
+/// no captured texels whole.
+#[derive(Clone, Debug)]
 pub struct GuestResidentIdentity {
     pub identity: u64,
     pub decode_id: u64,
@@ -152,6 +156,30 @@ pub struct GuestResidentIdentity {
     pub addr: u32,
     pub span: u64,
     pub spelling: u8,
+    /// The staged length this spelling produces whole,
+    /// judged from the shape alone so a hit plan with
+    /// no texels staged still names its resident key.
+    pub staged_len: usize,
+    /// The level-0 decode this binding names, unread.
+    pub source: vitars_platform::gpu::Texels,
+    /// The guest chain's decode, where one stands.
+    pub mips_source: Option<vitars_platform::gpu::Texels>,
+}
+
+impl PartialEq for GuestResidentIdentity {
+    /// The identity whole, the decode handles aside:
+    /// two bindings of one identity spell one plan
+    /// whether their decodes are the held handles or
+    /// rebuilt ones the decode identity names.
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.decode_id == other.decode_id
+            && self.mips_decode_id == other.mips_decode_id
+            && self.addr == other.addr
+            && self.span == other.span
+            && self.spelling == other.spelling
+            && self.staged_len == other.staged_len
+    }
 }
 
 /// One bound texture as the texture plan judged it: the
@@ -273,7 +301,10 @@ pub struct GuestTexturePlan {
     pub dummy: bool,
     /// The resident identity, where this plan uploads
     /// captured texels whole and nothing retained
-    /// stands beside them.
+    /// stands beside them. Where planning proved the
+    /// resident hit by identity, the texels and upload
+    /// copies stand empty whole: nothing staged, the
+    /// resident image binds as it stands.
     pub resident: Option<GuestResidentIdentity>,
 }
 
@@ -1088,6 +1119,13 @@ pub fn judge_guest_plan(
                             && texture.overlay_bytes.len() == 1
                             && texture.overlay_bytes[0].key == plan.colour_key
                             && plan.colour_key.format != 0)));
+            // A resident plan stands staged whole for
+            // its upload, or empty whole where planning
+            // proved the hit by identity and staged
+            // nothing; never one without the other.
+            let resident_hit = texture.resident.is_some()
+                && texture.texels.is_empty()
+                && texture.upload_copies.is_empty();
             let resident_spelled = texture.resident.is_none()
                 || (texture.source.is_none()
                     && texture.crops.is_empty()
@@ -1098,7 +1136,8 @@ pub fn judge_guest_plan(
                     && !texture.self_live
                     && !texture.zero_base
                     && !texture.dummy
-                    && !texture.upload_copies.is_empty());
+                    && (resident_hit
+                        || (!texture.texels.is_empty() && !texture.upload_copies.is_empty())));
             if !self_live_spelled
                 || !resident_spelled
                 || !upload_spelled
@@ -1120,6 +1159,7 @@ pub fn judge_guest_plan(
                 || (texture.source.is_some() && texture.levels != 1)
                 || (texture.depth.is_some() && texture.levels != 1)
                 || (!retained
+                    && !resident_hit
                     && texture.upload_copies.is_empty()
                     && wanted != Some(texture.texels.len() as u64))
                 // Beside crops the texels stand only as

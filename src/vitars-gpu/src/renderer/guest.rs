@@ -1412,6 +1412,7 @@ impl GuestRecorder {
             tex_evicted,
             tex_invalidated,
             samplers,
+            tex_staged,
         ) = self.recorder.guest_texture_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
@@ -1421,7 +1422,7 @@ impl GuestRecorder {
              graveyard={} pool={} pool_created={} pool_reused={} \
              host_pool={} host_created={} host_reused={} dummy_binds={} finish_wait_ms={:.1} \
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
-             tex_evicted={} tex_invalidated={} samplers={} \
+             tex_evicted={} tex_invalidated={} samplers={} tex_staged={} \
              modules={} module_hits={} pipelines={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
@@ -1465,6 +1466,7 @@ impl GuestRecorder {
             tex_evicted,
             tex_invalidated,
             samplers,
+            tex_staged,
             self.modules.len(),
             self.modules.hits(),
             self.recorder.guest_pipelines_cached(),
@@ -2444,6 +2446,10 @@ impl GuestRecorder {
         // before either, so nothing it sampled dies or
         // changes under it.
         self.wait_presented()?;
+        // The resident epoch opens before planning
+        // probes it, so a planned hit stands protected
+        // while this scene records, as a chain's does.
+        self.recorder.open_guest_texture_epoch();
         let plan = match self.plan_scene(scene, clear, in_chain, false, false, true, None, false, 1, None)
         {
             Ok(plan) => plan,
@@ -3437,15 +3443,17 @@ impl GuestRecorder {
         })
     }
 
-    /// One captured upload whole: the staging pieces
-    /// the `texture` judgement places in the ring -
-    /// the guest's own chain level for level, the CPU
-    /// chain where nobody authored one and the device
-    /// does not generate, level 0 alone where generation
-    /// or one level stands - staged into the plan's
-    /// texels at the copies' own offsets, the format
-    /// judged usable on this device before anything
-    /// records.
+    /// One captured upload whole: the resident hit
+    /// proven by identity before any texel
+    /// materialises, staging nothing and forcing no
+    /// decode, or the staging pieces the `texture`
+    /// judgement places in the ring - the guest's own
+    /// chain level for level, the CPU chain where
+    /// nobody authored one and the device does not
+    /// generate, level 0 alone where generation or one
+    /// level stands - staged into the plan's texels at
+    /// the copies' own offsets, the format judged
+    /// usable on this device before anything records.
     fn upload_plan(
         &mut self,
         tex: &vitars_platform::gpu::GxmTexture,
@@ -3473,6 +3481,97 @@ impl GuestRecorder {
             reason: refusal.reason,
             detail: format!("texture format detail {}", refusal.detail),
         })?;
+        // The resident identity whole, judged without
+        // reading a texel: the staged length from the
+        // shape alone - every built face's staged
+        // levels at the staging texel width, the guest
+        // and CPU chains whole, level 0 alone where
+        // generation or one level stands - so the key a
+        // hit names is the key its miss inserted under.
+        let spelling = if verdict.guest_chain && shape.levels > 1 {
+            2
+        } else if verdict.cpu_chain(shape.levels) {
+            3
+        } else if verdict.generate {
+            1
+        } else {
+            0
+        };
+        let staged_levels = if matches!(spelling, 2 | 3) {
+            shape.levels
+        } else {
+            1
+        };
+        let staged_len = shape.built_faces() as usize
+            * (0..staged_levels)
+                .map(|level| {
+                    (tex.width >> level).max(1) as usize
+                        * (tex.height >> level).max(1) as usize
+                        * shape.staging_bytes_per_texel()
+                })
+                .sum::<usize>();
+        let resident = super::recorder::GuestResidentIdentity {
+            identity: tex.key,
+            decode_id: tex.rgba.decode_id(),
+            mips_decode_id: tex
+                .guest_mips
+                .as_ref()
+                .map_or(0, |mips| mips.texels.decode_id()),
+            addr: tex.data_addr,
+            span: guest_span(descriptor),
+            spelling,
+            staged_len,
+            source: tex.rgba.clone(),
+            mips_source: tex.guest_mips.as_ref().map(|mips| mips.texels.clone()),
+        };
+        // Identity first, as the proven cache lookup
+        // judges it: a proven hit stages no copy, places
+        // nothing in the ring and forces no decode, the
+        // plan standing empty whole beside its identity.
+        if self.recorder.resident_hit(
+            &resident,
+            tex.width,
+            tex.height,
+            shape.format,
+            shape.levels,
+            shape.layers,
+            shape.cube,
+        ) {
+            return Ok(GuestTexturePlan {
+                width: tex.width,
+                height: tex.height,
+                texels: Vec::new(),
+                sampler: judge_sampler(
+                    descriptor,
+                    shape.levels,
+                    features.filter_linear,
+                    anisotropy,
+                ),
+                source: None,
+                crops: Vec::new(),
+                overlay_bytes: Vec::new(),
+                retained: None,
+                injections: Vec::new(),
+                self_live: false,
+                format: shape.format,
+                levels: shape.levels,
+                generate_mips: verdict.generate,
+                upload_copies: Vec::new(),
+                zero_base: false,
+                layers: shape.layers,
+                cube: shape.cube,
+                unit: 0,
+                dummy: false,
+                depth: None,
+                resident: Some(resident),
+            });
+        }
+        // Miss path only: the upload reads these bytes
+        // whole, so their length is judged here and
+        // never in front of an identity hit.
+        if tex.rgba.len() != shape.expected_bytes {
+            return Err(unsupported("texture texels do not match its shape"));
+        }
         let guest_len = tex.guest_mips.as_ref().map(|mips| mips.texels.len());
         let upload = plan_upload(&mut self.staging, descriptor, shape, verdict, guest_len)
             .map_err(|refusal| GuestError::Refused {
@@ -3517,6 +3616,8 @@ impl GuestRecorder {
             shape,
             &shifted,
         );
+        debug_assert_eq!(texels.len(), staged_len, "staged length judged whole");
+        self.recorder.note_resident_staged(texels.len());
         Ok(GuestTexturePlan {
             width: tex.width,
             height: tex.height,
@@ -3538,25 +3639,7 @@ impl GuestRecorder {
             unit: 0,
             dummy: false,
             depth: None,
-            resident: Some(super::recorder::GuestResidentIdentity {
-                identity: tex.key,
-                decode_id: tex.rgba.decode_id(),
-                mips_decode_id: tex
-                    .guest_mips
-                    .as_ref()
-                    .map_or(0, |mips| mips.texels.decode_id()),
-                addr: tex.data_addr,
-                span: guest_span(descriptor),
-                spelling: if verdict.guest_chain && shape.levels > 1 {
-                    2
-                } else if verdict.cpu_chain(shape.levels) {
-                    3
-                } else if verdict.generate {
-                    1
-                } else {
-                    0
-                },
-            }),
+            resident: Some(resident),
         })
     }
 
@@ -3719,9 +3802,13 @@ impl GuestRecorder {
             reason: refusal.reason,
             detail: format!("texture detail {}", refusal.detail),
         })?;
-        if tex.rgba.len() != shape.expected_bytes {
-            return Err(unsupported("texture texels do not match its shape"));
-        }
+        // The decoded length is judged on the upload
+        // miss path alone, where the bytes are read
+        // whole: reading it here would force every
+        // lazy decode in front of a resident hit and
+        // every retained serving, whose captured texels
+        // are stale and never paint, as the proven
+        // planner judges it.
         // The chain and the RG32F respelling judged
         // against this device whole, before any serving
         // below names its levels: a float chain the

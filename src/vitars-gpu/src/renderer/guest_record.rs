@@ -82,12 +82,12 @@ use super::super::retained::guest_bytes_per_pixel;
 use super::super::shader::{
     BindingShape, DescriptorKind, Stage, TRIVIAL_FRAGMENT_WGSL, guest_bindings, translate,
 };
-use super::super::texture::{AddressMode, RetainedSpelling, convert_is_wide};
+use super::super::texture::{AddressMode, RetainedSpelling, UploadFormat, convert_is_wide};
 use super::super::vertex::FetchFormat;
 use super::guest_pass::{
-    GuestAttributePlan, GuestDrawPlan, GuestScenePlan, GuestSeedBytes, GuestSeedDecode,
-    GuestTextureCrop, GuestTexturePlan, MAX_GUEST_PIPELINES, judge_guest_plan, judged_accesses,
-    judged_layout, judged_stages, vertex_format,
+    GuestAttributePlan, GuestDrawPlan, GuestResidentIdentity, GuestScenePlan, GuestSeedBytes,
+    GuestSeedDecode, GuestTextureCrop, GuestTexturePlan, MAX_GUEST_PIPELINES, judge_guest_plan,
+    judged_accesses, judged_layout, judged_stages, vertex_format,
 };
 use super::guest_surface::GuestAttachments;
 use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw, PatchKind};
@@ -202,14 +202,54 @@ impl GuestPipelineKey {
     }
 }
 
+/// How one resident entry names the decode it
+/// uploaded, as the proven cache names it: a decode
+/// with an identity stands weak, so the decode
+/// cache's own budget bounds the CPU copy and a
+/// rebuilt decode still hits by identity after that
+/// copy is gone; a level-0 decode with no identity
+/// stands strong, the held handle itself proving a
+/// later binding names the same decode without
+/// reading it. A guest chain's levels stand weak
+/// whole: they carry no identity, but the snapshot
+/// layer holds their handle while it holds the
+/// texture, and where that copy is gone the pinned
+/// staged texels still decide at record, so pinning
+/// the levels strong beside them would only double
+/// the CPU copy past the decode budget.
+enum ResidentSource {
+    Weak(vitars_platform::gpu::TexelsWeak),
+    Strong(vitars_platform::gpu::Texels),
+}
+
+impl ResidentSource {
+    fn of(source: &vitars_platform::gpu::Texels, weak: bool) -> Self {
+        if weak || source.decode_id() != 0 {
+            Self::Weak(source.downgrade())
+        } else {
+            Self::Strong(source.clone())
+        }
+    }
+
+    fn same(&self, candidate: &vitars_platform::gpu::Texels) -> bool {
+        match self {
+            Self::Weak(weak) => weak
+                .upgrade()
+                .is_some_and(|held| held.same_decode(candidate)),
+            Self::Strong(held) => held.same_decode(candidate),
+        }
+    }
+}
+
 /// One plain texture kept resident: its image in the
 /// shader-read layout its upload left it in, the guest
 /// bytes it names for retained-overwrite invalidation,
-/// and the staged texels pinned beside it where no
-/// decode identity proves a later hit - an identity-less
-/// decode, or a guest chain whose levels carry none -
-/// so changed texels under one identity upload fresh
-/// instead of sampling stale pixels.
+/// the decode handles it uploaded, and the staged
+/// texels pinned beside it where no decode identity
+/// proves a later hit - an identity-less decode, or a
+/// guest chain whose levels carry none - so changed
+/// texels under one identity upload fresh instead of
+/// sampling stale pixels.
 pub(super) struct ResidentTexture {
     key: ResidentKey,
     addr: u32,
@@ -222,6 +262,31 @@ pub(super) struct ResidentTexture {
     epoch: u64,
     pending: bool,
     pinned: Option<Vec<u8>>,
+    source: ResidentSource,
+    mips_source: Option<ResidentSource>,
+    /// A retained write overwrote its guest bytes, or
+    /// its chain dropped it pending: the graveyard
+    /// copy must never serve a planned hit, where an
+    /// evicted copy still may.
+    invalidated: bool,
+}
+
+impl ResidentTexture {
+    /// Whether this entry's contents stand proven for
+    /// `identity` without reading a texel: the decode
+    /// identity whole, or the held handle naming the
+    /// same decode, level 0 and a guest chain's levels
+    /// alike.
+    fn proves(&self, identity: &GuestResidentIdentity) -> bool {
+        let level0 = identity.decode_id != 0 || self.source.same(&identity.source);
+        let mips = identity.spelling != 2
+            || identity.mips_decode_id != 0
+            || match (&self.mips_source, &identity.mips_source) {
+                (Some(held), Some(candidate)) => held.same(candidate),
+                _ => false,
+            };
+        level0 && mips
+    }
 }
 
 /// What one resident image answers for, whole: the
@@ -861,7 +926,7 @@ impl Recorder {
     /// `None` where the plan uploads no captured texels
     /// whole.
     fn resident_key(plan: &GuestTexturePlan) -> Option<ResidentKey> {
-        let resident = plan.resident?;
+        let resident = plan.resident.as_ref()?;
         Some(ResidentKey {
             identity: resident.identity,
             decode_id: resident.decode_id,
@@ -873,8 +938,76 @@ impl Recorder {
             layers: plan.layers,
             cube: plan.cube,
             spelling: resident.spelling,
-            texels_len: plan.texels.len(),
+            texels_len: resident.staged_len,
         })
+    }
+
+    /// Whether a resident entry stands proven for this
+    /// binding by identity alone, judged in planning
+    /// before any texel materialises, as the proven
+    /// cache lookup judges it: the key whole - gamma
+    /// and float spellings in the format word, the
+    /// level spelling and staged length beside it -
+    /// and the decode proof, so a hit stages no copy
+    /// and forces no decode. A proven entry stands
+    /// used in this chain whole, its epoch protecting
+    /// it from eviction under the ceiling while the
+    /// pass records; past the ceiling an evicted entry
+    /// still serves its planned hit from the graveyard.
+    /// Where identity proves nothing, planning stages
+    /// whole and the pinned compare at record decides,
+    /// so changed contents still upload fresh.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resident_hit(
+        &mut self,
+        identity: &GuestResidentIdentity,
+        width: u32,
+        height: u32,
+        format: UploadFormat,
+        levels: u32,
+        layers: u32,
+        cube: bool,
+    ) -> bool {
+        let key = ResidentKey {
+            identity: identity.identity,
+            decode_id: identity.decode_id,
+            mips_decode_id: identity.mips_decode_id,
+            width,
+            height,
+            format: vk_upload_format(format).as_raw(),
+            levels,
+            layers,
+            cube,
+            spelling: identity.spelling,
+            texels_len: identity.staged_len,
+        };
+        let Some(at) = self
+            .guest_textures
+            .iter()
+            .position(|entry| entry.key == key && entry.proves(identity))
+        else {
+            return false;
+        };
+        self.guest_texture_clock += 1;
+        self.guest_textures[at].last_used = self.guest_texture_clock;
+        self.guest_textures[at].epoch = self.guest_texture_epoch;
+        true
+    }
+
+    /// Open the resident epoch a single scene plans
+    /// under, before planning probes it: a chain opens
+    /// its own at `begin_guest_chain`, and a scene that
+    /// opened it only at submit would leave its planned
+    /// hits unprotected while it records.
+    pub(crate) fn open_guest_texture_epoch(&mut self) {
+        self.guest_texture_epoch += 1;
+    }
+
+    /// Plain-upload texels staged in planning, counted
+    /// whole: a resident hit stages none, so the count
+    /// stands still across hit chains.
+    pub(crate) fn note_resident_staged(&mut self, bytes: usize) {
+        self.guest_texture_staged += bytes as u64;
     }
 
     /// The GPU bytes one resident image holds: every
@@ -930,9 +1063,10 @@ impl Recorder {
     /// nothing recorded names them any more.
     fn drop_pending_textures(&mut self) {
         let mut kept = Vec::with_capacity(self.guest_textures.len());
-        for entry in self.guest_textures.drain(..) {
+        for mut entry in self.guest_textures.drain(..) {
             if entry.pending {
                 self.guest_texture_bytes -= entry.bytes;
+                entry.invalidated = true;
                 self.guest_texture_graveyard.push(entry);
             } else {
                 kept.push(entry);
@@ -952,7 +1086,7 @@ impl Recorder {
         }
         let end = u64::from(addr).saturating_add(span);
         let mut kept = Vec::with_capacity(self.guest_textures.len());
-        for entry in self.guest_textures.drain(..) {
+        for mut entry in self.guest_textures.drain(..) {
             let entry_end = u64::from(entry.addr).saturating_add(entry.span);
             if entry.addr != 0
                 && entry.span != 0
@@ -961,6 +1095,7 @@ impl Recorder {
             {
                 self.guest_texture_bytes -= entry.bytes;
                 self.guest_texture_invalidated += 1;
+                entry.invalidated = true;
                 self.guest_texture_graveyard.push(entry);
             } else {
                 kept.push(entry);
@@ -973,7 +1108,9 @@ impl Recorder {
     /// the summary line: hits, misses and uploads
     /// counted, entries and bytes held, evictions and
     /// retained-overwrite invalidations, samplers held.
-    pub(crate) fn guest_texture_summary(&self) -> (u64, u64, u64, usize, u64, u64, u64, usize) {
+    pub(crate) fn guest_texture_summary(
+        &self,
+    ) -> (u64, u64, u64, usize, u64, u64, u64, usize, u64) {
         (
             self.guest_texture_hits,
             self.guest_texture_misses,
@@ -983,6 +1120,7 @@ impl Recorder {
             self.guest_texture_evicted,
             self.guest_texture_invalidated,
             self.guest_samplers.len(),
+            self.guest_texture_staged,
         )
     }
 
@@ -1139,24 +1277,32 @@ impl Recorder {
         // decode identity proves the hit without reading
         // the texels, and where no identity stands the
         // pinned texels compare whole, so changed
-        // contents under one identity miss. A hit binds
-        // the resident image and cached sampler and
-        // records no upload; a miss creates the image
-        // pending its fence, uploads once in the
-        // prerender half as any owned texture does, and
-        // every later draw or chain naming it hits. A
-        // texture too large for the cap alone uploads
-        // per scene as it always has.
+        // contents under one identity miss. Planning
+        // already proved a hit by identity where it
+        // staged nothing, and that plan stands empty
+        // whole here; a staged plan compares pinned
+        // whole as it always has. A hit binds the
+        // resident image and cached sampler and records
+        // no upload; a miss creates the image pending
+        // its fence, uploads once in the prerender half
+        // as any owned texture does, and every later
+        // draw or chain naming it hits. A texture too
+        // large for the cap alone uploads per scene as
+        // it always has.
         if let Some(key) = Self::resident_key(plan) {
-            let identity = plan.resident.expect("resident key judged");
+            let identity = plan.resident.as_ref().expect("resident key judged");
+            let planned_hit = plan.texels.is_empty();
             self.guest_texture_clock += 1;
             let clock = self.guest_texture_clock;
             if let Some(at) = self.guest_textures.iter().position(|entry| {
                 entry.key == key
-                    && entry
-                        .pinned
-                        .as_ref()
-                        .is_none_or(|pinned| pinned.as_slice() == plan.texels.as_slice())
+                    && if planned_hit {
+                        entry.proves(identity)
+                    } else {
+                        entry.pinned.as_ref().is_none_or(|pinned| {
+                            pinned.as_slice() == plan.texels.as_slice()
+                        })
+                    }
             }) {
                 self.guest_textures[at].last_used = clock;
                 self.guest_textures[at].epoch = self.guest_texture_epoch;
@@ -1168,6 +1314,43 @@ impl Recorder {
                 self.guest_textures[at].addr = identity.addr;
                 self.guest_textures[at].span = identity.span;
                 let view = self.guest_textures[at].view;
+                let sampler = self.guest_sampler(plan.sampler)?;
+                self.guest_texture_hits += 1;
+                return Ok(GuestTextureObjects {
+                    owned: None,
+                    crops: Vec::new(),
+                    owned_view: None,
+                    convert: None,
+                    depth_convert: None,
+                    patch: None,
+                    overlay_patch: None,
+                    view,
+                    sampler,
+                    resident: false,
+                });
+            }
+            if planned_hit {
+                // Planning proved this hit and staged
+                // nothing, so no upload stands to fall
+                // back on. An entry evicted past the
+                // ceiling while this pass recorded still
+                // serves whole from the graveyard, its
+                // image alive until the finish fence, as
+                // the proven planned hit binds its held
+                // image. An invalidated or dropped entry
+                // serves nothing: the scene refuses whole
+                // rather than sampling contents that no
+                // longer stand.
+                let Some(view) = self
+                    .guest_texture_graveyard
+                    .iter()
+                    .find(|entry| {
+                        entry.key == key && !entry.invalidated && entry.proves(identity)
+                    })
+                    .map(|entry| entry.view)
+                else {
+                    return Err(RecorderError::Refused(PlanRefusal::GuestShape));
+                };
                 let sampler = self.guest_sampler(plan.sampler)?;
                 self.guest_texture_hits += 1;
                 return Ok(GuestTextureObjects {
@@ -1239,6 +1422,12 @@ impl Recorder {
                     epoch: self.guest_texture_epoch,
                     pending: true,
                     pinned,
+                    source: ResidentSource::of(&identity.source, false),
+                    mips_source: identity
+                        .mips_source
+                        .as_ref()
+                        .map(|mips| ResidentSource::of(mips, true)),
+                    invalidated: false,
                 });
                 self.guest_texture_bytes += bytes;
                 self.evict_resident_textures();
@@ -3165,7 +3354,11 @@ impl Recorder {
             return Err(RecorderError::ChainPending);
         }
         self.trim_guest_samplers();
-        self.guest_texture_epoch += 1;
+        // The resident epoch opened before planning
+        // probed it, at `open_guest_texture_epoch` or
+        // the chain's open; opening it again here would
+        // leave this scene's planned hits unprotected
+        // while it records.
         let pass = match self.build_guest_pass(plan, readback, None, defer_commit) {
             Ok(pass) => pass,
             Err(why) => {
@@ -3605,6 +3798,9 @@ impl Recorder {
         plan: GuestScenePlan,
         readback: bool,
     ) -> Result<Vec<u8>, RecorderError> {
+        // A plan handed in whole planned under no epoch
+        // of its own; open one here as submit once did.
+        self.open_guest_texture_epoch();
         let flight = self.submit_guest(plan, readback, false)?;
         Ok(self.finish_guest(flight)?.0.remove(0).0)
     }

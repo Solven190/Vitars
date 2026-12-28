@@ -546,6 +546,108 @@ fn a_plain_texture_uploads_once_and_hits_across_chains() {
     assert_eq!(count(&after_writer, "tex_cached="), 0, "{after_writer}");
 }
 
+/// A resident hit proven by identity stages nothing
+/// and forces no decode: planning answers from the
+/// resident entry before any texel materialises, for
+/// a plain texture, a guest mip chain whose levels
+/// carry no decode identity of their own, and a
+/// generated gamma chain alike. The miss before each
+/// hit stages whole exactly as it always has.
+#[test]
+fn a_resident_hit_stages_nothing_and_forces_no_decode() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let chain = |draw: GxmDraw| vec![scene((0..8).map(|_| draw.clone()).collect())];
+
+    // Plain: the second chain's decode panics if read,
+    // so only the decode identity can prove its hits.
+    let mut plain = eligible(textured_draw(2, 0.25, 0.75));
+    tex_mut(&mut plain).rgba =
+        Texels::lazy_with_id(0x1111, || vec![255, 0, 0, 255, 0, 255, 0, 255]);
+    let first = guest
+        .execute_chain(&chain(plain.clone()), CLEAR, 64)
+        .expect("plain first chain");
+    let staged = count(&guest.summary(), "tex_staged=");
+    assert!(staged > 0, "the miss staged whole: {}", guest.summary());
+    let mut unread = plain.clone();
+    tex_mut(&mut unread).rgba =
+        Texels::lazy_with_id(0x1111, || panic!("a resident hit forced the decode"));
+    let second = guest
+        .execute_chain(&chain(unread), CLEAR, 64)
+        .expect("plain hit chain");
+    assert_eq!(first[0].rgba, second[0].rgba, "plain hit pixels");
+    assert_eq!(
+        count(&guest.summary(), "tex_staged="),
+        staged,
+        "a plain hit staged texels: {}",
+        guest.summary()
+    );
+
+    // Guest mip chain: level 0 by decode identity, the
+    // guest levels by the held handle itself, neither
+    // read on the hit chain.
+    let mut guest_chain = mip_draw(false, true);
+    {
+        let tex = tex_mut(&mut guest_chain);
+        let level0 = tex.rgba.clone();
+        tex.rgba = Texels::lazy_with_id(0x2222, move || (*level0).clone());
+    }
+    let first = guest
+        .execute_chain(&chain(guest_chain.clone()), CLEAR, 64)
+        .expect("guest chain first");
+    let staged = count(&guest.summary(), "tex_staged=");
+    let mut unread = guest_chain.clone();
+    tex_mut(&mut unread).rgba =
+        Texels::lazy_with_id(0x2222, || panic!("a guest-chain hit forced level 0"));
+    let second = guest
+        .execute_chain(&chain(unread), CLEAR, 64)
+        .expect("guest chain hit");
+    assert_eq!(first[0].rgba, second[0].rgba, "guest chain hit pixels");
+    assert_eq!(
+        count(&guest.summary(), "tex_staged="),
+        staged,
+        "a guest-chain hit staged texels: {}",
+        guest.summary()
+    );
+
+    // Generated gamma chain: the sRGB spelling and the
+    // generated levels stand in the resident key, so
+    // its hit stages no chain either.
+    let mut gamma = mip_draw(true, false);
+    {
+        let tex = tex_mut(&mut gamma);
+        let level0 = tex.rgba.clone();
+        tex.rgba = Texels::lazy_with_id(0x3333, move || (*level0).clone());
+    }
+    let first = guest
+        .execute_chain(&chain(gamma.clone()), CLEAR, 64)
+        .expect("gamma chain first");
+    let staged = count(&guest.summary(), "tex_staged=");
+    let mut unread = gamma.clone();
+    tex_mut(&mut unread).rgba =
+        Texels::lazy_with_id(0x3333, || panic!("a gamma hit forced the decode"));
+    let second = guest
+        .execute_chain(&chain(unread), CLEAR, 64)
+        .expect("gamma chain hit");
+    assert_eq!(first[0].rgba, second[0].rgba, "gamma hit pixels");
+    assert_eq!(
+        count(&guest.summary(), "tex_staged="),
+        staged,
+        "a gamma hit staged texels: {}",
+        guest.summary()
+    );
+    let _ = device;
+}
+
 /// Plain-texture speed shape, run explicitly: one
 /// 256x256 texture sampled by 64 draws a pass at
 /// 960x544, the shape a gameplay pass carries, through

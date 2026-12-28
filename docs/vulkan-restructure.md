@@ -4084,3 +4084,55 @@ setup. Organisation: no new file, no file deleted;
 the old tree and wgpu deletion stay gated on phone
 proof, Dynarmic untouched. Swap gate: 0 pass, 8
 partial, 2 blocked.
+
+A resident hit now proves itself in planning, before
+any texel materialises. Planning staged every plain
+texture whole on every draw - the ring placement, the
+zeroed plan copy and the decode the length check
+forced - and only at record did the resident cache
+answer, where the proven cache lookup judges the
+identity first and a hit stages nothing. The plan now
+carries the decode handles beside the identity and
+the staged length judged from the shape alone, and
+planning probes the resident entry by that key whole,
+gamma and float spellings in the format word and the
+level spelling beside it: a decode identity, or the
+held handle naming the same decode where none stands,
+proves the hit, the plan stands empty beside its
+identity, and no copy, ring placement or decode
+stands behind it. The decoded length is judged on
+the miss path alone, where the bytes are read whole,
+never in front of a hit or a retained serving. Where
+identity proves nothing planning stages whole exactly
+as before and the pinned compare at record decides,
+so changed contents under one identity still upload
+fresh and a rebuilt identity-less decode still hits
+there. A proven entry stands used in its chain whole
+at the probe, the single-scene epoch opening before
+planning as a chain's does; an entry evicted past the
+ceiling while its pass records still serves its
+planned hit from the graveyard until the finish
+fence, and an invalidated one refuses the scene
+whole rather than sampling contents that no longer
+stand. The summary counts tex_staged, the plain
+texels planning staged whole. Fail-before: no count
+stood and the hit chain's decode panicked if read.
+After: plain, guest-chain and generated gamma hits
+stage nothing and force no decode, pixels exact on
+lavapipe, changed texels and gamma respellings
+missing as before. Bench, lavapipe only: the same
+256x256 texture sampled by 64 draws at 960x544
+stood 57.3 to 60.6 ms a chain across three runs,
+the proven chain 35.8 to 42.9 across the same runs,
+against 61.3 before; tex_staged stood at the warmup
+chain's 16,777,216 bytes and never moved across the
+twenty hit chains. The remaining gap is per-draw
+planning and recording the proven dedup does not
+pay, not staging. Full vitars-gpu suite 906 passed,
+89 ignored, baseline 905 and 89; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and Boost
+setup. Organisation: no new file, no file deleted;
+the old tree and wgpu deletion stay gated on phone
+proof, Dynarmic untouched. Swap gate: 0 pass, 8
+partial, 2 blocked.
