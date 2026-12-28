@@ -1416,6 +1416,8 @@ impl GuestRecorder {
             tex_serving_dedup,
             tex_staged,
         ) = self.recorder.guest_texture_summary();
+        let (pipelines, pipe_hits, pipe_misses, pipe_evicted, layouts) =
+            self.recorder.guest_pipeline_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} \
@@ -1426,7 +1428,8 @@ impl GuestRecorder {
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
              tex_staged={} \
-             modules={} module_hits={} pipelines={} frames_held={} \
+             modules={} module_hits={} pipelines={} pipe_hits={} pipe_misses={} \
+             pipe_evicted={} layouts={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -1474,7 +1477,11 @@ impl GuestRecorder {
             tex_staged,
             self.modules.len(),
             self.modules.hits(),
-            self.recorder.guest_pipelines_cached(),
+            pipelines,
+            pipe_hits,
+            pipe_misses,
+            pipe_evicted,
+            layouts,
             self.frames.held(),
             colour_held,
             depth_held,

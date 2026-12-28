@@ -4208,3 +4208,52 @@ and Boost setup. Organisation: no new file, no file
 deleted; the old tree and wgpu deletion stay gated
 on phone proof, Dynarmic untouched. Swap gate: 0
 pass, 8 partial, 2 blocked.
+
+The guest pipeline cache now evicts like the proven
+one whole. It cleared every pipeline at 256, so a
+game naming more variants than that recompiled its
+whole working set at the next chain or scene open,
+and a single scene crossing the cap cleared while
+its draws built, stranding built draws on cleared
+or renumbered places. The cache now holds the proven
+soft cap of 512: a chain or scene opens by evicting
+the least recently used down to three quarters of
+it, never whole and never under recorded work, a
+chain crossing the cap grows whole for that chain,
+and creation past the proven hard cap of 4096
+refuses by name as `PipelineCacheFull`. The key
+canonicalises the spellings creation cannot tell
+apart - a disabled blend equation, depth compare,
+depth bias and stencil faces - as the proven key
+does, so one pipeline serves every spelling creation
+spells alike. Descriptor set and pipeline layouts
+cache by binding shape beside the pipelines, shared
+as the proven cache shares them: a variant of a held
+shape creates the pipeline alone instead of five
+layouts beside it, and eviction destroys the
+pipeline alone, no layout a held set names. The
+sampler cache already stood at the proven cap with
+quarter eviction; descriptor sets stay per draw,
+their contents per draw whole. The summary counts
+pipe_hits, pipe_misses, pipe_evicted and layouts
+beside pipelines. Fail-before: 600 depth-bias
+variants in one chain, then the hottest 128, stood
+at 128 pipelines rebuilt whole. After: eviction to
+384, the 128 all hit with 600 misses and 216 evicted
+whole, one shared layout shape, the coldest variant
+rebuilds once beside the survivors, and a single
+300-variant scene records whole, pixels exact
+against the proven chain on lavapipe either way.
+Bench, lavapipe only: two alternating 300-variant
+sets fell from 18.6 to 17.1 s over six chains, the
+proven chain 16.7 then 16.3 across the same runs,
+504 hits against none before; pipeline creation is
+cheap on the host driver, so the count is the proof
+and the phone decides the felt gain. Full vitars-gpu
+suite 909 passed, 91 ignored, baseline 908 and 90;
+Clippy vitars-gpu --all-targets clean with -D
+warnings, workspace Clippy blocked locally by the
+Dynarmic pin and Boost setup. Organisation: no new
+file, no file deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate: 0 pass, 8 partial, 2 blocked.

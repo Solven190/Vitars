@@ -738,9 +738,16 @@ impl GuestScenePlan {
 /// so the bound stands far past a real scene.
 pub const MAX_GUEST_DRAWS: usize = 4096;
 
-/// Most guest pipelines the cache holds before clearing
-/// whole between scenes.
-pub const MAX_GUEST_PIPELINES: usize = 256;
+/// Guest pipelines the cache holds before a chain or
+/// scene opens by evicting its coldest down to three
+/// quarters of this, the proven cache's soft cap
+/// whole; a chain crossing it grows until the next
+/// open instead of evicting under recorded work.
+pub const MAX_GUEST_PIPELINES: usize = 512;
+
+/// Guest pipelines creation refuses past, by name: the
+/// proven hard cap bounding one chain's growth.
+pub const MAX_GUEST_PIPELINES_HARD: usize = 4096;
 
 /// Judge a guest plan whole before recording: extent
 /// inside the device limit, every count exact, a sample

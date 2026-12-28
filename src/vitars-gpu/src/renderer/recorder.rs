@@ -123,6 +123,10 @@ pub enum PlanRefusal {
     /// a sample count outside one, two and four, or counts
     /// that do not assemble whole triangles.
     GuestShape,
+    /// The guest pipeline cache stands at its hard cap
+    /// and this draw's pipeline is not held: creation
+    /// refuses whole instead of growing without bound.
+    PipelineCacheFull,
 }
 
 /// Why the recorder could not open or execute.
@@ -569,6 +573,20 @@ pub struct Recorder {
     vertex_capacity: u64,
     scene: SceneRecorder,
     guest_pipelines: Vec<guest_record::GuestPipeline>,
+    /// Descriptor set and pipeline layouts shared by
+    /// binding shape whole, as the proven cache shares
+    /// them: pipeline eviction destroys no layout a
+    /// held set names, and a variant of a held shape
+    /// creates the pipeline alone.
+    guest_layouts: Vec<(
+        super::shader::BindingShape,
+        [vk::DescriptorSetLayout; 4],
+        vk::PipelineLayout,
+    )>,
+    guest_pipeline_clock: u64,
+    guest_pipeline_hits: u64,
+    guest_pipeline_misses: u64,
+    guest_pipeline_evicted: u64,
     /// Plain uploaded textures kept resident across
     /// scenes, and the evicted or invalidated ones
     /// awaiting the finish fence in the graveyard.
@@ -1116,6 +1134,11 @@ impl Recorder {
             vertex_capacity: 0,
             scene: SceneRecorder::new(),
             guest_pipelines: Vec::new(),
+            guest_layouts: Vec::new(),
+            guest_pipeline_clock: 0,
+            guest_pipeline_hits: 0,
+            guest_pipeline_misses: 0,
+            guest_pipeline_evicted: 0,
             guest_textures: Vec::new(),
             guest_texture_graveyard: Vec::new(),
             guest_texture_bytes: 0,
@@ -2167,8 +2190,10 @@ impl Drop for Recorder {
             }
             for entry in self.guest_pipelines.drain(..) {
                 self.device.destroy_pipeline(entry.pipeline, None);
-                self.device.destroy_pipeline_layout(entry.layout, None);
-                for set_layout in entry.set_layouts {
+            }
+            for (_, set_layouts, layout) in self.guest_layouts.drain(..) {
+                self.device.destroy_pipeline_layout(layout, None);
+                for set_layout in set_layouts {
                     self.device.destroy_descriptor_set_layout(set_layout, None);
                 }
             }

@@ -45,9 +45,17 @@
 //! (`guest_depth_record`), harvesting at the finish.
 //!
 //! Pipelines cache by the words' identity beside every
-//! state word creation bakes, so a repeated scene rebinds
-//! instead of rebuilding; descriptor sets, uniform buffers
-//! and geometry are per-scene and die after the fence, as
+//! state word creation bakes, canonicalised where
+//! creation cannot tell spellings apart, so a repeated
+//! scene rebinds instead of rebuilding; the cache holds
+//! the proven soft cap and a chain or scene opens by
+//! evicting its coldest quarter, never whole and never
+//! under recorded work, creation refusing by name past
+//! the proven hard cap. Descriptor set and pipeline
+//! layouts cache by binding shape beside them, shared
+//! as the proven cache shares them, so eviction
+//! destroys the pipeline alone. Descriptor sets,
+//! uniform buffers and geometry are per-scene and die after the fence, as
 //! the spelled-shape path's objects do. A plain uploaded
 //! texture stays resident under its proven identity -
 //! content and decode identity, format, extent, layers,
@@ -96,7 +104,8 @@ use super::super::texture::{AddressMode, RetainedSpelling, UploadFormat, convert
 use super::super::vertex::FetchFormat;
 use super::guest_pass::{
     GuestAttributePlan, GuestDrawPlan, GuestResidentIdentity, GuestScenePlan, GuestSeedBytes,
-    GuestSeedDecode, GuestTextureCrop, GuestTexturePlan, MAX_GUEST_PIPELINES, judge_guest_plan,
+    GuestSeedDecode, GuestTextureCrop, GuestTexturePlan, MAX_GUEST_PIPELINES,
+    MAX_GUEST_PIPELINES_HARD, judge_guest_plan,
     judged_accesses, judged_layout, judged_stages, vertex_format,
 };
 use super::guest_surface::GuestAttachments;
@@ -223,6 +232,9 @@ fn srgb_decode(value: f32) -> f32 {
 /// so the identity key can never name freed words.
 pub(super) struct GuestPipeline {
     key: GuestPipelineKey,
+    /// Cache tick of the last hit or creation: the
+    /// eviction order at a chain or scene open.
+    last_used: u64,
     pub(super) words: Arc<[u32]>,
     pub(super) set_layouts: [vk::DescriptorSetLayout; 4],
     pub(super) layout: vk::PipelineLayout,
@@ -288,26 +300,47 @@ impl GuestPipelineKey {
             cull_word: draw.state.cull.word(),
             clamp_enable: draw.state.depth.clamp_enable,
             blend_enable: blend.is_some_and(|blend| blend.enable),
-            blend_words: draw.state.blend_words(),
+            // Creation cannot tell apart the spellings a
+            // disabled test or equation carries, so the
+            // key drops them whole, as the proven key
+            // canonicalises: one pipeline serves every
+            // spelling creation spells alike.
+            blend_words: if blend.is_some_and(|blend| blend.enable) {
+                draw.state.blend_words()
+            } else {
+                [0; 6]
+            },
             write_mask: blend.map_or(0, |blend| blend.write_mask),
             samples: plan.samples,
             depth_word: plan.depth.map_or(0, |depth| depth.format.word()),
             depth_words: [
                 u32::from(depth.test_enable),
                 u32::from(depth.write_enable),
-                depth.compare.word(),
+                if depth.test_enable {
+                    depth.compare.word()
+                } else {
+                    0
+                },
                 u32::from(depth.bias_enable),
             ],
-            bias_bits: [
-                depth.bias_constant.to_bits(),
-                depth.bias_slope.to_bits(),
-                depth.bias_clamp.to_bits(),
-            ],
+            bias_bits: if depth.bias_enable {
+                [
+                    depth.bias_constant.to_bits(),
+                    depth.bias_slope.to_bits(),
+                    depth.bias_clamp.to_bits(),
+                ]
+            } else {
+                [0; 3]
+            },
             stencil_test: draw.state.stencil.test_enable,
-            stencil_faces: [
-                face(draw.state.stencil.front),
-                face(draw.state.stencil.back),
-            ],
+            stencil_faces: if draw.state.stencil.test_enable {
+                [
+                    face(draw.state.stencil.front),
+                    face(draw.state.stencil.back),
+                ]
+            } else {
+                [[0; 6]; 2]
+            },
             needs_dest: draw.needs_dest,
             dest_input: plan.dest_input,
             topology: draw.topology.word(),
@@ -658,23 +691,47 @@ impl Recorder {
         self.guest_pipelines.len()
     }
 
-    /// Clear the pipeline cache whole where it stands
-    /// past its cap and no recorded work names it: at a
-    /// single scene's build, or at a chain's open
-    /// before its first pass records.
-    fn clear_guest_pipelines_over_cap(&mut self) {
+    /// Evict the pipeline cache's coldest entries down
+    /// to three quarters of its soft cap where it
+    /// stands past that cap and no recorded work names
+    /// them: at a chain's open before its first pass
+    /// records, or a single scene's submit before its
+    /// draws build. Never whole, and never while a
+    /// scene or chain builds, where a built draw names
+    /// its pipeline by place and recorded pairs name
+    /// the handles themselves. The shared layouts
+    /// stand: eviction destroys the pipeline alone.
+    fn evict_guest_pipelines_over_cap(&mut self) {
         if self.guest_pipelines.len() < MAX_GUEST_PIPELINES {
             return;
         }
-        for entry in self.guest_pipelines.drain(..) {
-            unsafe {
-                self.device.destroy_pipeline(entry.pipeline, None);
-                self.device.destroy_pipeline_layout(entry.layout, None);
-                for set_layout in entry.set_layouts {
-                    self.device.destroy_descriptor_set_layout(set_layout, None);
-                }
+        let evict = self.guest_pipelines.len() - MAX_GUEST_PIPELINES * 3 / 4;
+        let mut order: Vec<usize> = (0..self.guest_pipelines.len()).collect();
+        order.sort_by_key(|&at| self.guest_pipelines[at].last_used);
+        let doomed: Vec<usize> = order[..evict].to_vec();
+        let mut kept = Vec::with_capacity(self.guest_pipelines.len() - evict);
+        for (at, entry) in self.guest_pipelines.drain(..).enumerate() {
+            if doomed.contains(&at) {
+                unsafe { self.device.destroy_pipeline(entry.pipeline, None) };
+            } else {
+                kept.push(entry);
             }
         }
+        self.guest_pipelines = kept;
+        self.guest_pipeline_evicted += evict as u64;
+    }
+
+    /// Pipeline cache standing for the summary line:
+    /// held, hits, misses, evicted and shared layout
+    /// shapes held.
+    pub(crate) fn guest_pipeline_summary(&self) -> (usize, u64, u64, u64, usize) {
+        (
+            self.guest_pipelines.len(),
+            self.guest_pipeline_hits,
+            self.guest_pipeline_misses,
+            self.guest_pipeline_evicted,
+            self.guest_layouts.len(),
+        )
     }
 
     fn guest_pipeline(
@@ -683,22 +740,28 @@ impl Recorder {
         pass: vk::RenderPass,
         draw: &GuestDrawPlan,
     ) -> Result<usize, RecorderError> {
-        // The cache is bounded: at the cap it clears whole
-        // between scenes, where no recorded work reads a
-        // cleared pipeline. A chain recording pass by pass
-        // names earlier pipelines in unsubmitted pairs, so
-        // the clear waits for the chain's finish and the
-        // cache stands past its cap for that chain alone.
-        if !self.guest_chain_open {
-            self.clear_guest_pipelines_over_cap();
-        }
+        // Eviction stands at a chain or scene open
+        // alone, never here: a built draw names its
+        // pipeline by place, so clearing or renumbering
+        // while draws build would strand it. Past the
+        // soft cap the cache grows for this chain or
+        // scene whole; only the hard cap refuses, by
+        // name, as the proven cache refuses.
         let key = GuestPipelineKey::of(plan, draw);
+        self.guest_pipeline_clock += 1;
+        let clock = self.guest_pipeline_clock;
         if let Some(at) = self
             .guest_pipelines
             .iter()
             .position(|entry| entry.key == key && entry.words == draw.words)
         {
+            self.guest_pipelines[at].last_used = clock;
+            self.guest_pipeline_hits += 1;
             return Ok(at);
+        }
+        self.guest_pipeline_misses += 1;
+        if self.guest_pipelines.len() >= MAX_GUEST_PIPELINES_HARD {
+            return Err(RecorderError::Refused(PlanRefusal::PipelineCacheFull));
         }
         // The binding layout the shader plan spells: SA
         // sets where lanes stand, a memory window beside
@@ -706,8 +769,13 @@ impl Recorder {
         // memory, a sampler pair a stage where a texture
         // binds, the vertex pair after the fragment pair,
         // the clip set always. Plain (not dynamic)
-        // descriptors: sets are per-scene here.
-        let bindings = guest_bindings(&BindingShape {
+        // descriptors: sets are per-scene here. The set
+        // and pipeline layouts cache by that shape
+        // whole, shared as the proven cache shares them,
+        // so a variant of a held shape creates the
+        // pipeline alone and eviction destroys no layout
+        // a held set names.
+        let shape = BindingShape {
             vertex_sa_lanes: u32::from(!draw.vert_sa.is_empty()),
             fragment_sa_lanes: u32::from(!draw.frag_sa.is_empty()),
             mem_windows: [
@@ -720,67 +788,87 @@ impl Recorder {
             dest_input: plan.dest_input,
             max_uniform_dynamic: 0,
             max_storage_dynamic: 0,
-        });
-        let mut set_layouts = [vk::DescriptorSetLayout::null(); 4];
-        for (set, spelled) in bindings.sets.iter().enumerate() {
-            let vk_bindings: Vec<vk::DescriptorSetLayoutBinding> = spelled
-                .iter()
-                .map(|binding| {
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(binding.binding)
-                        .descriptor_type(match binding.kind {
-                            DescriptorKind::Uniform | DescriptorKind::UniformDynamic => {
-                                vk::DescriptorType::UNIFORM_BUFFER
-                            }
-                            DescriptorKind::Storage | DescriptorKind::StorageDynamic => {
-                                vk::DescriptorType::STORAGE_BUFFER
-                            }
-                            DescriptorKind::SampledImage => vk::DescriptorType::SAMPLED_IMAGE,
-                            DescriptorKind::Sampler => vk::DescriptorType::SAMPLER,
-                            DescriptorKind::InputAttachment => vk::DescriptorType::INPUT_ATTACHMENT,
-                        })
-                        .descriptor_count(1)
-                        .stage_flags(match binding.stage {
-                            Stage::Vertex => vk::ShaderStageFlags::VERTEX,
-                            Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
-                            Stage::Both => {
-                                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
-                            }
-                        })
-                })
-                .collect();
-            set_layouts[set] = unsafe {
-                self.device.create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings),
-                    None,
-                )
-            }?;
-        }
-        // From here a failure destroys what this build made
-        // on the way out; the cache only ever holds whole
-        // pipelines.
-        let destroy_layouts = |recorder: &Self, layout: vk::PipelineLayout| unsafe {
-            if layout != vk::PipelineLayout::null() {
-                recorder.device.destroy_pipeline_layout(layout, None);
-            }
-            for set_layout in set_layouts {
-                if set_layout != vk::DescriptorSetLayout::null() {
-                    recorder
-                        .device
-                        .destroy_descriptor_set_layout(set_layout, None);
-                }
-            }
         };
-        let layout = match unsafe {
-            self.device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
-                None,
-            )
-        } {
-            Ok(layout) => layout,
-            Err(why) => {
-                destroy_layouts(self, vk::PipelineLayout::null());
-                return Err(why.into());
+        let (set_layouts, layout) = match self
+            .guest_layouts
+            .iter()
+            .find(|(held, _, _)| *held == shape)
+        {
+            Some((_, set_layouts, layout)) => (*set_layouts, *layout),
+            None => {
+                let bindings = guest_bindings(&shape);
+                let mut set_layouts = [vk::DescriptorSetLayout::null(); 4];
+                let mut built = || -> Result<vk::PipelineLayout, RecorderError> {
+                    for (set, spelled) in bindings.sets.iter().enumerate() {
+                        let vk_bindings: Vec<vk::DescriptorSetLayoutBinding> = spelled
+                            .iter()
+                            .map(|binding| {
+                                vk::DescriptorSetLayoutBinding::default()
+                                    .binding(binding.binding)
+                                    .descriptor_type(match binding.kind {
+                                        DescriptorKind::Uniform
+                                        | DescriptorKind::UniformDynamic => {
+                                            vk::DescriptorType::UNIFORM_BUFFER
+                                        }
+                                        DescriptorKind::Storage
+                                        | DescriptorKind::StorageDynamic => {
+                                            vk::DescriptorType::STORAGE_BUFFER
+                                        }
+                                        DescriptorKind::SampledImage => {
+                                            vk::DescriptorType::SAMPLED_IMAGE
+                                        }
+                                        DescriptorKind::Sampler => vk::DescriptorType::SAMPLER,
+                                        DescriptorKind::InputAttachment => {
+                                            vk::DescriptorType::INPUT_ATTACHMENT
+                                        }
+                                    })
+                                    .descriptor_count(1)
+                                    .stage_flags(match binding.stage {
+                                        Stage::Vertex => vk::ShaderStageFlags::VERTEX,
+                                        Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
+                                        Stage::Both => {
+                                            vk::ShaderStageFlags::VERTEX
+                                                | vk::ShaderStageFlags::FRAGMENT
+                                        }
+                                    })
+                            })
+                            .collect();
+                        set_layouts[set] = unsafe {
+                            self.device.create_descriptor_set_layout(
+                                &vk::DescriptorSetLayoutCreateInfo::default()
+                                    .bindings(&vk_bindings),
+                                None,
+                            )
+                        }?;
+                    }
+                    Ok(unsafe {
+                        self.device.create_pipeline_layout(
+                            &vk::PipelineLayoutCreateInfo::default()
+                                .set_layouts(&set_layouts),
+                            None,
+                        )
+                    }?)
+                };
+                match built() {
+                    Ok(layout) => {
+                        self.guest_layouts.push((shape, set_layouts, layout));
+                        (set_layouts, layout)
+                    }
+                    Err(why) => {
+                        // A shape that failed to build
+                        // whole caches nothing: what it
+                        // made dies here.
+                        for set_layout in set_layouts {
+                            if set_layout != vk::DescriptorSetLayout::null() {
+                                unsafe {
+                                    self.device
+                                        .destroy_descriptor_set_layout(set_layout, None)
+                                };
+                            }
+                        }
+                        return Err(why);
+                    }
+                }
             }
         };
         let module = match unsafe {
@@ -791,7 +879,6 @@ impl Recorder {
         } {
             Ok(module) => module,
             Err(why) => {
-                destroy_layouts(self, layout);
                 return Err(why.into());
             }
         };
@@ -800,7 +887,6 @@ impl Recorder {
                 Ok(words) => words,
                 Err(_) => {
                     unsafe { self.device.destroy_shader_module(module, None) };
-                    destroy_layouts(self, layout);
                     return Err(RecorderError::Refused(PlanRefusal::GuestShape));
                 }
             };
@@ -811,7 +897,6 @@ impl Recorder {
                 Ok(fragment) => Some(fragment),
                 Err(why) => {
                     unsafe { self.device.destroy_shader_module(module, None) };
-                    destroy_layouts(self, layout);
                     return Err(why.into());
                 }
             }
@@ -958,12 +1043,12 @@ impl Recorder {
                         unsafe { self.device.destroy_pipeline(pipeline, None) };
                     }
                 }
-                destroy_layouts(self, layout);
                 return Err(why.into());
             }
         };
         self.guest_pipelines.push(GuestPipeline {
             key,
+            last_used: clock,
             words: draw.words.clone(),
             set_layouts,
             layout,
@@ -3407,7 +3492,7 @@ impl Recorder {
         if self.guest_flight || self.guest_chain_open {
             return Err(RecorderError::ChainPending);
         }
-        self.clear_guest_pipelines_over_cap();
+        self.evict_guest_pipelines_over_cap();
         self.trim_guest_samplers();
         self.guest_texture_epoch += 1;
         self.begin_guest_chain_surfaces();
@@ -3561,6 +3646,7 @@ impl Recorder {
         if self.guest_flight || self.guest_chain_open {
             return Err(RecorderError::ChainPending);
         }
+        self.evict_guest_pipelines_over_cap();
         self.trim_guest_samplers();
         // The resident epoch opened before planning
         // probed it, at `open_guest_texture_epoch` or

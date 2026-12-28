@@ -2152,6 +2152,130 @@ fn a_retained_serving_stands_across_passes_until_its_source_is_written() {
     );
 }
 
+/// One depth scene whose draws differ only in depth
+/// bias, so each names its own guest pipeline under
+/// one binding shape.
+fn bias_scene(variants: std::ops::Range<i32>) -> RenderScene {
+    let draws = variants
+        .map(|variant| {
+            let mut draw = draw([1.0, 0.0, 0.0, 1.0]);
+            draw.gxp.as_mut().expect("gxp").depth_bias = (0, variant + 1);
+            draw
+        })
+        .collect();
+    let mut shape = at_addr(scene(draws), 0x1000);
+    shape.depth_addr = 0x4000;
+    shape.zls_control = 0x4;
+    shape
+}
+
+#[test]
+fn the_pipeline_cache_evicts_its_coldest_quarter_whole() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // Six hundred variants stand past the proven soft
+    // cap of 512 in one chain: the cache grows whole
+    // for that chain, no clear under recorded work.
+    let all = vec![bias_scene(0..600)];
+    guest.execute_chain(&all, clear, 64).expect("600 variants");
+    assert_eq!(guest.guest_pipelines_cached(), 600, "{}", guest.summary());
+
+    // The next chain opens by evicting the coldest
+    // down to three quarters of the cap, 384, so the
+    // hottest 128 variants all hit and none rebuilds.
+    let hot = vec![bias_scene(472..600)];
+    let targets = guest.execute_chain(&hot, clear, 64).expect("hot variants");
+    assert_eq!(guest.guest_pipelines_cached(), 384, "{}", guest.summary());
+    let summary = guest.summary();
+    let count = |name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    assert_eq!(count("pipe_misses="), 600, "{summary}");
+    assert_eq!(count("pipe_hits="), 128, "{summary}");
+    assert_eq!(count("pipe_evicted="), 216, "{summary}");
+    assert_eq!(count("layouts="), 1, "{summary}");
+    let proven = drawn(proven_chain(&mut renderer, &device, &hot, clear, 64));
+    assert_same_targets(&targets, &proven, "hot variants");
+
+    // The coldest variant was evicted: it rebuilds
+    // once, beside the survivors, pixels exact.
+    let cold = vec![bias_scene(0..1)];
+    let targets = guest.execute_chain(&cold, clear, 64).expect("cold variant");
+    assert_eq!(guest.guest_pipelines_cached(), 385, "{}", guest.summary());
+    let proven = drawn(proven_chain(&mut renderer, &device, &cold, clear, 64));
+    assert_same_targets(&targets, &proven, "cold variant");
+
+    // A single scene crossing the cap whole: eviction
+    // never fires while its draws build, so no built
+    // draw names a cleared or renumbered pipeline.
+    let mut single = GuestRecorder::open().expect("single opens");
+    let shape = bias_scene(0..300);
+    let pixels = single.execute_scene(&shape, clear).expect("single scene");
+    assert_eq!(single.guest_pipelines_cached(), 300, "{}", single.summary());
+    let proven = drawn(proven_chain(&mut renderer, &device, &[shape], clear, 64));
+    assert_eq!(pixels.as_slice(), &*proven[0].rgba, "single scene pixels");
+}
+
+/// Pipeline-cache speed shape, run explicitly. Two
+/// 300-variant working sets alternate past the soft
+/// cap: a whole clear rebuilds every pipeline a
+/// chain, quarter eviction keeps most of each set
+/// resident. Host software Vulkan only.
+#[test]
+#[ignore = "bench: run with --ignored"]
+fn bench_guest_pipeline_cache_against_proven() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let sets = [vec![bias_scene(0..300)], vec![bias_scene(300..600)]];
+    for set in &sets {
+        guest.execute_chain(set, clear, 64).expect("warmup");
+    }
+    let rounds = 6;
+    let start = std::time::Instant::now();
+    for round in 0..rounds {
+        guest
+            .execute_chain(&sets[round % 2], clear, 64)
+            .expect("bench guest");
+    }
+    let guest_elapsed = start.elapsed();
+    let mut renderer = GxmSceneRenderer::new(&device);
+    for set in &sets {
+        drawn(proven_chain(&mut renderer, &device, set, clear, 64));
+    }
+    let start = std::time::Instant::now();
+    for round in 0..rounds {
+        drawn(proven_chain(
+            &mut renderer,
+            &device,
+            &sets[round % 2],
+            clear,
+            64,
+        ));
+    }
+    let proven_elapsed = start.elapsed();
+    eprintln!(
+        "guest pipeline cache x{rounds} (lavapipe only, alternating \
+         300-variant sets): refounded {:?} ({:?}/chain), proven {:?} \
+         ({:?}/chain); {}",
+        guest_elapsed,
+        guest_elapsed / rounds as u32,
+        proven_elapsed,
+        proven_elapsed / rounds as u32,
+        guest.summary()
+    );
+}
+
 /// Cross-pass serving speed shape, run explicitly.
 /// Synthetic lavapipe workload at the Vita panel
 /// extent: one retained picture and four passes
