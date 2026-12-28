@@ -34,9 +34,15 @@
 //!   source as the bucket, with the source text itself
 //!   compared on a hit, so a hash collision or the same
 //!   blobs linked under different options can never bind
-//!   another program's words. Pipeline-state variants of
-//!   one program share the entry; a refused translation
-//!   caches nothing, so the refusal repeats by name.
+//!   another program's words. A draw naming its linked
+//!   program allocation instead proves the same source by
+//!   that allocation's identity, held weakly, and pays no
+//!   gate scan, hash or text compare a draw; the device
+//!   answers stand in that key, so words cached under one
+//!   device never bind under another. Pipeline-state
+//!   variants of one program share the entry; a refused
+//!   translation caches nothing, so the refusal repeats
+//!   by name.
 //!
 //! What this file does not do yet, named: guest draws do
 //! not record through it (attributes, textures, state,
@@ -48,7 +54,7 @@
 //! pipeline cache will own that lifetime at the swap.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use super::device::EnabledFeatures;
 use super::transform::ClipTransform;
@@ -471,7 +477,7 @@ impl DestInput {
 
 /// The device answers shader judgement reads, as plain
 /// values decided once in `device`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShaderDevice {
     pub shader_float16: bool,
     pub depth_clamp: bool,
@@ -767,6 +773,26 @@ struct CacheEntry {
     source: Arc<str>,
     words: Arc<[u32]>,
     last_used: u64,
+    /// The linked allocation whose source this entry
+    /// translated, where a draw named it: identity
+    /// proof beside the text proof, held weakly so a
+    /// reused address can never claim the entry.
+    linked: Option<Weak<vitars_shader::LinkedProgram>>,
+    /// The device answers the entry translated under:
+    /// part of the identity key, so an identity hit
+    /// never skips a gate another device would judge.
+    device: ShaderDevice,
+}
+
+/// One linked allocation under one spelling and device:
+/// the identity bucket. The address alone is never
+/// proof; the entry's weak handle must still upgrade
+/// to the allocation the draw names.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct IdentityKey {
+    linked: usize,
+    spelling: Spelling,
+    device: ShaderDevice,
 }
 
 /// The module-words cache: one translation per program
@@ -777,9 +803,11 @@ struct CacheEntry {
 pub struct ModuleCache {
     entries: Vec<CacheEntry>,
     index: HashMap<CacheKey, Vec<usize>>,
+    by_identity: HashMap<IdentityKey, usize>,
     cap: usize,
     tick: u64,
     hits: u64,
+    identity_hits: u64,
     misses: u64,
     refusals: u64,
     evictions: u64,
@@ -814,9 +842,11 @@ impl ModuleCache {
         Self {
             entries: Vec::new(),
             index: HashMap::new(),
+            by_identity: HashMap::new(),
             cap,
             tick: 0,
             hits: 0,
+            identity_hits: 0,
             misses: 0,
             refusals: 0,
             evictions: 0,
@@ -833,6 +863,12 @@ impl ModuleCache {
 
     pub fn hits(&self) -> u64 {
         self.hits
+    }
+
+    /// Hits the linked allocation's identity proved
+    /// whole, with no source scan, hash or compare.
+    pub fn identity_hits(&self) -> u64 {
+        self.identity_hits
     }
 
     pub fn misses(&self) -> u64 {
@@ -860,6 +896,57 @@ impl ModuleCache {
         spelling: Spelling,
         device: ShaderDevice,
     ) -> Result<Arc<[u32]>, ShaderRefusal> {
+        self.words_inner(program, source, spelling, device, None)
+    }
+
+    /// The words for one linked program spelling. Where
+    /// an entry already translated this allocation's
+    /// source under this spelling and device, its weak
+    /// handle upgrading to the allocation named is the
+    /// whole proof: no gate scan, source hash or text
+    /// compare stands a draw. Anything else - a first
+    /// draw, another spelling or device, an evicted or
+    /// dead identity - takes the text path whole and
+    /// stands the identity on the entry it proves.
+    pub fn words_linked(
+        &mut self,
+        program: ProgramIdentity,
+        linked: &Arc<vitars_shader::LinkedProgram>,
+        spelling: Spelling,
+        device: ShaderDevice,
+    ) -> Result<Arc<[u32]>, ShaderRefusal> {
+        let key = IdentityKey {
+            linked: Arc::as_ptr(linked) as usize,
+            spelling,
+            device,
+        };
+        if let Some(&place) = self.by_identity.get(&key) {
+            let entry = &self.entries[place];
+            let proven = entry.key.program == program
+                && entry
+                    .linked
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|held| Arc::ptr_eq(&held, linked));
+            if proven {
+                self.tick += 1;
+                self.entries[place].last_used = self.tick;
+                self.hits += 1;
+                self.identity_hits += 1;
+                return Ok(self.entries[place].words.clone());
+            }
+        }
+        self.words_inner(program, &linked.wgsl, spelling, device, Some(linked))
+    }
+
+    fn words_inner(
+        &mut self,
+        program: ProgramIdentity,
+        source: &str,
+        spelling: Spelling,
+        device: ShaderDevice,
+        linked: Option<&Arc<vitars_shader::LinkedProgram>>,
+    ) -> Result<Arc<[u32]>, ShaderRefusal> {
         // The gates judge before the lookup: words cached
         // under one device must not bind on a device whose
         // f16 answer differs.
@@ -872,12 +959,15 @@ impl ModuleCache {
             source_hash: source_hash(source),
             spelling,
         };
-        if let Some(places) = self.index.get(&key) {
-            for &place in places {
+        if let Some(places) = self.index.get(&key).cloned() {
+            for place in places {
                 if &*self.entries[place].source == source {
                     self.tick += 1;
                     self.entries[place].last_used = self.tick;
                     self.hits += 1;
+                    if let Some(linked) = linked {
+                        self.stand_identity(place, linked, spelling, device);
+                    }
                     return Ok(self.entries[place].words.clone());
                 }
             }
@@ -901,8 +991,38 @@ impl ModuleCache {
             source: source.into(),
             words: words.clone(),
             last_used: self.tick,
+            linked: None,
+            device,
         });
+        if let Some(linked) = linked {
+            let place = self.entries.len() - 1;
+            self.stand_identity(place, linked, spelling, device);
+        }
         Ok(words)
+    }
+
+    /// Stand one entry under its linked allocation's
+    /// identity, beside its text key. One allocation
+    /// names one entry a spelling and device; a later
+    /// allocation at a reused address finds the weak
+    /// handle dead and proves by text instead.
+    fn stand_identity(
+        &mut self,
+        place: usize,
+        linked: &Arc<vitars_shader::LinkedProgram>,
+        spelling: Spelling,
+        device: ShaderDevice,
+    ) {
+        self.entries[place].linked = Some(Arc::downgrade(linked));
+        self.entries[place].device = device;
+        self.by_identity.insert(
+            IdentityKey {
+                linked: Arc::as_ptr(linked) as usize,
+                spelling,
+                device,
+            },
+            place,
+        );
     }
 
     /// Evict the coldest quarter where the cache stands
@@ -920,8 +1040,19 @@ impl ModuleCache {
         self.entries.drain(..evict);
         self.evictions += evict as u64;
         self.index.clear();
+        self.by_identity.clear();
         for (place, entry) in self.entries.iter().enumerate() {
             self.index.entry(entry.key).or_default().push(place);
+            if let Some(linked) = entry.linked.as_ref().and_then(Weak::upgrade) {
+                self.by_identity.insert(
+                    IdentityKey {
+                        linked: Arc::as_ptr(&linked) as usize,
+                        spelling: entry.key.spelling,
+                        device: entry.device,
+                    },
+                    place,
+                );
+            }
         }
     }
 }
@@ -1355,6 +1486,148 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_proves_a_linked_allocation_by_identity_whole() {
+        let vprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::vertex_program().into();
+        let fprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::colour_fragment().into();
+        let linked = vitars_shader::link_programs_memo_arc(
+            &vprog,
+            &fprog,
+            vitars_shader::LinkOptions::default(),
+        )
+        .expect("fixture links");
+        let program = ProgramIdentity {
+            vertex_hash: linked.vertex_hash,
+            fragment_hash: linked.fragment_hash,
+        };
+        let mut cache = ModuleCache::new();
+        let first = cache
+            .words_linked(program, &linked, spelling(), device())
+            .expect("first words");
+        assert_eq!((cache.misses(), cache.identity_hits()), (1, 0));
+        // The steady draw names the same allocation: the
+        // identity proves whole and the source stands
+        // unread, where the text path hashed and compared
+        // it whole a draw.
+        let again = cache
+            .words_linked(program, &linked, spelling(), device())
+            .expect("identity words");
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!((cache.hits(), cache.identity_hits()), (1, 1));
+        // Another spelling is another entry, standing its
+        // own identity beside the first.
+        cache
+            .words_linked(
+                program,
+                &linked,
+                Spelling {
+                    depth_clamp: DepthClamp::ShaderVertex,
+                    ..spelling()
+                },
+                device(),
+            )
+            .expect("fallback words");
+        assert_eq!(cache.len(), 2);
+        let hits = cache.identity_hits();
+        cache
+            .words_linked(
+                program,
+                &linked,
+                Spelling {
+                    depth_clamp: DepthClamp::ShaderVertex,
+                    ..spelling()
+                },
+                device(),
+            )
+            .expect("fallback identity words");
+        assert_eq!(cache.identity_hits(), hits + 1);
+        // Another device never rides the identity: the
+        // gate judges the text path whole, so an f16
+        // module cached under an f16 device refuses where
+        // the feature stands absent.
+        let mut f16 = (*linked).clone();
+        f16.wgsl = format!("enable f16;\n{}", linked.wgsl);
+        let f16 = Arc::new(f16);
+        cache
+            .words_linked(program, &f16, spelling(), device())
+            .expect("f16 words");
+        let hits = cache.identity_hits();
+        assert!(matches!(
+            cache.words_linked(
+                program,
+                &f16,
+                spelling(),
+                ShaderDevice {
+                    shader_float16: false,
+                    ..device()
+                },
+            ),
+            Err(ShaderRefusal::F16WithoutFeature)
+        ));
+        assert_eq!(cache.identity_hits(), hits, "no identity under another device");
+        // A dead identity claims nothing: the allocation
+        // dropped, a fresh one linked from the same blobs
+        // proves by text and stands its own identity,
+        // whatever address it reuses.
+        let mut cache = ModuleCache::new();
+        {
+            let held = Arc::new((*linked).clone());
+            cache
+                .words_linked(program, &held, spelling(), device())
+                .expect("held words");
+        }
+        let fresh = Arc::new((*linked).clone());
+        let hits = cache.identity_hits();
+        let words = cache
+            .words_linked(program, &fresh, spelling(), device())
+            .expect("fresh words");
+        assert_eq!(&*first, &*words, "text proof shares the entry words");
+        assert_eq!(cache.identity_hits(), hits, "dead identity never hits");
+        cache
+            .words_linked(program, &fresh, spelling(), device())
+            .expect("fresh identity words");
+        assert_eq!(cache.identity_hits(), hits + 1);
+        // Eviction renumbers the identity index whole: a
+        // surviving allocation still hits by identity and
+        // an evicted one retranslates by text.
+        let mut small = ModuleCache::with_cap(2);
+        let mut held = Vec::new();
+        for n in 0..3u64 {
+            let mut variant = (*linked).clone();
+            variant.wgsl = linked.wgsl.replace("vec4<f32>(1.0)", &format!("vec4<f32>({n}.0)"));
+            if variant.wgsl == linked.wgsl {
+                variant.wgsl = format!("// variant {n}\n{}", linked.wgsl);
+            }
+            let variant = Arc::new(variant);
+            small
+                .words_linked(
+                    ProgramIdentity {
+                        vertex_hash: n,
+                        fragment_hash: 0,
+                    },
+                    &variant,
+                    spelling(),
+                    device(),
+                )
+                .expect("variant words");
+            held.push(variant);
+        }
+        assert!(small.len() <= 2);
+        let hits = small.identity_hits();
+        small
+            .words_linked(
+                ProgramIdentity {
+                    vertex_hash: 2,
+                    fragment_hash: 0,
+                },
+                &held[2],
+                spelling(),
+                device(),
+            )
+            .expect("survivor identity words");
+        assert_eq!(small.identity_hits(), hits + 1, "survivor keeps its identity");
+    }
+
+    #[test]
     fn the_cache_evicts_the_coldest_quarter_at_its_cap() {
         let mut cache = ModuleCache::with_cap(8);
         let source = |n: u32| GUEST.replace("vec4<f32>(1.0)", &format!("vec4<f32>({n}.0)"));
@@ -1467,12 +1740,42 @@ mod tests {
                 translate_guest(GUEST, spelling(), device()).expect("retranslate"),
             );
         }
+        let retranslate = start.elapsed();
+        // The identity shape beside the text shape: the
+        // same allocation named a draw, no source scan,
+        // hash or compare.
+        let vprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::vertex_program().into();
+        let fprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::colour_fragment().into();
+        let linked = vitars_shader::link_programs_memo_arc(
+            &vprog,
+            &fprog,
+            vitars_shader::LinkOptions::default(),
+        )
+        .expect("fixture links");
+        let linked_program = ProgramIdentity {
+            vertex_hash: linked.vertex_hash,
+            fragment_hash: linked.fragment_hash,
+        };
+        cache
+            .words_linked(linked_program, &linked, spelling(), device())
+            .expect("seed identity");
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            std::hint::black_box(
+                cache
+                    .words_linked(linked_program, &linked, spelling(), device())
+                    .expect("identity hit"),
+            );
+        }
+        let identity = start.elapsed();
         eprintln!(
-            "module cache (synthetic): hit x{rounds} {hit:?}, \
-             retranslate x{rounds} {:?}",
-            start.elapsed()
+            "module cache (synthetic): text hit x{rounds} {hit:?}, \
+             identity hit x{rounds} {identity:?} (source {} bytes), \
+             retranslate x{rounds} {retranslate:?}",
+            linked.wgsl.len()
         );
-        assert_eq!(cache.hits(), rounds);
+        assert_eq!(cache.hits(), rounds * 2);
+        assert_eq!(cache.identity_hits(), rounds);
     }
 }
 

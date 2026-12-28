@@ -4396,3 +4396,51 @@ pin and Boost setup. Organisation: no new file,
 no file deleted; the old tree and wgpu deletion
 stay gated on phone proof, Dynarmic untouched.
 Swap gate: 0 pass, 8 partial, 2 blocked.
+
+The finish fence wait was probed whole before the next
+slice was chosen. On the four passes of 64 textured
+draws (21 chains, lavapipe only) the synchronous chain
+- its small final crossing by readback bytes, so the
+deferral gate refuses whole - stood record 518-549 ms
+and finish wait 186-190 beside gpu 182-186: the wait
+is the GPU work itself, drained at submission because
+the picture crosses by bytes. The same chain with a
+presentable final defers whole: held across a simulated
+15 ms guest frame the finish wait fell to 24.0 over 21
+chains beside gpu 209.9, so the deferred finish already
+stands at the latest safe point one flight allows -
+the rings, servings, descriptor bundles, graveyard and
+writeback harvest all return only behind that fence,
+and the next chain's planning cannot pass it without a
+second flight whole. What stood heavier in the steady
+deferred chain was the module words lookup: every draw
+scanned the linked source for the f16 gate, hashed its
+3.8 KB whole and compared the text whole on a hit,
+140-168 ms of hash alone over the bench's 20 steady
+chains beside the 24.0 wait. A draw now names its
+linked program allocation and the cache proves the
+entry by that allocation's identity, held weakly under
+the spelling and the device answers, so a steady draw
+pays no gate scan, hash or text compare; a first draw,
+another spelling or device, an evicted entry or a dead
+identity takes the text path whole and stands the
+identity on the entry it proves, and a reused address
+finds the weak handle dead and can never claim another
+program's words. The summary counts
+module_identity_hits beside module_hits. Fail-before:
+no identity stood and every one of the bench's 5375
+steady hits hashed and compared the source whole.
+After: module_identity_hits=5375 of 5375 hits, the
+synthetic cache bench pricing a text hit at 8.9-9.2 ms
+a 2000 against an identity hit at 1.34-1.36 on this
+host, pixels exact against the proven chain on
+lavapipe. Bench, lavapipe only, host load high and
+timings spread wide: the counts are the proof and the
+phone decides the felt gain. Full vitars-gpu suite 914
+passed, 93 ignored, baseline 913 and 93; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic pin
+and Boost setup. Organisation: no new file, no file
+deleted; the old tree and wgpu deletion stay gated on
+phone proof, Dynarmic untouched. Swap gate: 0 pass, 8
+partial, 2 blocked.
