@@ -1003,7 +1003,7 @@ impl Recorder {
                                 vk::ImageUsageFlags::TRANSFER_SRC
                             };
                         let (raw_image, raw_memory, raw_view) = self.guest_texture_image(
-                            plan.width,
+                            plan.raw_width(),
                             plan.height,
                             super::FORMAT,
                             raw_usage,
@@ -1105,7 +1105,7 @@ impl Recorder {
         if plan.injections.is_empty() {
             return Ok(None);
         }
-        let scratch_bytes = u64::from(plan.width) * u64::from(plan.height) * 4;
+        let scratch_bytes = u64::from(plan.raw_width()) * u64::from(plan.height) * 4;
         let scratch = self.take_host_buffer(
             scratch_bytes,
             vk::BufferUsageFlags::TRANSFER_DST
@@ -3266,14 +3266,14 @@ impl Recorder {
                                     &[vk::BufferImageCopy::default()
                                         .image_subresource(layers)
                                         .image_extent(vk::Extent3D {
-                                            width: texture_plan.width,
+                                            width: texture_plan.raw_width(),
                                             height: texture_plan.height,
                                             depth: 1,
                                         })],
                                 );
                             }
                             let mut written: Vec<(u32, u32, u32, u32)> = if staging.is_some() {
-                                vec![(0, 0, texture_plan.width, texture_plan.height)]
+                                vec![(0, 0, texture_plan.raw_width(), texture_plan.height)]
                             } else {
                                 Vec::new()
                             };
@@ -3369,7 +3369,7 @@ impl Recorder {
                                 self.record_guest_patch(
                                     copy_image,
                                     patch,
-                                    texture_plan.width,
+                                    texture_plan.raw_width(),
                                     texture_plan.height,
                                     &mut converted_depth,
                                 )?;
@@ -3412,7 +3412,7 @@ impl Recorder {
                                     layer_count: 1,
                                 })
                                 .image_extent(vk::Extent3D {
-                                    width: texture_plan.width,
+                                    width: texture_plan.raw_width(),
                                     height: texture_plan.height,
                                     depth: 1,
                                 })],

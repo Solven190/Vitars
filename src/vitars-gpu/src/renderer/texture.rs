@@ -127,14 +127,16 @@ pub fn upload_format(seam: TexelSeam, gamma: bool) -> UploadFormat {
         .expect("every seam and gamma ask has a row")
 }
 
-/// How a descriptor reads a retained surface's bytes
-/// where its texel stands the surface's own four bytes
-/// wide, so every descriptor texel names one surface
-/// texel whole and the overlay geometry stands
-/// unchanged. A narrower or wider texel shifts every
-/// later texel's bytes across surface texels and
-/// spells nothing here; a half-seam spelling waits on
-/// the guest shape carrying that seam at all.
+/// How a descriptor reads a retained surface's bytes:
+/// the four-byte spellings name one surface texel
+/// whole, and the plane spellings narrower than the
+/// surface texel - U8 and U16 - and the float lane
+/// F32/F32M decode the reconstructed byte rows at
+/// their own texel width, the reconstruction standing
+/// in four-byte words the conversion reads across.
+/// A wider texel or another narrow spelling shifts
+/// every later texel's bytes across surface texels
+/// and spells nothing here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RetainedSpelling {
     /// Four byte lanes routed whole by the selector,
@@ -175,18 +177,29 @@ pub fn retained_spelling(base_format: u32, swizzle: u32) -> Option<RetainedSpell
             base_format,
             selector,
         },
+        // The plane spellings at a colour base: U8,
+        // U16 and the float lane, one lane under its
+        // selector routing whole, decoding the
+        // reconstructed bytes at their own width.
+        0x00 | 0x09 | 0x12 | 0x13 => RetainedSpelling::Convert {
+            base_format,
+            selector,
+        },
         _ => return None,
     })
 }
 
 /// The conversion shader for one packed spelling: a
-/// fullscreen triangle loading each reconstructed
-/// texel's four guest bytes whole and writing the
-/// texel the descriptor declares, quantised to the
-/// byte as the guest decode spells it, so the UNORM
-/// store lands exact. The byte lanes recover from the
-/// normalised load scaled back and rounded, which is
-/// the byte the surface held.
+/// fullscreen triangle loading the reconstructed
+/// guest bytes whole - one four-byte word a texel at
+/// the surface's width, the word a narrower texel
+/// stands in where the plane spellings read across
+/// it - and writing the texel the descriptor
+/// declares, quantised to the byte as the guest
+/// decode spells it, so the UNORM store lands exact.
+/// The byte lanes recover from the normalised load
+/// scaled back and rounded, which is the byte the
+/// surface held; the float lane stands whole.
 pub fn retained_convert_wgsl(base_format: u32, selector: u32) -> String {
     let swizzle1 = |lane: &str| match selector {
         0 => format!("vec4<u32>({lane}, 0u, 0u, 255u)"),
@@ -240,6 +253,21 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32) -> String {
             };
             ("", decode)
         }
+        // U8: the byte the texel stands on in its
+        // reconstructed word, routed whole.
+        0x00 => (
+            "",
+            swizzle1("((w >> ((u32(pos.x) % 4u) * 8u)) & 0xffu)"),
+        ),
+        // U16: the halfword the texel stands on,
+        // quantised over its whole range as U16U16's
+        // lanes are.
+        0x09 => (
+            "",
+            swizzle1(
+                "((((w >> ((u32(pos.x) % 2u) * 16u)) & 0xffffu) * 255u + 32767u) / 65535u)",
+            ),
+        ),
         // U32: one lane over its whole range, rounded
         // half up on the fraction itself.
         _ => (
@@ -251,6 +279,29 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32) -> String {
             swizzle1("unorm32_byte(w)"),
         ),
     };
+    let raw_at = match base_format {
+        0x00 => "vec2<i32>(i32(pos.x) / 4, i32(pos.y))",
+        0x09 => "vec2<i32>(i32(pos.x) / 2, i32(pos.y))",
+        _ => "vec2<i32>(pos.xy)",
+    };
+    let returned = if matches!(base_format, 0x12 | 0x13) {
+        // The float lane whole, routed as the one-lane
+        // selector spells it; a word no float stands
+        // in lands as the attachment stores it.
+        let lane = "bitcast<f32>(w)";
+        match selector {
+            0 => format!("vec4<f32>({lane}, 0.0, 0.0, 1.0)"),
+            1 => format!("vec4<f32>({lane}, 0.0, 0.0, 0.0)"),
+            2 => format!("vec4<f32>({lane}, 1.0, 1.0, 1.0)"),
+            3 => format!("vec4<f32>({lane}, {lane}, {lane}, {lane})"),
+            4 => format!("vec4<f32>({lane}, {lane}, {lane}, 0.0)"),
+            5 => format!("vec4<f32>({lane}, {lane}, {lane}, 1.0)"),
+            6 => format!("vec4<f32>(0.0, 0.0, 0.0, {lane})"),
+            _ => format!("vec4<f32>(1.0, 1.0, 1.0, {lane})"),
+        }
+    } else {
+        format!("vec4<f32>({decode}) / 255.0")
+    };
     format!(
         "@group(0) @binding(0) var raw_src: texture_2d<f32>;\n\
          {helper}\
@@ -259,10 +310,10 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32) -> String {
          \x20   return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);\n\
          }}\n\
          @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
-         \x20   let c = textureLoad(raw_src, vec2<i32>(pos.xy), 0);\n\
+         \x20   let c = textureLoad(raw_src, {raw_at}, 0);\n\
          \x20   let g = vec4<u32>(floor(c * 255.0 + 0.5));\n\
          \x20   let w = g.x | (g.y << 8u) | (g.z << 16u) | (g.w << 24u);\n\
-         \x20   return vec4<f32>({decode}) / 255.0;\n\
+         \x20   return {returned};\n\
          }}\n"
     )
 }

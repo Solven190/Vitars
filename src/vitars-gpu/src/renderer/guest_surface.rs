@@ -135,6 +135,12 @@ pub(super) struct GuestSurfaceStore {
     sequence: u64,
     /// The chain recording now, counted at its open.
     chain: u64,
+    /// The plane ranges the passes recorded in the
+    /// chain recording now named, in pass order: a
+    /// descriptor meeting one inexactly refuses whole
+    /// named, stored or not, where a plane only an
+    /// earlier chain stored claims nothing inexact.
+    chain_planes: Vec<[(u32, u64); 2]>,
     /// Images a deferred chain's commit retired while
     /// its submission may still name them: out of the
     /// store at once, destroyed only at the finish
@@ -308,12 +314,22 @@ impl Recorder {
             .any(|held| held.overlaps_range(addr, bytes))
     }
 
-    /// Whether a guest range meets a standing plane's
-    /// own priced ranges, stride and all: the cheap
-    /// superset a mixed judgement prices before it
-    /// walks the writers whole.
+    /// Whether a guest range meets a plane written in
+    /// the chain recording now, at its own priced
+    /// ranges, stride and all: the cheap superset a
+    /// mixed judgement prices before it walks the
+    /// writers whole. A plane only an earlier chain
+    /// stored injects nothing into this chain's
+    /// reconstruction and claims nothing here.
     pub(crate) fn guest_range_meets_plane_ranges(&self, addr: u32, bytes: u64) -> bool {
-        self.guest_surfaces.depth.iter().any(|surface| {
+        self.guest_surfaces
+            .depth
+            .iter()
+            .filter(|surface| {
+                surface.written_chain == self.guest_surfaces.chain
+                    && self.guest_surfaces.chain != 0
+            })
+            .any(|surface| {
             surface.ranges.iter().any(|&(plane_addr, plane_bytes)| {
                 plane_addr != 0
                     && plane_bytes > 0
@@ -335,10 +351,12 @@ impl Recorder {
         &self,
         addr: u32,
         span: u64,
+        unwritten: bool,
     ) -> (Vec<ColourKey>, Vec<ByteWriter>) {
         let surfaces = self.guest_colour_meeting(
             1,
             u64::from(addr).saturating_add(span).saturating_sub(1),
+            unwritten,
         );
         let mut ordered: Vec<(u64, bool, ByteWriter)> = Vec::new();
         for (index, key) in surfaces.iter().enumerate() {
@@ -350,7 +368,10 @@ impl Recorder {
                 .map_or(0, |surface| surface.written);
             ordered.push((written, false, ByteWriter::Colour(index)));
         }
-        for surface in &self.guest_surfaces.depth {
+        for surface in self.guest_surfaces.depth.iter().filter(|surface| {
+            surface.written_chain == self.guest_surfaces.chain
+                && self.guest_surfaces.chain != 0
+        }) {
             ordered.push((
                 surface.written,
                 true,
@@ -463,6 +484,7 @@ impl Recorder {
     /// here, as the guest never stored them.
     pub(crate) fn begin_guest_chain_surfaces(&mut self) {
         self.guest_surfaces.chain += 1;
+        self.guest_surfaces.chain_planes.clear();
         self.discard_sampled_depth();
     }
 
@@ -497,22 +519,57 @@ impl Recorder {
     }
 
     /// The retained colour keys a guest range meets, in
-    /// record order: a texture naming one exact binds its
-    /// image, and one meeting a surface inexactly reads
-    /// pixels the captured bytes do not hold.
-    pub(crate) fn guest_colour_meeting(&self, addr: u32, bytes: u64) -> Vec<ColourKey> {
+    /// record order, that claim the descriptor: a
+    /// surface this chain wrote answers whatever guest
+    /// memory holds, and one only an earlier chain
+    /// stored answers where the guest bytes stand
+    /// unwritten, the captured bytes standing as a
+    /// recycled allocation's own where they do not. A
+    /// texture naming one exact binds its image, and
+    /// one meeting a surface inexactly reads pixels
+    /// the captured bytes do not hold.
+    pub(crate) fn guest_colour_meeting(
+        &self,
+        addr: u32,
+        bytes: u64,
+        unwritten: bool,
+    ) -> Vec<ColourKey> {
         if addr == 0 || bytes == 0 {
             return Vec::new();
         }
         self.guest_surfaces
             .colour
             .iter()
+            .filter(|surface| {
+                unwritten
+                    || (surface.written_chain == self.guest_surfaces.chain
+                        && self.guest_surfaces.chain != 0)
+            })
             .map(|surface| surface.key)
             .filter(|key| {
                 u64::from(addr) < u64::from(key.addr).saturating_add(key.bytes())
                     && u64::from(key.addr) < u64::from(addr).saturating_add(bytes)
             })
             .collect()
+    }
+
+    /// Whether a guest range meets a plane an earlier
+    /// pass in the chain recording now named, at the
+    /// ranges that pass priced: the claim an inexact
+    /// descriptor refuses under, stored or not. A
+    /// plane only an earlier chain stored stands in
+    /// no chain's list and claims nothing inexact.
+    pub(crate) fn guest_chain_plane_claim(&self, addr: u32, bytes: u64) -> bool {
+        addr != 0
+            && bytes > 0
+            && self.guest_surfaces.chain_planes.iter().any(|ranges| {
+                ranges.iter().any(|&(plane_addr, plane_bytes)| {
+                    plane_addr != 0
+                        && plane_bytes > 0
+                        && u64::from(addr) < u64::from(plane_addr).saturating_add(plane_bytes)
+                        && u64::from(plane_addr) < u64::from(addr).saturating_add(bytes)
+                })
+            })
     }
 
     /// The retained colour image and view one exact
@@ -1156,6 +1213,16 @@ impl Recorder {
     pub(super) fn commit_guest_surfaces(&mut self, plan: &GuestScenePlan, defer_retire: bool) {
         self.guest_surfaces.defer_retire = defer_retire;
         self.guest_surfaces.sequence += 1;
+        // The planes this pass named claim against a
+        // later descriptor in its chain, stored or
+        // not, depthless or not.
+        if plan
+            .plane_ranges
+            .iter()
+            .any(|&(addr, bytes)| addr != 0 && bytes > 0)
+        {
+            self.guest_surfaces.chain_planes.push(plan.plane_ranges);
+        }
         let sequence = self.guest_surfaces.sequence;
         // A sampled retained source stands in the
         // shader-read layout recording left it in, used

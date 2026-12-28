@@ -247,7 +247,8 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    half, pixel-exact against the proven \
                    chain, a window into a plane or an \
                    extent it does not stand at refusing \
-                   whole named, and a descriptor crossing \
+                   whole named at any pitch past the \
+                   tight row, a descriptor crossing \
                    from retained colour into an earlier \
                    plane injecting the plane bytes it \
                    crosses over the reconstruction at the \
@@ -257,7 +258,25 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    pitch and a tiled origin segment, \
                    pixel-exact against the proven chain, \
                    a multisampled plane crossing refusing \
-                   whole named, and a window of the pass's \
+                   whole named, a plane spelling at a \
+                   standing colour base decoding the \
+                   reconstructed bytes at its own width \
+                   over the overlay, grace row and mixed \
+                   plane tail, several planes meeting at \
+                   the base injecting in pass order, a \
+                   window into a plane an earlier pass in \
+                   its chain wrote - differing pitch, \
+                   grace row, depthless naming, gamma or \
+                   mip-chained - and a plane spelling away \
+                   from the base its tight rows touch \
+                   refusing Texture whole, a plane only an \
+                   earlier chain stored claiming nothing \
+                   inexact so the captured bytes upload at \
+                   any pitch, retained colour claiming \
+                   only this chain's write or the \
+                   unwritten witness, pixel-exact and \
+                   refusal-exact against the proven \
+                   chain, and a window of the pass's \
                    own target at its row pitch sampling \
                    the attachment as found under the \
                    reader or where nothing earlier \
@@ -299,7 +318,11 @@ pub const SWAP_GATES: &[SwapGate] = &[
                seed writer refusing where the proven chain \
                seeds over it, an overlay past the crop cap \
                refusing where the proven CPU seed spells it, \
-               and a raw grid blending over transparent texels \
+               a captured float upload over a committed \
+               plane, gamma and mip-chained overlay or \
+               upload, a narrow descriptor row or crop \
+               segment splitting a word, and a raw grid \
+               blending over transparent texels \
                landing at half alpha where the proven chain \
                lands opaque; the Android \
                frame loop wires the shape that stands behind the \

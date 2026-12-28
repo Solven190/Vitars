@@ -1535,12 +1535,36 @@ fn another_base_format_over_the_retained_surface_converts() {
         }
     }
 
-    // A texel width the surface's does not match - a
-    // one-byte, three-byte or eight-byte descriptor
-    // over the four-byte surface - still refuses whole
-    // named inexact, as does a half-seam spelling the
-    // guest shape does not carry yet.
-    for (base, width) in [(0x00u32, 32u32), (0x98, 8), (0x1c, 4)] {
+    // The one-byte plane spelling at the surface's
+    // base decodes its reconstructed bytes whole, as
+    // the depth-window slice spells it; a three-byte
+    // or eight-byte descriptor over the four-byte
+    // surface still refuses whole named inexact.
+    {
+        let mut sample = eligible(textured_draw(2, 0.0625, 0.0625));
+        {
+            let tex =
+                &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0]
+                    .tex;
+            tex.data_addr = 0x4000;
+            tex.width = 32;
+            tex.height = 4;
+            tex.row_bytes = 32;
+            tex.base_format = 0x00;
+            tex.guest_bytes_unwritten = true;
+            tex.rgba = Texels::ready(vec![255u8; 32 * 4 * 4]);
+        }
+        let chain = vec![
+            at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+            at_addr(scene(vec![sample]), 0x8000),
+        ];
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .expect("one-byte spelling at the base draws");
+        assert_same_targets(&ours, &proven, "one-byte spelling at the base");
+    }
+    for (base, width) in [(0x98u32, 8u32), (0x1c, 4)] {
         let mut sample = eligible(textured_draw(2, 0.0625, 0.0625));
         {
             let tex =

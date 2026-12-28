@@ -33,6 +33,7 @@ use super::super::msaa::{
 };
 use super::super::retained::{
     ColourKey, DepthKey, MIXED_PLANE_MAX_BYTES, MIXED_PLANE_MAX_SEGMENTS, PlaneWriter,
+    descriptor_bytes,
 };
 use super::super::state::{
     DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
@@ -166,6 +167,24 @@ pub struct GuestTexturePlan {
 }
 
 impl GuestTexturePlan {
+    /// The reconstructed rows' width in four-byte
+    /// words: the descriptor's tight row at its own
+    /// texel width, rounded up to whole words, where a
+    /// conversion decodes it; the descriptor width
+    /// itself where no conversion stands. Crops,
+    /// injections and the zero base all stand in this
+    /// word space, so a narrower descriptor texel
+    /// reads across the words its bytes lie in.
+    pub fn raw_width(&self) -> u32 {
+        match self.retained {
+            Some(RetainedSpelling::Convert { base_format, .. }) => {
+                let bpp = descriptor_bytes(base_format).unwrap_or(4) as u32;
+                self.width.saturating_mul(bpp).div_ceil(4).max(1)
+            }
+            _ => self.width,
+        }
+    }
+
     /// Every retained surface this texture reads, the
     /// exact source or each crop's surface in order.
     pub fn retained_keys(&self) -> impl Iterator<Item = ColourKey> + '_ {
@@ -378,6 +397,13 @@ pub struct GuestScenePlan {
     /// Single-sample only; a reader where this stands
     /// false takes the copy split instead.
     pub dest_input: bool,
+    /// The guest ranges this pass's depth and stencil
+    /// planes name, priced as the guest format lays
+    /// them out whether the pass stands depthless or
+    /// not: an earlier pass naming a plane claims it
+    /// against a later descriptor in the chain, stored
+    /// or not, as the proven chain claims it.
+    pub plane_ranges: [(u32, u64); 2],
     pub depth: Option<GuestDepthPlan>,
     /// The depth planes this pass owes guest memory,
     /// judged whole by the chain before recording
@@ -637,10 +663,26 @@ pub fn judge_guest_plan(
             .iter()
             .chain(&draw.vertex_textures)
         {
-            let wanted = u64::from(texture.width)
-                .checked_mul(u64::from(texture.height))
-                .and_then(|count| count.checked_mul(4));
-            let retained = texture.source.is_some() || !texture.crops.is_empty() || texture.depth.is_some();
+            // Captured texels stand at the descriptor
+            // extent; a retained zero base stands in
+            // reconstructed word rows at the raw width,
+            // narrower where the spelling's texel is.
+            let zero_base = texture.retained.is_some()
+                && texture.source.is_none()
+                && texture.depth.is_none()
+                && !texture.texels.is_empty()
+                && texture.texels.iter().all(|&byte| byte == 0);
+            let wanted = u64::from(if zero_base || !texture.crops.is_empty() {
+                texture.raw_width()
+            } else {
+                texture.width
+            })
+            .checked_mul(u64::from(texture.height))
+            .and_then(|count| count.checked_mul(4));
+            let retained = texture.source.is_some()
+                || !texture.crops.is_empty()
+                || texture.depth.is_some()
+                || zero_base;
             // A live self window stands alone whole: one
             // crop of this plan's own colour surface at
             // the texture's extent, single-sample, its
@@ -761,7 +803,7 @@ pub fn judge_guest_plan(
                         || crop
                             .dst_x
                             .checked_add(crop.width)
-                            .is_none_or(|end| end > texture.width)
+                            .is_none_or(|end| end > texture.raw_width())
                         || crop
                             .dst_y
                             .checked_add(crop.height)
@@ -769,7 +811,7 @@ pub fn judge_guest_plan(
                 })
                 || (!texture.crops.is_empty()
                     && texture.texels.is_empty()
-                    && !crops_cover(texture.width, texture.height, &texture.crops))
+                    && !crops_cover(texture.raw_width(), texture.height, &texture.crops))
                 // The injections stand over the crops'
                 // reconstruction alone, within the mixed
                 // plan's caps, each segment inside the
@@ -822,7 +864,7 @@ pub fn judge_guest_plan(
                                     len == 0
                                         || dst.checked_add(len).is_none_or(|end| {
                                             end as u64
-                                                > u64::from(texture.width)
+                                                > u64::from(texture.raw_width())
                                                     * u64::from(texture.height)
                                                     * 4
                                         })

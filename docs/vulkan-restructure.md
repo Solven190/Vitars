@@ -2930,3 +2930,83 @@ the tight-rows gate stood and the trailing judgement
 beside the skip judgement it completes. Speed gain
 zero on a phone until it runs there, download no.
 Swap gate: 0 pass, 8 partial, 2 blocked.
+
+The depth-window overlay now stands where the seed
+slices named it. Probing the proven chain first pinned
+the semantics whole: it does not draw a window into a
+retained depth plane. A descriptor meeting a plane an
+earlier pass in its chain wrote inexactly - a window
+inside the plane at its own pitch or a differing one,
+a smaller extent, the grace row past its end or its
+pitch padding, several planes meeting, a colour
+descriptor or a selector no plane spelling routes, a
+writer that never stored, wrote multisampled or tiled,
+the other guest plane formats, a depthless pass merely
+naming the plane, gamma or a mip chain over it -
+refuses whole under Texture, and the chain now claims
+each recorded pass's priced plane ranges for exactly
+that judgement, stored or not, an empty pass naming a
+plane claiming nothing. The exact shape converts at
+any pitch at or past its tight row, the pitch spelling
+nothing but the guest layout the converted image
+replaces, and under the tight row refuses the same.
+A plane-shaped descriptor is a colour sample only at
+a standing colour base: there the overlay and mixed
+reconstruction spell it in every plane spelling -
+X8U24 smaller than the surface and over its grace
+row, U16 and U8 decoding the reconstructed byte rows
+at their own texel width in four-byte word space,
+selectors routing the lane, the float lane whole -
+crossing into a plane tail injecting its bytes stored
+or retained for the reader alone, several planes
+meeting at the base at their own pitch injecting in
+pass order, the stencil tail under a packed spelling
+drawing and the depth and stencil tails one descriptor
+cannot cover refusing whole. Away from that base, a
+plane spelling whose tight rows touch standing colour
+refuses whole whatever wrote last and whether a plane
+still stands in the store. A plane only an earlier
+chain stored claims nothing inexact: a window over it
+samples the captured bytes, witness or none, a
+committed plane tail injects nothing into a later
+chain's crossing so its grace row stands transparent
+zero, and an ordinary pitched descriptor uploads its
+captured texels at whatever pitch it spells. Retained
+colour claims only where this chain wrote it or the
+guest bytes stand unwritten, so a committed surface
+answers the exact and windowed samples unwritten and
+the captured bytes stand written, colour and plane
+committed together answering by which wrote last.
+Pixel-exact on lavapipe against the proven chain for
+the exact pitch variants, every at-base spelling,
+grace row, crossing tail and several-plane meeting,
+and the committed-plane, witness and pitched-upload
+counterparts, and refusal-exact for the inexact
+windows, away-from-base spellings and uncovered
+tails, where this chain refused unnamed, drew the
+decoded colour away from the base, injected a
+committed tail or painted retained bytes without the
+witness before this slice. The divergences that
+remain named: a captured float upload over a
+committed plane and ordinary float textures, gamma
+and mip-chained overlay or upload, a narrow
+descriptor row or crop segment splitting a word, an
+overlay past the crop cap, the texel-unaligned seed,
+a pass whose draws all skip at an inexact address, a
+narrower-stride seed writer, and a raw grid blending
+over transparent texels landing at half alpha where
+the proven chain lands opaque. Full vitars-gpu suite
+860 passed, 87 ignored; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and Boost
+setup. Organisation: one new test file,
+`guest_depth_window_test.rs`, beside the seed and
+verdict tests it spells the family through, because
+the depth-window cases stand as their own family and
+no existing file held them; no file deleted, the
+claim judgement standing in the surface store, the
+raw word width on the texture plan, and the narrow
+and float decode in the conversion spelling beside
+the packed lanes it completes. Speed gain zero on a
+phone until it runs there, download no. Swap gate:
+0 pass, 8 partial, 2 blocked.
