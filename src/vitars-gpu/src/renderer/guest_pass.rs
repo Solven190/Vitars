@@ -733,7 +733,6 @@ pub fn judge_guest_plan(
         || plan.colour_key.width > max_image_dimension_2d
         || plan.colour_key.height > max_image_dimension_2d
         || (plan.raw && plan.samples == 1)
-        || (plan.raw && plan.colour_key.stride_px > plan.colour_key.width)
         || (plan.load_colour && !plan.retain_colour)
         || ((!plan.seed_crops.is_empty()
             || !plan.seed_bytes.is_empty()

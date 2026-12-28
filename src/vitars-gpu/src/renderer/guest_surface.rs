@@ -207,6 +207,13 @@ pub(super) struct GuestAttachments {
     pub(super) seed: Option<AuxDraw>,
     pub(super) seed_source: Option<(vk::Image, vk::ImageLayout)>,
     pub(super) expand: Option<AuxDraw>,
+    /// The raw grid resolving into the guest extent
+    /// where its bytes were named: the readback copies
+    /// the resolved picture whole, never the stored
+    /// grid, as the proven chain hands back. `None`
+    /// where no raw bytes stand.
+    pub(super) resolve_readback: Option<AuxDraw>,
+    pub(super) resolved_image: Option<vk::Image>,
     pub(super) depth_load_source: Option<(vk::Image, vk::ImageLayout)>,
     pub(super) depth_store_image: Option<vk::Image>,
     pub(super) depth_store_layout: vk::ImageLayout,
@@ -1159,11 +1166,13 @@ impl Recorder {
                 (None, None)
             };
 
-            // The auxiliary pool sizes whole: seed and
-            // colour expansion where they stand, beside a
-            // set a depth plane where a multisample
-            // writeback expands.
+            // The auxiliary pool sizes whole: seed,
+            // colour expansion and the raw resolved
+            // readback where they stand, beside a set a
+            // depth plane where a multisample writeback
+            // expands.
             let aux_sets = u32::from((plan.load_colour && plan.samples > 1) || plan.raw) * 2
+                + u32::from(plan.raw && readback)
                 + plan
                     .depth_writeback
                     .filter(|_| plan.samples > 1)
@@ -1230,6 +1239,52 @@ impl Recorder {
             if let Some(expand) = &expand {
                 framebuffers.push(expand.framebuffer);
             }
+            // A raw picture's named bytes are the
+            // resolved picture at the guest extent: a
+            // transient image in the kind's own format
+            // the grid averages into whole, gamma
+            // through its sRGB spelling so the copied
+            // bytes are the encoded picture the proven
+            // resolve hands back.
+            let (resolve_readback, resolved_image, picture) = if plan.raw && readback {
+                let image = self.guest_image(
+                    colour_format(plan.colour_kind),
+                    plan.width,
+                    plan.height,
+                    1,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                    vk::ImageAspectFlags::COLOR,
+                    matches!(
+                        plan.colour_kind,
+                        super::super::state::ColourKind::Unorm8
+                            | super::super::state::ColourKind::Srgb8
+                    ),
+                )?;
+                let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
+                let draw = self.prepare_aux(
+                    pool.expect("aux pool"),
+                    AuxKind::Resolve {
+                        colour: plan.colour_kind,
+                    },
+                    plan.samples,
+                    true,
+                    surface.image.view,
+                    image.view,
+                    plan.width,
+                    plan.height,
+                )?;
+                framebuffers.push(draw.framebuffer);
+                let named = (
+                    Some(draw),
+                    Some(image.image),
+                    (picture.0, plan.width, plan.height),
+                );
+                transient.push(image);
+                named
+            } else {
+                (None, None, picture)
+            };
 
             let readback = if readback && picture.0.is_some() {
                 Some(self.host_buffer(
@@ -1269,6 +1324,8 @@ impl Recorder {
                 seed,
                 seed_source,
                 expand,
+                resolve_readback,
+                resolved_image,
                 depth_load_source,
                 depth_store_image,
                 depth_store_layout,

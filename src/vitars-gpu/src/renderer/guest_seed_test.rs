@@ -18,6 +18,8 @@
 //! lavapipe. Skips where no Vulkan device opens, unless
 //! `VITARS_REQUIRE_VULKAN` requires one.
 
+use super::super::present::Scaling;
+use vitars_platform::knobs::PresentFilter;
 use super::*;
 use crate::vulkan::oracle_fixtures::{
     dest_fragment, draw, knob_read_lock, open_device, scene, vertices_at,
@@ -625,11 +627,11 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
     );
 
     // A raw grid at the raster stride under a later
-    // writer seeds whole: its pitch prices at the
+    // writer seeds whole: its pitch prices beside the
     // stored width, the seeded picture contracts per
-    // sample, and the stored grid stands beside the
-    // proven resolved picture texel for texel, each
-    // raster texel's samples alike.
+    // sample, and the byte-kind final presents its
+    // grid resolved whole, texel for texel against
+    // the proven resolved picture.
     let blue = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x1080);
     let mut raw_raster = sized(at_addr(scene(vec![blended(green)]), 0x1000), 4, 4, 4);
     {
@@ -653,24 +655,30 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
         .execute_chain(&chain, clear, 64)
         .expect("raw raster stride refounded draws");
     let proven_rgba = &proven.last().expect("proven final").rgba;
-    let ours_rgba = &ours.last().expect("refounded final").rgba;
+    let ours_final = ours.last().expect("refounded final");
     assert_eq!(proven_rgba.len(), 4 * 4 * 4, "raw resolved bytes");
-    assert_eq!(ours_rgba.len(), 8 * 8 * 4, "raw stored grid bytes");
-    for y in 0..4 {
-        for x in 0..4 {
-            let resolved = &proven_rgba[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4];
-            for sample_y in 0..2 {
-                for sample_x in 0..2 {
-                    let at = ((2 * y + sample_y) * 8 + 2 * x + sample_x) * 4;
-                    assert_eq!(
-                        &ours_rgba[at..at + 4],
-                        resolved,
-                        "raw raster stride texel {x},{y} sample {sample_x},{sample_y}"
-                    );
-                }
-            }
-        }
-    }
+    assert!(ours_final.rgba.is_empty(), "raw final bytes dropped");
+    let image = ours_final.final_image.expect("raw final presents");
+    assert_eq!(
+        (image.stored_width, image.stored_height, image.stride_px),
+        (8, 8, 4),
+        "raw stored grid beside its guest stride"
+    );
+    let presented = guest
+        .present_final_offscreen(
+            clear,
+            image,
+            (ours_final.width, ours_final.height),
+            Orientation::Identity,
+            Scaling::Fit,
+            PresentFilter::Nearest,
+        )
+        .expect("raw final presents");
+    assert_eq!(
+        presented.as_slice(),
+        &**proven_rgba,
+        "raw raster stride resolved picture"
+    );
 }
 
 #[test]

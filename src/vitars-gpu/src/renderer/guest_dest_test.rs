@@ -295,17 +295,16 @@ fn a_multisampled_destination_reader_copies_pixel_exact_against_the_proven() {
         "composed msaa copy picture stands yellow whole"
     );
 
-    // The raw grid through the copy: the stored picture
-    // stands at the grid extent, every sample texel the
-    // reader's yellow; the proven single-scene entry
-    // returns the raster extent instead, also yellow
-    // whole, so the extents are asserted apart.
+    // The raw grid through the copy: the named bytes
+    // are the resolved picture at the raster extent,
+    // every texel the reader's yellow, exact against
+    // the proven single-scene entry.
     let raw = at_addr(multisampled(over_red(dest_fragment()), false), 0x9000);
     let recorded = guest.execute_scene(&raw, clear).expect("raw copy records");
-    assert_eq!(recorded.len(), 16 * 8 * 4, "raw grid extent");
+    assert_eq!(recorded.len(), 8 * 4 * 4, "raw resolved extent");
     assert!(
         recorded.chunks_exact(4).all(|px| px == [255, 255, 0, 255]),
-        "raw grid stands yellow whole"
+        "raw resolved picture stands yellow whole"
     );
     assert!(
         proven_pixels(&device, &raw, clear)

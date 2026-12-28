@@ -534,18 +534,29 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    plans queueing no copy and a forced count held \
                    back by name, the wired Android loop landing \
                    them held and owed under the same fingerprint \
-                   guard; a tight plain raw final hands back \
-                   its final image and no bytes, its grid \
-                   resolving at present, and only an \
-                   unpresentable raw final keeps its stored \
-                   grid bytes; byte kinds read back four \
-                   bytes a texel and float and raw64 eight, \
-                   the alpha lane whole where the float \
-                   format stores none, exact against the \
-                   proven chain",
-        owed: "materialisation where the CPU must \
-               read a surface, and the remaining readback \
-               types past the spelled byte kinds",
+                   guard; a byte-kind raw final hands back \
+                   its final image and no bytes at any guest \
+                   stride, its grid resolving at present in \
+                   the kind's own spelling, gamma through \
+                   sRGB whole, and a float raw final or a \
+                   single raw scene hands back the resolved \
+                   picture bytes at the guest extent, never \
+                   the stored grid; a wider descriptor texel \
+                   reconstructs from a narrower retained \
+                   surface's guest bytes whole - the eight- \
+                   byte spellings over plain, packed, float \
+                   and alpha writers and a raw64 seed over \
+                   plain - where the proven chain \
+                   materialises the surface for the CPU, the \
+                   wrong seam refusing under Texture; byte \
+                   kinds read back four bytes a texel and \
+                   float and raw64 eight, the alpha lane \
+                   whole where the float format stores none, \
+                   exact against the proven chain",
+        owed: "the internal-resolution final's scaled \
+               readback and box resolve with its retained \
+               materialisation, and the surface-stats \
+               diagnostic's forced readback",
     },
     SwapGate {
         name: "graveyard, pools and drop",

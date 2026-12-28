@@ -113,7 +113,8 @@ fn retained_colour_composes_and_the_raw_grid_keeps_its_samples() {
 
     // The raw 4x grid: stored extent 16x8 at the stored
     // stride, each sample its own texel, composition
-    // keeping uncovered samples.
+    // keeping uncovered samples; the named bytes are
+    // the resolved picture at the raster extent.
     let mut first = at_addr(scene(strip([1.0, 0.0, 0.0, 1.0], true)), 0x3000);
     {
         let target = first.target.as_mut().expect("target");
@@ -124,11 +125,11 @@ fn retained_colour_composes_and_the_raw_grid_keeps_its_samples() {
     let pixels = guest
         .execute_scene(&first, [0.0, 0.0, 0.0, 1.0])
         .expect("raw first");
-    assert_eq!(pixels.len(), 16 * 8 * 4, "raw grid extent");
-    assert_eq!(pixel(&pixels, 16, 0, 0), RED);
-    assert_eq!(pixel(&pixels, 16, 7, 0), RED);
-    assert_eq!(pixel(&pixels, 16, 8, 0), BLACK);
-    assert_eq!(pixel(&pixels, 16, 15, 7), BLACK);
+    assert_eq!(pixels.len(), 8 * 4 * 4, "raw resolved extent");
+    assert_eq!(pixel(&pixels, 8, 0, 0), RED);
+    assert_eq!(pixel(&pixels, 8, 3, 0), RED);
+    assert_eq!(pixel(&pixels, 8, 4, 0), BLACK);
+    assert_eq!(pixel(&pixels, 8, 7, 3), BLACK);
     let mut second = at_addr(scene(strip([0.0, 1.0, 0.0, 1.0], false)), 0x3000);
     {
         let target = second.target.as_mut().expect("target");
@@ -139,11 +140,11 @@ fn retained_colour_composes_and_the_raw_grid_keeps_its_samples() {
     let pixels = guest
         .execute_scene(&second, [0.0, 0.0, 1.0, 1.0])
         .expect("raw composed");
-    assert_eq!(pixel(&pixels, 16, 0, 0), RED, "raw samples kept");
-    assert_eq!(pixel(&pixels, 16, 15, 0), GREEN);
+    assert_eq!(pixel(&pixels, 8, 0, 0), RED, "raw samples kept");
+    assert_eq!(pixel(&pixels, 8, 7, 0), GREEN);
     assert!(
         !pixels.chunks_exact(4).any(|texel| texel == BLUE),
-        "no clear texel in the composed grid"
+        "no clear texel in the composed picture"
     );
     eprintln!("{}", guest.summary());
 }

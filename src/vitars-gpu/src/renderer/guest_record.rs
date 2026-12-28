@@ -5380,6 +5380,32 @@ impl Recorder {
                     );
                     self.record_aux(self.render, expand);
                 }
+                // The named raw bytes resolve whole: the
+                // stored grid averages into the guest
+                // extent in the kind's own spelling, and
+                // the copy below reads that picture, never
+                // the grid. The grid returns to its
+                // resting layout beside it.
+                if let Some(resolve) = &attachments.resolve_readback {
+                    self.device.cmd_pipeline_barrier(
+                        self.render,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[colour_barrier(
+                            attachments
+                                .picture_image
+                                .expect("resolved readback stands colour"),
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        )
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    );
+                    self.record_aux(self.render, resolve);
+                }
                 // The named depth planes copy out whole
                 // in this submission, harvesting at the
                 // finish; the attachment returns to its
@@ -5442,6 +5468,36 @@ impl Recorder {
                 // or presented in place from there where
                 // they were not.
                 if let Some(picture_image) = attachments.picture_image {
+                    let resolved = attachments.resolve_readback.is_some();
+                    self.device.cmd_pipeline_barrier(
+                        self.render,
+                        if resolved {
+                            vk::PipelineStageFlags::FRAGMENT_SHADER
+                        } else {
+                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        },
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[colour_barrier(
+                            picture_image,
+                            if resolved {
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                            } else {
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                            },
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        )
+                        .src_access_mask(if resolved {
+                            vk::AccessFlags::SHADER_READ
+                        } else {
+                            vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        })
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
+                    );
+                }
+                if let Some(resolved_image) = attachments.resolved_image {
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -5450,7 +5506,7 @@ impl Recorder {
                         &[],
                         &[],
                         &[colour_barrier(
-                            picture_image,
+                            resolved_image,
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         )
@@ -5458,9 +5514,10 @@ impl Recorder {
                         .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
                     );
                 }
-                if let (Some(picture_image), Some((readback, _))) =
-                    (attachments.picture_image, attachments.readback)
-                {
+                if let (Some(picture_image), Some((readback, _))) = (
+                    attachments.resolved_image.or(attachments.picture_image),
+                    attachments.readback,
+                ) {
                     self.device.cmd_copy_image_to_buffer(
                         self.render,
                         picture_image,

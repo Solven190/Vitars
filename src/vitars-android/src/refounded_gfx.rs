@@ -10,12 +10,14 @@
 //! fresh guest frame draws whole on the refounded
 //! recorder or not at all: an eligible chain's final
 //! image presents in place from its retained GPU
-//! image, a raw final grid resolving on the GPU at
-//! present, its small targets write back to guest
-//! memory, and a refused chain, an unpresentable raw
-//! final and every CPU or software picture present
-//! through the same swapchain quad. A deferrable chain
-//! holds across the guest's next frame: its predicted final image
+//! image, a byte-kind raw final grid resolving on
+//! the GPU at present whatever stride it names, a
+//! float raw final handing back its resolved bytes
+//! whole, its small targets write back to guest
+//! memory, and a refused chain and every CPU or
+//! software picture present through the same
+//! swapchain quad. A deferrable chain holds across
+//! the guest's next frame: its predicted final image
 //! presents queued behind it, and the next present
 //! head finishes it - fence drain, fingerprint-guarded
 //! colour and depth writebacks landing one frame late,
@@ -43,7 +45,6 @@ use vitars_gpu::renderer::present::{
 use vitars_gpu::renderer::recorder::RecorderError;
 use vitars_native::{GeneralRenderer, apply_rtt_writebacks};
 use vitars_platform::gpu::RenderScene;
-use vitars_platform::knobs::MsaaMode;
 
 use crate::gfx::{
     FramePath, HeldWritebacks, OwedDepthWriteback, OwedWriteback, Scaling,
@@ -397,25 +398,6 @@ impl RefoundedGfx {
         let Some(recorder) = self.recorder.as_mut() else {
             return Err("refounded renderer was released".to_string());
         };
-        if final_raw_grid(&render_scenes) {
-            // A raw final grid that cannot present in
-            // place - a format, gamma or stride the
-            // resolved present does not spell: invalidate
-            // what the software writer redraws over and
-            // present its whole picture through the quad
-            // instead. A tight plain raw final records
-            // and resolves on the GPU at present.
-            recorder
-                .invalidate_scenes(&render_scenes)
-                .map_err(|why| format!("refounded invalidate failed: {why:?}"))?;
-            self.note_refusal(
-                "raw-final-grid",
-                "final target stores a raw multisample grid",
-            );
-            self.last_image = None;
-            self.last_picture = Some(render_gxm_frame(scenes, display));
-            return Ok(());
-        }
         let outcome = recorder.submit_chain(
             &render_scenes,
             clear_colour(),
@@ -752,40 +734,6 @@ impl Drop for RefoundedGfx {
     fn drop(&mut self) {
         self.release();
     }
-}
-
-/// Whether the chain's final drawn pass stores a raw
-/// multisample grid the resolved present cannot spell:
-/// a tight plain grid resolves on the GPU at present
-/// and records, any other raw final software-renders
-/// the frame whole instead. Anti-aliasing off
-/// rasterises one sample, so under it the surface is
-/// the resolved image and the chain records.
-fn final_raw_grid(scenes: &[RenderScene]) -> bool {
-    if vitars_platform::knobs::msaa_mode() == MsaaMode::Off {
-        return false;
-    }
-    scenes
-        .iter()
-        .rev()
-        .find(|scene| {
-            scene.draws.iter().any(|draw| {
-                draw.gxp
-                    .as_ref()
-                    .is_none_or(|gxp| gxp.index_count != 0)
-            })
-        })
-        .and_then(|scene| scene.target.as_ref())
-        .is_some_and(|target| {
-            let scale_x = match target.multisample {
-                1 | 2 => 2,
-                _ => return false,
-            };
-            !target.msaa_downscale
-                && !(target.format == 0
-                    && !target.gamma
-                    && target.stride_px == target.width.saturating_mul(scale_x))
-        })
 }
 
 /// The drawn targets to put back into guest memory, as

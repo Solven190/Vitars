@@ -297,16 +297,19 @@ impl GuestFinalImage {
 /// back: the guest colour address and extent it wrote,
 /// with tight-row bytes only where the CPU needs them -
 /// the latest pass at an address small enough for a
-/// writeback, and a raw final pass's stored grid where
-/// it cannot present in place - and empty where the
-/// picture stayed in its retained GPU image. A raw
-/// multisample target's bytes are its stored sample
-/// grid at the grid extent, never writeback bytes for
-/// that grid and never the resolved picture a presenter
-/// reads; a raw final that presents in place hands
-/// back its final image instead, whose grid resolves
-/// on the GPU at present. A plain final pass hands
-/// back its final GPU image instead of bytes, as the
+/// writeback, and a raw final pass's resolved picture
+/// where it cannot present in place - and empty where
+/// the picture stayed in its retained GPU image. A raw
+/// multisample target never writes back; where its
+/// bytes stand they are the resolved picture at the
+/// guest extent, as the proven chain hands back, never
+/// the stored sample grid. A byte-kind raw final
+/// presents in place instead, its grid resolving on
+/// the GPU at present whatever guest stride it names;
+/// a float raw final keeps its resolved bytes, whose
+/// lanes no present quad spells exact. A plain final
+/// pass hands back its final GPU image instead of
+/// bytes, as the
 /// proven chain does, and no readback stands behind
 /// it, unless a small writeback names the final
 /// target, where its bytes stand and no final image
@@ -1130,12 +1133,11 @@ fn overlay_segments(
         }
         let geometry = SurfaceGeometry::new(*key)?;
         // A descriptor texel wider than the surface's
-        // own names bytes past the seam the proven
-        // reconstruction paints; no spelling here
-        // serves it whole, so it refuses inexact.
-        if desc_bpp > 4 && desc_bpp > geometry.guest_bpp {
-            return None;
-        }
+        // own stands whole here: the segments paint
+        // guest bytes, not texels, so the wider texel
+        // reconstructs from the narrower surface's
+        // bytes exactly as the proven CPU
+        // materialisation reconstructs it.
         // Each descriptor row meets the tight rows it
         // overlaps in guest order; a narrow row stands
         // closer than its word row, so consecutive rows
@@ -1906,12 +1908,13 @@ impl GuestRecorder {
             });
             // A presentable final presents its retained
             // picture in place whatever guest pitch its
-            // key
-            // spells, the picture standing tight; a raw
-            // final presents its stored grid resolved on
-            // the GPU, so its stride names the grid width
-            // tight, as retention keys it. Any other final
-            // keeps its bytes.
+            // key spells, the picture standing tight; a
+            // byte-kind raw final presents its stored
+            // grid resolved on the GPU at any guest
+            // stride, the grid standing at its stored
+            // extent beside the stride the guest named.
+            // A float raw final keeps its resolved
+            // bytes. Any other final keeps its bytes.
             let grid = target.map(|target| {
                 TargetGrid {
                     width: target.width,
@@ -1948,7 +1951,9 @@ impl GuestRecorder {
                     target.data_addr != 0
                         && kind != ColourKind::Raw64
                         && self.recorder.colour_sampled_at(kind, 1)
-                        && grid.is_some_and(|grid| !raw_grid || target.stride_px == grid.0)
+                        && grid.is_some()
+                        && (!raw_grid
+                            || matches!(kind, ColourKind::Unorm8 | ColourKind::Srgb8))
                 });
             // A small final a writeback could name - the
             // target whole, or the region its last draw
@@ -2658,9 +2663,9 @@ impl GuestRecorder {
         // stride names less than a row - prices the guest
         // byte space alone: the seed descriptor's rows,
         // invalidation, the window overlay, as the proven
-        // chain prices it. A raw grid's pitch stands at
-        // its stored width whole or refuses below, as
-        // the proven chain refuses it.
+        // chain prices it. A raw grid's pitch may stand
+        // past its stored width whole, as the proven
+        // chain prices it.
         let grid = TargetGrid {
             width,
             height,
@@ -2857,19 +2862,6 @@ impl GuestRecorder {
                 }
                 load_colour = true;
             }
-        }
-        if retain_colour && raw && stride_px > colour_key.width {
-            return Err(if in_chain {
-                GuestError::Refused {
-                    reason: IneligibleReason::ChainShape,
-                    detail: format!(
-                        "raw grid stride {} over its stored width {}",
-                        stride_px, colour_key.width
-                    ),
-                }
-            } else {
-                unsupported("raw grid stride over its stored width")
-            });
         }
         if seed_refuses(raw, load_colour, || self.recorder.sample_rate_shading()) {
             return Err(GuestError::Refused {
@@ -3834,9 +3826,7 @@ impl GuestRecorder {
         // retained surface any other way, a plane byte no
         // mixed plan spells, or this scene's own target,
         // reads pixels no upload spells and refuses whole
-        // named rather than guessing: another texel width
-        // over a retained surface and the self-window
-        // serving are later slices; a differing pitch
+        // named rather than guessing: a differing pitch
         // whose rows stand whole inside the surfaces
         // copies its
         // row segments out of them, and a descriptor
@@ -3872,6 +3862,30 @@ impl GuestRecorder {
             // substitution is the chain's judgement.
             Vec::new()
         };
+        // The seam the descriptor decoded onto must
+        // spell its base format over a retained
+        // surface: the half lanes on the half seam,
+        // the float pair on its own seam at selector
+        // zero, a wide spelling on either seam it
+        // carries, and every other spelling on the
+        // byte seam, as the proven chain judges it
+        // before any reconstruction stands.
+        let seam_supported = match tex.base_format {
+            0x1b => tex.texel == TexelSeam::Rgba16Float,
+            0x1e => {
+                tex.texel == TexelSeam::Rg32Float && (tex.swizzle >> 12) & 0x7 == 0
+            }
+            base if vitars_platform::gpu::wide_base_format(base) => {
+                matches!(tex.texel, TexelSeam::Rgba8 | TexelSeam::Rgba16Float)
+            }
+            _ => tex.texel == TexelSeam::Rgba8,
+        };
+        if !meeting.is_empty() && spelling.is_some() && !seam_supported {
+            return Err(plane_refusal(
+                IneligibleReason::Texture,
+                "texture seam does not spell its base format over a retained surface",
+            ));
+        }
         // A descriptor at the surface's own texel width
         // reads the retained bytes whole: the four-byte
         // spellings bind or copy the texels with their
@@ -3879,8 +3893,8 @@ impl GuestRecorder {
         // the packed spellings copy the reconstruction
         // and decode it per texel, an exact surface
         // included, since no view binds packed lanes.
-        // Another texel width spells nothing here and
-        // the meeting below refuses it inexact.
+        // A wider descriptor texel reconstructs from
+        // the surface's guest bytes whole below.
         let routed = matches!(spelling, Some(RetainedSpelling::Routed(_)));
         // An exact surface binds in place only at one
         // level, through the sRGB view where gamma
@@ -4067,12 +4081,7 @@ impl GuestRecorder {
         // instead, byte-shifted as guest memory lies;
         // one touching tight rows any other way makes
         // it unspellable whole, never half-copied.
-        let crops = if meeting.is_empty()
-            || spelling.is_none()
-            || meeting
-                .iter()
-                .any(|key| desc_bpp > 4 && desc_bpp > guest_bytes_per_pixel(key.format).unwrap_or(4))
-        {
+        let crops = if meeting.is_empty() || spelling.is_none() {
             None
         } else if exact.is_some_and(|key| key != own) && meeting.len() == 1 && injections.is_empty()
         {

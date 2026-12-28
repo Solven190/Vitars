@@ -45,7 +45,9 @@ pub(super) enum AuxKind {
     Expand {
         colour: ColourKind,
     },
-    Resolve,
+    Resolve {
+        colour: ColourKind,
+    },
     Convert {
         base_format: u32,
         selector: u32,
@@ -144,10 +146,14 @@ impl Recorder {
             return Ok(held.pass);
         }
         // A wide conversion decodes into the float
-        // image whole; every other auxiliary pass
-        // writes the plain byte spelling.
+        // image whole; seed, expansion and resolve
+        // write their colour kind's own spelling, and
+        // every other auxiliary pass the plain byte
+        // spelling.
         let format = match kind {
-            AuxKind::Seed { colour, .. } | AuxKind::Expand { colour } => colour_format(colour),
+            AuxKind::Seed { colour, .. }
+            | AuxKind::Expand { colour }
+            | AuxKind::Resolve { colour } => colour_format(colour),
             AuxKind::Convert {
                 float_output: true, ..
             } => vk::Format::R16G16B16A16_SFLOAT,
@@ -204,7 +210,7 @@ impl Recorder {
         let wgsl = match kind {
             AuxKind::Seed { colour, alpha_fix } => contract_wgsl(samples, raw, colour, alpha_fix),
             AuxKind::Expand { .. } => expand_wgsl(samples),
-            AuxKind::Resolve => resolve_wgsl(samples),
+            AuxKind::Resolve { .. } => resolve_wgsl(samples),
             AuxKind::Convert {
                 base_format,
                 selector,
@@ -220,7 +226,7 @@ impl Recorder {
         let spelling = match kind {
             AuxKind::Seed { .. } => contract_spelling(samples, raw),
             AuxKind::Expand { .. }
-            | AuxKind::Resolve
+            | AuxKind::Resolve { .. }
             | AuxKind::Convert { .. }
             | AuxKind::DepthConvert { .. } => expand_spelling(),
         };
@@ -399,7 +405,7 @@ impl Recorder {
         let pass_samples = match kind {
             AuxKind::Seed { .. } => samples,
             AuxKind::Expand { .. }
-            | AuxKind::Resolve
+            | AuxKind::Resolve { .. }
             | AuxKind::Convert { .. }
             | AuxKind::DepthConvert { .. } => 1,
         };

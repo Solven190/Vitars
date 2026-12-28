@@ -113,11 +113,11 @@ fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], wha
             // place the final image names the stored
             // grid and the resolved picture and no bytes
             // stand behind it, the resolved pixels
-            // comparing where the shape presents them;
-            // where it cannot, the stored grid bytes
-            // stand alone against the proven resolved
-            // picture, so the byte counts name the two
-            // extents instead of matching.
+            // comparing where the shape presents them,
+            // the guest stride standing beside the grid
+            // extent whatever pitch it names; where it
+            // cannot, the resolved picture bytes stand
+            // exact against the proven chain's.
             match ours.final_image {
                 Some(image) => {
                     assert_eq!(
@@ -126,8 +126,8 @@ fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], wha
                         "{what} raw resolved extent"
                     );
                     assert_eq!(
-                        image.stored_width, ours.stride_px,
-                        "{what} raw stored extent"
+                        image.stride_px, ours.stride_px,
+                        "{what} raw guest stride"
                     );
                     assert!(image.stored_width > image.width, "{what} raw grid columns");
                     assert!(image.stored_height >= image.height, "{what} raw grid rows");
@@ -135,13 +135,9 @@ fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], wha
                 }
                 None => {
                     assert_eq!(
-                        proven.rgba.len(),
-                        (ours.width * ours.height * 4) as usize,
-                        "{what} proven resolved picture"
-                    );
-                    assert!(
-                        ours.rgba.len() > proven.rgba.len(),
-                        "{what} stored grid bytes"
+                        ours.rgba.as_slice(),
+                        &*proven.rgba,
+                        "{what} resolved picture bytes"
                     );
                 }
             }
@@ -1735,13 +1731,11 @@ fn another_base_format_over_the_retained_surface_converts() {
             at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
             at_addr(scene(vec![sample]), 0x8000),
         ];
-        let refused = guest
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
             .execute_chain(&chain, clear, 64)
-            .expect_err("a wider descriptor texel refuses whole");
-        assert!(
-            format!("{refused:?}").contains("texture meets a retained surface inexactly"),
-            "refusal names the inexact meeting: {refused:?}"
-        );
+            .expect("a wider descriptor texel reconstructs whole");
+        assert_same_targets(&ours, &proven, "a wider descriptor texel");
     }
 }
 
@@ -4065,5 +4059,258 @@ fn non_plain_retained_interactions() {
         }
         let chain = vec![colour, plane, at_addr(scene(vec![sample]), 0x8000)];
         report(what, &chain);
+    }
+}
+
+/// A descriptor texel wider than the retained surface's
+/// own: the proven chain materialises the surface on
+/// the CPU and reconstructs the descriptor's guest
+/// bytes from it, so an eight-byte descriptor over a
+/// plain, packed, float or alpha picture draws exact,
+/// each base format through its own seam. A wrong seam
+/// refuses under the proven family whole, and a raw64
+/// seed over a plain writer stands as the proven chain
+/// does.
+#[test]
+fn wider_descriptor_reconstructs_retained_bytes() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let report = |what: &str, chain: &[RenderScene]| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = proven_chain(&mut renderer, &device, chain, clear, 64);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let ours = guest.execute_chain(chain, clear, 64);
+        match (proven, ours) {
+            (GxmChainOutcome::Drawn(proven), Ok(ours)) => {
+                assert_same_targets(&ours, &proven, what);
+            }
+            (GxmChainOutcome::Ineligible(reason), Err(why)) => {
+                let GuestError::Refused { reason: ours, .. } = why else {
+                    panic!("{what}: ours refused {why:?}, proven {}", reason.as_str());
+                };
+                assert_eq!(ours, reason, "{what} refusal family");
+            }
+            (GxmChainOutcome::Drawn(_), Err(why)) => {
+                panic!("{what}: proven drawn, ours refused {why:?}");
+            }
+            (GxmChainOutcome::Ineligible(reason), Ok(_)) => {
+                panic!("{what}: proven refused {}, ours drawn", reason.as_str());
+            }
+        }
+    };
+    let writer = |format: u32| {
+        let mut shape = at_addr(
+            scene(vec![eligible(draw([0.25, 0.5, 0.75, 1.0]))]),
+            0x4000,
+        );
+        shape.target.as_mut().expect("target").format = format;
+        shape
+    };
+    let reader = |base: u32, seam: vitars_platform::gpu::TexelSeam, width: u32| {
+        let mut sample = eligible(textured_draw(2, 0.125, 0.125));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = width;
+        tex.height = 4;
+        tex.row_bytes = width * 8;
+        tex.base_format = base;
+        tex.texel = seam;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![9u8; width as usize * 4 * seam.bytes_per_texel()]);
+        at_addr(scene(vec![sample]), 0x8000)
+    };
+    use vitars_platform::gpu::TexelSeam;
+    for (what, format, base, seam, width) in [
+        ("plain under f16f16f16f16", 0, 0x1b, TexelSeam::Rgba16Float, 4),
+        ("plain under u16x4", 0, 0x1c, TexelSeam::Rgba8, 4),
+        ("plain under s16x4", 0, 0x1d, TexelSeam::Rgba16Float, 4),
+        ("plain under f32f32", 0, 0x1e, TexelSeam::Rg32Float, 4),
+        ("plain under u32x2", 0, 0x1f, TexelSeam::Rgba8, 4),
+        ("packed under u16x4", 0x3000_0000, 0x1c, TexelSeam::Rgba8, 2),
+        ("float under u16x4", 0x2100_0000, 0x1c, TexelSeam::Rgba8, 4),
+        ("alpha under u16x4", 0x8090_0000, 0x1c, TexelSeam::Rgba8, 1),
+    ] {
+        report(what, &[writer(format), reader(base, seam, width)]);
+    }
+    // The seam the descriptor does not declare refuses
+    // whole under the proven family, never decoding the
+    // reconstructed bytes through the wrong lanes.
+    report(
+        "f16f16f16f16 through the byte seam",
+        &[writer(0), reader(0x1b, TexelSeam::Rgba8, 4)],
+    );
+    report(
+        "f32f32 through the byte seam",
+        &[writer(0), reader(0x1e, TexelSeam::Rgba8, 4)],
+    );
+    // A raw64 seed over a plain writer: the seed
+    // descriptor's texel is eight bytes over the
+    // writer's four, the same wider reconstruction.
+    let mut seed = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 0.5]))]), 0x4000);
+    {
+        let target = seed.target.as_mut().expect("target");
+        target.width = 4;
+        target.height = 4;
+        target.stride_px = 4;
+        target.format = 0x0100_0000;
+    }
+    report("raw64 seed over plain writer", &[writer(0), seed]);
+}
+
+/// A raw multisample final by kind and stride: the
+/// proven chain hands back the resolved picture bytes
+/// whole - byte kinds four bytes a texel, float eight
+/// with the alpha lane whole where none is stored -
+/// and never a final image. A byte-kind grid may
+/// present in place instead only where its resolved
+/// pixels stand exact against those bytes, gamma
+/// included; a float grid keeps its resolved bytes.
+/// A stride past the stored grid width draws whole,
+/// and a wide-stride grid still samples and composes
+/// exact in the passes after it. A single raw scene
+/// returns the same resolved bytes.
+#[test]
+fn raw_final_resolves_exact_by_kind_and_stride() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let edge = || {
+        let mut shape = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+        shape.gxp.as_mut().expect("gxp").vertices = vertices_at(
+            [[-1.0, -1.0, 0.0, 1.0], [0.13, -1.0, 0.0, 1.0], [-1.0, 1.0, 0.0, 1.0]],
+            [1.0, 0.0, 0.0, 1.0],
+        )
+        .into();
+        shape
+    };
+    let raw = |format: u32, gamma: bool, stride: u32, draws: Vec<GxmDraw>| {
+        let mut shape = at_addr(scene(draws), 0x4000);
+        let target = shape.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = stride;
+        target.format = format;
+        target.gamma = gamma;
+        shape
+    };
+    for (what, format, gamma, stride) in [
+        ("raw plain tight", 0, false, 16),
+        ("raw plain wide stride", 0, false, 32),
+        ("raw gamma tight", 0, true, 16),
+        ("raw gamma wide stride", 0, true, 32),
+        ("raw packed tight", 0x3000_0000, false, 16),
+        ("raw packed wide stride", 0x3000_0000, false, 32),
+        ("raw alpha tight", 0x8090_0000, false, 16),
+        ("raw alpha wide stride", 0x8090_0000, false, 32),
+        ("raw u8 tight", 0x8080_0000, false, 16),
+        ("raw float tight", 0x2100_0000, false, 16),
+        ("raw float wide stride", 0x2100_0000, false, 32),
+    ] {
+        let chain = vec![raw(format, gamma, stride, vec![edge()])];
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        assert_eq!(ours.len(), 1, "{what} target count");
+        assert!(ours[0].raw_msaa, "{what} raw grid stands");
+        assert_eq!(ours[0].stride_px, stride, "{what} stride named");
+        match ours[0].final_image {
+            Some(_) => {
+                assert!(ours[0].rgba.is_empty(), "{what} bytes dropped");
+                let presented = final_pixels(&mut guest, &ours[0]);
+                assert_eq!(
+                    presented.as_slice(),
+                    &*proven[0].rgba,
+                    "{what} presented pixels exact"
+                );
+            }
+            None => {
+                assert_eq!(
+                    ours[0].rgba.as_slice(),
+                    &*proven[0].rgba,
+                    "{what} resolved bytes exact"
+                );
+            }
+        }
+    }
+    // A wide-stride grid samples exact at its stored
+    // extent and composes over itself in the next pass.
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 16;
+        tex.height = 8;
+        tex.row_bytes = 128;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([9, 9, 9, 255].repeat(16 * 8));
+    }
+    for (what, chain) in [
+        (
+            "wide raw grid sampled exact",
+            vec![
+                raw(0, false, 32, vec![edge()]),
+                at_addr(scene(vec![sample]), 0x8000),
+            ],
+        ),
+        (
+            "wide raw grid composes",
+            vec![
+                raw(0, false, 32, vec![edge()]),
+                raw(0, false, 32, vec![blended([0.0, 0.0, 1.0, 0.5])]),
+            ],
+        ),
+    ] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = proven_chain(&mut renderer, &device, &chain, clear, 64);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let ours = guest.execute_chain(&chain, clear, 64);
+        match (proven, ours) {
+            (GxmChainOutcome::Drawn(proven), Ok(ours)) => {
+                assert_same_targets(&ours, &proven, what);
+            }
+            (GxmChainOutcome::Ineligible(reason), Err(why)) => {
+                let GuestError::Refused { reason: ours, .. } = why else {
+                    panic!("{what}: ours refused {why:?}, proven {}", reason.as_str());
+                };
+                assert_eq!(ours, reason, "{what} refusal family");
+            }
+            (GxmChainOutcome::Drawn(_), Err(why)) => {
+                panic!("{what}: proven drawn, ours refused {why:?}");
+            }
+            (GxmChainOutcome::Ineligible(reason), Ok(_)) => {
+                panic!("{what}: proven refused {}, ours drawn", reason.as_str());
+            }
+        }
+    }
+    // A single raw scene returns the resolved picture
+    // bytes whole, gamma and float included.
+    for (what, format, gamma, stride) in [
+        ("single raw plain wide", 0, false, 32),
+        ("single raw gamma", 0, true, 16),
+        ("single raw float", 0x2100_0000, false, 16),
+    ] {
+        let shape = raw(format, gamma, stride, vec![edge()]);
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = match renderer
+            .draw_scene(&device, &shape, clear)
+            .expect("proven scene")
+        {
+            crate::vulkan::GxmSceneOutcome::Drawn(bytes) => bytes,
+            crate::vulkan::GxmSceneOutcome::Ineligible(reason) => {
+                panic!("{what}: proven refused {}", reason.as_str())
+            }
+        };
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let ours = guest
+            .execute_scene(&shape, clear)
+            .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        assert_eq!(ours, proven, "{what} resolved bytes exact");
     }
 }

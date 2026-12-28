@@ -403,7 +403,7 @@ pub(crate) fn colour_decode_wgsl(spec: ColourConvertSpec) -> String {
                 [
                     &lane("w16"),
                     &lane("(w32 >> 16u)"),
-                    &lane("w32hi"),
+                    &lane("(w32hi & 0xffffu)"),
                     &lane("(w32hi >> 16u)"),
                 ],
                 ts,

@@ -3562,3 +3562,46 @@ and the stated claim in extraction beside the depth
 hand-off it mirrors; no file deleted. Speed gain zero
 on a phone until it runs there, download no. Swap
 gate: 0 pass, 8 partial, 2 blocked.
+
+CPU materialisation and the remaining readback types
+now spell whole where a surface must be read. A wider
+descriptor texel reconstructs from a narrower retained
+surface's guest bytes whole: the eight-byte spellings
+over plain, packed, float and alpha writers and a raw64
+seed over plain draw pixel-exact against the proven
+chain, where the proven chain materialises the surface
+for the CPU, and the seam a descriptor declares must
+spell its base format over a retained surface, the
+wrong seam refusing under Texture. The probe found the
+proven guest decode's third U16 lane unmasked, its
+value overflowing whole where the second word stood;
+the lane masks now, as the CPU decode always spelled
+it. A raw multisample final resolves exact by kind and
+stride: a byte-kind final presents in place at any
+guest stride, gamma resolving through its sRGB
+spelling whole, packed, alpha and single-lane kinds
+beside plain, and a float raw final or a single raw
+scene hands back the resolved picture bytes at the
+guest extent, never the stored grid, the wide-stride
+grid sampling and composing exact beside them. The
+Android loop no longer software-renders a raw final
+whole. Pixel-exact and refusal-exact on lavapipe
+against the proven chain and scene entry for every
+shape spelled. What remains named: extraction's
+resource memory and format-feature bounds, destination
+format features, memory-window overlap and packing,
+chain composition, an unstated depth hand-off or device
+past the floors, the detail word against the proven
+log, the internal-resolution final's scaled readback
+and box resolve with its retained materialisation, and
+the surface-stats diagnostic's forced readback. Full
+vitars-gpu suite 883 passed, 87 ignored; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic pin
+and Boost setup. Organisation: no new file, the wider
+reconstruction standing in the overlay judgement it
+generalises, the resolved readback beside the expansion
+it follows, and the Android raw-final guard deleted
+whole; no file deleted. Speed gain zero on a phone
+until it runs there, download no. Swap gate: 0 pass,
+8 partial, 2 blocked.

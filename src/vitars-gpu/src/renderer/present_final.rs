@@ -27,22 +27,29 @@ use ash::vk;
 
 use super::super::present::{PresentPlan, PresentRefusal};
 use super::super::retained::ColourKey;
+use super::super::state::ColourKind;
 use super::guest_surface_aux::{AuxDraw, AuxKind};
-use super::{Recorder, RecorderError, colour_range};
+use super::{Recorder, RecorderError, colour_format, colour_range};
 
 /// The resolved picture a raw final presents through:
 /// one retained image at the picture extent with its
 /// framebuffer and descriptor set, recreated only
-/// where that extent or the grid's sample count
-/// changes, after the present fence. Its contents are
-/// rewritten whole by every raw present, so no
-/// identity stands behind it.
+/// where that extent, the grid's sample count or the
+/// colour kind changes, after the present fence. Its
+/// contents are rewritten whole by every raw present,
+/// so no identity stands behind it. A gamma picture
+/// resolves through its sRGB view, averaging the
+/// grid's decoded samples and encoding whole, and
+/// presents through the plain view beside it, so the
+/// stored bytes reach the quad undecoded.
 pub(super) struct PresentResolved {
     extent: (u32, u32),
     samples: u32,
+    kind: ColourKind,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    attach_view: Option<vk::ImageView>,
     framebuffer: vk::Framebuffer,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
@@ -116,13 +123,14 @@ impl Recorder {
                 return Err(RecorderError::PresentRefused(PresentRefusal::PictureShape));
             }
         };
-        let pass = self.aux_pass(AuxKind::Resolve, 1)?;
-        let at = self.aux_pipeline(AuxKind::Resolve, samples, true, pass)?;
+        let kind = key.kind();
+        let pass = self.aux_pass(AuxKind::Resolve { colour: kind }, 1)?;
+        let at = self.aux_pipeline(AuxKind::Resolve { colour: kind }, samples, true, pass)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)
         };
-        self.ensure_present_resolved(picture, samples, pass, set_layout)?;
+        self.ensure_present_resolved(picture, samples, kind, pass, set_layout)?;
         let resolved = self.present_resolved.as_ref().expect("ensured");
         let image_info = [vk::DescriptorImageInfo::default()
             .image_view(view)
@@ -163,14 +171,13 @@ impl Recorder {
         &mut self,
         extent: (u32, u32),
         samples: u32,
+        kind: ColourKind,
         pass: vk::RenderPass,
         set_layout: vk::DescriptorSetLayout,
     ) -> Result<(), RecorderError> {
-        if self
-            .present_resolved
-            .as_ref()
-            .is_some_and(|resolved| resolved.extent == extent && resolved.samples == samples)
-        {
+        if self.present_resolved.as_ref().is_some_and(|resolved| {
+            resolved.extent == extent && resolved.samples == samples && resolved.kind == kind
+        }) {
             return Ok(());
         }
         // The replacement stands whole before the old
@@ -181,7 +188,12 @@ impl Recorder {
                 self.device.create_image(
                     &vk::ImageCreateInfo::default()
                         .image_type(vk::ImageType::TYPE_2D)
-                        .format(vk::Format::R8G8B8A8_UNORM)
+                        .format(colour_format(kind))
+                        .flags(if kind == ColourKind::Srgb8 {
+                            vk::ImageCreateFlags::MUTABLE_FORMAT
+                        } else {
+                            vk::ImageCreateFlags::empty()
+                        })
                         .extent(vk::Extent3D {
                             width: extent.0,
                             height: extent.1,
@@ -218,21 +230,33 @@ impl Recorder {
                 return Err(why.into());
             }
             let built = (|| -> Result<PresentResolved, RecorderError> {
-                let view = unsafe {
+                let make_view = |format: vk::Format| unsafe {
                     self.device.create_image_view(
                         &vk::ImageViewCreateInfo::default()
                             .image(image)
                             .view_type(vk::ImageViewType::TYPE_2D)
-                            .format(vk::Format::R8G8B8A8_UNORM)
+                            .format(format)
                             .subresource_range(colour_range()),
                         None,
                     )
-                }?;
+                };
+                let attach = make_view(colour_format(kind))?;
+                let (view, attach_view) = if kind == ColourKind::Srgb8 {
+                    match make_view(vk::Format::R8G8B8A8_UNORM) {
+                        Ok(view) => (view, Some(attach)),
+                        Err(why) => {
+                            unsafe { self.device.destroy_image_view(attach, None) };
+                            return Err(why.into());
+                        }
+                    }
+                } else {
+                    (attach, None)
+                };
                 let framebuffer = match unsafe {
                     self.device.create_framebuffer(
                         &vk::FramebufferCreateInfo::default()
                             .render_pass(pass)
-                            .attachments(&[view])
+                            .attachments(&[attach])
                             .width(extent.0)
                             .height(extent.1)
                             .layers(1),
@@ -241,7 +265,12 @@ impl Recorder {
                 } {
                     Ok(framebuffer) => framebuffer,
                     Err(why) => {
-                        unsafe { self.device.destroy_image_view(view, None) };
+                        unsafe {
+                            self.device.destroy_image_view(view, None);
+                            if let Some(attach_view) = attach_view {
+                                self.device.destroy_image_view(attach_view, None);
+                            }
+                        }
                         return Err(why.into());
                     }
                 };
@@ -261,6 +290,9 @@ impl Recorder {
                         unsafe {
                             self.device.destroy_framebuffer(framebuffer, None);
                             self.device.destroy_image_view(view, None);
+                            if let Some(attach_view) = attach_view {
+                                self.device.destroy_image_view(attach_view, None);
+                            }
                         }
                         return Err(why.into());
                     }
@@ -278,6 +310,9 @@ impl Recorder {
                             self.device.destroy_descriptor_pool(pool, None);
                             self.device.destroy_framebuffer(framebuffer, None);
                             self.device.destroy_image_view(view, None);
+                            if let Some(attach_view) = attach_view {
+                                self.device.destroy_image_view(attach_view, None);
+                            }
                         }
                         return Err(why.into());
                     }
@@ -285,9 +320,11 @@ impl Recorder {
                 Ok(PresentResolved {
                     extent,
                     samples,
+                    kind,
                     image,
                     memory,
                     view,
+                    attach_view,
                     framebuffer,
                     pool,
                     set,
@@ -314,6 +351,9 @@ impl Recorder {
                 self.device.destroy_descriptor_pool(resolved.pool, None);
                 self.device.destroy_framebuffer(resolved.framebuffer, None);
                 self.device.destroy_image_view(resolved.view, None);
+                if let Some(attach_view) = resolved.attach_view {
+                    self.device.destroy_image_view(attach_view, None);
+                }
                 self.device.destroy_image(resolved.image, None);
                 self.device.free_memory(resolved.memory, None);
             }
