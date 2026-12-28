@@ -11,8 +11,9 @@
 //! spells; a required seed no spelling serves exact
 //! refuses whole under ChainShape, a surface an
 //! earlier chain left standing is no seed writer, and
-//! an empty pass between drawn passes skips exact
-//! whatever surface it names.
+//! a pass whose draws all skip records its start where
+//! a later pass reads its surface and skips exact
+//! where nothing does.
 //! Compared byte for byte against the proven chain on
 //! lavapipe. Skips where no Vulkan device opens, unless
 //! `VITARS_REQUIRE_VULKAN` requires one.
@@ -839,40 +840,162 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
         );
     }
 
-    // The named divergence, pinned by shape: a pass
-    // whose draws all skip at an inexact address a
-    // later pass composes over draws its clear on the
-    // proven chain and refuses whole here, where only
-    // the truly empty pass skips exact. It paints no
-    // bytes neither renderer spells.
-    let mut no_effective = at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x1010);
-    no_effective.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
-    let chain = vec![
-        red.clone(),
-        no_effective,
-        at_addr(scene(vec![blended(green)]), 0x1000),
-    ];
-    let mut renderer = GxmSceneRenderer::new(&device);
-    assert!(
-        matches!(
+    // A pass whose draws all skip records its start
+    // where a later pass reads its surface - the seed
+    // over the writer under it, the exact load, or the
+    // clear its address spells - and skips exact where
+    // nothing reads it, at whatever address it stands.
+    // Zero indices, a partial primitive and a clip-all
+    // draw skip alike; a depth load alone stands with
+    // the clear, a depth store refuses whole, and a
+    // start no seed spells refuses at the seed.
+    let skipping = |addr: u32| {
+        let mut shape =
+            at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), addr);
+        shape.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
+        shape
+    };
+    let mut partial = skipping(0x1010);
+    partial.draws[0].gxp.as_mut().expect("gxp").index_count = 2;
+    let mut clipped =
+        at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x1010);
+    clipped.draws[0].region_clip.mode = RegionClip::ALL;
+    let mut depth_load = skipping(0x1010);
+    depth_load.depth_addr = 0x9000;
+    depth_load.zls_control = 0x2;
+    let mut msaa_skip = skipping(0x1010);
+    {
+        let target = msaa_skip.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    for (what, chain) in [
+        (
+            "skip offset read",
+            vec![
+                red.clone(),
+                skipping(0x1010),
+                at_addr(scene(vec![blended(green)]), 0x1000),
+            ],
+        ),
+        (
+            "skip exact read",
+            vec![
+                red.clone(),
+                skipping(0x1000),
+                at_addr(scene(vec![blended(green)]), 0x1000),
+            ],
+        ),
+        (
+            "skip exact clear read",
+            vec![
+                skipping(0x1000),
+                at_addr(scene(vec![blended(green)]), 0x1000),
+            ],
+        ),
+        (
+            "partial primitive offset read",
+            vec![
+                red.clone(),
+                partial,
+                at_addr(scene(vec![blended(green)]), 0x1000),
+            ],
+        ),
+        (
+            "clip-all offset read",
+            vec![
+                red.clone(),
+                clipped,
+                at_addr(scene(vec![blended(green)]), 0x1000),
+            ],
+        ),
+        (
+            "skip depth load read",
+            vec![
+                red.clone(),
+                depth_load,
+                at_addr(scene(vec![blended(green)]), 0x1000),
+            ],
+        ),
+        (
+            "skip msaa read",
+            vec![
+                red.clone(),
+                msaa_skip,
+                at_addr(scene(vec![blended(green)]), 0x1000),
+            ],
+        ),
+        (
+            "skip offset unread",
+            vec![
+                red.clone(),
+                skipping(0x1010),
+                at_addr(
+                    scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]),
+                    0x8000,
+                ),
+            ],
+        ),
+    ] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        assert_same_chain(&mut guest, &mut renderer, &device, &chain, clear, what);
+    }
+    let mut depth_store = skipping(0x1010);
+    depth_store.depth_addr = 0x9000;
+    depth_store.zls_control = 0x4;
+    let mut raw_skip = skipping(0x1010);
+    {
+        let target = raw_skip.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+    }
+    for (what, chain) in [
+        (
+            "skip offset seed short",
+            vec![
+                skipping(0x1010),
+                at_addr(scene(vec![blended(green)]), 0x1000),
+            ],
+        ),
+        (
+            "skip depth store read",
+            vec![
+                red.clone(),
+                depth_store,
+                at_addr(scene(vec![blended(green)]), 0x1000),
+            ],
+        ),
+        (
+            "skip raw seed short",
+            vec![
+                red.clone(),
+                raw_skip,
+                at_addr(scene(vec![blended(green)]), 0x1000),
+            ],
+        ),
+    ] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        assert_eq!(
             renderer
                 .draw_chain(&device, &chain, clear, 64)
                 .expect("proven chain"),
-            GxmChainOutcome::Drawn(_)
-        ),
-        "no effective draw offset pass proven draws"
-    );
-    let mut guest = GuestRecorder::open().expect("guest opens");
-    assert!(
-        matches!(
-            guest.execute_chain(&chain, clear, 64),
-            Err(GuestError::Refused {
-                reason: IneligibleReason::ChainShape,
-                ..
-            })
-        ),
-        "no effective draw offset pass refounded refuses ChainShape named"
-    );
+            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+            "{what} proven family"
+        );
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        assert!(
+            matches!(
+                guest.execute_chain(&chain, clear, 64),
+                Err(GuestError::Refused {
+                    reason: IneligibleReason::ChainShape,
+                    ..
+                })
+            ),
+            "{what} refounded family"
+        );
+    }
 
     // A raw grid at the raster stride over the
     // exact-extent writer alone covers short at its

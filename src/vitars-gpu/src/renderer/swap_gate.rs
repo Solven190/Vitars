@@ -98,11 +98,9 @@ pub const SWAP_GATES: &[SwapGate] = &[
         owed: "the five families have no single-scene shape, extraction \
                still leaves link, depth load, clip fixup, declared \
                sampler units, linked attribute locations and device \
-               limits undecided on guest descriptors, a repeated clip \
-               assignment refuses here where the proven fixup wraps \
-               the first, and a pass whose draws all skip at an \
-               inexact address refuses whole where the proven chain \
-               draws its clear",
+               limits undecided on guest descriptors, and a repeated \
+               clip assignment refuses here where the proven fixup \
+               wraps the first",
     },
     SwapGate {
         name: "pixel dual-run on spelled shapes",
@@ -370,18 +368,41 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    a diagonal past the grace refusing \
                    Texture on both, pixel-exact and \
                    refusal-exact against the proven \
+                   chain, and every pass's disposition \
+                   whole as the proven chain judges it: \
+                   a pass whose draws all skip records \
+                   its seed, exact load or clear where a \
+                   later pass composes over or samples \
+                   its surface and skips exact where \
+                   nothing reads it, a pass drawing into \
+                   no named surface skips where it \
+                   stores nothing a later pass reads, a \
+                   depth store or later depth sample on \
+                   a skipping pass refuses ChainShape \
+                   whole, and a new surface at the \
+                   presented address clears to the chain \
+                   clear wherever it stands so a blend \
+                   over it lands opaque single-sample \
+                   and raw-grid alike, and a cube claim \
+                   priced over the descriptor's whole \
+                   guest span - a writer, plane or own \
+                   target over a later face or pitch \
+                   padding refusing Texture whole, past \
+                   the span and one flat replicated face \
+                   drawing exact, a writer an earlier \
+                   chain committed claiming only the \
+                   unwritten witness - pixel-exact and \
+                   refusal-exact against the proven \
                    chain",
-        owed: "the rest of the guest shape: a pass \
-               whose draws all skip at an inexact address \
-               refusing whole where the proven chain draws its \
-               clear, a cube \
-               claim past its first face's priced span, and a raw grid \
-               blending over transparent texels \
-               landing at half alpha where the proven chain \
-               lands opaque; the Android \
-               frame loop wires the shape that stands behind the \
-               knob alone, holding a deferrable chain across the \
-               guest frame",
+        owed: "the rest of the guest shape: a depth-only \
+               pass refusing named where the proven chain draws \
+               it, a non-plain target format or gamma refusing \
+               named, and a cube claim over a compressed or \
+               mip-chained descriptor, a superseded surface, or \
+               a retained surface in a single scene uncompared; \
+               the Android frame loop wires the shape that \
+               stands behind the knob alone, holding a \
+               deferrable chain across the guest frame",
     },
     SwapGate {
         name: "present",

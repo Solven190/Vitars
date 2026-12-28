@@ -531,18 +531,23 @@ fn depth_only_extent(scene: &RenderScene) -> Option<(u32, u32)> {
 /// assembly there is not extraction's to guess, and
 /// planning refuses it by name. Without a stated extent
 /// only a clip-all draw rasterises nothing.
-fn draw_rasterises(draw: &GxmDraw, extent: Option<(u32, u32)>) -> bool {
+pub(super) fn draw_effective(draw: &GxmDraw) -> bool {
     let count = draw
         .gxp
         .as_ref()
         .map_or(draw.index_count, |gxp| gxp.index_count);
-    if count == 0 {
-        return false;
-    }
-    if let Some(gxp) = draw.gxp.as_ref()
-        && let Some(multiple) = primitive_multiple(gxp.primitive)
-        && count - count % multiple == 0
-    {
+    count != 0
+        && !draw.gxp.as_ref().is_some_and(|gxp| {
+            primitive_multiple(gxp.primitive)
+                .is_some_and(|multiple| count - count % multiple == 0)
+        })
+}
+
+pub(super) fn draw_rasterises(
+    draw: &GxmDraw,
+    extent: Option<(u32, u32)>,
+) -> bool {
+    if !draw_effective(draw) {
         return false;
     }
     match extent {

@@ -625,7 +625,7 @@ pub fn judge_guest_plan(
         || (plan.raw && plan.colour_key.stride_px > plan.colour_key.width)
         || (plan.load_colour && !plan.retain_colour)
         || ((!plan.seed_crops.is_empty() || !plan.seed_bytes.is_empty() || plan.seed_zero)
-            && (!plan.load_colour || !plan.retain_colour || plan.draws.is_empty()))
+            && (!plan.load_colour || !plan.retain_colour))
         || (plan.seed_zero && plan.seed_crops.is_empty() && plan.seed_bytes.is_empty())
         || (!plan.seed_crops.is_empty() && !plan.seed_bytes.is_empty())
         || plan.seed_crops.len() > MAX_TEXTURE_CROPS
@@ -680,7 +680,7 @@ pub fn judge_guest_plan(
                 || plan.raw
                 || !plan.retain_colour
                 || !plan.draws.iter().any(|draw| draw.needs_dest)))
-        || (plan.draws.is_empty() && (plan.load_colour || plan.retain_colour || plan.dest_input))
+        || (plan.draws.is_empty() && plan.dest_input)
     {
         return Err(PlanRefusal::GuestShape);
     }
@@ -699,7 +699,6 @@ pub fn judge_guest_plan(
             || depth.store.is_some_and(|key| !key_spells(key))
             || (depth.load_served && depth.load.is_none())
             || (depth.sample_store && depth.store.is_none())
-            || (plan.draws.is_empty() && (depth.load.is_some() || depth.store.is_some()))
         {
             return Err(PlanRefusal::GuestShape);
         }

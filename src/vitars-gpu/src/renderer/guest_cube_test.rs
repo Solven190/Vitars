@@ -371,6 +371,174 @@ fn cube_shapes_no_spelling_serves_refuse_whole() {
         tex.rgba = Texels::ready([255, 0, 255, 255].repeat(96));
     }
     refuse_scene(&mut guest, &device, &scene(vec![own]), "own-target cube");
+
+    // The claim prices the cube whole: a writer over a
+    // later face or the pitch padding alone, a depth
+    // plane over a later face, the reader's own target
+    // standing in a later face, and a plain sampler
+    // naming six faces each refuse whole, where a
+    // writer past the priced span and one flat face
+    // replicated over the cube draw exact. A writer an
+    // earlier chain committed claims the cube only
+    // where the descriptor names its bytes unwritten.
+    let writer_at = |addr: u32, width: u32, height: u32| {
+        let mut shape = scene(vec![eligible(draw([0.5, 0.25, 0.125, 1.0]))]);
+        let target = shape.target.as_mut().expect("target");
+        target.data_addr = addr;
+        target.width = width;
+        target.height = height;
+        target.stride_px = width;
+        shape
+    };
+    let cube_reader = |row_bytes: u32, faces: u32, target_addr: u32| {
+        let mut reader = eligible(cube_draw([1.0, 0.0, 0.0]));
+        {
+            let tex = tex_mut(&mut reader);
+            tex.data_addr = 0x1000;
+            tex.width = 4;
+            tex.height = 4;
+            tex.faces = faces;
+            tex.row_bytes = row_bytes;
+            tex.base_format = 0x0c;
+            tex.guest_bytes_unwritten = true;
+            tex.rgba =
+                Texels::ready([255, 0, 255, 255].repeat(16 * faces as usize));
+        }
+        let mut shape = scene(vec![reader]);
+        shape.target.as_mut().expect("target").data_addr = target_addr;
+        shape
+    };
+    let mut plane_writer = writer_at(0x8000, 8, 4);
+    plane_writer.depth_addr = 0x1100;
+    plane_writer.zls_control = 0x0004_4000 | 0x4;
+    let mut plain_reader = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let tex = tex_mut(&mut plain_reader);
+        tex.data_addr = 0x1000;
+        tex.width = 4;
+        tex.height = 4;
+        tex.faces = 6;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 0, 255, 255].repeat(96));
+    }
+    let mut plain_scene = scene(vec![plain_reader]);
+    plain_scene.target.as_mut().expect("target").data_addr = 0x3000;
+    for (what, chain) in [
+        (
+            "writer second face",
+            vec![writer_at(0x1080, 8, 4), cube_reader(32, 6, 0x3000)],
+        ),
+        (
+            "writer last face",
+            vec![writer_at(0x1280, 8, 4), cube_reader(32, 6, 0x3000)],
+        ),
+        (
+            "plane second face",
+            vec![plane_writer, cube_reader(32, 6, 0x3000)],
+        ),
+        (
+            "plain sampler six faces",
+            vec![writer_at(0x1080, 8, 4), plain_scene],
+        ),
+        (
+            "writer face padding",
+            vec![writer_at(0x1010, 4, 1), cube_reader(64, 6, 0x3000)],
+        ),
+        (
+            "writer later face padding",
+            vec![writer_at(0x1110, 4, 1), cube_reader(64, 6, 0x3000)],
+        ),
+        (
+            "flat replicate padding",
+            vec![writer_at(0x1010, 4, 1), cube_reader(64, 1, 0x3000)],
+        ),
+    ] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        match renderer.draw_chain(&device, &chain, CLEAR, 64).expect("proven") {
+            GxmChainOutcome::Ineligible(reason) => {
+                assert_eq!(reason, IneligibleReason::Texture, "{what} proven")
+            }
+            GxmChainOutcome::Drawn(_) => panic!("{what} proven drew"),
+        }
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        match guest.execute_chain(&chain, CLEAR, 64) {
+            Err(GuestError::Refused { reason, .. }) => {
+                assert_eq!(reason, IneligibleReason::Texture, "{what} refounded")
+            }
+            other => panic!("{what} stands: {other:?}"),
+        }
+    }
+    for (what, shape) in [
+        ("own target second face", cube_reader(32, 6, 0x1080)),
+        ("own target later padding", cube_reader(64, 6, 0x1110)),
+    ] {
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        refuse_scene(&mut guest, &device, &shape, what);
+    }
+    for (what, chain) in [
+        (
+            "writer past cube",
+            vec![writer_at(0x1300, 8, 4), cube_reader(32, 6, 0x3000)],
+        ),
+        (
+            "own target past cube",
+            vec![cube_reader(32, 6, 0x1300)],
+        ),
+        (
+            "flat replicate past face",
+            vec![writer_at(0x1080, 8, 4), cube_reader(32, 1, 0x3000)],
+        ),
+    ] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        compare_chain(&mut guest, &mut renderer, &device, &chain, what);
+    }
+    for unwritten in [true, false] {
+        let mut reader = cube_reader(32, 6, 0x3000);
+        tex_mut(&mut reader.draws[0]).guest_bytes_unwritten = unwritten;
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        compare_chain(
+            &mut guest,
+            &mut renderer,
+            &device,
+            &[writer_at(0x1080, 8, 4)],
+            "cross-chain writer",
+        );
+        if unwritten {
+            match renderer
+                .draw_chain(&device, &[reader.clone()], CLEAR, 64)
+                .expect("proven")
+            {
+                GxmChainOutcome::Ineligible(reason) => assert_eq!(
+                    reason,
+                    IneligibleReason::Texture,
+                    "cross-chain unwritten proven"
+                ),
+                GxmChainOutcome::Drawn(_) => {
+                    panic!("cross-chain unwritten proven drew")
+                }
+            }
+            match guest.execute_chain(&[reader], CLEAR, 64) {
+                Err(GuestError::Refused { reason, .. }) => assert_eq!(
+                    reason,
+                    IneligibleReason::Texture,
+                    "cross-chain unwritten refounded"
+                ),
+                other => panic!("cross-chain unwritten stands: {other:?}"),
+            }
+        } else {
+            compare_chain(
+                &mut guest,
+                &mut renderer,
+                &device,
+                &[reader],
+                "cross-chain written",
+            );
+        }
+    }
     assert_eq!(guest.frames_held(), 0);
 }
 

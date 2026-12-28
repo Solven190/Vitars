@@ -3305,3 +3305,60 @@ patch sharing the seed's scratch whole; no file
 deleted. Speed gain zero on a phone until it runs
 there, download no. Swap gate: 0 pass, 8 partial,
 2 blocked.
+
+The last three named divergences now stand closed
+whole. Probing the proven chain first pinned the
+semantics: a pass whose draws all skip - zero
+indices, a partial primitive, a clip-all draw -
+records its start where a later pass composes over
+or samples its surface, the seed over the writer
+under it, the exact load, or the clear its address
+spells, and skips exact where nothing reads it at
+whatever address it stands, a depth load standing
+with the clear and a depth store or a later depth
+sample refusing ChainShape whole; a pass drawing
+into no named surface skips exact where it stores
+nothing a later pass reads; and a new surface at
+the presented address clears to the chain clear
+wherever it stands in the chain, an intermediate
+surface transparent black, which was the whole of
+the raw-grid half alpha - a blend over the
+presented surface lands opaque single-sample and
+raw-grid alike, the clear-every-frame knob gating
+intermediate surfaces alone. A cube claim prices
+the descriptor's whole guest span, one face's
+pitched span at every face it carries: a writer, a
+depth plane or the reader's own target over a
+later face or the pitch padding alone refuses
+Texture whole, a writer past the span and one flat
+face replicated over the cube draw exact, and a
+writer an earlier chain committed claims only
+where the descriptor names its bytes unwritten.
+Pixel-exact and refusal-exact on lavapipe against
+the proven chain for the skipping pass offset,
+exact, sampled exact and through a window,
+partial, clipped, depth-loading, multisampled and
+unread, the unnamed and targetless drawn pass
+between drawn passes, the presented-address clear
+single-sample and raw, and the cube claim over
+second and last faces, a plane, padding alone,
+its own target in a later face, a plain sampler
+naming six faces, and across chains written and
+unwritten, where this chain refused or drew past
+every one named before this slice. What remains
+named: a depth-only pass and a non-plain target
+format or gamma refuse named where the proven
+chain draws them, and a cube claim over a
+compressed or mip-chained descriptor, a
+superseded surface, or a retained surface in a
+single scene stands uncompared. Full vitars-gpu
+suite 870 passed, 87 ignored; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and
+Boost setup. Organisation: no new file, the pass
+disposition standing in the guest chain judgement
+beside the trailing judgement it completes and
+the cube claim in the texture judgement beside
+the tight-row claim; no file deleted. Speed gain
+zero on a phone until it runs there, download no.
+Swap gate: 0 pass, 8 partial, 2 blocked.

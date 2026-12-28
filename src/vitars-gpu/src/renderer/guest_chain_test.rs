@@ -358,6 +358,114 @@ fn chains_skip_exact_empty_passes_and_refuse_inexact_ones() {
         );
     }
     assert_eq!(guest.chains_refused(), 5);
+
+    // A skipping pass a later draw samples records its
+    // seeded start, exact or through a window over it;
+    // a pass drawing into no named surface between
+    // drawn passes skips exact; and a new surface at
+    // the presented address clears to the chain clear
+    // wherever it stands, so a blend over it lands
+    // opaque where an intermediate surface's blend
+    // keeps half alpha - single-sample and raw grid
+    // alike.
+    let sample_at = |addr: u32| {
+        let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+        let tex = &mut std::sync::Arc::make_mut(
+            &mut sample.gxp.as_mut().expect("gxp").textures,
+        )[0]
+        .tex;
+        tex.data_addr = addr;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([0, 255, 0, 255].repeat(32));
+        sample
+    };
+    let mut skip_offset = no_effective.clone();
+    skip_offset.target.as_mut().expect("target").data_addr = 0x1010;
+    let mut targetless = scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]);
+    targetless.target = None;
+    let raw_at = |draw: GxmDraw| {
+        let mut shape = at_addr(scene(vec![draw]), 0x1000);
+        let target = shape.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+        shape
+    };
+    let blue_clear = [0.0, 0.0, 1.0, 1.0];
+    for (what, chain, chain_clear) in [
+        (
+            "skip sampled exact",
+            vec![
+                red.clone(),
+                skip_offset.clone(),
+                at_addr(scene(vec![sample_at(0x1010)]), 0x8000),
+            ],
+            clear,
+        ),
+        (
+            "skip sampled window",
+            vec![
+                red.clone(),
+                skip_offset.clone(),
+                at_addr(scene(vec![sample_at(0x1000)]), 0x8000),
+            ],
+            clear,
+        ),
+        (
+            "unnamed drawn middle",
+            vec![
+                red.clone(),
+                at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0),
+                at_addr(scene(vec![blended([0.0, 0.0, 1.0, 0.5])]), 0x1000),
+            ],
+            clear,
+        ),
+        (
+            "targetless drawn middle",
+            vec![
+                red.clone(),
+                targetless,
+                at_addr(scene(vec![blended([0.0, 0.0, 1.0, 0.5])]), 0x1000),
+            ],
+            clear,
+        ),
+        (
+            "presented address clears whole",
+            vec![
+                at_addr(scene(vec![blended([1.0, 0.0, 0.0, 0.5])]), 0x1000),
+                at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x8000),
+                at_addr(scene(vec![blended([0.0, 1.0, 0.0, 0.5])]), 0x1000),
+            ],
+            blue_clear,
+        ),
+        (
+            "raw presented address clears whole",
+            vec![
+                raw_at(blended([0.0, 1.0, 0.0, 0.5])),
+                at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x8000),
+                raw_at(blended([0.0, 0.0, 1.0, 0.5])),
+            ],
+            blue_clear,
+        ),
+    ] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let proven = drawn(proven_chain(
+            &mut renderer,
+            &device,
+            &chain,
+            chain_clear,
+            64,
+        ));
+        let ours = guest
+            .execute_chain(&chain, chain_clear, 64)
+            .unwrap_or_else(|why| panic!("{what}: refounded refused {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+    }
 }
 
 #[test]

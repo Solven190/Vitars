@@ -65,19 +65,20 @@ pub const REMAINING: &[&str] = &[
      only the family; extracted details are pinned by extraction tests alone)",
     "guest shapes outside the recorded shape: a \
      differing-pitch or multisampled own target, another texel width \
-     over a self window, a cube self window, and a cube claim \
-     standing past its first face's \
-     priced span refuse whole named instead of dual-running",
+     over a self window, and a cube self window refuse whole named \
+     instead of dual-running; a depth-only pass and a non-plain \
+     target format or gamma refuse named where the proven chain \
+     draws them, and a cube claim over a compressed or \
+     mip-chained descriptor, a superseded surface, or a retained \
+     surface in a single scene stands uncompared",
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
      families as single-scene verdict shapes: each spells at its own \
      entry instead (the hand-off and stencil gates, the linked module, \
      the sample-count gate and extraction's stated knob, and chains), \
      extraction still leaves depth load, clip fixup and chain shape \
-     undecided from a descriptor alone, a repeated clip assignment \
-     refuses here where the proven fixup wraps the first, and a \
-     pass whose draws \
-     all skip at an inexact address refuses whole where the proven \
-     chain draws its clear",
+     undecided from a descriptor alone, and a repeated clip \
+     assignment refuses here where the proven fixup wraps the \
+     first",
     "precedence pairs no single descriptor spells together (a draw without \
      a shader pair against per-draw families, depth-only against target \
      families, one vertex program against two of its spellings) and the \

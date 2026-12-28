@@ -81,7 +81,12 @@ fn store_stands(scene: &RenderScene, zls_on: bool) -> bool {
 /// at the stored extent where it draws, and its depth
 /// store planes at their own stride and sample width
 /// where the store stands.
-fn later_write(scene: &RenderScene, zls_on: bool, setting: Setting) -> LaterWrite {
+fn later_write(
+    scene: &RenderScene,
+    drawn: bool,
+    zls_on: bool,
+    setting: Setting,
+) -> LaterWrite {
     let colour = scene.target.as_ref().map(|target| {
         let samples = match target.multisample {
             1 => 2,
@@ -97,7 +102,7 @@ fn later_write(scene: &RenderScene, zls_on: bool, setting: Setting) -> LaterWrit
                 .saturating_mul(stored),
         )
     });
-    let depth_ranges = store_stands(scene, zls_on).then(|| {
+    let depth_ranges = (drawn && store_stands(scene, zls_on)).then(|| {
         let (extent, samples) = match scene.target.as_ref() {
             Some(target) => (
                 (target.width, target.height),
@@ -139,20 +144,23 @@ fn later_write(scene: &RenderScene, zls_on: bool, setting: Setting) -> LaterWrit
     });
     LaterWrite {
         colour,
-        colour_draws: !scene.draws.is_empty(),
+        colour_draws: drawn,
         depth_ranges,
     }
 }
 
 /// Judge one whole chain's depth writebacks before any
-/// pass records: every scene's plan by the `msaa`
-/// judgement, superseded plans dropped by the
-/// `retained` rule against every later pass, forced
-/// counts counted held back. The caller queues each
-/// standing plan's copy in its own pass, so the bytes
-/// harvest at the finish the chain already owes.
+/// pass records: every recording scene's plan by the
+/// `msaa` judgement, superseded plans dropped by the
+/// `retained` rule against every later recording pass -
+/// a skipped pass writes no colour and stores no depth,
+/// so it supersedes nothing - forced counts counted
+/// held back. The caller queues each standing plan's
+/// copy in its own pass, so the bytes harvest at the
+/// finish the chain already owes.
 pub fn judge_chain_depth(
     scenes: &[RenderScene],
+    drawn: &[bool],
     cap_texels: u32,
     zls_on: bool,
     setting: Setting,
@@ -160,7 +168,11 @@ pub fn judge_chain_depth(
     let mut held_back = 0u64;
     let raw: Vec<Option<DepthWriteback>> = scenes
         .iter()
-        .map(|scene| {
+        .zip(drawn)
+        .map(|(scene, drawn)| {
+            if !drawn {
+                return None;
+            }
             match judge_writeback(&WritebackFacts {
                 cap_texels,
                 store_stands: store_stands(scene, zls_on),
@@ -188,7 +200,8 @@ pub fn judge_chain_depth(
         .collect();
     let later: Vec<LaterWrite> = scenes
         .iter()
-        .map(|scene| later_write(scene, zls_on, setting))
+        .zip(drawn)
+        .map(|(scene, drawn)| later_write(scene, *drawn, zls_on, setting))
         .collect();
     let plans = raw
         .into_iter()
@@ -247,41 +260,47 @@ mod tests {
     fn plans_stand_supersede_and_hold_back_by_name() {
         // DF32_S8 within the cap plans both planes.
         let chain = vec![storing(0x0006_6000, 0x8000, 0xc000)];
-        let judged = judge_chain_depth(&chain, 32, true, Setting::Native);
+        let judged = judge_chain_depth(&chain, &[true], 32, true, Setting::Native);
         let plan = judged.plans[0].expect("plan stands");
         assert!(plan.write_depth && plan.write_stencil);
         assert_eq!((plan.width, plan.height, plan.stride_samples), (8, 4, 32));
         assert_eq!(judged.held_back, 0);
         // Past the cap, a tiled plane, an unknown format
         // and no FORCE_STORE each plan nothing.
-        assert!(judge_chain_depth(&chain, 31, true, Setting::Native).plans[0].is_none());
+        assert!(judge_chain_depth(&chain, &[true], 31, true, Setting::Native).plans[0].is_none());
         let mut tiled = chain.clone();
         tiled[0].zls_control |= 0x0001_1000;
-        assert!(judge_chain_depth(&tiled, 32, true, Setting::Native).plans[0].is_none());
+        assert!(judge_chain_depth(&tiled, &[true], 32, true, Setting::Native).plans[0].is_none());
         let unknown = vec![storing(0, 0x8000, 0)];
-        assert!(judge_chain_depth(&unknown, 32, true, Setting::Native).plans[0].is_none());
+        assert!(judge_chain_depth(&unknown, &[true], 32, true, Setting::Native).plans[0].is_none());
         let mut unstoring = chain.clone();
         unstoring[0].zls_control &= !0x4;
-        assert!(judge_chain_depth(&unstoring, 32, true, Setting::Native).plans[0].is_none());
+        assert!(judge_chain_depth(&unstoring, &[true], 32, true, Setting::Native).plans[0].is_none());
         // A later depth store over the same plane, and a
         // later colour surface over the stencil plane,
         // each supersede the plan whole.
         let mut later_store = storing(0x0006_6000, 0x8000, 0xd000);
         later_store.target.as_mut().expect("target").data_addr = 0x2000;
         let chain2 = vec![chain[0].clone(), later_store];
-        assert!(judge_chain_depth(&chain2, 32, true, Setting::Native).plans[0].is_none());
+        assert!(judge_chain_depth(&chain2, &[true, true], 32, true, Setting::Native).plans[0].is_none());
         let mut later_colour = storing(0x0004_4000, 0x30000, 0);
         later_colour.target.as_mut().expect("target").data_addr = 0xc000;
         later_colour.zls_control &= !0x4;
         let chain3 = vec![chain[0].clone(), later_colour];
-        assert!(judge_chain_depth(&chain3, 32, true, Setting::Native).plans[0].is_none());
+        assert!(judge_chain_depth(&chain3, &[true, true], 32, true, Setting::Native).plans[0].is_none());
         // A forced count of its own holds the writeback
         // back by name, counted, where the guest grid
         // stands at the guest count.
         let mut forced = storing(0x0004_4000, 0x8000, 0);
         forced.target.as_mut().expect("target").msaa_downscale = true;
-        let judged = judge_chain_depth(&[forced], 4096, true, Setting::Force4);
+        let judged =
+            judge_chain_depth(&[forced], &[true], 4096, true, Setting::Force4);
         assert!(judged.plans[0].is_none());
         assert_eq!(judged.held_back, 1);
+        // The same later store skipped records nothing
+        // and supersedes nothing.
+        let judged =
+            judge_chain_depth(&chain2, &[true, false], 32, true, Setting::Native);
+        assert!(judged.plans[0].is_some());
     }
 }

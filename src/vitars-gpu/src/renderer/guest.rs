@@ -177,7 +177,9 @@ use vitars_platform::knobs::MsaaMode;
 use super::chain_finish::{ChainSceneMeta, DeferRefusal, GuestPendingChain, judge_deferral};
 use super::clip::{ClipFeed, FeedDraw};
 use super::eligibility::judge_final;
-use super::facts::{ExtractionContext, extract};
+use super::facts::{
+    ExtractionContext, draw_effective, draw_rasterises, extract,
+};
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
 use super::guest_depth::judge_chain_depth;
 pub use super::guest_depth::GuestDepthWriteback;
@@ -425,40 +427,262 @@ fn dest_input_enabled() -> bool {
     input_enabled(*OFF.get_or_init(|| vitars_platform::knobs::flag(OPT_OUT_KNOB)))
 }
 
-/// Whether a chain pass draws anything: a draw whose
-/// indices assemble no primitive rasterises nothing, so
-/// a pass of only those stands empty beside a pass with
-/// no draws at all.
-fn scene_draws(scene: &RenderScene) -> bool {
-    scene.draws.iter().any(|draw| {
-        draw.gxp
-            .as_ref()
-            .is_none_or(|gxp| gxp.index_count != 0)
-    })
+/// The extent one scene rasterises at: its colour
+/// target's, else a depth-only pass's stated depth
+/// extent where a depth surface names it inside the
+/// surface cap. `None` where neither states one.
+fn scene_extent(scene: &RenderScene) -> Option<(u32, u32)> {
+    match scene.target.as_ref() {
+        Some(target) => Some((target.width, target.height)),
+        None => depth_only_extent(scene),
+    }
 }
 
-/// Whether a pass with draws that all skip skips
-/// exactly: no depth side effect stands for it - no
-/// FORCE_LOAD or FORCE_STORE hand-off, no depth-only
-/// extent - and it names no colour surface, or one a
-/// drawn pass writes, so skipping it changes no
-/// picture and no surface. A pass with no draws at
-/// all produces no pass whatever surface or depth
-/// bits it names, as the proven chain skips it; only
-/// its trailing position is judged, in
-/// `submit_chain`.
-fn scene_skips_exact(scene: &RenderScene, drawn_addrs: &[u32]) -> bool {
-    if scene.draws.is_empty() {
-        return true;
+/// A depth-only pass's stated extent: no colour target,
+/// a depth surface named, and an extent inside the
+/// surface cap, as extraction spells it.
+fn depth_only_extent(scene: &RenderScene) -> Option<(u32, u32)> {
+    if scene.target.is_some() || scene.depth_addr == 0 {
+        return None;
     }
-    let depth_side_effect = scene.depth_extent.is_some()
-        || (scene.depth_addr != 0 && scene.zls_control & 0x6 != 0);
-    if depth_side_effect {
-        return false;
+    let (width, height) = scene.depth_extent?;
+    (width != 0
+        && height != 0
+        && width <= vitars_platform::gpu::MAX_SURFACE_EXTENT
+        && height <= vitars_platform::gpu::MAX_SURFACE_EXTENT)
+        .then_some((width, height))
+}
+
+/// Whether any draw in one scene rasterises: a whole
+/// primitive to assemble and a region clip with area at
+/// the scene's extent. A pass of only skipping draws
+/// paints and samples nothing itself.
+fn scene_rasterises(scene: &RenderScene) -> bool {
+    let extent = scene_extent(scene);
+    scene
+        .draws
+        .iter()
+        .any(|draw| draw_rasterises(draw, extent))
+}
+
+/// Whether one scene's depth FORCE_STORE would act: the
+/// store a skipped pass must not lose. A load alone
+/// writes nothing and does not block a skip.
+fn depth_store_acts(scene: &RenderScene) -> bool {
+    !scene.draws.is_empty()
+        && scene.depth_addr != 0
+        && scene.zls_control & 0x4 != 0
+        && crate::gpu_state::zls_on()
+}
+
+/// One target's guest byte range at its stored extent:
+/// the pitch its stride or width spells, its height,
+/// and the raw sample grid's scale where it stores
+/// samples, four bytes a texel as every plain target
+/// here stands.
+fn target_range_bytes(target: &vitars_platform::gpu::RttTarget) -> u64 {
+    let samples = match target.multisample {
+        1 => 2,
+        2 => 4,
+        _ => 1,
+    };
+    let stored = if target.msaa_downscale { 1 } else { samples };
+    u64::from(target.stride_px.max(target.width))
+        .saturating_mul(u64::from(target.height))
+        .saturating_mul(4)
+        .saturating_mul(stored)
+}
+
+fn ranges_meet(addr: u32, bytes: u64, other: u32, other_bytes: u64) -> bool {
+    bytes > 0
+        && other_bytes > 0
+        && u64::from(addr) < u64::from(other).saturating_add(other_bytes)
+        && u64::from(other) < u64::from(addr).saturating_add(bytes)
+}
+
+/// Which passes a later pass reads the colour surface
+/// of, by composing onto a target overlapping it or by
+/// a rasterising draw's texture binding or memory
+/// window overlapping its guest range. Only a pass
+/// whose draws all skip needs the verdict: it records
+/// its start - the seed, the exact load or the clear
+/// its address spells - where the read stands, and
+/// skips exact where nothing reads the surface it
+/// would have started from, whatever address it names.
+fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
+    scenes
+        .iter()
+        .enumerate()
+        .map(|(index, scene)| {
+            let Some(target) = scene
+                .target
+                .as_ref()
+                .filter(|target| target.data_addr != 0)
+            else {
+                return false;
+            };
+            if scene.draws.is_empty() || scene_rasterises(scene) {
+                return false;
+            }
+            let bytes = target_range_bytes(target);
+            scenes[index + 1..].iter().any(|later| {
+                let composes = later.target.as_ref().is_some_and(|later_target| {
+                    later_target.data_addr != 0
+                        && ranges_meet(
+                            later_target.data_addr,
+                            target_range_bytes(later_target),
+                            target.data_addr,
+                            bytes,
+                        )
+                }) && later.draws.iter().any(draw_effective);
+                composes
+                    || later
+                        .draws
+                        .iter()
+                        .filter(|draw| draw_rasterises(draw, scene_extent(later)))
+                        .any(|draw| {
+                            let Some(gxp) = draw.gxp.as_ref() else {
+                                return false;
+                            };
+                            gxp.textures
+                                .iter()
+                                .chain(gxp.vertex_textures.iter())
+                                .any(|bound| {
+                                    let tex = &bound.tex;
+                                    ranges_meet(
+                                        tex.data_addr,
+                                        u64::from(
+                                            tex.row_bytes
+                                                .max(tex.width.saturating_mul(4)),
+                                        )
+                                        .saturating_mul(u64::from(tex.height)),
+                                        target.data_addr,
+                                        bytes,
+                                    )
+                                })
+                                || gxp
+                                    .mem_windows
+                                    .iter()
+                                    .chain(gxp.frag_mem_windows.iter())
+                                    .any(|window| {
+                                        window_meets(window, target.data_addr, bytes)
+                                    })
+                        })
+            })
+        })
+        .collect()
+}
+
+/// What one pass contributes to a chain, as the proven
+/// chain judges it. A pass with no draws produces no
+/// pass at all, whatever surface or depth bits it
+/// names, unless a later pass samples its depth plane
+/// exact and it names no colour target: that depth-only
+/// clear is the one shape here no plan spells yet, and
+/// it refuses whole named instead of skipping a side
+/// effect. A pass whose draws all skip likewise paints
+/// and samples nothing: it records its start where a
+/// later pass reads its colour surface, skips exact
+/// where nothing does, and refuses whole where a depth
+/// store or a later depth sample would have read the
+/// attachment it cleared or loaded. A pass drawing
+/// into no named surface paints a surface nothing can
+/// sample, compose onto or write back, so skipping it
+/// is exact while it stores no depth, writes no guest
+/// memory through a store window, and no later pass
+/// samples its depth; a depth-only pass whose store or
+/// sample stands refuses named as above. Every other
+/// shape draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainPass {
+    Draw,
+    Clear,
+    Skip,
+    Refuse(&'static str),
+}
+
+impl ChainPass {
+    fn records(self) -> bool {
+        matches!(self, ChainPass::Draw | ChainPass::Clear)
+    }
+}
+
+fn chain_pass(
+    scene: &RenderScene,
+    retain_depth: bool,
+    colour_read: bool,
+) -> ChainPass {
+    if scene.draws.is_empty() {
+        if retain_depth
+            && scene.target.is_none()
+            && (scene.depth_addr != 0 || scene.stencil_addr != 0)
+        {
+            return ChainPass::Refuse(
+                "empty depth-only pass a later pass samples its plane exact",
+            );
+        }
+        return ChainPass::Skip;
+    }
+    if !scene_rasterises(scene) {
+        if depth_only_extent(scene).is_some()
+            && (depth_store_acts(scene) || retain_depth)
+        {
+            return ChainPass::Refuse("depth-only pass whose draws all skip");
+        }
+        if depth_store_acts(scene) {
+            return ChainPass::Refuse(
+                "pass whose draws all skip carries a depth store",
+            );
+        }
+        if retain_depth {
+            return ChainPass::Refuse(
+                "pass whose draws all skip a later pass samples its plane exact",
+            );
+        }
+        if colour_read
+            && scene
+                .target
+                .as_ref()
+                .is_some_and(|target| target.data_addr != 0)
+        {
+            return ChainPass::Clear;
+        }
+        return ChainPass::Skip;
     }
     match scene.target.as_ref() {
-        None => true,
-        Some(target) => target.data_addr == 0 || drawn_addrs.contains(&target.data_addr),
+        Some(target) if target.data_addr != 0 => ChainPass::Draw,
+        _ => {
+            let extent = scene_extent(scene);
+            let store_window = scene.draws.iter().any(|draw| {
+                draw_rasterises(draw, extent)
+                    && draw.gxp.as_ref().is_some_and(|gxp| {
+                        !gxp.frag_store_windows.is_empty()
+                            || !vitars_shader::store_windows_for_fragment_blob(
+                                &gxp.fprog,
+                            )
+                            .is_empty()
+                    })
+            });
+            if store_window {
+                ChainPass::Refuse(
+                    "unnamed drawn pass writes through a store window",
+                )
+            } else if depth_only_extent(scene).is_some() {
+                if depth_store_acts(scene) || retain_depth {
+                    ChainPass::Refuse("depth-only drawn pass")
+                } else {
+                    ChainPass::Skip
+                }
+            } else if depth_store_acts(scene) {
+                ChainPass::Refuse("unnamed drawn pass carries a depth store")
+            } else if retain_depth {
+                ChainPass::Refuse(
+                    "unnamed drawn pass a later pass samples its plane exact",
+                )
+            } else {
+                ChainPass::Skip
+            }
+        }
     }
 }
 
@@ -561,18 +785,31 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
     let mut later_mixed: Vec<SampleDescriptor> = Vec::new();
     let mut flags = vec![false; scenes.len()];
     for (index, scene) in scenes.iter().enumerate().rev() {
+        // The writer's raster extent: its colour
+        // target's, else a depth-only pass's stated
+        // extent, whose empty clear a later sample still
+        // reads. A pass with draws all skipping writes
+        // its plane only through the clear or load it
+        // records, so the verdict stands for it too.
+        let writer = match scene.target.as_ref() {
+            Some(target) if !scene.draws.is_empty() => Some((
+                target.data_addr,
+                target.width,
+                target.height,
+                target.multisample,
+                target.msaa_downscale,
+            )),
+            _ => depth_only_extent(scene)
+                .map(|(width, height)| (0, width, height, 0, false)),
+        };
         if scene.depth_addr != 0
-            && !scene.draws.is_empty()
-            && let Some(target) = scene.target.as_ref()
+            && let Some((colour_addr, width, height, guest_mode, downscale)) =
+                writer
         {
-            let colour_addr = target.data_addr;
             let extents = [
-                (target.width, target.height),
-                (target.width.saturating_mul(2), target.height),
-                (
-                    target.width.saturating_mul(2),
-                    target.height.saturating_mul(2),
-                ),
+                (width, height),
+                (width.saturating_mul(2), height),
+                (width.saturating_mul(2), height.saturating_mul(2)),
             ];
             let plane = |addr: u32, stencil_plane: bool| {
                 addr != 0
@@ -584,10 +821,10 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
             flags[index] = plane(scene.depth_addr, false) || plane(scene.stencil_addr, true);
             let samples = SceneSampleFacts {
                 draws_anything: !scene.draws.is_empty(),
-                depth_only: false,
+                depth_only: scene.target.is_none(),
                 raw64: false,
-                guest_mode: target.multisample,
-                downscale: target.msaa_downscale,
+                guest_mode,
+                downscale,
             }
             .judge(|| false, || setting)
             .unwrap_or(0);
@@ -614,9 +851,13 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
                 });
             }
         }
+        // Only a rasterising draw samples anything: a
+        // skipping draw's bindings retain no writer.
+        let extent = scene_extent(scene);
         for bound in scene
             .draws
             .iter()
+            .filter(|draw| draw_rasterises(draw, extent))
             .filter_map(|draw| draw.gxp.as_ref())
             .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
         {
@@ -1365,19 +1606,21 @@ impl GuestRecorder {
     /// as the proven chain: every drawn pass eligible
     /// whole or nothing is handed back and every surface
     /// the chain named invalidates, because another
-    /// writer draws the frame instead. A pass with no
-    /// draws skips exactly whatever surface or depth
-    /// bits it names; a pass whose draws all skip and
-    /// no depth side effect stands skips exactly where
-    /// it names no surface or a surface a drawn pass
-    /// writes; a trailing pass naming another surface
-    /// whole than the presented pass, any other such
-    /// pass, a drawn pass naming no address, and a
-    /// chain with no drawn pass refuse whole as
-    /// `ChainShape`. A target's
+    /// writer draws the frame instead. Each pass's
+    /// disposition stands as `chain_pass` judges it: a
+    /// pass with no draws skips, a pass whose draws all
+    /// skip records its start where a later pass reads
+    /// its surface and skips exact where nothing does, a
+    /// pass drawing into no named surface skips where
+    /// it stores nothing a later pass reads, and a
+    /// trailing pass naming another surface whole than
+    /// the presented pass, a trailing unnamed drawn
+    /// pass, and a chain with no drawn pass refuse
+    /// whole as `ChainShape`. A target's
     /// first pass loads the retained picture standing at
     /// it, clearing a new intermediate image transparent
-    /// black and the final drawn pass to `clear`; a later
+    /// black and a new image at the presented address
+    /// to `clear` wherever it stands; a later
     /// pass into the same target composes onto the image
     /// already there, depth hands off between passes as
     /// its bits name, and a pass sampling an earlier
@@ -1421,45 +1664,63 @@ impl GuestRecorder {
         // invalidates: its fence waits before any of
         // that, as the proven loop waits before submit.
         self.wait_presented()?;
-        let drawn: Vec<bool> = scenes.iter().map(scene_draws).collect();
-        let drawn_addrs: Vec<u32> = scenes
+        // Every pass's disposition whole before any
+        // records, as the proven chain judges it: the
+        // depth-sample and colour-read verdicts scan the
+        // later bindings, so they stand first.
+        let retain_depth = retain_depth_flags(scenes, self.msaa_setting());
+        let colour_read = colour_read_flags(scenes);
+        let passes: Vec<ChainPass> = scenes
             .iter()
-            .zip(&drawn)
-            .filter(|(_, drawn)| **drawn)
-            .filter_map(|(scene, _)| scene.target.as_ref().map(|target| target.data_addr))
+            .zip(&retain_depth)
+            .zip(&colour_read)
+            .map(|((scene, retain), read)| chain_pass(scene, *retain, *read))
             .collect();
-        let final_drawn = drawn.iter().rposition(|drawn| *drawn);
+        let drawn: Vec<bool> =
+            passes.iter().map(|pass| pass.records()).collect();
+        // The presented pass is the last recording pass
+        // naming a colour surface; a clear pass records
+        // only where a later pass reads it, so it never
+        // presents alone past that reader.
+        let final_drawn = passes.iter().zip(scenes).rposition(|(pass, scene)| {
+            pass.records()
+                && scene
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.data_addr != 0)
+        });
         let shape_refusal = |detail: &str| GuestError::Refused {
             reason: IneligibleReason::ChainShape,
             detail: detail.to_string(),
         };
-        let mut refusal: Option<GuestError> = None;
-        if final_drawn.is_none() {
+        let mut refusal: Option<GuestError> =
+            passes.iter().find_map(|pass| match pass {
+                ChainPass::Refuse(detail) => Some(shape_refusal(detail)),
+                _ => None,
+            });
+        if refusal.is_none() && final_drawn.is_none() {
             refusal = Some(shape_refusal("chain has no drawn pass"));
         }
         let presented = final_drawn.and_then(|at| scenes[at].target.as_ref());
-        for (at, (scene, drawn)) in scenes.iter().zip(&drawn).enumerate() {
-            if refusal.is_some() {
-                break;
-            }
-            if *drawn {
-                if scene
+        if refusal.is_none() {
+            let final_at = final_drawn.expect("drawn pass judged");
+            for scene in &scenes[final_at + 1..] {
+                let unnamed = scene
                     .target
                     .as_ref()
-                    .is_some_and(|target| target.data_addr == 0)
-                {
-                    refusal = Some(shape_refusal("drawn pass names no colour address"));
+                    .is_none_or(|target| target.data_addr == 0);
+                if unnamed && scene.draws.iter().any(draw_effective) {
+                    refusal = Some(shape_refusal(
+                        "trailing unnamed pass draws into no named surface",
+                    ));
+                    break;
                 }
-            } else if final_drawn.is_some_and(|final_at| at > final_at)
-                && trailing_names_other(scene, presented)
-            {
-                refusal = Some(shape_refusal(
-                    "trailing empty pass names another surface than the presented pass",
-                ));
-            } else if !scene_skips_exact(scene, &drawn_addrs) {
-                refusal = Some(shape_refusal(
-                    "empty pass names a surface no drawn pass writes, or a depth side effect",
-                ));
+                if trailing_names_other(scene, presented) {
+                    refusal = Some(shape_refusal(
+                        "trailing pass names another surface than the presented pass",
+                    ));
+                    break;
+                }
             }
         }
         if let Some(why) = refusal {
@@ -1478,14 +1739,11 @@ impl GuestRecorder {
         // never refuses the hold.
         let depth_plans = judge_chain_depth(
             scenes,
+            &drawn,
             writeback_texels,
             crate::gpu_state::zls_on(),
             self.msaa_setting(),
         );
-        // Which writers a later pass samples the plane
-        // of exact, judged whole before recording so
-        // each retains its surface for the chain.
-        let retain_depth = retain_depth_flags(scenes, self.msaa_setting());
         let record_bytes: u64 = scenes
             .iter()
             .zip(&drawn)
@@ -1529,7 +1787,21 @@ impl GuestRecorder {
             if !drawn[at] {
                 continue;
             }
-            let scene_clear = if at == final_drawn {
+            // A pass into the presented surface clears a
+            // new image to the chain clear wherever it
+            // stands in the chain, as the proven chain
+            // clears it; an intermediate surface clears
+            // transparent black. The exact load and the
+            // seed stand over either where they answer.
+            let presented_addr = scenes[final_drawn]
+                .target
+                .as_ref()
+                .map_or(0, |target| target.data_addr);
+            let at_presented = scene
+                .target
+                .as_ref()
+                .is_some_and(|target| target.data_addr == presented_addr);
+            let scene_clear = if at_presented {
                 clear
             } else {
                 [0.0, 0.0, 0.0, 0.0]
@@ -1620,7 +1892,15 @@ impl GuestRecorder {
             }
             let depth_writeback = depth_plans.plans[at];
             let planned = self
-                .plan_scene(scene, scene_clear, true, depth_writeback, retain_depth[at])
+                .plan_scene(
+                    scene,
+                    scene_clear,
+                    true,
+                    passes[at] == ChainPass::Clear,
+                    at_presented,
+                    depth_writeback,
+                    retain_depth[at],
+                )
                 .and_then(|plan| {
                     for _ in &plan.draws {
                         self.frames.note_allocation(slot);
@@ -1950,7 +2230,9 @@ impl GuestRecorder {
         // before either, so nothing it sampled dies or
         // changes under it.
         self.wait_presented()?;
-        let plan = match self.plan_scene(scene, clear, in_chain, None, false) {
+        let plan = match self
+            .plan_scene(scene, clear, in_chain, false, false, None, false)
+        {
             Ok(plan) => plan,
             Err(why) => {
                 // Placements a refused plan made rewind with
@@ -2127,17 +2409,33 @@ impl GuestRecorder {
     }
 
     /// Plan one scene whole: eligibility first, then each
-    /// draw through its governed plans. Pure beside the
-    /// module and clip caches and the ring placements,
-    /// which rewind with the slot either way.
+    /// rasterising draw through its governed plans; a
+    /// draw assembling no primitive or clipped to no
+    /// area plans nothing, as it paints and samples
+    /// nothing. A chain clear pass - its draws all skip
+    /// and a later pass reads its surface - plans no
+    /// draws and retains its start whole: the seed, the
+    /// exact load or the clear its address spells. Pure
+    /// beside the module and clip caches and the ring
+    /// placements, which rewind with the slot either way.
+    #[allow(clippy::too_many_arguments)]
     fn plan_scene(
         &mut self,
         scene: &RenderScene,
         clear: [f32; 4],
         in_chain: bool,
+        clear_pass: bool,
+        presented: bool,
         depth_writeback: Option<DepthWriteback>,
         retain_depth_sample: bool,
     ) -> Result<GuestScenePlan, GuestError> {
+        let extent = scene_extent(scene);
+        let rasterising: Vec<&GxmDraw> = scene
+            .draws
+            .iter()
+            .filter(|draw| draw_rasterises(draw, extent))
+            .collect();
+        let draws_anything = !rasterising.is_empty() || clear_pass;
         let msaa_mode = vitars_platform::knobs::msaa_mode();
         let extracted = extract(
             scene,
@@ -2178,7 +2476,7 @@ impl GuestRecorder {
         // so the count judgement reads the setting alone.
         let setting = self.msaa_setting();
         let samples = SceneSampleFacts {
-            draws_anything: !scene.draws.is_empty(),
+            draws_anything,
             depth_only: false,
             raw64: false,
             guest_mode: target.multisample,
@@ -2223,7 +2521,7 @@ impl GuestRecorder {
         }
         if dest_input {
             dest_input = false;
-            for draw in &scene.draws {
+            for draw in &rasterising {
                 if let Some(gxp) = draw.gxp.as_ref()
                     && self.reads_dest(&gxp.fprog)
                     && !(device_dual && self.dual_asked(gxp))
@@ -2253,7 +2551,8 @@ impl GuestRecorder {
             raw64: false,
             setting,
         };
-        let raw = grid.raw() && !scene.draws.is_empty();
+        let retain_colour = draws_anything;
+        let raw = grid.raw() && retain_colour;
         let mut colour_key = ColourKey::of_target(&TargetFacts {
             addr: target.data_addr,
             width: target.width,
@@ -2264,7 +2563,6 @@ impl GuestRecorder {
             raw,
             guest_mode: target.multisample,
         });
-        let retain_colour = !scene.draws.is_empty();
         if retain_colour && target.data_addr == 0 {
             return Err(unsupported("colour target names no guest address"));
         }
@@ -2273,10 +2571,15 @@ impl GuestRecorder {
             // raster extent whatever the stored pitch.
             colour_key.stride_px = colour_key.width;
         }
+        // The clear-every-frame knob gates intermediate
+        // surfaces only: the presented surface loads
+        // across frames regardless, as the proven chain
+        // loads it.
         let mut load_colour = retain_colour
-            && self
-                .recorder
-                .guest_colour_loads(colour_key, crate::gpu_state::rtt_clear_every_frame());
+            && self.recorder.guest_colour_loads(
+                colour_key,
+                !presented && crate::gpu_state::rtt_clear_every_frame(),
+            );
         // A chain pass composing over a surface an
         // earlier pass in its chain wrote into its tight
         // rows, past the exact image, starts from the
@@ -2418,9 +2721,15 @@ impl GuestRecorder {
         // surface named. Where none stands the pass is
         // depthless exactly as before.
         let zls_on = crate::gpu_state::zls_on();
+        // A single scene's skipping draws still hand
+        // its depth off as named; in a chain only a
+        // recording pass does, and a clear pass loads
+        // alone, its store refused at disposition.
+        let depth_acts =
+            !scene.draws.is_empty() && (draws_anything || !in_chain);
         let hand_off = zls_on
             && scene.depth_addr != 0
-            && !scene.draws.is_empty()
+            && depth_acts
             && scene.zls_control & 0x6 != 0;
         let stencil = stencil_needed(
             &StencilNeed {
@@ -2428,21 +2737,25 @@ impl GuestRecorder {
                 retain_depth_sample,
                 zls_on,
                 depth_named: scene.depth_addr != 0,
-                has_draws: !scene.draws.is_empty(),
+                has_draws: depth_acts,
                 zls_control: scene.zls_control,
             },
             scene.draws.iter().map(|draw| DrawStencil {
-                rasterises: true,
+                rasterises: !in_chain || draw_rasterises(draw, extent),
                 stencil: draw.gxp.as_ref().map(|gxp| (gxp.stencil, gxp.two_sided)),
             }),
         );
-        let depth_needed = scene.draws.iter().any(|draw| {
-            draw_needs_depth(
-                draw.gxp
-                    .as_ref()
-                    .map(|gxp| (gxp.depth_func, gxp.depth_write)),
-            )
-        });
+        let depth_needed = scene
+            .draws
+            .iter()
+            .filter(|draw| !in_chain || draw_rasterises(draw, extent))
+            .any(|draw| {
+                draw_needs_depth(
+                    draw.gxp
+                        .as_ref()
+                        .map(|gxp| (gxp.depth_func, gxp.depth_write)),
+                )
+            });
         let depthless = !depth_needed && !stencil && !hand_off;
         // The format chooses whole even where the pass
         // stands depthless, as the proven planner orders
@@ -2508,7 +2821,7 @@ impl GuestRecorder {
             depth_addr: scene.depth_addr,
             depth_load_addr: scene.depth_load_addr,
             zls_control: scene.zls_control,
-            has_draws: !scene.draws.is_empty(),
+            has_draws: depth_acts,
             width: target.width,
             height: target.height,
             format: depth_format,
@@ -2572,7 +2885,7 @@ impl GuestRecorder {
                 detail: format!("depth format does not transfer at {samples} samples"),
             });
         }
-        if scene.draws.len() > MAX_GUEST_DRAWS {
+        if rasterising.len() > MAX_GUEST_DRAWS {
             return Err(unsupported("scene has more draws than one recording holds"));
         }
         if !clear.iter().all(|value| value.is_finite()) {
@@ -2581,8 +2894,7 @@ impl GuestRecorder {
 
         // The clip verdict over the whole pass, measured
         // before any draw plans, as the feed judges it.
-        let duals: Vec<bool> = scene
-            .draws
+        let duals: Vec<bool> = rasterising
             .iter()
             .map(|draw| {
                 draw.gxp
@@ -2590,8 +2902,7 @@ impl GuestRecorder {
                     .is_some_and(|gxp| device_dual && self.dual_asked(gxp))
             })
             .collect();
-        let feed: Vec<FeedDraw<'_>> = scene
-            .draws
+        let feed: Vec<FeedDraw<'_>> = rasterising
             .iter()
             .zip(&duals)
             .map(|(draw, dual_source)| FeedDraw {
@@ -2649,13 +2960,13 @@ impl GuestRecorder {
             clear,
             load_colour,
         };
-        let mut draws = Vec::with_capacity(scene.draws.len());
+        let mut draws = Vec::with_capacity(rasterising.len());
         // The rectangles the draws planned so far wrote,
         // for each reader's self-window judgement in
         // turn: a draw a region clip scissors away whole
         // marks nothing, as the proven loop marks it.
         let mut written: Vec<(f32, f32, f32, f32)> = Vec::new();
-        for draw in &scene.draws {
+        for draw in rasterising {
             let planned = self.plan_draw(
                 draw,
                 context,
@@ -2866,12 +3177,19 @@ impl GuestRecorder {
             && matches!(tex.base_format, 0x12 | 0x13);
         let desc_bpp = descriptor_bytes(tex.base_format).unwrap_or(4);
         let tight_row = u64::from(tex.width).saturating_mul(desc_bpp as u64);
+        // The guest bytes the descriptor names whole:
+        // one face's pitched span at every face it
+        // carries, as the proven claim prices it - a
+        // cube's later faces and their pitch padding
+        // claim beside the first, while one flat face
+        // replicated over a cube names one face alone.
         let priced_span = u64::from(tex.row_bytes)
             .max(
                 u64::from(tex.width)
                     .saturating_mul(tex.texel.bytes_per_texel() as u64),
             )
-            .saturating_mul(u64::from(tex.height.max(1)));
+            .saturating_mul(u64::from(tex.height.max(1)))
+            .saturating_mul(u64::from(tex.faces.max(1)));
         let chain_plane_claim =
             in_chain && self.recorder.guest_chain_plane_claim(tex.data_addr, priced_span);
         let plane_spelling = depth_spelling(tex.base_format, tex.swizzle);
@@ -2912,7 +3230,16 @@ impl GuestRecorder {
         let tight_touch = tex.height as usize <= MAX_INTERVALS
             && standing
                 .iter()
-                .any(|key| surface_tight_intersects_descriptor(&sample_descriptor, key));
+                .any(|key| {
+                    surface_tight_intersects_descriptor(&sample_descriptor, key)
+                });
+        // A standing surface meeting the priced span
+        // whole, pitch padding included: the claim a
+        // cube refuses on, where no spelling serves six
+        // faces from a retained picture.
+        let priced_touch = standing.iter().any(|key| {
+            ranges_meet(key.addr, key.bytes(), tex.data_addr, priced_span)
+        });
         let at_colour_base = standing.iter().any(|key| key.addr == tex.data_addr);
         let descriptor = Descriptor {
             width: tex.width,
@@ -2996,7 +3323,8 @@ impl GuestRecorder {
         // padding included, against the target's bytes.
         let own_overlap = {
             let span = u64::from(tex.row_bytes.max(tex.width.saturating_mul(4)))
-                .saturating_mul(u64::from(tex.height.max(1)));
+                .saturating_mul(u64::from(tex.height.max(1)))
+                .saturating_mul(u64::from(tex.faces.max(1)));
             u64::from(tex.data_addr) < u64::from(ranges.colour.0).saturating_add(ranges.colour.1)
                 && u64::from(ranges.colour.0) < u64::from(tex.data_addr).saturating_add(span)
         };
@@ -3007,13 +3335,14 @@ impl GuestRecorder {
         // as a flat texture. No retained, plane or
         // self-window spelling serves six faces, so a
         // cube naming bytes an earlier pass in its chain
-        // claimed, or its own pass's target, refuses
-        // whole under Texture, as the proven chain
-        // refuses it; a cube naming no claimed bytes
-        // uploads its captured texels in a chain beside
-        // earlier passes alike.
+        // claimed anywhere in its priced span - a later
+        // face, pitch padding - or its own pass's
+        // target, refuses whole under Texture, as the
+        // proven chain refuses it; a cube naming no
+        // claimed bytes uploads its captured texels in a
+        // chain beside earlier passes alike.
         if shape.cube || tex.faces == 6 {
-            if chain_plane_claim || tight_touch || own_overlap {
+            if chain_plane_claim || priced_touch || own_overlap {
                 return Err(plane_refusal(
                     IneligibleReason::Texture,
                     "cube texture samples a retained plane, surface or its own target",
