@@ -2,9 +2,11 @@
 //! guest surfaces, written from zero for the refounded
 //! renderer: the fullscreen contract that seeds a
 //! multisampled colour attachment from its retained
-//! stored image (each sample its own stored texel where
-//! the grid is raw), the expansion that writes a raw
-//! grid back per sample, the conversion that decodes a
+//! stored image as the main pass's first draw (each
+//! sample its own stored texel where the grid is raw,
+//! so the samples never store and reload between a
+//! seed pass and the draws), the expansion that
+//! writes a raw grid back per sample, the conversion that decodes a
 //! reconstructed texture's packed lanes as its
 //! descriptor declares, and the compute patch that
 //! injects a plane's guest bytes over a mixed
@@ -72,6 +74,50 @@ pub(super) enum AuxKind {
     },
 }
 
+/// Which auxiliary family one recorded draw counts
+/// under in the summary, so a phone log splits the
+/// finish wait's auxiliary share by kind: the seed
+/// inside the main pass, the separate expansion,
+/// resolve and conversion passes, the compute patch,
+/// and the depth readback's plane expansions and
+/// plain copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AuxCount {
+    Seed,
+    Expand,
+    Resolve,
+    Convert,
+    DepthConvert,
+    Patch,
+    DepthReadback,
+}
+
+impl AuxCount {
+    pub(super) const COUNT: usize = 7;
+
+    fn index(self) -> usize {
+        match self {
+            AuxCount::Seed => 0,
+            AuxCount::Expand => 1,
+            AuxCount::Resolve => 2,
+            AuxCount::Convert => 3,
+            AuxCount::DepthConvert => 4,
+            AuxCount::Patch => 5,
+            AuxCount::DepthReadback => 6,
+        }
+    }
+
+    fn of(kind: AuxKind) -> Self {
+        match kind {
+            AuxKind::Seed { .. } => AuxCount::Seed,
+            AuxKind::Expand { .. } => AuxCount::Expand,
+            AuxKind::Resolve { .. } => AuxCount::Resolve,
+            AuxKind::Convert { .. } => AuxCount::Convert,
+            AuxKind::DepthConvert { .. } => AuxCount::DepthConvert,
+        }
+    }
+}
+
 /// One cached auxiliary render pass: a single colour
 /// attachment written whole by a fullscreen triangle, so
 /// it loads nothing and stores everything.
@@ -88,6 +134,12 @@ pub(super) struct AuxPipeline {
     kind: AuxKind,
     samples: u32,
     raw: bool,
+    /// The pass spelling the pipeline was built
+    /// against: an auxiliary pass of its own, or the
+    /// guest pass a seed draws inside, whose depth
+    /// and resolve attachments the pipeline must
+    /// stand compatible with whole.
+    pass: vk::RenderPass,
     pub(super) set_layout: vk::DescriptorSetLayout,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
@@ -97,6 +149,7 @@ pub(super) struct AuxPipeline {
 /// framebuffer, pipeline and descriptor set, and the
 /// extent it rasterises at.
 pub(super) struct AuxDraw {
+    pub(super) count: AuxCount,
     pub(super) pass: vk::RenderPass,
     pub(super) framebuffer: vk::Framebuffer,
     pub(super) pipeline: vk::Pipeline,
@@ -136,6 +189,20 @@ pub(super) struct PatchDraw {
 }
 
 impl Recorder {
+    /// Count one recorded auxiliary draw under its
+    /// family whole.
+    pub(super) fn note_aux(&self, count: AuxCount) {
+        let mut counts = self.guest_aux_counts.get();
+        counts[count.index()] += 1;
+        self.guest_aux_counts.set(counts);
+    }
+
+    /// Auxiliary draws recorded by family, in
+    /// `AuxCount` order, for the summary line.
+    pub(crate) fn guest_aux_counts(&self) -> [u64; AuxCount::COUNT] {
+        self.guest_aux_counts.get()
+    }
+
     pub(super) fn aux_pass(
         &mut self,
         kind: AuxKind,
@@ -202,13 +269,11 @@ impl Recorder {
         samples: u32,
         raw: bool,
         pass: vk::RenderPass,
+        depth: bool,
     ) -> Result<usize, RecorderError> {
-        if let Some(at) = self
-            .guest_surfaces
-            .aux_pipelines
-            .iter()
-            .position(|held| held.kind == kind && held.samples == samples && held.raw == raw)
-        {
+        if let Some(at) = self.guest_surfaces.aux_pipelines.iter().position(|held| {
+            held.kind == kind && held.samples == samples && held.raw == raw && held.pass == pass
+        }) {
             return Ok(at);
         }
         let wgsl = match kind {
@@ -247,11 +312,12 @@ impl Recorder {
             _ => &[0],
         };
         let (set_layout, layout, pipeline) =
-            self.build_aux_pipeline(&wgsl, spelling, pass, bindings)?;
+            self.build_aux_pipeline(&wgsl, spelling, pass, bindings, depth)?;
         self.guest_surfaces.aux_pipelines.push(AuxPipeline {
             kind,
             samples,
             raw,
+            pass,
             set_layout,
             layout,
             pipeline,
@@ -273,6 +339,7 @@ impl Recorder {
         spelling: MultisampleSpelling,
         pass: vk::RenderPass,
         bindings: &[u32],
+        depth: bool,
     ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), RecorderError> {
         let layout_bindings: Vec<vk::DescriptorSetLayoutBinding> = bindings
             .iter()
@@ -350,22 +417,29 @@ impl Recorder {
                 .color_write_mask(vk::ColorComponentFlags::RGBA)];
             let colour_blend =
                 vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+            // A seed inside the guest pass stands a
+            // depth attachment it must neither test nor
+            // write: the state stands disabled whole,
+            // and stands absent where the pass carries
+            // no depth attachment at all.
+            let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
+            let mut info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .dynamic_state(&dynamic_state)
+                .rasterization_state(&rasterization)
+                .multisample_state(&multisample)
+                .color_blend_state(&colour_blend)
+                .layout(layout)
+                .render_pass(pass);
+            if depth {
+                info = info.depth_stencil_state(&depth_stencil);
+            }
             let created = unsafe {
-                self.device.create_graphics_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::GraphicsPipelineCreateInfo::default()
-                        .stages(&stages)
-                        .vertex_input_state(&vertex_input)
-                        .input_assembly_state(&input_assembly)
-                        .viewport_state(&viewport_state)
-                        .dynamic_state(&dynamic_state)
-                        .rasterization_state(&rasterization)
-                        .multisample_state(&multisample)
-                        .color_blend_state(&colour_blend)
-                        .layout(layout)
-                        .render_pass(pass)],
-                    None,
-                )
+                self.device
+                    .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
             };
             match created {
                 Ok(pipelines) => Ok(pipelines[0]),
@@ -418,7 +492,7 @@ impl Recorder {
             | AuxKind::DepthConvert { .. } => 1,
         };
         let pass = self.aux_pass(kind, pass_samples)?;
-        let at = self.aux_pipeline(kind, samples, raw, pass)?;
+        let at = self.aux_pipeline(kind, samples, raw, pass, false)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)
@@ -455,8 +529,66 @@ impl Recorder {
             )
         }?;
         Ok(AuxDraw {
+            count: AuxCount::of(kind),
             pass,
             framebuffer,
+            pipeline,
+            layout,
+            set,
+            width,
+            height,
+        })
+    }
+
+    /// Prepare the seed as the guest pass's first
+    /// draw: the cached pipeline built against that
+    /// pass whole, depth attachment and resolve
+    /// included, and a descriptor set naming the
+    /// retained picture. No framebuffer or pass of
+    /// its own stands: the attachment the seed paints
+    /// is the pass's own, in tile memory.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_seed(
+        &mut self,
+        pool: vk::DescriptorPool,
+        kind: AuxKind,
+        samples: u32,
+        raw: bool,
+        source_view: vk::ImageView,
+        pass: vk::RenderPass,
+        depth: bool,
+        width: u32,
+        height: u32,
+    ) -> Result<AuxDraw, RecorderError> {
+        let at = self.aux_pipeline(kind, samples, raw, pass, depth)?;
+        let (set_layout, layout, pipeline) = {
+            let held = &self.guest_surfaces.aux_pipelines[at];
+            (held.set_layout, held.layout, held.pipeline)
+        };
+        let set = unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&[set_layout]),
+            )
+        }?[0];
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(source_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        unsafe {
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&image_info)],
+                &[],
+            );
+        }
+        Ok(AuxDraw {
+            count: AuxCount::Seed,
+            pass,
+            framebuffer: vk::Framebuffer::null(),
             pipeline,
             layout,
             set,
@@ -483,7 +615,7 @@ impl Recorder {
             return Err(RecorderError::Refused(super::PlanRefusal::GuestShape));
         };
         let pass = self.depth_aux_pass(format_word)?;
-        let at = self.aux_pipeline(kind, 1, false, pass)?;
+        let at = self.aux_pipeline(kind, 1, false, pass, false)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)
@@ -522,6 +654,7 @@ impl Recorder {
             )
         }?;
         Ok(AuxDraw {
+            count: AuxCount::DepthConvert,
             pass,
             framebuffer,
             pipeline,
@@ -532,9 +665,55 @@ impl Recorder {
         })
     }
 
+    /// Record the seed inside the open guest pass,
+    /// before every guest draw: one fullscreen
+    /// triangle painting each sample from the
+    /// retained picture, depth neither tested nor
+    /// written by its pipeline spelling.
+    pub(super) fn record_seed_in_pass(&self, command: vk::CommandBuffer, draw: &AuxDraw) {
+        self.note_aux(draw.count);
+        unsafe {
+            self.device.cmd_set_viewport(
+                command,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: draw.width as f32,
+                    height: draw.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            self.device.cmd_set_scissor(
+                command,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: draw.width,
+                        height: draw.height,
+                    },
+                }],
+            );
+            self.device
+                .cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, draw.pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                draw.layout,
+                0,
+                &[draw.set],
+                &[],
+            );
+            self.device.cmd_draw(command, 3, 1, 0, 0);
+        }
+    }
+
     /// Record one auxiliary fullscreen triangle into the
     /// open command buffer.
     pub(super) fn record_aux(&self, command: vk::CommandBuffer, draw: &AuxDraw) {
+        self.note_aux(draw.count);
         unsafe {
             self.device.cmd_begin_render_pass(
                 command,
@@ -793,6 +972,7 @@ impl Recorder {
     /// Record one patch into the open command buffer:
     /// a thread an entry.
     pub(super) fn record_patch(&self, command: vk::CommandBuffer, draw: &PatchDraw) {
+        self.note_aux(AuxCount::Patch);
         unsafe {
             self.device
                 .cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, draw.pipeline);

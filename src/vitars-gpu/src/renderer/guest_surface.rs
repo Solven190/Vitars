@@ -1333,16 +1333,14 @@ impl Recorder {
             // readback where they stand, beside a set a
             // depth plane where a multisample writeback
             // expands.
-            let aux_sets =
-                u32::from((plan.load_colour && (plan.samples > 1 || plan.scale > 1)) || plan.raw)
-                    * 2
-                    + u32::from((plan.raw && readback) || plan.scale > 1)
-                    + plan
-                        .depth_writeback
-                        .filter(|_| plan.samples > 1)
-                        .map_or(0, |writeback| {
-                            u32::from(writeback.write_depth) + u32::from(writeback.write_stencil)
-                        });
+            let aux_sets = u32::from(plan.seeds_in_pass() || plan.raw) * 2
+                + u32::from((plan.raw && readback) || plan.scale > 1)
+                + plan
+                    .depth_writeback
+                    .filter(|_| plan.samples > 1)
+                    .map_or(0, |writeback| {
+                        u32::from(writeback.write_depth) + u32::from(writeback.write_stencil)
+                    });
             if aux_sets > 0 {
                 pool = Some(unsafe {
                     self.device.create_descriptor_pool(
@@ -1356,9 +1354,13 @@ impl Recorder {
                     )
                 }?);
             }
-            let seed = if plan.load_colour && (plan.samples > 1 || plan.scale > 1) {
+            // The seed draws inside the guest pass
+            // whole, against its spelling: no auxiliary
+            // pass or framebuffer stands between the
+            // retained picture and the draws.
+            let seed = if plan.seeds_in_pass() {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
-                Some(self.prepare_aux(
+                Some(self.prepare_seed(
                     pool.expect("aux pool"),
                     AuxKind::Seed {
                         colour: plan.colour_kind,
@@ -1368,17 +1370,15 @@ impl Recorder {
                     plan.samples,
                     plan.raw,
                     surface.image.view,
-                    colour_view.expect("colour pass"),
+                    pass,
+                    plan.depth.is_some(),
                     plan.width,
                     plan.height,
                 )?)
             } else {
                 None
             };
-            if let Some(seed) = &seed {
-                framebuffers.push(seed.framebuffer);
-            }
-            let seed_source = if plan.load_colour && (plan.samples > 1 || plan.scale > 1) {
+            let seed_source = if plan.seeds_in_pass() {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
                 Some((surface.image.image, surface.layout))
             } else {

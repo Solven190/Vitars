@@ -30,7 +30,7 @@ use super::super::msaa::{
 use super::super::state::DepthFormat;
 use super::guest_pass::GuestScenePlan;
 use super::guest_surface::{GuestAttachments, GuestImage};
-use super::guest_surface_aux::AuxDraw;
+use super::guest_surface_aux::{AuxCount, AuxDraw};
 use super::{HostBuffer, Recorder, RecorderError};
 
 /// One cached depth-expansion pass: a single colour
@@ -219,6 +219,7 @@ impl Recorder {
             expand_spelling(),
             pass,
             if depth { &[0] } else { &[1] },
+            false,
         )?;
         self.guest_surfaces
             .depth_aux_pipelines
@@ -372,6 +373,7 @@ impl Recorder {
                 plane.depth,
                 dest.0,
                 AuxDraw {
+                    count: AuxCount::DepthReadback,
                     pass,
                     framebuffer,
                     pipeline,
@@ -470,6 +472,7 @@ impl Recorder {
         };
         match &readback.expand {
             None => {
+                self.note_aux(AuxCount::DepthReadback);
                 barrier(
                     vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,

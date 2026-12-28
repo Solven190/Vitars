@@ -1453,11 +1453,13 @@ impl GuestRecorder {
              graveyard={} pool={} pool_created={} pool_reused={} \
              host_pool={} host_created={} host_reused={} dummy_binds={} finish_wait_ms={:.1} \
              record_ms={:.1} gpu_ms={:.1} barriers={} \
+             aux_seed={} aux_expand={} aux_resolve={} aux_convert={} \
+             aux_depth_convert={} aux_patch={} aux_depth_readback={} \
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
              tex_staged={} \
-             modules={} module_hits={} module_identity_hits={} pipelines={} pipe_hits={} pipe_misses={} \
+             modules={} module_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
@@ -1499,6 +1501,13 @@ impl GuestRecorder {
             self.chain_record_total.as_secs_f64() * 1000.0,
             self.recorder.guest_gpu_ms_total(),
             self.recorder.guest_barriers(),
+            self.recorder.guest_aux_counts()[0],
+            self.recorder.guest_aux_counts()[1],
+            self.recorder.guest_aux_counts()[2],
+            self.recorder.guest_aux_counts()[3],
+            self.recorder.guest_aux_counts()[4],
+            self.recorder.guest_aux_counts()[5],
+            self.recorder.guest_aux_counts()[6],
             tex_hits,
             tex_misses,
             tex_uploads,
@@ -1515,7 +1524,6 @@ impl GuestRecorder {
             tex_staged,
             self.modules.len(),
             self.modules.hits(),
-            self.modules.identity_hits(),
             pipelines,
             pipe_hits,
             pipe_misses,
@@ -5447,12 +5455,12 @@ impl GuestRecorder {
         );
         let words = self
             .modules
-            .words_linked(
+            .words(
                 ProgramIdentity {
                     vertex_hash: linked.vertex_hash,
                     fragment_hash: linked.fragment_hash,
                 },
-                &linked,
+                &linked.wgsl,
                 spelling,
                 device,
             )

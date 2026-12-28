@@ -6759,10 +6759,14 @@ impl Recorder {
                         }
                     }
                 }
-                // The seed: the retained picture samples
-                // into every attachment sample, then the
-                // main pass loads what the seed wrote.
-                if let (Some(seed), Some((source, layout))) =
+                // The seed: the retained picture stands
+                // shader-read for the main pass's first
+                // draw, which samples it into every
+                // attachment sample in tile memory; the
+                // attachment itself starts undefined
+                // behind that draw, ordered after any
+                // prerender read of it.
+                if let (Some(_seed), Some((source, layout))) =
                     (&attachments.seed, attachments.seed_source)
                 {
                     // Where the overlay seed copied into
@@ -6790,21 +6794,26 @@ impl Recorder {
                         .src_access_mask(layout_sync(layout).1)
                         .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                     );
-                    self.record_aux(self.prerender, seed);
+                    let colour_image = attachments.colour_image.expect("seed stands colour");
+                    let from = if shader_read.contains(&colour_image) {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    };
                     self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        layout_sync(from).0,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
                         &[colour_barrier(
-                            attachments.colour_image.expect("seed stands colour"),
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            colour_image,
+                            from,
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         )
-                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .src_access_mask(layout_sync(from).1)
                         .dst_access_mask(
                             vk::AccessFlags::COLOR_ATTACHMENT_READ
                                 | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
@@ -7018,6 +7027,9 @@ impl Recorder {
                 height,
                 &clears,
             )?;
+            if let Some(seed) = &attachments.seed {
+                self.record_seed_in_pass(self.render, seed);
+            }
             let mut copy_layout = vk::ImageLayout::UNDEFINED;
             for (draw, object) in plan.draws.iter().zip(objects) {
                 let dest_copy = draw.needs_dest && !plan.dest_input;

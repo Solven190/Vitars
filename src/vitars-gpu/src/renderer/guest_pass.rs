@@ -713,6 +713,17 @@ impl GuestScenePlan {
         !self.dest_input && self.draws.iter().any(|draw| draw.needs_dest)
     }
 
+    /// Whether the retained picture seeds this pass
+    /// as its first draw: a load the single-sample
+    /// attachment cannot spell in place, multisampled
+    /// or scaled, contracts or upscales from the
+    /// retained image inside the pass instead of a
+    /// separate fullscreen pass storing the samples
+    /// for the pass to load back.
+    pub fn seeds_in_pass(&self) -> bool {
+        self.load_colour && (self.samples > 1 || self.scale > 1)
+    }
+
     /// Whether any reader splits the pass segment: a
     /// destination copy, or a live self-window refill
     /// copying its window out of the attachment before
@@ -1491,6 +1502,7 @@ pub(super) struct GuestPass {
     pub(super) dest_input: bool,
     pub(super) segment_split: bool,
     pub(super) continuation: bool,
+    pub(super) seeded: bool,
     pub(super) pass: vk::RenderPass,
 }
 
@@ -1768,6 +1780,12 @@ impl Recorder {
         // resolve still overwrites its picture each
         // segment and the last segment's stands.
         let load_colour = plan.load_colour || continuation;
+        // A seeded first segment loads nothing: its
+        // first draw paints every sample from the
+        // retained picture, so the attachment starts
+        // undefined in tile memory and no stored
+        // samples cross to system memory and back.
+        let seeded = !continuation && plan.seeds_in_pass();
         let load_depth = (continuation && depth_format.is_some())
             || plan.depth.is_some_and(|depth| depth.load_served);
         let store_depth = (plan.segment_split() && depth_format.is_some())
@@ -1784,10 +1802,11 @@ impl Recorder {
                 && held.dest_input == plan.dest_input
                 && held.segment_split == plan.segment_split()
                 && held.continuation == continuation
+                && held.seeded == seeded
         }) {
             return Ok(held.pass);
         }
-        let colour = colour_attachments(
+        let mut colour = colour_attachments(
             plan.samples,
             load_colour,
             true,
@@ -1795,6 +1814,10 @@ impl Recorder {
             plan.depth_only,
             depth_format.is_none(),
         );
+        if seeded && let Some(colour) = &mut colour {
+            colour.colour.load = LoadOp::DontCare;
+            colour.colour.initial_attachment_layout = false;
+        }
         let depth_ops = depth_attachment(&DepthAttachmentFacts {
             depth_only: plan.depth_only,
             depthless: depth_format.is_none(),
@@ -1918,10 +1941,13 @@ impl Recorder {
             })
             .into_iter()
             .collect();
-        // The seed, expansion and copy work around the
-        // pass is ordered by explicit barriers in the
-        // prerender and render halves; the pass itself
-        // needs no external dependency beyond them.
+        // The expansion and copy work around the pass
+        // is ordered by explicit barriers in the
+        // prerender and render halves, and a seeded
+        // pass's first draw reads the retained picture
+        // behind the prerender barrier that names it;
+        // the pass itself needs no external dependency
+        // beyond them.
         let pass = unsafe {
             self.device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
@@ -1943,6 +1969,7 @@ impl Recorder {
             dest_input: plan.dest_input,
             segment_split: plan.segment_split(),
             continuation,
+            seeded,
             pass,
         });
         Ok(pass)

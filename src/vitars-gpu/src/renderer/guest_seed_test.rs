@@ -1027,3 +1027,88 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
         "raw raster over exact writer refounded family"
     );
 }
+
+/// The multisample seed stands as the main pass's
+/// first draw, not a separate fullscreen pass storing
+/// the samples for the main pass to load back: a
+/// depth-attached downscale composition and a raw
+/// covered composition match the proven chain byte
+/// for byte, and the summary splits the auxiliary
+/// work by kind so a phone log prices each family.
+#[test]
+fn msaa_seed_in_pass_matches_proven_and_counts_aux_by_kind() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let red = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000);
+    let green = [0.0, 1.0, 0.0, 0.5];
+
+    // Downscale composition over the exact surface,
+    // depth attached beside the colour.
+    let mut over = at_addr(scene(vec![blended(green)]), 0x1000);
+    {
+        let target = over.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    over.depth_addr = 0x14000;
+    over.zls_control = 0x4;
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    assert_same_chain(
+        &mut guest,
+        &mut renderer,
+        &device,
+        &[red.clone(), over],
+        clear,
+        "msaa seed in pass with depth",
+    );
+    let summary = guest.summary();
+    for needle in [
+        "aux_seed=1",
+        "aux_expand=0",
+        "aux_resolve=0",
+        "aux_convert=0",
+        "aux_depth_convert=0",
+        "aux_patch=0",
+        "aux_depth_readback=0",
+    ] {
+        assert!(summary.contains(needle), "summary names {needle}: {summary}");
+    }
+
+    // Raw covered composition: the seed contracts per
+    // sample inside the pass and the expansion writes
+    // the grid back after it, both counted.
+    let mut raw = sized(at_addr(scene(vec![blended(green)]), 0x1000), 4, 4, 8);
+    {
+        let target = raw.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+    }
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    assert_same_chain(
+        &mut guest,
+        &mut renderer,
+        &device,
+        &[
+            red,
+            at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1080),
+            raw,
+            sized(
+                at_addr(scene(strip([0.0, 0.0, 1.0, 1.0], false)), 0x1000),
+                8,
+                8,
+                8,
+            ),
+        ],
+        clear,
+        "raw seed in pass",
+    );
+    let summary = guest.summary();
+    assert!(summary.contains("aux_seed=1"), "raw seed counted: {summary}");
+    assert!(
+        summary.contains("aux_expand=1"),
+        "raw expand counted: {summary}"
+    );
+}

@@ -28,7 +28,7 @@ use ash::vk;
 use super::super::present::{PresentPlan, PresentRefusal};
 use super::super::retained::ColourKey;
 use super::super::state::ColourKind;
-use super::guest_surface_aux::{AuxDraw, AuxKind};
+use super::guest_surface_aux::{AuxCount, AuxDraw, AuxKind};
 use super::{Recorder, RecorderError, colour_format, colour_range};
 
 /// The resolved picture a raw final presents through:
@@ -125,7 +125,8 @@ impl Recorder {
         };
         let kind = key.kind();
         let pass = self.aux_pass(AuxKind::Resolve { colour: kind }, 1)?;
-        let at = self.aux_pipeline(AuxKind::Resolve { colour: kind }, samples, true, pass)?;
+        let at =
+            self.aux_pipeline(AuxKind::Resolve { colour: kind }, samples, true, pass, false)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)
@@ -155,6 +156,7 @@ impl Recorder {
             Some(FinalResolve {
                 grid: image,
                 draw: AuxDraw {
+                    count: AuxCount::Resolve,
                     pass,
                     framebuffer: resolved.framebuffer,
                     pipeline,
