@@ -67,6 +67,8 @@ fn descriptor() -> Descriptor {
         lod_min: 0,
         levels: 1,
         mip_filter: 1,
+        row_bytes: 256,
+        raw_linear: None,
         guest_bytes_unwritten: false,
         guest_mips: None,
     }

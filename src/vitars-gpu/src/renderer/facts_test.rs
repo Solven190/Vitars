@@ -16,7 +16,7 @@ use crate::vulkan::oracle_fixtures::{
     mem_vertex_program, sampler_fragment, sampler_vertex_program_coords, scene, textured_draw,
 };
 
-fn single() -> ExtractionContext {
+fn single() -> ExtractionContext<'static> {
     ExtractionContext {
         single_scene: true,
         ..ExtractionContext::default()
@@ -208,6 +208,45 @@ fn draw_facts_spell_their_details_exactly() {
     let extracted = extract(&scene(vec![unbound]), &single());
     assert_eq!(extracted.facts.texture, None);
     assert!(!extracted.undecided.contains(IneligibleReason::Texture));
+}
+
+#[test]
+fn a_bound_textures_retained_claim_decides_where_the_store_is_stated() {
+    let mut unwritten = textured_draw(2, 0.25, 0.75);
+    Arc::make_mut(&mut unwritten.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .guest_bytes_unwritten = true;
+    // Unstated, the claim stands undecided beside the
+    // format features; stated ranges meeting the priced
+    // span refuse whole with the proven detail word.
+    let extracted = extract(&scene(vec![unwritten.clone()]), &single());
+    assert_eq!(extracted.facts.texture, None);
+    assert!(extracted.undecided.contains(IneligibleReason::Texture));
+    let ranges = [(0x2004, 16)];
+    let stated = ExtractionContext {
+        single_scene: true,
+        retained_colour: Some(&ranges),
+        ..ExtractionContext::default()
+    };
+    let extracted = extract(&scene(vec![unwritten.clone()]), &stated);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::Texture));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::Texture),
+        Some("unwritten retained claim addr 0x2000 2x1")
+    );
+    assert!(!extracted.undecided.contains(IneligibleReason::Texture));
+    // A range past the priced span claims nothing, and
+    // a written descriptor is a recycled allocation's
+    // own bytes whatever the store holds.
+    let past = [(0x2008, 16)];
+    let stated = ExtractionContext {
+        retained_colour: Some(&past),
+        ..stated
+    };
+    let extracted = extract(&scene(vec![unwritten]), &stated);
+    assert_eq!(extracted.facts.texture, None);
+    let extracted = extract(&scene(vec![textured_draw(2, 0.25, 0.75)]), &stated);
+    assert_eq!(extracted.facts.texture, None);
 }
 
 #[test]

@@ -92,7 +92,10 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    earliest refusing site in proven order, eight \
                    multi-draw pairs naming the first refusing draw, \
                    16 of 21 refusal families spelled alone and in pairs, \
-                   and DepthLoad, ClipFixup, StencilState, DiagnosticKnob \
+                   a bound texture's retained claim deciding where the \
+                   caller states its retained colour ranges, priced at \
+                   the descriptor's guest span whole, and DepthLoad, \
+                   ClipFixup, StencilState, DiagnosticKnob \
                    and ChainShape spelled at their own entries: the \
                    hand-off, stencil and sample-count gates against the \
                    proven gates, the linked module against the proven \
@@ -102,7 +105,8 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    pixel-exact on lavapipe",
         owed: "the five families have no single-scene shape, and extraction \
                still leaves cache and format-feature bounds, a bound \
-               texture's retained claim, destination format features, \
+               texture's retained claim where its store is unstated, \
+               destination format features, \
                memory-window overlap and packing, chain composition, \
                an unstated depth hand-off or device past the floors, \
                and the detail word against the proven log undecided \
@@ -422,14 +426,20 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    patches over a non-plain colour \
                    reconstruction, pixel-exact and \
                    refusal-exact against the proven \
-                   chain for every shape spelled",
-        owed: "the rest of the guest shape: a cube claim over a \
-               compressed or mip-chained descriptor, a \
-               superseded surface, or a retained surface in \
-               a single scene uncompared; the Android frame \
-               loop wires the shape that stands behind the \
-               knob alone, holding a deferrable chain across \
-               the guest frame",
+                   chain for every shape spelled, and a cube claim \
+                   priced at the descriptor's guest span whole - \
+                   compressed blocks rather than decoded rows, the \
+                   mip chain's tail face by face, the own target at \
+                   the same span - a superseded surface a depth store \
+                   retired, its own pass's colour where it is not the \
+                   final pass included, and a retained surface in a \
+                   single scene claiming an unwritten descriptor \
+                   cube and plain alike, pixel-exact and refusal-exact \
+                   against the proven chain and scene entry",
+        owed: "the rest of the guest shape past the shapes spelled \
+               above; the Android frame loop wires the shape that \
+               stands behind the knob alone, holding a deferrable \
+               chain across the guest frame",
     },
     SwapGate {
         name: "present",
@@ -691,6 +701,7 @@ impl ShadowJudge {
             depth_has_stencil: None,
             device: None,
             depth_handoff: None,
+            retained_colour: None,
         };
         let mut chain = ExtractedFacts::default();
         let mut refusing: Option<ExtractedFacts> = None;

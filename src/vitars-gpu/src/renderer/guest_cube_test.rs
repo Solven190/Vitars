@@ -542,3 +542,241 @@ fn cube_shapes_no_spelling_serves_refuse_whole() {
     assert_eq!(guest.frames_held(), 0);
 }
 
+#[test]
+fn cube_claim_variants_price_and_refuse_whole() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let writer_at = |addr: u32, width: u32, height: u32| {
+        let mut shape = scene(vec![eligible(draw([0.5, 0.25, 0.125, 1.0]))]);
+        let target = shape.target.as_mut().expect("target");
+        target.data_addr = addr;
+        target.width = width;
+        target.height = height;
+        target.stride_px = width;
+        shape
+    };
+    // Cube reader at 0x10000, target 0x30000 unless named.
+    let cube = |width: u32, row: u32, faces: u32, levels: u32, base: u32, target: u32| {
+        let mut reader = eligible(cube_draw([1.0, 0.0, 0.0]));
+        {
+            let tex = tex_mut(&mut reader);
+            tex.data_addr = 0x10000;
+            tex.width = width;
+            tex.height = width;
+            tex.faces = faces;
+            tex.row_bytes = row;
+            tex.levels = levels;
+            tex.base_format = base;
+            tex.guest_bytes_unwritten = true;
+            tex.rgba = Texels::ready([255, 0, 255, 255].repeat((width * width * faces) as usize));
+        }
+        let mut shape = scene(vec![reader]);
+        shape.target.as_mut().expect("target").data_addr = target;
+        shape
+    };
+    let plain = |unwritten: bool| {
+        let mut reader = eligible(textured_draw(2, 0.25, 0.75));
+        {
+            let tex = tex_mut(&mut reader);
+            tex.data_addr = 0x10000;
+            tex.width = 4;
+            tex.height = 4;
+            tex.faces = 1;
+            tex.row_bytes = 32;
+            tex.base_format = 0x0c;
+            tex.guest_bytes_unwritten = unwritten;
+            tex.rgba = Texels::ready([255, 0, 255, 255].repeat(16));
+        }
+        let mut shape = scene(vec![reader]);
+        shape.target.as_mut().expect("target").data_addr = 0x30000;
+        shape
+    };
+    let refuse_chain = |chain: &[RenderScene], what: &str| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        match renderer
+            .draw_chain(&device, chain, CLEAR, 64)
+            .expect("proven")
+        {
+            GxmChainOutcome::Ineligible(reason) => {
+                assert_eq!(reason, IneligibleReason::Texture, "{what} proven")
+            }
+            GxmChainOutcome::Drawn(_) => panic!("{what} proven drew"),
+        }
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        match guest.execute_chain(chain, CLEAR, 64) {
+            Err(GuestError::Refused { reason, .. }) => {
+                assert_eq!(reason, IneligibleReason::Texture, "{what} refounded")
+            }
+            other => panic!("{what} stands: {other:?}"),
+        }
+    };
+    let draw_chain = |chain: &[RenderScene], what: &str| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        compare_chain(&mut guest, &mut renderer, &device, chain, what);
+    };
+    // A compressed cube prices its blocks, not its
+    // decoded rows: 16x16 UBC3 spans 256 bytes a face,
+    // so a writer past 0x600 stands beside it whole
+    // where pricing decoded rows refused by false
+    // overlap, and its chain tail claims to 0x7e0.
+    refuse_chain(
+        &[writer_at(0x10100, 8, 4), cube(16, 64, 6, 1, 0x87, 0x30000)],
+        "compressed writer inside",
+    );
+    draw_chain(
+        &[writer_at(0x10600, 8, 4), cube(16, 64, 6, 1, 0x87, 0x30000)],
+        "compressed writer past",
+    );
+    refuse_chain(
+        &[writer_at(0x10600, 8, 4), cube(16, 64, 6, 3, 0x87, 0x30000)],
+        "compressed mip writer in tail",
+    );
+    draw_chain(
+        &[writer_at(0x10800, 8, 4), cube(16, 64, 6, 3, 0x87, 0x30000)],
+        "compressed mip writer past",
+    );
+    // A plain mip cube prices its chain tail past
+    // level 0's pitched rows, face by face to 0x540;
+    // one flat face replicated prices one face to
+    // 0xe0. The own target prices the same span.
+    refuse_chain(
+        &[writer_at(0x10400, 8, 4), cube(4, 32, 6, 3, 0x0c, 0x30000)],
+        "plain mip writer in tail",
+    );
+    draw_chain(
+        &[writer_at(0x10540, 8, 4), cube(4, 32, 6, 3, 0x0c, 0x30000)],
+        "plain mip writer past",
+    );
+    refuse_chain(
+        &[writer_at(0x10090, 4, 1), cube(4, 32, 1, 3, 0x0c, 0x30000)],
+        "flat mip writer in tail",
+    );
+    draw_chain(
+        &[writer_at(0x10100, 4, 1), cube(4, 32, 1, 3, 0x0c, 0x30000)],
+        "flat mip writer past",
+    );
+    draw_chain(
+        &[cube(16, 64, 6, 1, 0x87, 0x10600)],
+        "compressed own target past",
+    );
+    refuse_chain(
+        &[cube(4, 32, 6, 3, 0x0c, 0x10400)],
+        "mip own target in tail",
+    );
+    // A retained surface in a single scene claims an
+    // unwritten descriptor whole, cube and plain
+    // alike, where no substitution serves it; a
+    // written descriptor is a recycled allocation's
+    // own bytes and draws exact, and a surface a
+    // single scene wrote claims nothing after it.
+    for (what, reader) in [
+        ("single cube unwritten", cube(4, 32, 6, 1, 0x0c, 0x30000)),
+        ("single plain unwritten", plain(true)),
+    ] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let writer = [writer_at(0x10040, 8, 4)];
+        let _ = renderer
+            .draw_chain(&device, &writer, CLEAR, 64)
+            .expect("proven writer");
+        let _ = guest
+            .execute_chain(&writer, CLEAR, 64)
+            .expect("guest writer");
+        match renderer
+            .draw_scene(&device, &reader, CLEAR)
+            .expect("proven")
+        {
+            GxmSceneOutcome::Ineligible(reason) => {
+                assert_eq!(reason, IneligibleReason::Texture, "{what} proven")
+            }
+            GxmSceneOutcome::Drawn(_) => panic!("{what} proven drew"),
+        }
+        match guest.execute_scene(&reader, CLEAR) {
+            Err(GuestError::Refused { reason, .. }) => {
+                assert_eq!(reason, IneligibleReason::Texture, "{what} refounded")
+            }
+            other => panic!("{what} stands: {other:?}"),
+        }
+    }
+    {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let writer = [writer_at(0x10040, 8, 4)];
+        let _ = renderer
+            .draw_chain(&device, &writer, CLEAR, 64)
+            .expect("proven writer");
+        let _ = guest
+            .execute_chain(&writer, CLEAR, 64)
+            .expect("guest writer");
+        let reader = plain(false);
+        let proven = match renderer
+            .draw_scene(&device, &reader, CLEAR)
+            .expect("proven")
+        {
+            GxmSceneOutcome::Drawn(pixels) => pixels,
+            GxmSceneOutcome::Ineligible(reason) => {
+                panic!("single plain written proven refused: {}", reason.as_str())
+            }
+        };
+        let ours = guest
+            .execute_scene(&reader, CLEAR)
+            .expect("single plain written draws");
+        assert_eq!(ours, proven, "single plain written pixels");
+    }
+    {
+        // A surface a single scene wrote claims
+        // nothing: the next scene's unwritten cube
+        // draws exact.
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let writer = writer_at(0x10000, 8, 4);
+        let _ = renderer
+            .draw_scene(&device, &writer, CLEAR)
+            .expect("proven single writer");
+        let _ = guest
+            .execute_scene(&writer, CLEAR)
+            .expect("guest single writer");
+        let reader = cube(4, 32, 6, 1, 0x0c, 0x30000);
+        let proven = match renderer
+            .draw_scene(&device, &reader, CLEAR)
+            .expect("proven")
+        {
+            GxmSceneOutcome::Drawn(pixels) => pixels,
+            GxmSceneOutcome::Ineligible(reason) => {
+                panic!(
+                    "single writer then cube proven refused: {}",
+                    reason.as_str()
+                )
+            }
+        };
+        let ours = guest
+            .execute_scene(&reader, CLEAR)
+            .expect("single writer then cube draws");
+        assert_eq!(ours, proven, "single writer then cube pixels");
+    }
+    // A colour surface a depth store superseded still
+    // claims a descriptor no standing surface
+    // answers, outside the plane's own range, cube
+    // and plain alike.
+    for (what, reader) in [
+        ("superseded cube", cube(4, 32, 6, 1, 0x0c, 0x30000)),
+        ("superseded plain", plain(true)),
+    ] {
+        let mut store = writer_at(0x20000, 8, 4);
+        store.depth_addr = 0x10380;
+        store.zls_control = 0x0004_4000 | 0x4;
+        refuse_chain(&[writer_at(0x10000, 32, 8), store, reader], what);
+    }
+    // A pass's own depth store supersedes its colour
+    // where it is not the chain's final pass: a later
+    // reader of that colour refuses whole, where the
+    // final composite stands over its own store.
+    let mut first = writer_at(0x10000, 32, 8);
+    first.depth_addr = 0x10380;
+    first.zls_control = 0x0004_4000 | 0x4;
+    refuse_chain(
+        &[first, plain(true), writer_at(0x40000, 8, 4)],
+        "own store superseded",
+    );
+}

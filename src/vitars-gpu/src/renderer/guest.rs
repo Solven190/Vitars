@@ -216,8 +216,8 @@ use super::state::{
 use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
     Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing, UploadFormat, anisotropy_cap,
-    convert_is_wide, depth_spelling, filter_linear, judge_descriptor, judge_format, judge_mips,
-    judge_sampler, plan_upload, retained_spelling, stage_into,
+    convert_is_wide, depth_spelling, filter_linear, guest_span, judge_descriptor, judge_format,
+    judge_mips, judge_sampler, plan_upload, retained_spelling, stage_into,
 };
 use super::transform::{GuestGeometry, Orientation, SceneTransform, judge as judge_transform};
 use super::uniforms::{SaStage, UniformLimits, UniformRing, judge_sa, sa_range};
@@ -1987,6 +1987,7 @@ impl GuestRecorder {
                     true,
                     passes[at] == ChainPass::Clear,
                     at_presented,
+                    at >= final_drawn,
                     depth_writeback,
                     retain_depth[at],
                 )
@@ -2318,7 +2319,7 @@ impl GuestRecorder {
         // before either, so nothing it sampled dies or
         // changes under it.
         self.wait_presented()?;
-        let plan = match self.plan_scene(scene, clear, in_chain, false, false, None, false) {
+        let plan = match self.plan_scene(scene, clear, in_chain, false, false, true, None, false) {
             Ok(plan) => plan,
             Err(why) => {
                 // Placements a refused plan made rewind with
@@ -2515,6 +2516,7 @@ impl GuestRecorder {
         in_chain: bool,
         clear_pass: bool,
         presented: bool,
+        final_pass: bool,
         depth_writeback: Option<DepthWriteback>,
         retain_depth_sample: bool,
     ) -> Result<GuestScenePlan, GuestError> {
@@ -2541,6 +2543,10 @@ impl GuestRecorder {
                 // The retained resolution below decides the
                 // hand-off whole; extraction leaves it open.
                 depth_handoff: None,
+                // The texture judgement below decides the
+                // retained claim whole, self window
+                // included; extraction leaves it open here.
+                retained_colour: None,
             },
         );
         if let Some(refusal) = &extracted.verdict {
@@ -3176,6 +3182,7 @@ impl GuestRecorder {
             raw,
             load_colour,
             retain_colour,
+            final_pass,
             seed_crops,
             seed_bytes,
             seed_zero,
@@ -3333,20 +3340,61 @@ impl GuestRecorder {
             tex.texel == TexelSeam::Rgba16Float && matches!(tex.base_format, 0x12 | 0x13);
         let desc_bpp = descriptor_bytes(tex.base_format).unwrap_or(4);
         let tight_row = u64::from(tex.width).saturating_mul(desc_bpp as u64);
-        // The guest bytes the descriptor names whole:
-        // one face's pitched span at every face it
-        // carries, as the proven claim prices it - a
-        // cube's later faces and their pitch padding
-        // claim beside the first, while one flat face
-        // replicated over a cube names one face alone.
-        let priced_span = u64::from(tex.row_bytes)
-            .max(u64::from(tex.width).saturating_mul(tex.texel.bytes_per_texel() as u64))
-            .saturating_mul(u64::from(tex.height.max(1)))
-            .saturating_mul(u64::from(tex.faces.max(1)));
+        let descriptor = Descriptor {
+            width: tex.width,
+            height: tex.height,
+            faces: tex.faces,
+            seam: tex.texel,
+            gamma: tex.gamma,
+            base_format: tex.base_format,
+            min_filter_linear: tex.min_filter_linear,
+            mag_filter_linear: tex.mag_filter_linear,
+            addr_mode_u: tex.addr_mode_u,
+            addr_mode_v: tex.addr_mode_v,
+            lod_min: tex.lod_min,
+            levels: tex.levels,
+            mip_filter: tex.mip_filter,
+            row_bytes: tex.row_bytes,
+            raw_linear: tex
+                .raw
+                .as_ref()
+                .map(|raw| raw.src_levels.iter().all(|level| !level.swizzled)),
+            guest_bytes_unwritten: tex.guest_bytes_unwritten,
+            guest_mips: tex
+                .guest_mips
+                .as_ref()
+                .map(|mips| (mips.levels, mips.bytes)),
+        };
+        // The guest bytes the descriptor names whole,
+        // priced as the proven claim prices them: a
+        // cube's later faces, their pitch padding and
+        // its chain's tail claim beside the first face,
+        // a compressed descriptor prices its blocks
+        // rather than its decoded rows, and one flat
+        // face replicated over a cube names one face
+        // alone.
+        let priced_span = guest_span(&descriptor);
         let chain_plane_claim = in_chain
             && self
                 .recorder
                 .guest_chain_plane_claim(tex.data_addr, priced_span);
+        // A retained surface claiming the unwritten
+        // bytes whole, whatever chain wrote it: where
+        // no substitution serves the descriptor, the
+        // single-scene entry above all, uploading the
+        // snapshot would bind stale guest bytes over
+        // pixels only the GPU holds.
+        let retained_claim = tex.guest_bytes_unwritten
+            && self
+                .recorder
+                .guest_retained_overlaps(tex.data_addr, priced_span);
+        // A colour surface a depth store superseded in
+        // this chain claims the descriptor where no
+        // standing surface answers it, priced whole.
+        let superseded_claim = in_chain
+            && self
+                .recorder
+                .guest_chain_superseded_claim(tex.data_addr, priced_span);
         let plane_spelling = depth_spelling(tex.base_format, tex.swizzle);
         let sample_descriptor = SampleDescriptor {
             addr: tex.data_addr,
@@ -3394,26 +3442,6 @@ impl GuestRecorder {
             .iter()
             .any(|key| ranges_meet(key.addr, key.bytes(), tex.data_addr, priced_span));
         let at_colour_base = standing.iter().any(|key| key.addr == tex.data_addr);
-        let descriptor = Descriptor {
-            width: tex.width,
-            height: tex.height,
-            faces: tex.faces,
-            seam: tex.texel,
-            gamma: tex.gamma,
-            base_format: tex.base_format,
-            min_filter_linear: tex.min_filter_linear,
-            mag_filter_linear: tex.mag_filter_linear,
-            addr_mode_u: tex.addr_mode_u,
-            addr_mode_v: tex.addr_mode_v,
-            lod_min: tex.lod_min,
-            levels: tex.levels,
-            mip_filter: tex.mip_filter,
-            guest_bytes_unwritten: tex.guest_bytes_unwritten,
-            guest_mips: tex
-                .guest_mips
-                .as_ref()
-                .map(|mips| (mips.levels, mips.bytes)),
-        };
         // The mip knobs as the proven planner reads
         // them: the guest's own levels selected and
         // generated chains on, each with its diagnostic
@@ -3470,15 +3498,12 @@ impl GuestRecorder {
         );
         // Whether the descriptor's span names the own
         // target at all, priced as the proven own-surface
-        // judgement prices it: the pitched span whole,
-        // padding included, against the target's bytes.
-        let own_overlap = {
-            let span = u64::from(tex.row_bytes.max(tex.width.saturating_mul(4)))
-                .saturating_mul(u64::from(tex.height.max(1)))
-                .saturating_mul(u64::from(tex.faces.max(1)));
-            u64::from(tex.data_addr) < u64::from(ranges.colour.0).saturating_add(ranges.colour.1)
-                && u64::from(ranges.colour.0) < u64::from(tex.data_addr).saturating_add(span)
-        };
+        // judgement prices it: the guest span whole,
+        // blocks, chain tail and padding included,
+        // against the target's bytes.
+        let own_overlap = u64::from(tex.data_addr)
+            < u64::from(ranges.colour.0).saturating_add(ranges.colour.1)
+            && u64::from(ranges.colour.0) < u64::from(tex.data_addr).saturating_add(priced_span);
         // A cube uploads whole: six captured faces, one
         // flat face replicated over them, or face 0 of a
         // cube on a plain sampler, gamma, mip chain and
@@ -3487,13 +3512,21 @@ impl GuestRecorder {
         // self-window spelling serves six faces, so a
         // cube naming bytes an earlier pass in its chain
         // claimed anywhere in its priced span - a later
-        // face, pitch padding - or its own pass's
-        // target, refuses whole under Texture, as the
-        // proven chain refuses it; a cube naming no
-        // claimed bytes uploads its captured texels in a
-        // chain beside earlier passes alike.
+        // face, pitch padding, the chain's tail, a
+        // surface a depth store superseded, or a
+        // retained surface in a single scene - or its
+        // own pass's target, refuses whole under
+        // Texture, as the proven chain refuses it; a
+        // cube naming no claimed bytes uploads its
+        // captured texels in a chain beside earlier
+        // passes alike.
         if shape.cube || tex.faces == 6 {
-            if chain_plane_claim || priced_touch || own_overlap {
+            if chain_plane_claim
+                || priced_touch
+                || superseded_claim
+                || (!in_chain && retained_claim)
+                || own_overlap
+            {
                 return Err(plane_refusal(
                     IneligibleReason::Texture,
                     "cube texture samples a retained plane, surface or its own target",
@@ -3734,6 +3767,19 @@ impl GuestRecorder {
             }
             recycled_plane = true;
         }
+        // A single scene serves no substitution: an
+        // unwritten descriptor a retained surface
+        // claims whole refuses under Texture, as the
+        // proven scene entry refuses it, where no
+        // self window spells the descriptor instead.
+        // A written descriptor is a recycled
+        // allocation's own bytes and uploads whole.
+        if !in_chain && retained_claim && self_rect.is_none() {
+            return Err(plane_refusal(
+                IneligibleReason::Texture,
+                "unwritten texture samples a retained surface in a single scene",
+            ));
+        }
         if float_plane && !at_colour_base && self_rect.is_none() {
             // The float lane decodes reconstructed
             // colour bytes only at the base it names;
@@ -3743,7 +3789,7 @@ impl GuestRecorder {
             // standing - a plane only an earlier chain
             // committed included - the captured float
             // texels upload whole.
-            if chain_plane_claim || tight_touch {
+            if chain_plane_claim || tight_touch || (superseded_claim && !priced_touch) {
                 return Err(plane_refusal(
                     IneligibleReason::Texture,
                     "texture samples a retained depth plane away from a colour base",
@@ -4277,6 +4323,12 @@ impl GuestRecorder {
                 return Err(plane_refusal(
                     IneligibleReason::Texture,
                     "texture samples a retained depth plane inexactly",
+                ));
+            }
+            if superseded_claim && !priced_touch {
+                return Err(plane_refusal(
+                    IneligibleReason::Texture,
+                    "texture samples a superseded retained surface",
                 ));
             }
             // No claim answers the descriptor: the

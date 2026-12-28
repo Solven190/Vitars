@@ -3515,3 +3515,50 @@ the dead precedence rank and repeated-assignment
 refusal deleted whole; no file deleted. Speed gain
 zero on a phone until it runs there, download no.
 Swap gate: 0 pass, 8 partial, 2 blocked.
+
+Cube claim variants now price and refuse whole. A
+descriptor's guest span prices as the proven claim
+prices it, in the texture judgement beside the shape
+it generalises: compressed blocks rather than decoded
+rows, a declared mip chain's tail level by level and
+face by face, Morton padding only where the layout
+can stand swizzled, a pitch under the padded stride
+pricing linear rows, and the own target at the same
+span, so a writer past a compressed cube draws exact
+where pricing decoded rows refused by false overlap
+and a writer over a mip tail refuses where pricing
+level 0 alone let it stand. A colour surface a depth
+store superseded in its chain still claims a
+descriptor no standing surface answers, outside the
+plane's own range, cube and plain alike, its own
+pass's colour included where the pass is not the
+chain's final pass and the final composite standing
+over its own store. A retained surface in a single
+scene claims an unwritten descriptor whole, cube and
+plain alike, where no substitution serves it; a
+written descriptor is a recycled allocation's own
+bytes and draws exact, and a surface a single scene
+wrote claims nothing after it, as the proven store
+holds chain surfaces alone. A bound texture's
+retained claim decides in extraction where the caller
+states its retained colour ranges, priced at the
+guest span whole with the proven detail word, and
+stands undecided where the store is unstated.
+Pixel-exact and refusal-exact on lavapipe against the
+proven chain and scene entry for every shape spelled.
+What remains named: extraction's resource memory and
+format-feature bounds, destination format features,
+memory-window overlap and packing, chain composition,
+an unstated depth hand-off or device past the floors,
+the detail word against the proven log, CPU
+materialisation, and the remaining readback types.
+Full vitars-gpu suite 881 passed, 87 ignored; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic pin
+and Boost setup. Organisation: no new file, the span
+standing in the texture judgement, the superseded
+ranges in the retained store beside the chain planes,
+and the stated claim in extraction beside the depth
+hand-off it mirrors; no file deleted. Speed gain zero
+on a phone until it runs there, download no. Swap
+gate: 0 pass, 8 partial, 2 blocked.

@@ -522,6 +522,12 @@ pub struct GuestScenePlan {
     pub raw: bool,
     pub load_colour: bool,
     pub retain_colour: bool,
+    /// The chain's final drawn pass, or a single
+    /// scene: its colour stands over its own depth
+    /// store, where an earlier pass's store supersedes
+    /// the colour it aliases, as the proven chain
+    /// marks the final composite standing.
+    pub final_pass: bool,
     /// The overlay seed a chain pass composing over an
     /// overlapping retained target its exact identity
     /// does not name starts from: crops of the earlier

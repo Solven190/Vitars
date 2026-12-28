@@ -41,10 +41,12 @@
 //! chain composition, a depth hand-off's retained store
 //! and transfer features where the caller does not state
 //! them, format features and cache bounds, a bound
-//! texture's retained claim, a memory window's overlap
-//! and packing, and device limits past the Vulkan floors
-//! where the caller does not state the device. Settings
-//! and device answers the descriptor does not carry
+//! texture's retained claim where the caller does not
+//! state its retained colour ranges, a memory window's
+//! overlap and packing, and device limits past the
+//! Vulkan floors where the caller does not state the
+//! device. Settings and device answers the descriptor
+//! does not carry
 //! arrive in [`ExtractionContext`], stated by the caller,
 //! never read from globals here.
 //!
@@ -63,6 +65,7 @@ use vitars_platform::knobs::MsaaMode;
 use super::eligibility::SceneFacts;
 use super::msaa::{Setting, StoredGrid, TargetGrid, sample_count};
 use super::state::{alpha_single_write_mask, colour_write_mask, judge_blend_spellable};
+use super::texture::{Descriptor, guest_span};
 use crate::vulkan::refusal::IneligibleReason;
 
 /// The device answers extraction reads, as plain values
@@ -147,7 +150,7 @@ pub struct DepthHandoffFacts {
 /// stated explicitly so extraction is a pure function of
 /// its inputs and a test spells the exact run it judges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ExtractionContext {
+pub struct ExtractionContext<'a> {
     /// The anti-aliasing setting deciding the sample count
     /// a guest multisample mode rasterises at.
     pub msaa_mode: MsaaMode,
@@ -171,9 +174,16 @@ pub struct ExtractionContext {
     /// The depth hand-off resolved against the caller's
     /// retained store, where it holds one.
     pub depth_handoff: Option<DepthHandoffFacts>,
+    /// The retained colour ranges standing in the
+    /// caller's store, where it holds one and no
+    /// substitution serves the scene: an unwritten
+    /// bound texture meeting one refuses whole, priced
+    /// at its guest span whole. Unstated, the claim
+    /// stands undecided beside the facts.
+    pub retained_colour: Option<&'a [(u32, u64)]>,
 }
 
-impl ExtractionContext {
+impl ExtractionContext<'_> {
     fn device(&self) -> ExtractionDevice {
         self.device.unwrap_or(ExtractionDevice::FLOORS)
     }
@@ -1160,9 +1170,10 @@ fn extract_linked(
     // Bound textures the declared units fetch: an unbound
     // unit binds the zero texel and decides whole; a bound
     // one's face count and extent spell from the
-    // descriptor, its retained claim and format features
-    // stand undecided, and an address mode past the
-    // guest's eight refuses after the shape.
+    // descriptor, its retained claim decides where the
+    // caller states its store, its format features stand
+    // undecided, and an address mode past the guest's
+    // eight refuses after the shape.
     for (declared, bound_list) in [
         (&linked.fragment_bindings.samplers, &gxp.textures),
         (&linked.vertex_bindings.samplers, &gxp.vertex_textures),
@@ -1190,6 +1201,57 @@ fn extract_linked(
                 );
             } else {
                 out.undecided_at(base + 22, IneligibleReason::Texture);
+            }
+            // The retained claim, where the caller
+            // states its store: an unwritten descriptor
+            // meeting a retained colour range at its
+            // priced guest span refuses whole, after the
+            // shape and before the address modes, as the
+            // proven shape gate refuses it. A written
+            // descriptor is a recycled allocation's own
+            // bytes and claims nothing.
+            if tex.guest_bytes_unwritten
+                && let Some(ranges) = context.retained_colour
+            {
+                let span = guest_span(&Descriptor {
+                    width: tex.width,
+                    height: tex.height,
+                    faces: tex.faces,
+                    seam: tex.texel,
+                    gamma: tex.gamma,
+                    base_format: tex.base_format,
+                    min_filter_linear: tex.min_filter_linear,
+                    mag_filter_linear: tex.mag_filter_linear,
+                    addr_mode_u: tex.addr_mode_u,
+                    addr_mode_v: tex.addr_mode_v,
+                    lod_min: tex.lod_min,
+                    levels: tex.levels,
+                    mip_filter: tex.mip_filter,
+                    row_bytes: tex.row_bytes,
+                    raw_linear: tex
+                        .raw
+                        .as_ref()
+                        .map(|raw| raw.src_levels.iter().all(|level| !level.swizzled)),
+                    guest_bytes_unwritten: tex.guest_bytes_unwritten,
+                    guest_mips: tex
+                        .guest_mips
+                        .as_ref()
+                        .map(|mips| (mips.levels, mips.bytes)),
+                });
+                if ranges.iter().any(|&(addr, bytes)| {
+                    u64::from(tex.data_addr) < u64::from(addr).saturating_add(bytes)
+                        && u64::from(addr) < u64::from(tex.data_addr).saturating_add(span)
+                }) {
+                    out.fact(
+                        base + 22,
+                        IneligibleReason::Texture,
+                        u64::from(tex.data_addr),
+                        format!(
+                            "unwritten retained claim addr {:#x} {}x{}",
+                            tex.data_addr, tex.width, tex.height
+                        ),
+                    );
+                }
             }
             if tex.addr_mode_u > 7 || tex.addr_mode_v > 7 {
                 out.fact(

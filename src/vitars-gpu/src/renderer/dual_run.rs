@@ -66,7 +66,8 @@ use crate::vulkan::refusal::{IneligibleReason, RefusalCounts, record_refusal, re
 /// shapes actually run.
 pub const REMAINING: &[&str] = &[
     "extraction undecided remainder: cache and format-feature bounds, a \
-     bound texture's retained claim and format, the destination copy or \
+     bound texture's retained claim where its store is unstated and its \
+     format features, the destination copy or \
      in-place spelling's format features, memory-window overlap and \
      packing, chain composition, a depth hand-off the caller does not \
      state, device limits past the Vulkan floors unstated, and the \
@@ -78,10 +79,7 @@ pub const REMAINING: &[&str] = &[
     "guest shapes outside the recorded shape: a \
      differing-pitch or multisampled own target, another texel width \
      over a self window, and a cube self window refuse whole named \
-     instead of dual-running; a cube claim \
-     over a compressed or mip-chained descriptor, a superseded \
-     surface, or a retained surface in a single scene stands \
-     uncompared",
+     instead of dual-running",
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
      families as single-scene verdict shapes: each spells at its own \
      entry instead (the hand-off and stencil gates, the linked module, \

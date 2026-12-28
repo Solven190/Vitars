@@ -1381,11 +1381,119 @@ pub struct Descriptor {
     pub lod_min: u32,
     pub levels: u32,
     pub mip_filter: u32,
+    /// Bytes per guest row, 0 where unknown: the pitch
+    /// the claim pricing walks.
+    pub row_bytes: u32,
+    /// Whether a raw payload names every level linear:
+    /// `Some(true)` where its levels all stand linear,
+    /// `Some(false)` where one stands swizzled, `None`
+    /// where no raw payload names the layout at all.
+    pub raw_linear: Option<bool>,
     pub guest_bytes_unwritten: bool,
     /// The guest's own chain below level 0, `(levels,
     /// decoded bytes)` counting level 0 in the levels, or
     /// `None` where the snapshot held level 0 alone.
     pub guest_mips: Option<(u32, usize)>,
+}
+
+/// The guest bytes one descriptor names whole, priced
+/// as the proven claim prices them: a range understated
+/// samples stale guest bytes, and one overstated
+/// refuses a texture that merely sits near a surface.
+/// The block geometry is the guest format's own: a
+/// compressed texture's row pitch is per block row, so
+/// pricing it per texel row claimed several times the
+/// bytes it occupies and refused by false overlap, and
+/// a declared chain prices every level it names, face
+/// by face, where pricing level 0 alone let a writer
+/// over the chain's tail stand unclaimed. A level
+/// prices at its Morton-padded block grid only where
+/// its layout can be the swizzled one: a raw payload
+/// naming swizzled levels, a cube face, an unknown
+/// pitch, or a pitch at least the padded stride. A
+/// pitch under the padded stride cannot spell a
+/// swizzled surface, so that texture is linear and
+/// prices at its pitched rows. A format no block table
+/// sizes prices at its pitched rows whole.
+pub fn guest_span(descriptor: &Descriptor) -> u64 {
+    let Some((block_w, block_h, block_bytes)) = block_geometry(descriptor.base_format) else {
+        let row = u64::from(descriptor.row_bytes)
+            .max(u64::from(descriptor.width) * descriptor.seam.bytes_per_texel() as u64);
+        return row
+            .saturating_mul(u64::from(descriptor.height.max(1)))
+            .saturating_mul(u64::from(descriptor.faces.max(1)));
+    };
+    let linear = descriptor.faces <= 1
+        && match descriptor.raw_linear {
+            Some(linear) => linear,
+            None => {
+                descriptor.row_bytes != 0
+                    && u64::from(descriptor.row_bytes)
+                        < u64::from(descriptor.width)
+                            .div_ceil(u64::from(block_w))
+                            .next_power_of_two()
+                            .saturating_mul(u64::from(block_bytes))
+            }
+        };
+    let mut face = 0u64;
+    for level in 0..descriptor.levels.clamp(1, 16) {
+        let w = u64::from((descriptor.width >> level).max(1));
+        let h = u64::from((descriptor.height >> level).max(1));
+        let blocks_x = w.div_ceil(u64::from(block_w));
+        let blocks_y = h.div_ceil(u64::from(block_h));
+        let morton = blocks_x
+            .next_power_of_two()
+            .saturating_mul(blocks_y.next_power_of_two())
+            .saturating_mul(u64::from(block_bytes));
+        // The pitched form: level 0's own pitch where
+        // the descriptor names one, tight block rows
+        // below it, a pitch under the tight row floored
+        // at the tight row.
+        let pitched = if level == 0 && descriptor.row_bytes != 0 {
+            let tight = if block_w == 1 {
+                w.div_ceil(8) * 8 * u64::from(block_bytes)
+            } else {
+                blocks_x * u64::from(block_bytes)
+            };
+            u64::from(descriptor.row_bytes).max(tight)
+        } else if block_w == 1 {
+            w.div_ceil(8) * 8 * u64::from(block_bytes)
+        } else {
+            blocks_x * u64::from(block_bytes)
+        }
+        .saturating_mul(blocks_y);
+        // YUV420's chroma planes follow the luma plane.
+        let planes = if matches!(descriptor.base_format, 0x90 | 0x91) {
+            pitched / 2
+        } else {
+            0
+        };
+        let level_bytes = if linear { pitched } else { morton.max(pitched) };
+        face = face.saturating_add(level_bytes.saturating_add(planes));
+    }
+    face.saturating_mul(u64::from(descriptor.faces.max(1)))
+}
+
+/// `(block width, block height, bytes per block)` for
+/// one guest base format, as the guest layout spells
+/// it. `None` for a format it cannot size.
+fn block_geometry(base_format: u32) -> Option<(u32, u32, u32)> {
+    Some(match base_format {
+        0x00 | 0x01 | 0x95 => (1, 1, 1),
+        0x94 => (2, 1, 1),
+        0x02..=0x0b => (1, 1, 2),
+        0x98 | 0x99 => (1, 1, 3),
+        0x9a => (1, 1, 4),
+        0x0c..=0x1a => (1, 1, 4),
+        0x1b..=0x1f => (1, 1, 8),
+        0x80 | 0x82 => (8, 4, 8),
+        0x81 | 0x83 => (4, 4, 8),
+        0x84 | 0x85 | 0x88 | 0x89 => (4, 4, 8),
+        0x86 | 0x87 | 0x8a | 0x8b => (4, 4, 16),
+        0x90 | 0x91 => (1, 1, 1),
+        0x92 => (1, 1, 2),
+        _ => return None,
+    })
 }
 
 /// The device limits the descriptor judgement reads, as
@@ -2475,6 +2583,8 @@ mod tests {
             lod_min: 0,
             levels: 1,
             mip_filter: 1,
+            row_bytes: 256,
+            raw_linear: None,
             guest_bytes_unwritten: false,
             guest_mips: None,
         }
@@ -2578,6 +2688,62 @@ mod tests {
             judge_descriptor(&six, false, limits(), Claims::default(), knobs).expect("face 0");
         assert_eq!((shape.layers, shape.faces, shape.built_faces()), (1, 6, 1));
         assert_eq!(shape.expected_bytes, 64 * 64 * 4 * 6);
+    }
+
+    #[test]
+    fn the_guest_span_prices_blocks_chains_and_faces_whole() {
+        // A compressed cube prices its blocks face by
+        // face, not its decoded rows: 16x16 UBC3 is
+        // 4x4 blocks of 16 bytes a face.
+        let mut cube = descriptor();
+        cube.width = 16;
+        cube.height = 16;
+        cube.faces = 6;
+        cube.row_bytes = 64;
+        cube.base_format = 0x87;
+        assert_eq!(guest_span(&cube), 256 * 6);
+        // Its declared chain adds each level's blocks
+        // per face.
+        cube.levels = 3;
+        assert_eq!(guest_span(&cube), (256 + 64 + 16) * 6);
+        // A plain mip cube prices the chain tail past
+        // level 0's pitched rows, face by face.
+        let mut mip = descriptor();
+        mip.width = 4;
+        mip.height = 4;
+        mip.faces = 6;
+        mip.row_bytes = 32;
+        mip.levels = 3;
+        assert_eq!(guest_span(&mip), 224 * 6);
+        mip.faces = 1;
+        assert_eq!(guest_span(&mip), 224);
+        // A strided window keeps its wider pitch, and a
+        // pitch under the Morton stride prices linear
+        // rows where the padded stride prices the grid.
+        let mut window = descriptor();
+        window.width = 64;
+        window.height = 32;
+        window.row_bytes = 512;
+        assert_eq!(guest_span(&window), 512 * 32);
+        window.width = 720;
+        window.height = 408;
+        window.base_format = 0x15;
+        window.row_bytes = 2944;
+        assert_eq!(guest_span(&window), 2944 * 408);
+        window.row_bytes = 4096;
+        assert_eq!(guest_span(&window), 1024 * 512 * 4);
+        // A raw payload naming linear levels prices
+        // pitched rows whatever the pitch spells.
+        window.raw_linear = Some(true);
+        assert_eq!(guest_span(&window), 4096 * 408);
+        // A format no block table sizes prices pitched
+        // rows at the seam width, faces whole.
+        window.base_format = 0x40;
+        window.width = 4;
+        window.height = 4;
+        window.faces = 6;
+        window.row_bytes = 8;
+        assert_eq!(guest_span(&window), 16 * 4 * 6);
     }
 
     #[test]

@@ -92,6 +92,11 @@ pub(super) struct RetainedColour {
     /// left standing answers an exact load or a sample,
     /// never the seed.
     written_chain: u64,
+    /// Whether a chain wrote it last, as against a
+    /// single scene: only a chain's retained surface
+    /// claims a later unwritten descriptor, as the
+    /// proven store holds chain surfaces alone.
+    chain_written: bool,
 }
 
 struct RetainedDepth {
@@ -147,6 +152,12 @@ pub(super) struct GuestSurfaceStore {
     /// named, stored or not, where a plane only an
     /// earlier chain stored claims nothing inexact.
     chain_planes: Vec<[(u32, u64); 2]>,
+    /// The colour ranges a depth store superseded in
+    /// the chain recording now: the surface no longer
+    /// stands, but its bytes still claim a descriptor
+    /// no standing surface answers, as the proven
+    /// chain's superseded live slot claims it.
+    chain_superseded: Vec<(u32, u64)>,
     /// Images a deferred chain's commit retired while
     /// its submission may still name them: out of the
     /// store at once, destroyed only at the finish
@@ -518,6 +529,7 @@ impl Recorder {
     pub(crate) fn begin_guest_chain_surfaces(&mut self) {
         self.guest_surfaces.chain += 1;
         self.guest_surfaces.chain_planes.clear();
+        self.guest_surfaces.chain_superseded.clear();
         self.discard_sampled_depth();
     }
 
@@ -599,6 +611,42 @@ impl Recorder {
                         && u64::from(addr) < u64::from(plane_addr).saturating_add(plane_bytes)
                         && u64::from(plane_addr) < u64::from(addr).saturating_add(bytes)
                 })
+            })
+    }
+
+    /// Whether a guest range meets a colour surface a
+    /// depth store superseded in the chain recording
+    /// now: no standing surface answers those bytes,
+    /// so a descriptor naming them refuses whole
+    /// named rather than binding the stale snapshot
+    /// the earlier render replaced.
+    pub(crate) fn guest_chain_superseded_claim(&self, addr: u32, bytes: u64) -> bool {
+        addr != 0
+            && bytes > 0
+            && self
+                .guest_surfaces
+                .chain_superseded
+                .iter()
+                .any(|&(surface_addr, surface_bytes)| {
+                    u64::from(addr) < u64::from(surface_addr).saturating_add(surface_bytes)
+                        && u64::from(surface_addr) < u64::from(addr).saturating_add(bytes)
+                })
+    }
+
+    /// Whether a guest range meets a retained colour
+    /// surface a chain wrote: the claim an unwritten
+    /// descriptor refuses under where no substitution
+    /// serves it, the single-scene entry above all. A
+    /// surface a single scene wrote claims nothing,
+    /// as the proven store holds chain surfaces alone.
+    pub(crate) fn guest_retained_overlaps(&self, addr: u32, bytes: u64) -> bool {
+        addr != 0
+            && bytes > 0
+            && self.guest_surfaces.colour.iter().any(|surface| {
+                surface.chain_written
+                    && u64::from(addr)
+                        < u64::from(surface.key.addr).saturating_add(surface.key.bytes())
+                    && u64::from(surface.key.addr) < u64::from(addr).saturating_add(bytes)
             })
     }
 
@@ -843,6 +891,7 @@ impl Recorder {
             last_used: self.guest_surfaces.sequence,
             written: 0,
             written_chain: 0,
+            chain_written: false,
         });
         Ok(Some(self.guest_surfaces.colour.len() - 1))
     }
@@ -1400,6 +1449,7 @@ impl Recorder {
             surface.last_used = sequence;
             surface.written = sequence;
             surface.written_chain = self.guest_surfaces.chain;
+            surface.chain_written = self.guest_chain_open;
             self.guest_surfaces.colour.push(surface);
         }
         if let Some(depth) = plan.depth {
@@ -1471,7 +1521,7 @@ impl Recorder {
             );
             self.retire_depth(&at);
             let held = self.held_colour();
-            let keep = plan.retain_colour.then_some(plan.colour_key.addr);
+            let keep = (plan.retain_colour && plan.final_pass).then_some(plan.colour_key.addr);
             let mut at = invalidate_colour(&held, store.addr, store.depth_guest_bytes(), keep);
             if depth.stencil_addr != 0 {
                 at.extend(invalidate_colour(
@@ -1480,6 +1530,26 @@ impl Recorder {
                     store.stencil_guest_bytes(),
                     keep,
                 ));
+            }
+            // A colour surface this chain wrote that
+            // the store supersedes no longer stands,
+            // but its range still claims a later
+            // descriptor no standing surface answers.
+            if self.guest_chain_open {
+                let mut seen: Vec<usize> = Vec::new();
+                for &index in &at {
+                    if seen.contains(&index) {
+                        continue;
+                    }
+                    seen.push(index);
+                    if let Some(surface) = self.guest_surfaces.colour.get(index)
+                        && surface.written_chain == self.guest_surfaces.chain
+                    {
+                        self.guest_surfaces
+                            .chain_superseded
+                            .push((surface.key.addr, surface.key.bytes()));
+                    }
+                }
             }
             self.retire_colour(&at);
         }

@@ -92,6 +92,7 @@ fn shape(name: String, scene: RenderScene, device: &Device) -> Shape {
         depth_has_stencil: None,
         device: Some(extraction_device(device)),
         depth_handoff: None,
+        retained_colour: None,
     };
     let extracted = extract(&scene, &context);
     Shape {
