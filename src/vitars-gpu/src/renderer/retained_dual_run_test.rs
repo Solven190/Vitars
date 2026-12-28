@@ -1088,6 +1088,170 @@ fn mixed_overlay_matches_the_proven_plan() {
     }
 }
 
+
+#[test]
+fn mixed_overlay_shapes_match_the_proven_plan() {
+    // The shapes the guest serving spells, judged whole
+    // against the proven plan: every guest plane format
+    // in a depth tail, a stencil tail, a plane over the
+    // colour rows and colour over the plane, a differing
+    // pitch walking into the plane, stride padding past
+    // the grace, a tiled writer past its origin segment,
+    // no colour touch, and both caps.
+    let surfaces = [key(0x1000, 8, 4)];
+    let tail = descriptor(0x1000, 8, 5);
+    let exact = descriptor(0x1000, 8, 4);
+    let writer = |plane: PlaneWriter| ByteWriter::Plane {
+        ranges: plane.ranges(),
+        writer: Some(plane),
+    };
+    let mut cases: Vec<(SampleDescriptor, Vec<ColourKey>, Vec<ByteWriter>, &str)> = Vec::new();
+    for guest_format in [
+        0x0002_2000u32,
+        0x0006_6000,
+        0x000E_E000,
+        0x0126_6000,
+        0x0244_4000,
+        0x0004_4000,
+        0x000C_C000,
+    ] {
+        cases.push((
+            tail,
+            surfaces.to_vec(),
+            vec![
+                ByteWriter::Colour(0),
+                writer(plane(0x1080, guest_format, false)),
+            ],
+            "depth tail format",
+        ));
+    }
+    let mut stencil_tail = plane(0x6000, 0x0006_6000, false);
+    stencil_tail.stencil_addr = 0x1080;
+    cases.push((
+        tail,
+        surfaces.to_vec(),
+        vec![ByteWriter::Colour(0), writer(stencil_tail)],
+        "stencil tail",
+    ));
+    cases.push((
+        exact,
+        surfaces.to_vec(),
+        vec![
+            ByteWriter::Colour(0),
+            writer(plane(0x1040, 0x0006_6000, false)),
+        ],
+        "plane over colour rows",
+    ));
+    cases.push((
+        exact,
+        surfaces.to_vec(),
+        vec![
+            writer(plane(0x1040, 0x0006_6000, false)),
+            ByteWriter::Colour(0),
+        ],
+        "colour over plane rows",
+    ));
+    cases.push((
+        SampleDescriptor {
+            row_bytes: 48,
+            ..descriptor(0x1000, 4, 4)
+        },
+        surfaces.to_vec(),
+        vec![
+            ByteWriter::Colour(0),
+            writer(plane(0x1080, 0x0006_6000, false)),
+        ],
+        "differing pitch into the plane",
+    ));
+    let mut padded = plane(0x1080, 0x0006_6000, false);
+    padded.stride_samples = 32;
+    cases.push((
+        descriptor(0x1000, 8, 6),
+        surfaces.to_vec(),
+        vec![ByteWriter::Colour(0), writer(padded)],
+        "stride padding past the grace",
+    ));
+    cases.push((
+        descriptor(0x1000, 8, 6),
+        surfaces.to_vec(),
+        vec![
+            ByteWriter::Colour(0),
+            writer(plane(0x1080, 0x0006_6000, true)),
+        ],
+        "tiled past the origin segment",
+    ));
+    cases.push((
+        descriptor(0x1080, 8, 4),
+        surfaces.to_vec(),
+        vec![writer(plane(0x1080, 0x0006_6000, false))],
+        "no colour touch",
+    ));
+    let big_plane = PlaneWriter {
+        depth_addr: 0x1000,
+        stencil_addr: 0x90000,
+        width: 256,
+        height: 256,
+        stride_samples: 256,
+        guest_format: 0x0004_4000,
+        tiled: false,
+    };
+    cases.push((
+        descriptor(0x1000, 256, 256),
+        vec![key(0x1000, 256, 256)],
+        vec![ByteWriter::Colour(0), writer(big_plane)],
+        "past the byte cap",
+    ));
+    let many_segments = PlaneWriter {
+        depth_addr: 0x90000,
+        stencil_addr: 0x1000,
+        width: 1,
+        height: 17000,
+        stride_samples: 4,
+        guest_format: 0x0002_2000,
+        tiled: false,
+    };
+    cases.push((
+        descriptor(0x1000, 1, 17000),
+        vec![key(0x1000, 1, 17000)],
+        vec![ByteWriter::Colour(0), writer(many_segments)],
+        "past the segment cap",
+    ));
+    for (desc, surfaces, writers, what) in &cases {
+        let tex = texture(desc);
+        let proven_surfaces: Vec<TargetSurface> =
+            surfaces.iter().map(|key| surface(*key)).collect();
+        let proven_writers: Vec<ProvenWriter> = writers
+            .iter()
+            .map(|writer| match writer {
+                ByteWriter::Colour(at) => ProvenWriter::Colour(*at),
+                ByteWriter::Plane { ranges, writer } => ProvenWriter::Plane {
+                    ranges: *ranges,
+                    writer: writer.map(proven_plane),
+                },
+            })
+            .collect();
+        let mine = mixed_overlay_plan(desc, surfaces, writers);
+        let proven = proven_mixed(&tex, &proven_surfaces, &proven_writers);
+        assert_eq!(mine.is_some(), proven.is_some(), "{what} stands");
+        if let (Some((mine_plan, _)), Some((proven_plan, _))) = (&mine, &proven) {
+            assert_eq!(
+                mine_plan.injections.len(),
+                proven_plan.injections.len(),
+                "{what} injection count"
+            );
+            for (mine_injection, proven_injection) in
+                mine_plan.injections.iter().zip(&proven_plan.injections)
+            {
+                assert_eq!(mine_injection.stencil, proven_injection.stencil, "{what}");
+                assert_eq!(
+                    mine_injection.segments, proven_injection.segments,
+                    "{what} segments"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn self_window_and_direct_match_the_proven_judgement() {
     for written in [false, true] {

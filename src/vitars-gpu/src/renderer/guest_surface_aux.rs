@@ -4,15 +4,18 @@
 //! multisampled colour attachment from its retained
 //! stored image (each sample its own stored texel where
 //! the grid is raw), the expansion that writes a raw
-//! grid back per sample, and the conversion that
-//! decodes a reconstructed texture's packed lanes as
-//! its descriptor declares. Split from `guest_surface`
-//! by responsibility: this file owns the auxiliary pass
-//! and pipeline spellings, cached by kind and sample
-//! count; `guest_surface` owns the retained images they
-//! read and write. The shaders are the `msaa` and
-//! `texture` judgements' own spellings, translated
-//! through the recorder's SPIR-V path.
+//! grid back per sample, the conversion that decodes a
+//! reconstructed texture's packed lanes as its
+//! descriptor declares, and the compute patch that
+//! injects a plane's guest bytes over a mixed
+//! descriptor's reconstructed rows. Split from
+//! `guest_surface` by responsibility: this file owns
+//! the auxiliary pass and pipeline spellings, cached by
+//! kind and sample count; `guest_surface` owns the
+//! retained images they read and write. The shaders
+//! are the `msaa` and `texture` judgements' own
+//! spellings, translated through the recorder's SPIR-V
+//! path.
 
 use ash::vk;
 
@@ -21,7 +24,9 @@ use super::super::msaa::{
     resolve_wgsl, sample_flag_word,
 };
 use super::super::state::ColourKind;
-use super::super::texture::{DepthSpelling, depth_convert_wgsl, retained_convert_wgsl};
+use super::super::texture::{
+    DepthSpelling, depth_convert_wgsl, plane_patch_wgsl, retained_convert_wgsl,
+};
 use super::{Recorder, RecorderError};
 
 /// Which auxiliary pass one spelling stands. A
@@ -78,6 +83,26 @@ pub(super) struct AuxDraw {
     pub(super) set: vk::DescriptorSet,
     pub(super) width: u32,
     pub(super) height: u32,
+}
+
+/// One cached plane-patch compute pipeline, by the
+/// guest format and plane it encodes.
+pub(super) struct PatchPipeline {
+    guest_format: u32,
+    stencil: bool,
+    pub(super) set_layout: vk::DescriptorSetLayout,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
+}
+
+/// One plane patch prepared for a scene: its pipeline
+/// and descriptor set, and the byte entries it writes,
+/// one thread a byte.
+pub(super) struct PatchDraw {
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
+    pub(super) set: vk::DescriptorSet,
+    pub(super) entries: u32,
 }
 
 impl Recorder {
@@ -511,6 +536,219 @@ impl Recorder {
         }
     }
 
+    /// Prepare one plane patch: the cached compute
+    /// pipeline for its guest format and plane, and a
+    /// descriptor set naming the scratch and entry
+    /// buffers beside the plane's aspect views at their
+    /// bindings, allocated from the scene's pool.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_patch(
+        &mut self,
+        pool: vk::DescriptorPool,
+        guest_format: u32,
+        stencil: bool,
+        scratch: vk::Buffer,
+        scratch_bytes: u64,
+        entries: vk::Buffer,
+        entry_count: u32,
+        sources: &[(u32, vk::ImageView)],
+    ) -> Result<PatchDraw, RecorderError> {
+        let at = match self.guest_surfaces.patch_pipelines.iter().position(|held| {
+            held.guest_format == guest_format && held.stencil == stencil
+        }) {
+            Some(at) => at,
+            None => {
+                if self.guest_surfaces.patch_pipelines.len() >= 32 {
+                    return Err(RecorderError::Refused(super::PlanRefusal::GuestShape));
+                }
+                let built = self.build_patch_pipeline(guest_format, stencil)?;
+                self.guest_surfaces.patch_pipelines.push(built);
+                self.guest_surfaces.patch_pipelines.len() - 1
+            }
+        };
+        let (set_layout, layout, pipeline) = {
+            let held = &self.guest_surfaces.patch_pipelines[at];
+            (held.set_layout, held.layout, held.pipeline)
+        };
+        let set = unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&[set_layout]),
+            )
+        }?[0];
+        for (binding, buffer, bytes) in [
+            (0, scratch, scratch_bytes),
+            (1, entries, u64::from(entry_count) * 16),
+        ] {
+            let buffer_info = [vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .offset(0)
+                .range(bytes)];
+            unsafe {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&buffer_info)],
+                    &[],
+                );
+            }
+        }
+        for &(binding, view) in sources {
+            let image_info = [vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+            unsafe {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&image_info)],
+                    &[],
+                );
+            }
+        }
+        Ok(PatchDraw {
+            layout,
+            pipeline,
+            set,
+            entries: entry_count,
+        })
+    }
+
+    fn build_patch_pipeline(
+        &self,
+        guest_format: u32,
+        stencil: bool,
+    ) -> Result<PatchPipeline, RecorderError> {
+        let mut bindings = vec![
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        if !stencil {
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(2)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            );
+        }
+        if stencil || guest_format == 0x0126_6000 {
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            );
+        }
+        let set_layout = unsafe {
+            self.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )
+        }?;
+        let layout = match unsafe {
+            self.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]),
+                None,
+            )
+        } {
+            Ok(layout) => layout,
+            Err(why) => {
+                unsafe { self.device.destroy_descriptor_set_layout(set_layout, None) };
+                return Err(why.into());
+            }
+        };
+        let built = (|| -> Result<vk::Pipeline, RecorderError> {
+            let words = super::spirv(
+                &plane_patch_wgsl(guest_format, stencil),
+                naga::ShaderStage::Compute,
+                "cs",
+            )?;
+            let module = unsafe {
+                self.device.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&words),
+                    None,
+                )
+            }?;
+            let created = unsafe {
+                self.device.create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default()
+                        .stage(
+                            vk::PipelineShaderStageCreateInfo::default()
+                                .stage(vk::ShaderStageFlags::COMPUTE)
+                                .module(module)
+                                .name(c"cs"),
+                        )
+                        .layout(layout)],
+                    None,
+                )
+            };
+            unsafe { self.device.destroy_shader_module(module, None) };
+            match created {
+                Ok(pipelines) => Ok(pipelines[0]),
+                Err((pipelines, why)) => {
+                    for pipeline in pipelines {
+                        if pipeline != vk::Pipeline::null() {
+                            unsafe { self.device.destroy_pipeline(pipeline, None) };
+                        }
+                    }
+                    Err(why.into())
+                }
+            }
+        })();
+        let pipeline = match built {
+            Ok(pipeline) => pipeline,
+            Err(why) => {
+                unsafe {
+                    self.device.destroy_pipeline_layout(layout, None);
+                    self.device.destroy_descriptor_set_layout(set_layout, None);
+                }
+                return Err(why);
+            }
+        };
+        Ok(PatchPipeline {
+            guest_format,
+            stencil,
+            set_layout,
+            layout,
+            pipeline,
+        })
+    }
+
+    /// Record one plane patch into the open command
+    /// buffer: a thread a byte entry.
+    pub(super) fn record_patch(&self, command: vk::CommandBuffer, draw: &PatchDraw) {
+        unsafe {
+            self.device
+                .cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, draw.pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::COMPUTE,
+                draw.layout,
+                0,
+                &[draw.set],
+                &[],
+            );
+            self.device
+                .cmd_dispatch(command, draw.entries.div_ceil(64), 1, 1);
+        }
+    }
+
     /// Destroy the auxiliary caches whole, at recorder
     /// drop after the device idles.
     pub(super) fn destroy_aux(&mut self) {
@@ -523,6 +761,12 @@ impl Recorder {
             }
             for held in self.guest_surfaces.aux_passes.drain(..) {
                 self.device.destroy_render_pass(held.pass, None);
+            }
+            for held in self.guest_surfaces.patch_pipelines.drain(..) {
+                self.device.destroy_pipeline(held.pipeline, None);
+                self.device.destroy_pipeline_layout(held.layout, None);
+                self.device
+                    .destroy_descriptor_set_layout(held.set_layout, None);
             }
         }
     }

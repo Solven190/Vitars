@@ -71,15 +71,6 @@ use vitars_platform::gpu::TexelSeam;
 use super::vertex::Refusal;
 use crate::vulkan::refusal::IneligibleReason;
 
-/// The staging ring's cap: past it a scene refuses whole
-/// by name instead of growing the host allocation without
-/// bound, the geometry ring's budget spelled for textures.
-pub const STAGING_CAP: u64 = 512 * 1024 * 1024;
-
-fn refuse(reason: IneligibleReason, detail: u64) -> Refusal {
-    Refusal { reason, detail }
-}
-
 /// How one decoded texel seam uploads. Plain values: the
 /// recording judgement spells the Vulkan format from this,
 /// and the dual-run comparison maps it back against the
@@ -457,6 +448,79 @@ const ADDRESS_TABLE: [AddressMode; 8] = [
     AddressMode::ClampToEdge,
     AddressMode::ClampToEdge,
 ];
+
+/// The patch shader injecting one plane's guest bytes
+/// over a mixed descriptor's reconstructed rows: one
+/// thread a guest byte, encoding the sample word as
+/// the guest form spells it - D16 and S8D24 quantised
+/// with `floor(x + 0.5)`, the round-half-away the
+/// guest decode spells where WGSL `round` takes ties
+/// to even, DF32 the window depth's own bits, a stored
+/// depth never negative so the mask bit reads clear -
+/// and writing the lane's byte into the scratch word
+/// under atomics, so bytes of one word written by
+/// neighbouring threads land whole beside each other.
+/// The scratch stands at binding 0, the byte entries
+/// at 1, the depth plane at 2 where the word reads it
+/// and the stencil plane at 3 where it reads that.
+pub fn plane_patch_wgsl(guest_format: u32, stencil: bool) -> String {
+    let needs_depth = !stencil;
+    let needs_stencil = stencil || guest_format == 0x0126_6000;
+    let mut wgsl = String::from(
+        "@group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
+         @group(0) @binding(1) var<storage, read> entries: array<vec4<u32>>;\n",
+    );
+    if needs_depth {
+        wgsl.push_str("@group(0) @binding(2) var depth_tex: texture_depth_2d;\n");
+    }
+    if needs_stencil {
+        wgsl.push_str("@group(0) @binding(3) var stencil_tex: texture_2d<u32>;\n");
+    }
+    let word = if stencil {
+        "textureLoad(stencil_tex, at, 0).r".to_string()
+    } else {
+        match guest_format {
+            // D16: a 16-bit integer depth.
+            0x0244_4000 => "u32(floor(clamp(d, 0.0, 1.0) * 65535.0 + 0.5))".to_string(),
+            // S8D24: the stencil byte over a 24-bit depth.
+            0x0126_6000 => "(textureLoad(stencil_tex, at, 0).r << 24u) \
+                 | u32(floor(clamp(d, 0.0, 1.0) * 16777215.0 + 0.5))"
+                .to_string(),
+            // DF32 and DF32M, with or without a separate
+            // stencil plane: the f32 window depth's bits.
+            _ => "bitcast<u32>(d)".to_string(),
+        }
+    };
+    let depth_load = if needs_depth {
+        "let d = textureLoad(depth_tex, at, 0);\n"
+    } else {
+        ""
+    };
+    wgsl.push_str(&format!(
+        "@compute @workgroup_size(64) fn cs(\
+             @builtin(global_invocation_id) id: vec3<u32>) {{\
+             if (id.x >= arrayLength(&entries)) {{ return; }}\
+             let entry = entries[id.x];\
+             let at = vec2<i32>(i32(entry.y), i32(entry.z));\
+             {depth_load}\
+             let guest = {word};\
+             let byte = (guest >> (entry.w * 8u)) & 0xffu;\
+             let shift = (entry.x & 3u) * 8u;\
+             atomicAnd(&scratch[entry.x >> 2u], ~(0xffu << shift));\
+             atomicOr(&scratch[entry.x >> 2u], byte << shift);\
+         }}\n"
+    ));
+    wgsl
+}
+
+/// The staging ring's cap: past it a scene refuses whole
+/// by name instead of growing the host allocation without
+/// bound, the geometry ring's budget spelled for textures.
+pub const STAGING_CAP: u64 = 512 * 1024 * 1024;
+
+fn refuse(reason: IneligibleReason, detail: u64) -> Refusal {
+    Refusal { reason, detail }
+}
 
 /// The sampler spelling of one guest address mode, or
 /// `None` past the guest's eight.

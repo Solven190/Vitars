@@ -18,8 +18,8 @@
 use ash::vk;
 
 use super::super::retained::{
-    colour_start, depth_store_retires, invalidate_colour, invalidate_depth, ColourKey,
-    ColourStart, DepthKey, HeldColour, HeldDepth,
+    ByteWriter, ColourKey, ColourStart, DepthKey, HeldColour, HeldDepth, PlaneWriter,
+    colour_start, depth_store_retires, invalidate_colour, invalidate_depth,
 };
 use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::super::guest_window::{
@@ -27,7 +27,7 @@ use super::super::guest_window::{
 };
 use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
 use super::guest_pass::GuestScenePlan;
-use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline};
+use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline, PatchPipeline};
 use super::{Recorder, RecorderError};
 
 /// One guest image's exact shape: a pooled image is
@@ -75,6 +75,10 @@ pub(super) struct RetainedColour {
     pub(super) image: GuestImage,
     pub(super) layout: vk::ImageLayout,
     pub(super) last_used: u64,
+    /// The commit sequence that wrote it last, so the
+    /// mixed byte space orders it against the planes
+    /// around it; sampling never moves it.
+    written: u64,
 }
 
 struct RetainedDepth {
@@ -95,6 +99,17 @@ struct RetainedDepth {
     /// depth expansion may read it per sample; an image
     /// without it holds that expansion back whole.
     sampleable: bool,
+    /// The plane writer the storing scene spelled,
+    /// where its guest form is known exact; `None`
+    /// where a mixed descriptor crossing it refuses
+    /// whole named instead of injecting.
+    writer: Option<PlaneWriter>,
+    /// The planes' guest ranges as the storing scene
+    /// priced them, depth then stencil.
+    ranges: [(u32, u64); 2],
+    /// The commit sequence that wrote it last, beside
+    /// the colour surfaces' own.
+    written: u64,
 }
 
 /// Every retained guest surface the recorder holds, in
@@ -109,6 +124,7 @@ pub(super) struct GuestSurfaceStore {
     pub(super) aux_pipelines: Vec<AuxPipeline>,
     pub(super) depth_aux_passes: Vec<DepthAuxPass>,
     pub(super) depth_aux_pipelines: Vec<DepthAuxPipeline>,
+    pub(super) patch_pipelines: Vec<PatchPipeline>,
     sequence: u64,
     /// The chain recording now, counted at its open.
     chain: u64,
@@ -265,6 +281,92 @@ impl Recorder {
         self.held_depth()
             .iter()
             .any(|held| held.overlaps_range(addr, bytes))
+    }
+
+    /// Whether a guest range meets a standing plane's
+    /// own priced ranges, stride and all: the cheap
+    /// superset a mixed judgement prices before it
+    /// walks the writers whole.
+    pub(crate) fn guest_range_meets_plane_ranges(&self, addr: u32, bytes: u64) -> bool {
+        self.guest_surfaces.depth.iter().any(|surface| {
+            surface.ranges.iter().any(|&(plane_addr, plane_bytes)| {
+                plane_addr != 0
+                    && plane_bytes > 0
+                    && u64::from(addr) < u64::from(plane_addr).saturating_add(plane_bytes)
+                    && u64::from(plane_addr) < u64::from(addr).saturating_add(bytes)
+            })
+        })
+    }
+
+    /// The mixed byte space standing over a descriptor:
+    /// the colour surfaces that could anchor or cover
+    /// it and every writer in the order it wrote last,
+    /// colour before plane within one commit, the depth
+    /// store being the later write within a pass. A
+    /// plane writer injects only where its guest form
+    /// stands exact; otherwise it stands by its ranges
+    /// alone and a byte it wrote last refuses.
+    pub(crate) fn guest_byte_writers(
+        &self,
+        addr: u32,
+        span: u64,
+    ) -> (Vec<ColourKey>, Vec<ByteWriter>) {
+        let surfaces = self.guest_colour_meeting(
+            1,
+            u64::from(addr).saturating_add(span).saturating_sub(1),
+        );
+        let mut ordered: Vec<(u64, bool, ByteWriter)> = Vec::new();
+        for (index, key) in surfaces.iter().enumerate() {
+            let written = self
+                .guest_surfaces
+                .colour
+                .iter()
+                .find(|surface| surface.key == *key)
+                .map_or(0, |surface| surface.written);
+            ordered.push((written, false, ByteWriter::Colour(index)));
+        }
+        for surface in &self.guest_surfaces.depth {
+            ordered.push((
+                surface.written,
+                true,
+                ByteWriter::Plane {
+                    ranges: surface.ranges,
+                    writer: surface.writer,
+                },
+            ));
+        }
+        ordered.sort_by_key(|&(written, plane, _)| (written, plane));
+        (
+            surfaces,
+            ordered.into_iter().map(|(_, _, writer)| writer).collect(),
+        )
+    }
+
+    /// The retained surface one injection reads: the
+    /// newest standing surface spelling the writer
+    /// whole, where this chain wrote it or the
+    /// descriptor's guest bytes stand unwritten, the
+    /// same witness an exact plane sample names. Its
+    /// key, whether it stands only for this chain's
+    /// sample, and whether its image samples.
+    pub(crate) fn guest_plane_source(
+        &self,
+        writer: PlaneWriter,
+        unwritten: bool,
+    ) -> Option<(DepthKey, bool, bool)> {
+        let surface = self
+            .guest_surfaces
+            .depth
+            .iter()
+            .rev()
+            .find(|surface| surface.writer == Some(writer))?;
+        let written = surface.written_chain == self.guest_surfaces.chain
+            && self.guest_surfaces.chain != 0;
+        (written || unwritten).then_some((
+            surface.key,
+            surface.sample_only,
+            surface.sampleable,
+        ))
     }
 
     /// The retained depth surface one exact plane
@@ -598,6 +700,7 @@ impl Recorder {
             image,
             layout: vk::ImageLayout::UNDEFINED,
             last_used: self.guest_surfaces.sequence,
+            written: 0,
         });
         Ok(Some(self.guest_surfaces.colour.len() - 1))
     }
@@ -619,6 +722,8 @@ impl Recorder {
             surface.key == key && (!depth.sample_store || surface.sample_only)
         }) {
             self.guest_surfaces.depth[at].stencil_addr = depth.stencil_addr;
+            self.guest_surfaces.depth[at].writer = depth.writer;
+            self.guest_surfaces.depth[at].ranges = depth.ranges;
             return Ok(Some(at));
         }
         let sampled = self.depth_sampled_usage(depth.format, plan.samples);
@@ -642,6 +747,9 @@ impl Recorder {
             sampleable: !sampled.is_empty(),
             sample_only: depth.sample_store,
             written_chain: self.guest_surfaces.chain,
+            writer: depth.writer,
+            ranges: depth.ranges,
+            written: 0,
         });
         Ok(Some(self.guest_surfaces.depth.len() - 1))
     }
@@ -1071,6 +1179,21 @@ impl Recorder {
                     surface.layout = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
                     surface.last_used = sequence;
                 }
+                for injection in &texture.injections {
+                    if let Some(surface) = self
+                        .guest_surfaces
+                        .depth
+                        .iter_mut()
+                        .rev()
+                        .find(|surface| {
+                            surface.key == injection.key
+                                && surface.sample_only == injection.sample_only
+                        })
+                    {
+                        surface.layout = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                        surface.last_used = sequence;
+                    }
+                }
             }
         }
         if plan.retain_colour
@@ -1083,6 +1206,7 @@ impl Recorder {
             let mut surface = self.guest_surfaces.colour.remove(at);
             surface.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
             surface.last_used = sequence;
+            surface.written = sequence;
             self.guest_surfaces.colour.push(surface);
         }
         if let Some(depth) = plan.depth {
@@ -1119,6 +1243,7 @@ impl Recorder {
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL
                 };
                 surface.last_used = sequence;
+                surface.written = sequence;
                 self.guest_surfaces.depth.push(surface);
             }
         }
@@ -1302,8 +1427,17 @@ impl Recorder {
                 draw.fragment_textures
                     .iter()
                     .chain(&draw.vertex_textures)
-                    .filter_map(|texture| {
-                        texture.depth.map(|sample| (sample.key, sample.sample_only))
+                    .flat_map(|texture| {
+                        texture
+                            .depth
+                            .map(|sample| (sample.key, sample.sample_only))
+                            .into_iter()
+                            .chain(
+                                texture
+                                    .injections
+                                    .iter()
+                                    .map(|injection| (injection.key, injection.sample_only)),
+                            )
                     })
             })
             .collect();

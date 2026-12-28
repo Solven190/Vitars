@@ -2617,3 +2617,66 @@ surface's life in the retained store it stands in.
 Swap gate: 0 pass, 8 partial, 2 blocked. Speed
 gain zero on a phone until it runs there,
 download no.
+
+Mixed plane injection landed next, behind the same
+knob, at the retained surface's own texel width. A
+descriptor crossing from retained colour into an
+earlier depth or stencil plane is judged against the
+mixed byte space whole: every standing writer in the
+order it wrote last, colour before plane within one
+pass, the latest write of each byte answering. Where
+the plane wrote last, its guest bytes inject over
+the colour reconstruction - the crops and the zero
+grace under them - patched byte for byte into the
+reconstructed tight rows in the prerender half
+before any packed decode, the sample word encoded
+as its guest form spells it: DF32 the window depth's
+bits, D16 and S8D24 quantised half away, the stencil
+byte plain. A linear writer injects its tight rows
+whole and a tiled writer its origin segment alone,
+the rest of its span blocking; a writer a later
+mixed reader crosses retains its surface for the
+chain even where the guest never stores it, where an
+earlier colour target stands under the descriptor,
+and a stored surface from an earlier chain needs the
+unwritten witness an exact plane sample names. The
+four-byte spellings route or decode the patched rows
+as they do the plain reconstruction, a differing
+pitch walks diagonally into the plane, and colour
+written last over the plane stands whole with
+nothing injected. A multisampled or unknown-format
+writer, a crossing past the 64 KiB or segment cap, a
+tiled byte past the origin segment, no colour touch,
+a plane-shaped descriptor away from every colour
+base and a crossing with no witness still refuse
+whole named, as do another texel width over the
+mixed bytes, an unspellable colour neighbour or the
+crop cap standing inexact, the depth-window overlay,
+self-window servings and the verdict families.
+Pixel-exact on lavapipe against the proven chain for
+a depth tail stored, retained for the reader alone
+and tiled, a stencil tail packing its bytes, a plane
+over the colour rows with the exact descriptor
+copying out under it, colour written last standing
+whole, an X8U24 spelling decoding the injected word,
+a differing pitch landing in the plane, and the
+multisampled crossing refusing named, where the
+refounded chain refused the plane whole before this
+slice while the proven chain drew; the mixed plan
+itself dual-runs against the proven plan over every
+guest plane format, both tails, both precedences,
+the pitch, stride padding, the tiled block, no
+colour touch and both caps. Full vitars-gpu suite
+847 passed, 87 ignored; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and Boost
+setup. Organisation: no file added or deleted, the
+writer judgement beside the retain flags it feeds,
+the patch pipeline in the auxiliary spellings beside
+seed, expansion and conversion, its shader in
+`texture.rs` beside the plane conversion. The patch
+crosses the descriptor's rows through a host scratch
+whole, so a large descriptor with a small tail pays
+the copy; speed gain zero on a phone until it runs
+there, download no. Swap gate: 0 pass, 8 partial, 2
+blocked.

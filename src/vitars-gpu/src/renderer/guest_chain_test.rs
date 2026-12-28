@@ -506,8 +506,8 @@ fn inexact_and_own_target_samples_refuse_named() {
     // bytes and the grace row past them, and one
     // naming the scene's own target:
     // both read pixels no upload spells, and refuse
-    // whole named where the mixed and self-window
-    // servings still stand owed.
+    // whole named where the self-window serving still
+    // stands owed.
     let sample_at = |addr: u32, width: u32, height: u32| {
         let mut sample = eligible(textured_draw(2, 0.25, 0.75));
         let tex =
@@ -1910,6 +1910,230 @@ fn a_retained_depth_plane_samples_as_a_texture() {
         assert!(
             format!("{refused:?}").contains("texture samples a retained depth plane"),
             "{what} refusal names the plane: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // The colour writer paints 8x4 red and green at
+    // 0x4000. The plane writer marks its left half at
+    // depth 0.5 and stencil 255, the right half keeping
+    // the cleared depth 1.0 and stencil 0, its planes
+    // standing where the case names them. A descriptor
+    // over the colour surface running one row into a
+    // plane samples the colour rows whole and the plane
+    // row's guest bytes in the last row, never the stale
+    // yellow captured bytes: the depth row stands as the
+    // f32 words themselves, the stencil row as its
+    // packed bytes.
+    let colour = || at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000);
+    let plane = |depth_addr: u32, stencil_addr: u32, zls: u32| {
+        let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
+        strip.region_clip = vitars_platform::gpu::RegionClip {
+            mode: vitars_platform::gpu::RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        strip.gxp.as_mut().expect("gxp").stencil =
+            [7 << 25, 0, 0, 2, 0xff, 0xff, 0xff, 7 << 25, 0, 0, 2, 0xff, 0xff, 0xff];
+        let mut writer = at_addr(scene(vec![strip]), 0x1000);
+        writer.depth_addr = depth_addr;
+        writer.stencil_addr = stencil_addr;
+        writer.zls_control = zls;
+        writer
+    };
+    // One reader at a constant v, naming the descriptor
+    // row it samples whole.
+    let reader = |width: u32, height: u32, row: u32, base: u32, v: f32| {
+        let mut sample = eligible(textured_draw(2, 0.0625, 0.9375));
+        let gxp = sample.gxp.as_mut().expect("gxp");
+        let mut vertices = gxp.vertices.to_vec();
+        for (corner, v) in [v, v, v, v].into_iter().enumerate() {
+            let at = corner * 32 + 20;
+            vertices[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        gxp.vertices = vertices.into();
+        let tex = &mut std::sync::Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = width;
+        tex.height = height;
+        tex.row_bytes = row;
+        tex.base_format = base;
+        tex.swizzle = 0;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat((width * height) as usize));
+        at_addr(scene(vec![sample]), 0x8000)
+    };
+    let halves = |pixels: &[u8], left: [u8; 4], right: [u8; 4], what: &str| {
+        for (x, texel) in pixels.chunks_exact(4).take(8).enumerate() {
+            assert_eq!(texel, if x < 4 { left } else { right }, "{what} texel {x}");
+        }
+    };
+
+    // A depth tail, stored and retained for the mixed
+    // reader alone alike, and a tiled writer whose
+    // origin segment alone injects the same row. The
+    // colour row stands red and green; the plane row
+    // stands the depth words byte for byte.
+    for (zls, what) in [
+        (0x0006_6000 | 0x4, "depth tail stored"),
+        (0x0006_6000, "depth tail retained for the reader"),
+        (0x0006_6000 | 0x0001_1000 | 0x4, "depth tail tiled origin"),
+    ] {
+        for (v, left, right, row_what) in [
+            (0.5f32, [255, 0, 0, 255], [0, 255, 0, 255], "colour row"),
+            (0.9, [0, 0, 0, 63], [0, 0, 128, 63], "plane row"),
+        ] {
+            let chain = vec![
+                colour(),
+                plane(0x4080, 0x5000, zls),
+                reader(8, 5, 32, 0x0c, v),
+            ];
+            let mut guest = GuestRecorder::open().expect("guest opens");
+            let mut renderer = GxmSceneRenderer::new(&device);
+            let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+            let ours = guest
+                .execute_chain(&chain, clear, 64)
+                .unwrap_or_else(|why| panic!("{what} {row_what}: {why:?}"));
+            assert_same_targets(&ours, &proven, what);
+            halves(&ours[2].rgba, left, right, row_what);
+        }
+    }
+
+    // A stencil tail: the last row stands the stencil
+    // bytes packed four to a texel.
+    {
+        let chain = vec![
+            colour(),
+            plane(0x6000, 0x4080, 0x0006_6000 | 0x4),
+            reader(8, 5, 32, 0x0c, 0.9),
+        ];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .expect("stencil tail chain");
+        assert_same_targets(&ours, &proven, "stencil tail");
+        let texels: Vec<[u8; 4]> = ours[2]
+            .rgba
+            .chunks_exact(4)
+            .take(8)
+            .map(|texel| texel.try_into().expect("texel"))
+            .collect();
+        assert_eq!(texels[0], [255, 255, 255, 255], "stencil bytes packed");
+        assert_eq!(texels[1], [0, 0, 0, 0], "cleared stencil packed");
+    }
+
+    // A plane written over the colour surface's own
+    // rows, retained for the reader alone: the exact
+    // descriptor samples the plane bytes where the plane
+    // wrote last and the colour where it never wrote,
+    // never the surface whole and stale under the plane.
+    for (v, left, right, what) in [
+        (0.625f32, [0, 0, 0, 63], [0, 0, 128, 63], "overwritten row"),
+        (0.875, [255, 0, 0, 255], [0, 255, 0, 255], "colour row below"),
+    ] {
+        let chain = vec![
+            colour(),
+            plane(0x4040, 0x5000, 0x0006_6000),
+            reader(8, 4, 32, 0x0c, v),
+        ];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+        halves(&ours[2].rgba, left, right, what);
+    }
+
+    // The same writers the other way round: the colour
+    // pass writes last over the plane, so the exact
+    // descriptor stands colour whole, as the proven
+    // mixed plan injects nothing there.
+    {
+        let chain = vec![
+            plane(0x4040, 0x5000, 0x0006_6000),
+            colour(),
+            reader(8, 4, 32, 0x0c, 0.625),
+        ];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .expect("colour written last chain");
+        assert_same_targets(&ours, &proven, "colour written last");
+        halves(&ours[2].rgba, [255, 0, 0, 255], [0, 255, 0, 255], "colour last");
+    }
+
+    // A packed spelling over the mixed reconstruction
+    // decodes the injected bytes with the colour rows:
+    // X8U24 reads the depth word's top byte as its
+    // stencil lane and the 24-bit depth under it.
+    {
+        let chain = vec![
+            colour(),
+            plane(0x4080, 0x5000, 0x0006_6000 | 0x4),
+            reader(8, 5, 32, 0x15, 0.9),
+        ];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .expect("packed mixed chain");
+        assert_same_targets(&ours, &proven, "packed mixed");
+        halves(&ours[2].rgba, [63, 0, 0, 255], [63, 128, 0, 255], "x8u24 plane row");
+    }
+
+    // A differing pitch walks diagonally into the plane:
+    // the fourth row stands forty-eight bytes past the
+    // third, inside the depth plane's first row.
+    {
+        let chain = vec![
+            colour(),
+            plane(0x4080, 0x5000, 0x0006_6000 | 0x4),
+            reader(4, 4, 48, 0x0c, 0.875),
+        ];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .expect("differing-pitch mixed chain");
+        assert_same_targets(&ours, &proven, "differing-pitch mixed");
+        assert!(
+            ours[2]
+                .rgba
+                .chunks_exact(4)
+                .all(|texel| texel == [0, 0, 128, 63]),
+            "the pitched row stands the plane's right half exact"
+        );
+    }
+
+    // A multisampled plane writer spells no guest form
+    // the injection reads: the crossing refuses whole
+    // named, as the proven chain refuses it.
+    {
+        let mut msaa = plane(0x4080, 0x5000, 0x0006_6000 | 0x4);
+        let target = msaa.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+        let chain = vec![colour(), msaa, reader(8, 5, 32, 0x0c, 0.9)];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let refused = guest
+            .execute_chain(&chain, clear, 64)
+            .expect_err("a multisampled plane crossing refuses whole");
+        assert!(
+            format!("{refused:?}").contains("texture samples a retained depth plane"),
+            "the refusal names the plane: {refused:?}"
         );
     }
 }

@@ -31,7 +31,9 @@ use super::super::input::{Accesses, Layout, PassSpelling, Stages};
 use super::super::msaa::{
     DepthWriteback, colour_attachments, grid_scale, sample_flag_word,
 };
-use super::super::retained::{ColourKey, DepthKey};
+use super::super::retained::{
+    ColourKey, DepthKey, MIXED_PLANE_MAX_BYTES, MIXED_PLANE_MAX_SEGMENTS, PlaneWriter,
+};
 use super::super::state::{
     DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
 };
@@ -82,6 +84,27 @@ pub struct GuestDepthSample {
     pub format_word: u32,
 }
 
+/// One retained plane's bytes injected over a mixed
+/// descriptor's colour reconstruction: the retained
+/// surface by its key and whether it stands only for
+/// this chain's sample, which plane the bytes stand in,
+/// the guest format encoding them and the writer's
+/// tight row width and sample size spelling each
+/// segment's source sample, and the segments
+/// themselves - destination offset in the descriptor's
+/// tight rows, source offset in the plane's tight rows,
+/// length - where the plane wrote last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestPlaneInjection {
+    pub key: DepthKey,
+    pub sample_only: bool,
+    pub stencil: bool,
+    pub guest_format: u32,
+    pub writer_width: u32,
+    pub sample_bytes: usize,
+    pub segments: Vec<(usize, usize, usize)>,
+}
+
 /// One bound texture as the texture plan judged it: the
 /// texels to upload whole and the sampler spelling, or
 /// the retained colour surface standing exact at the
@@ -102,7 +125,12 @@ pub struct GuestDepthSample {
 /// descriptor naming a retained depth or stencil
 /// plane exact converts that plane into its own
 /// image the same way, float whole for a depth lane
-/// and the byte for a stencil byte.
+/// and the byte for a stencil byte. A descriptor
+/// crossing from retained colour into an earlier
+/// plane carries the plane bytes it crosses as
+/// injections over the reconstruction, patched into
+/// the reconstructed rows before any decode, where
+/// the plane wrote last.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestTexturePlan {
     pub width: u32,
@@ -120,6 +148,11 @@ pub struct GuestTexturePlan {
     /// where it samples one; no captured texels, source
     /// or crops stand beside it.
     pub depth: Option<GuestDepthSample>,
+    /// The plane bytes a mixed descriptor injects over
+    /// its colour reconstruction, in the mixed plan's
+    /// order; empty where no plane byte stands last in
+    /// the descriptor.
+    pub injections: Vec<GuestPlaneInjection>,
 }
 
 impl GuestTexturePlan {
@@ -276,6 +309,19 @@ pub struct GuestDepthPlan {
     /// ends with the chain and no load or later chain
     /// may name it.
     pub sample_store: bool,
+    /// The plane writer this scene spells where its
+    /// guest form is known exact - a published format,
+    /// one sample, the stencil plane named where the
+    /// format writes one separately - so a later mixed
+    /// descriptor may inject its bytes; `None` where
+    /// the bytes have no established guest form and a
+    /// crossing refuses whole named.
+    pub writer: Option<PlaneWriter>,
+    /// The planes' guest ranges as this scene prices
+    /// them, depth then stencil, whatever the writer
+    /// judgement answered: a crossing descriptor meets
+    /// the plane by these spans.
+    pub ranges: [(u32, u64); 2],
 }
 
 /// One guest scene as judged whole: raster extent, clear,
@@ -634,6 +680,65 @@ pub fn judge_guest_plan(
                 || (!texture.crops.is_empty()
                     && texture.texels.is_empty()
                     && !crops_cover(texture.width, texture.height, &texture.crops))
+                // The injections stand over the crops'
+                // reconstruction alone, within the mixed
+                // plan's caps, each segment inside the
+                // descriptor's tight rows and its plane's
+                // sample spelling whole.
+                || (!texture.injections.is_empty()
+                    && (texture.crops.is_empty()
+                        || texture.source.is_some()
+                        || texture.depth.is_some()
+                        || texture.retained.is_none()
+                        || texture
+                            .injections
+                            .iter()
+                            .map(|injection| {
+                                injection
+                                    .segments
+                                    .iter()
+                                    .map(|&(_, _, len)| len)
+                                    .sum::<usize>()
+                            })
+                            .sum::<usize>()
+                            > MIXED_PLANE_MAX_BYTES
+                        || texture
+                            .injections
+                            .iter()
+                            .map(|injection| injection.segments.len())
+                            .sum::<usize>()
+                            > MIXED_PLANE_MAX_SEGMENTS
+                        || texture.injections.iter().any(|injection| {
+                            injection.key.addr == 0
+                                || injection.key.samples != 1
+                                || injection.writer_width == 0
+                                || injection.sample_bytes
+                                    != if injection.stencil {
+                                        1
+                                    } else {
+                                        match injection.guest_format {
+                                            0x0002_2000 => 0,
+                                            0x0244_4000 => 2,
+                                            0x0004_4000
+                                            | 0x000C_C000
+                                            | 0x0006_6000
+                                            | 0x000E_E000
+                                            | 0x0126_6000 => 4,
+                                            _ => usize::MAX,
+                                        }
+                                    }
+                                || injection.segments.is_empty()
+                                || injection.segments.iter().any(|&(dst, src, len)| {
+                                    len == 0
+                                        || dst.checked_add(len).is_none_or(|end| {
+                                            end as u64
+                                                > u64::from(texture.width)
+                                                    * u64::from(texture.height)
+                                                    * 4
+                                        })
+                                        || src.checked_add(len).is_none()
+                                })
+                        })))
             {
                 return Err(PlanRefusal::TexelCount);
             }

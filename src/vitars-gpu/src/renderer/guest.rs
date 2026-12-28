@@ -131,13 +131,14 @@ use super::msaa::{
     seed_refuses,
 };
 use super::recorder::{
-    GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestScenePlan,
-    GuestTextureCrop, GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_TEXTURE_CROPS,
-    Recorder, RecorderError, crops_cover,
+    GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
+    GuestScenePlan, GuestTextureCrop, GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS,
+    MAX_TEXTURE_CROPS, Recorder, RecorderError, crops_cover,
 };
 use super::retained::{
-    ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, SampleDescriptor, Seam,
-    TargetFacts, intervals_intersect, overlay_covers, overlay_shape, resolve_depth,
+    ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, PlaneWriter,
+    SampleDescriptor, Seam, TargetFacts, descriptor_tight_intersects_range, intervals_intersect,
+    mixed_overlay_plan, overlay_covers, overlay_shape, plane_intersects, resolve_depth,
     tight_intervals,
 };
 use super::shader::{
@@ -362,19 +363,71 @@ fn scene_skips_exact(scene: &RenderScene, drawn_addrs: &[u32]) -> bool {
     }
 }
 
+/// The injectable plane writer one scene spells, where
+/// its guest form is known exact: a published format,
+/// one guest sample (a multisampled plane's guest grid
+/// is the sample rows, whose bytes the mixed
+/// reconstruction does not inject), a stated extent,
+/// and the stencil plane named where the format writes
+/// one separately. The type field spells linear, whose
+/// tight rows inject whole, or tiled, whose origin
+/// segment alone injects and the rest of its span
+/// blocks. An unknown format, a type value neither of
+/// those, or a multisampled plane answers `None`: its
+/// bytes have no established guest form here and a
+/// descriptor crossing it refuses whole named.
+fn plane_writer_of(scene: &RenderScene, samples: u32) -> Option<PlaneWriter> {
+    let tiled = match scene.zls_control & 0x0001_1000 {
+        0 => false,
+        0x0001_1000 => true,
+        _ => return None,
+    };
+    if scene.depth_addr == 0 {
+        return None;
+    }
+    let guest_format = scene.zls_control & 0x07EE_E000;
+    match guest_format {
+        // DF32, DF32M, D16, packed S8D24: no separate
+        // stencil plane to name.
+        0x0004_4000 | 0x000C_C000 | 0x0244_4000 | 0x0126_6000 => {}
+        // DF32_S8, DF32M_S8, S8: the stencil plane is
+        // named or its bytes are nowhere to inject from.
+        0x0006_6000 | 0x000E_E000 | 0x0002_2000 if scene.stencil_addr != 0 => {}
+        _ => return None,
+    }
+    let target = scene.target.as_ref()?;
+    if target.width == 0 || target.height == 0 || samples != 1 {
+        return None;
+    }
+    Some(PlaneWriter {
+        depth_addr: scene.depth_addr,
+        stencil_addr: scene.stencil_addr,
+        width: target.width,
+        height: target.height,
+        stride_samples: ((((scene.zls_control >> 3) & 0xff) + 1) * 32).max(target.width),
+        guest_format,
+        tiled,
+    })
+}
+
 /// Which chain passes a later pass samples the depth
-/// or stencil plane of exact, so the writer retains
+/// or stencil plane of exact, or crosses into it from
+/// an earlier colour surface, so the writer retains
 /// its surface for the chain even where the guest
 /// never stores it. Judged whole before any pass
 /// records, in one reverse pass over the later
-/// bindings' exact plane descriptors at the writer's
-/// raster extent or a stored grid over it. A mixed
-/// descriptor crossing into the plane retains nothing
-/// here: that reconstruction is a later slice, and
-/// its refusal stands named.
-fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
+/// bindings: exact plane descriptors at the writer's
+/// raster extent or a stored grid over it, and mixed
+/// descriptors whose tight rows cross the writer's
+/// planes while an earlier target stands under the
+/// descriptor's range, the colour part the mixed
+/// reconstruction paints from.
+fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
     let mut later: std::collections::HashSet<(u32, u32, u32, bool)> =
         std::collections::HashSet::new();
+    // Later descriptors a mixed reconstruction could
+    // spell, whole: their tight rows decide the crossing.
+    let mut later_mixed: Vec<SampleDescriptor> = Vec::new();
     let mut flags = vec![false; scenes.len()];
     for (index, scene) in scenes.iter().enumerate().rev() {
         if scene.depth_addr != 0
@@ -398,6 +451,37 @@ fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
                         .any(|&(width, height)| later.contains(&(addr, width, height, stencil_plane)))
             };
             flags[index] = plane(scene.depth_addr, false) || plane(scene.stencil_addr, true);
+            let samples = SceneSampleFacts {
+                draws_anything: !scene.draws.is_empty(),
+                depth_only: false,
+                raw64: false,
+                guest_mode: target.multisample,
+                downscale: target.msaa_downscale,
+            }
+            .judge(|| false, || setting)
+            .unwrap_or(0);
+            if !flags[index]
+                && let Some(writer) = plane_writer_of(scene, samples)
+            {
+                flags[index] = later_mixed.iter().any(|descriptor| {
+                    let span = u64::from(descriptor.height.saturating_sub(1))
+                        .saturating_mul(u64::from(descriptor.row_bytes))
+                        .saturating_add(u64::from(descriptor.width) * 4);
+                    writer.ranges().iter().any(|&(addr, bytes)| {
+                        descriptor_tight_intersects_range(descriptor, addr, bytes)
+                    }) && scenes[..index].iter().any(|earlier| {
+                        earlier.target.as_ref().is_some_and(|target| {
+                            let bytes = u64::from(target.stride_px.max(target.width))
+                                .saturating_mul(u64::from(target.height))
+                                .saturating_mul(4);
+                            u64::from(descriptor.addr)
+                                < u64::from(target.data_addr).saturating_add(bytes)
+                                && u64::from(target.data_addr)
+                                    < u64::from(descriptor.addr).saturating_add(span)
+                        })
+                    })
+                });
+            }
         }
         for bound in scene
             .draws
@@ -418,6 +502,40 @@ fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
                     .is_some_and(|tight| tex.row_bytes >= tight)
             {
                 later.insert((tex.data_addr, tex.width, tex.height, spelling.stencil_plane));
+            }
+            if tex.faces == 1
+                && tex.levels == 1
+                && !tex.gamma
+                && tex.compressed.is_none()
+                && tex.raw.is_none()
+                && tex.planar_yuv.is_none()
+                && retained_spelling(tex.base_format, tex.swizzle).is_some()
+                && !later_mixed.iter().any(|held| {
+                    held.addr == tex.data_addr
+                        && held.width == tex.width
+                        && held.height == tex.height
+                        && held.row_bytes == tex.row_bytes
+                })
+            {
+                later_mixed.push(SampleDescriptor {
+                    addr: tex.data_addr,
+                    width: tex.width,
+                    height: tex.height,
+                    faces: tex.faces,
+                    compressed: false,
+                    planar_yuv: false,
+                    raw_identity: true,
+                    supported: true,
+                    row_bytes: tex.row_bytes,
+                    base_format: tex.base_format,
+                    selector: tex.swizzle,
+                    seam_bytes: 4,
+                    seam: Seam::Byte,
+                    gamma: tex.gamma,
+                    mips: false,
+                    float_chain: false,
+                    guest_unwritten: tex.guest_bytes_unwritten,
+                });
             }
         }
     }
@@ -981,7 +1099,7 @@ impl GuestRecorder {
         // Which writers a later pass samples the plane
         // of exact, judged whole before recording so
         // each retains its surface for the chain.
-        let retain_depth = retain_depth_flags(scenes);
+        let retain_depth = retain_depth_flags(scenes, self.msaa_setting());
         let record_bytes: u64 = scenes
             .iter()
             .zip(&drawn)
@@ -2053,6 +2171,8 @@ impl GuestRecorder {
                 load_served,
                 stencil_addr: scene.stencil_addr,
                 sample_store,
+                writer: plane_writer_of(scene, samples),
+                ranges: ranges.depth,
             }),
             depth_writeback,
             draws,
@@ -2203,6 +2323,7 @@ impl GuestRecorder {
                     source: None,
                     crops: Vec::new(),
                     retained: None,
+                    injections: Vec::new(),
                     depth: Some(GuestDepthSample {
                         key,
                         sample_only,
@@ -2227,15 +2348,19 @@ impl GuestRecorder {
         // record order, the later surface overwriting the
         // earlier where they overlap, as it overwrote the
         // guest bytes; either way the stale captured bytes
-        // behind it never paint. One meeting a retained
-        // surface any other way, or a retained depth
-        // plane any way but exact, or this scene's own
-        // target, reads pixels no upload spells and
-        // refuses whole named rather than guessing:
-        // another texel width over a retained surface,
-        // mixed and self-window servings are later
-        // slices; a differing pitch whose rows
-        // stand whole inside the surfaces copies its
+        // behind it never paint. One crossing from that
+        // colour into an earlier depth or stencil plane
+        // injects the plane bytes it crosses over the
+        // reconstruction, where the plane wrote last, at
+        // the surface's own texel width. One meeting a
+        // retained surface any other way, a plane byte no
+        // mixed plan spells, or this scene's own target,
+        // reads pixels no upload spells and refuses whole
+        // named rather than guessing: another texel width
+        // over a retained surface and the self-window
+        // serving are later slices; a differing pitch
+        // whose rows stand whole inside the surfaces
+        // copies its
         // row segments out of them, and a descriptor
         // anchored within the alias slack past a surface's
         // base reads transparent zero where its rows
@@ -2285,6 +2410,94 @@ impl GuestRecorder {
         if exact == Some(own) {
             return Err(unsupported("texture samples the scene's own target"));
         }
+        // The mixed judgement, where an earlier plane's
+        // bytes stand in the descriptor's tight rows: the
+        // writers in the order they wrote last, colour
+        // and plane together, spell which bytes the plane
+        // wrote last and the reconstruction injects. A
+        // plane byte no plan spells - a writer with no
+        // established guest form, past the injection cap,
+        // a byte nothing covers - refuses whole named
+        // before any colour answer, which alone would
+        // ignore the byte the plane replaced. A
+        // plane-shaped descriptor away from every colour
+        // base is the retained plane's to answer exact,
+        // never a mixed colour sample, and crosses
+        // refusing the same way where colour stands under
+        // it. The judgement prices only where a standing
+        // plane's ranges meet the descriptor at all.
+        let overlay_descriptor = SampleDescriptor {
+            addr: tex.data_addr,
+            width: tex.width,
+            height: tex.height,
+            faces: tex.faces,
+            compressed: tex.compressed.is_some(),
+            planar_yuv: tex.planar_yuv.is_some(),
+            raw_identity: tex.raw.is_none(),
+            supported: spelling.is_some(),
+            row_bytes: tex.row_bytes,
+            base_format: tex.base_format,
+            selector: tex.swizzle,
+            seam_bytes: 4,
+            seam: Seam::Byte,
+            gamma: tex.gamma,
+            mips: false,
+            float_chain: false,
+            guest_unwritten: tex.guest_bytes_unwritten,
+        };
+        let mut injections: Vec<GuestPlaneInjection> = Vec::new();
+        if in_chain
+            && spelling.is_some()
+            && !recycled_plane
+            && tex.width > 0
+            && tex.height > 0
+            && self
+                .recorder
+                .guest_range_meets_plane_ranges(tex.data_addr, span)
+        {
+            let (standing, writers) = self.recorder.guest_byte_writers(tex.data_addr, span);
+            if plane_intersects(&overlay_descriptor, span, &writers) {
+                let plane_shaped = depth_spelling(tex.base_format, tex.swizzle).is_some();
+                let at_colour_base =
+                    standing.iter().any(|key| key.addr == tex.data_addr);
+                if plane_shaped && !at_colour_base {
+                    return Err(unsupported("texture samples a retained depth plane"));
+                }
+                let Some((plan, _shape)) =
+                    mixed_overlay_plan(&overlay_descriptor, &standing, &writers)
+                else {
+                    return Err(unsupported("texture samples a retained depth plane"));
+                };
+                for injection in plan.injections {
+                    let writer = injection.writer;
+                    let Some((key, sample_only, sampleable)) = self
+                        .recorder
+                        .guest_plane_source(writer, tex.guest_bytes_unwritten)
+                    else {
+                        return Err(unsupported("texture samples a retained depth plane"));
+                    };
+                    let needs_stencil = injection.stencil || writer.guest_format == 0x0126_6000;
+                    let has_stencil = DepthFormat::from_word(key.format_word as u32)
+                        .is_some_and(|format| format.has_stencil());
+                    if !sampleable || (needs_stencil && !has_stencil) {
+                        return Err(unsupported("texture samples a retained depth plane"));
+                    }
+                    injections.push(GuestPlaneInjection {
+                        key,
+                        sample_only,
+                        stencil: injection.stencil,
+                        guest_format: writer.guest_format,
+                        writer_width: writer.width,
+                        sample_bytes: if injection.stencil {
+                            1
+                        } else {
+                            writer.depth_sample_bytes()
+                        },
+                        segments: injection.segments,
+                    });
+                }
+            }
+        }
         // The overlay crops, where every surface whose
         // tight rows touch the descriptor's spells the
         // meeting row segments in the guest byte space,
@@ -2297,9 +2510,12 @@ impl GuestRecorder {
         // unspellable whole, never half-copied.
         let crops = if meeting.is_empty() || spelling.is_none() {
             None
-        } else if exact.is_some() && meeting.len() == 1 {
+        } else if exact.is_some() && meeting.len() == 1 && injections.is_empty() {
             // The exact surface alone: no neighbour
-            // stands over it, so no overlay judgement.
+            // stands over it, so no overlay judgement. A
+            // plane standing over its rows copies the
+            // overlay out instead, never binding the
+            // surface whole and stale under the plane.
             Some(Vec::new())
         } else {
             let rows: Vec<(u128, u128, u32)> = (0..tex.height)
@@ -2447,25 +2663,6 @@ impl GuestRecorder {
                         1,
                         u64::from(tex.data_addr).saturating_add(span).saturating_sub(1),
                     );
-                    let overlay_descriptor = SampleDescriptor {
-                        addr: tex.data_addr,
-                        width: tex.width,
-                        height: tex.height,
-                        faces: tex.faces,
-                        compressed: tex.compressed.is_some(),
-                        planar_yuv: tex.planar_yuv.is_some(),
-                        raw_identity: tex.raw.is_none(),
-                        supported: spelling.is_some(),
-                        row_bytes: tex.row_bytes,
-                        base_format: tex.base_format,
-                        selector: tex.swizzle,
-                        seam_bytes: 4,
-                        seam: Seam::Byte,
-                        gamma: tex.gamma,
-                        mips: false,
-                        float_chain: false,
-                        guest_unwritten: tex.guest_bytes_unwritten,
-                    };
                     overlay_shape(&overlay_descriptor, &standing)
                         .is_some_and(|shape| overlay_covers(&shape, &standing, &[]))
                 }
@@ -2480,10 +2677,28 @@ impl GuestRecorder {
         // on that base alone. Anything else meeting a
         // surface refuses inexact rather than painting
         // stale.
+        if !injections.is_empty() && crops.as_ref().is_none_or(|crops| crops.is_empty()) {
+            // The plane bytes stand, but no crop spells
+            // the colour part they cross from - an
+            // unspellable neighbour or the crop cap - so
+            // the reconstruction refuses whole inexact
+            // rather than patching over a guessed base.
+            return Err(unsupported("texture meets a retained surface inexactly"));
+        }
         let (source, crops, zero_base) = match (exact, crops) {
-            (Some(key), Some(crops)) if crops.len() <= 1 => (Some(key), Vec::new(), false),
+            (Some(key), Some(crops)) if crops.len() <= 1 && injections.is_empty() => {
+                (Some(key), Vec::new(), false)
+            }
             (_, Some(crops)) if crops_cover(tex.width, tex.height, &crops) => {
                 (None, crops, false)
+            }
+            (_, Some(crops)) if !injections.is_empty() => {
+                // The mixed plan proved the crops, the
+                // injections and the zero grace cover the
+                // descriptor whole together; the base
+                // stands zero wherever the crops alone do
+                // not cover, under the patch.
+                (None, crops, true)
             }
             (_, Some(crops)) if grace => (None, crops, true),
             _ if meeting.is_empty() => (None, Vec::new(), grace),
@@ -2493,12 +2708,12 @@ impl GuestRecorder {
         };
         let retained = source.is_some() || !crops.is_empty() || zero_base;
         // A zero base never paints over a retained depth
-        // plane's bytes: where a plane wrote last the
-        // mixed reconstruction injects its bytes instead,
-        // a serving still owed, so the grace refuses
-        // there named rather than standing zero wrong.
+        // plane's bytes: where a plane wrote last and no
+        // mixed plan injected it, the grace refuses there
+        // named rather than standing zero wrong.
         if in_chain
             && !recycled_plane
+            && injections.is_empty()
             && (zero_base || (source.is_none() && crops.is_empty()))
             && self
                 .recorder
@@ -2532,6 +2747,7 @@ impl GuestRecorder {
             source,
             crops,
             retained: if retained { spelling } else { None },
+            injections,
             depth: None,
         })
     }

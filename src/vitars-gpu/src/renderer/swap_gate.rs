@@ -235,9 +235,19 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    half, pixel-exact against the proven \
                    chain, a window into a plane or an \
                    extent it does not stand at refusing \
+                   whole named, and a descriptor crossing \
+                   from retained colour into an earlier \
+                   plane injecting the plane bytes it \
+                   crosses over the reconstruction at the \
+                   surface's texel width - depth and \
+                   stencil tails, a plane over the colour \
+                   rows, a packed spelling, a differing \
+                   pitch and a tiled origin segment, \
+                   pixel-exact against the proven chain, \
+                   a multisampled plane crossing refusing \
                    whole named",
-        owed: "the rest of the guest shape, and the mixed \
-               and self-window sampled servings; the \
+        owed: "the rest of the guest shape, and the \
+               self-window sampled serving; the \
                Android frame loop wires the shape that stands \
                behind the knob alone, holding a deferrable \
                chain across the guest frame",
