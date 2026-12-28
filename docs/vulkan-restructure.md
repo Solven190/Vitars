@@ -3069,3 +3069,64 @@ the texture plan and the blit generation in the
 recorder beside the copies it completes. Speed gain
 zero on a phone until it runs there, download no.
 Swap gate: 0 pass, 8 partial, 2 blocked.
+
+Cube textures now upload whole where the upload
+slice named them outside the recorded shape.
+Probing the proven chain first pinned the
+semantics: a cube sampler takes the six captured
+square faces by direction, one flat square face
+replicates over all six rather than refusing the
+scene whole, a plain sampler takes face 0 of a
+cube square or not, and gamma, a declared mip
+chain guest-authored as written or generated
+stopping at the guest count, and the float seams
+spell over the faces by the same upload judgement
+as a flat texture, in either stage. A non-square
+cube, a flat non-square face over a cube sampler
+and a face count no sampler names refuse whole
+under Texture, and no retained, plane or
+self-window spelling serves six faces: a cube
+over retained colour an earlier pass in its chain
+wrote and a cube naming its own pass's target
+refuse Texture on both chains, while a cube
+naming no claimed bytes uploads its captured
+texels inside a chain beside earlier passes. The
+texture plan now carries its layers and cube
+spelling whole, the recorder creating the image
+cube compatible at six layers and viewing it as
+a cube, the upload copies and generated chain
+blitting every layer, and the descriptor
+judgement reading the device's own cube extent
+and array-layer limits where a plain extent and a
+stated layer count stood before. Pixel-exact on
+lavapipe against the proven chain for every face
+by direction, the replicated flat face, face 0
+square and not, gamma, guest and generated mip
+chains pinned to the last level, both float
+seams, the vertex-stage cube and the chain
+upload, and refusal-exact for the non-square,
+three-face, retained and own-target cubes, where
+this chain refused every cube unnamed before this
+slice. The divergences that remain named: a cube
+claim standing past its first face's priced span,
+gamma or a mip chain over a packed conversion
+spelling, a narrow descriptor row or crop segment
+splitting a word, an overlay past the crop cap,
+the texel-unaligned seed, a pass whose draws all
+skip at an inexact address, a narrower-stride seed
+writer, and a raw grid blending over transparent
+texels landing at half alpha where the proven
+chain lands opaque. Full vitars-gpu suite 865
+passed, 87 ignored; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and
+Boost setup. Organisation: one new test file,
+`guest_cube_test.rs`, beside the sampler and
+upload tests it spells the family through,
+because the cube cases stand as their own family
+and no existing file held them; no file deleted,
+the layers and cube spelling standing on the
+texture plan and the cube image in the recorder
+beside the upload it completes. Speed gain zero
+on a phone until it runs there, download no.
+Swap gate: 0 pass, 8 partial, 2 blocked.

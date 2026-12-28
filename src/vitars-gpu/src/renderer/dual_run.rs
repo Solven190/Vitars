@@ -63,12 +63,13 @@ pub const REMAINING: &[&str] = &[
      linked attribute locations, device limits and features",
     "refusal detail-word spelling against the proven log (its outcome carries \
      only the family; extracted details are pinned by extraction tests alone)",
-    "guest shapes outside the recorded shape: cube textures, a \
+    "guest shapes outside the recorded shape: a \
      differing-pitch or multisampled own target, another texel width \
      and the wide float and gamma spellings over a self window, a mip \
      or cube self window, gamma or a mip chain over a packed \
      conversion spelling, a narrow descriptor row or crop segment \
-     splitting a word, and an overlay past the crop cap refuse whole \
+     splitting a word, an overlay past the crop cap, and a cube \
+     claim standing past its first face's priced span refuse whole \
      named instead of dual-running",
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
      families as single-scene verdict shapes: each spells at its own \

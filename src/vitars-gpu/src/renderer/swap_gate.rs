@@ -322,8 +322,16 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    authored over retained colour refusing \
                    Texture on both, and a captured float \
                    upload over a plane an earlier chain \
-                   committed, pixel-exact and \
-                   refusal-exact against the proven chain",
+                   committed, and cube textures whole: \
+                   six faces by direction, one flat face \
+                   replicated, face 0 on a plain sampler, \
+                   gamma, guest and generated mip chains \
+                   and the float seams in either stage, a \
+                   non-square cube, three faces, a cube \
+                   over retained colour and a cube naming \
+                   its own target refusing Texture on \
+                   both, pixel-exact and refusal-exact \
+                   against the proven chain",
         owed: "the rest of the guest shape: a texel-unaligned \
                overlapping composition refusing ChainShape where \
                the proven chain seeds it byte-shifted, a pass \
@@ -335,7 +343,8 @@ pub const SWAP_GATES: &[SwapGate] = &[
                refusing where the proven CPU seed spells it, \
                gamma or a mip chain over a packed \
                conversion spelling, a narrow descriptor \
-               row or crop segment splitting a word, and a raw grid \
+               row or crop segment splitting a word, a cube \
+               claim past its first face's priced span, and a raw grid \
                blending over transparent texels \
                landing at half alpha where the proven chain \
                lands opaque; the Android \

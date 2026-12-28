@@ -197,6 +197,17 @@ pub struct GuestTexturePlan {
     /// extent, under the crops and any guest levels
     /// staged after it.
     pub zero_base: bool,
+    /// Image array layers: six for a cube sampler's
+    /// faces, one otherwise, a cube on a plain sampler
+    /// included, whose face 0 alone binds.
+    pub layers: u32,
+    /// The owned image views as a cube: six square
+    /// layers, captured whole or one flat face
+    /// replicated over them. `false` where a plain
+    /// sampler reads one layer, a cube's face 0
+    /// included, and beside every retained serving,
+    /// which no cube spelling serves.
+    pub cube: bool,
 }
 
 impl GuestTexturePlan {
@@ -722,7 +733,7 @@ pub fn judge_guest_plan(
             // retained reconstruction the copies name
             // the guest levels below level 0 alone.
             let upload_spelled = texture.upload_copies.iter().all(|copy| {
-                copy.layer == 0
+                copy.layer < texture.layers
                     && copy.level < texture.levels
                     && copy.width == (texture.width >> copy.level).max(1)
                     && copy.height == (texture.height >> copy.level).max(1)
@@ -765,6 +776,14 @@ pub fn judge_guest_plan(
                     && texture.crops[0].height == texture.height);
             if !self_live_spelled
                 || !upload_spelled
+                || !matches!(texture.layers, 1 | 6)
+                || (texture.cube
+                    && (texture.layers != 6
+                        || texture.width != texture.height
+                        || retained
+                        || !texture.injections.is_empty()
+                        || texture.self_live))
+                || (texture.layers == 6 && !texture.cube)
                 || texture.width == 0
                 || texture.height == 0
                 || texture.levels == 0

@@ -65,7 +65,7 @@ use super::device::{
 };
 use super::guest_window::WindowLimits;
 use super::scene::SceneRecorder;
-use super::texture::{FormatFeatures, UploadFormat};
+use super::texture::{FormatFeatures, TextureLimits, UploadFormat};
 use super::vertex::VertexLimits;
 use super::{RendererChoice, select_renderer};
 
@@ -339,6 +339,8 @@ pub struct Recorder {
     queue: vk::Queue,
     decision: DeviceDecision,
     max_image_dimension_2d: u32,
+    max_image_dimension_cube: u32,
+    max_image_array_layers: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
     prerender_pool: vk::CommandPool,
     render_pool: vk::CommandPool,
@@ -856,6 +858,8 @@ impl Recorder {
             queue,
             decision,
             max_image_dimension_2d,
+            max_image_dimension_cube: limits.max_image_dimension_cube,
+            max_image_array_layers: limits.max_image_array_layers,
             memory,
             prerender_pool,
             render_pool,
@@ -1011,6 +1015,17 @@ impl Recorder {
         self.max_image_dimension_2d
     }
 
+    /// The judged texture limits the descriptor
+    /// judgement spells against, cube extent and array
+    /// layers included, read once at opening.
+    pub(crate) fn texture_limits(&self) -> TextureLimits {
+        TextureLimits {
+            max_dimension_2d: self.max_image_dimension_2d,
+            max_dimension_cube: self.max_image_dimension_cube,
+            max_array_layers: self.max_image_array_layers,
+        }
+    }
+
     /// What one upload format's optimal tiling carries
     /// on this device, as the plain values the texture
     /// judgement reads.
@@ -1046,6 +1061,8 @@ impl Recorder {
         height: u32,
         levels: u32,
         generate: bool,
+        layers: u32,
+        cube: bool,
     ) -> bool {
         let usage = vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_DST
@@ -1061,14 +1078,18 @@ impl Recorder {
                 vk::ImageType::TYPE_2D,
                 vk::ImageTiling::OPTIMAL,
                 usage,
-                vk::ImageCreateFlags::empty(),
+                if cube {
+                    vk::ImageCreateFlags::CUBE_COMPATIBLE
+                } else {
+                    vk::ImageCreateFlags::empty()
+                },
             )
         };
         properties.is_ok_and(|properties| {
             width <= properties.max_extent.width
                 && height <= properties.max_extent.height
                 && levels <= properties.max_mip_levels
-                && properties.max_array_layers >= 1
+                && properties.max_array_layers >= layers
         })
     }
 

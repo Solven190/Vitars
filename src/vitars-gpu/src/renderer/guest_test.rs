@@ -198,15 +198,18 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
             ..
         })
     ));
-    // A face count no plain sampler names is past
-    // the shape.
+    // A face count no sampler names refuses whole
+    // under Texture.
     let mut faced = eligible(textured_draw(2, 0.0, 1.0));
     std::sync::Arc::make_mut(&mut faced.gxp.as_mut().expect("gxp").textures)[0]
         .tex
         .faces = 3;
     assert!(matches!(
         guest.execute_scene(&scene(vec![faced]), [0.0; 4]),
-        Err(GuestError::Unsupported("texture is not a single face"))
+        Err(GuestError::Refused {
+            reason: IneligibleReason::Texture,
+            ..
+        })
     ));
     assert_eq!(guest.scenes_recorded(), 0);
     assert_eq!(guest.scenes_refused(), 4);

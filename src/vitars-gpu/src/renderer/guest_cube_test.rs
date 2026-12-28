@@ -1,0 +1,376 @@
+//! Cube guest textures on a real device, written from
+//! zero for the refounded renderer: six captured faces
+//! sampled by direction, one flat face replicated over
+//! a cube sampler, face 0 of a cube on a plain sampler,
+//! gamma, guest-authored and generated mip chains and
+//! the float seams uploading whole, in either stage.
+//! Compared byte for byte against the proven renderer
+//! on lavapipe, the proven outcome judged first for
+//! every shape. Skips where no Vulkan device opens,
+//! unless `VITARS_REQUIRE_VULKAN` requires one.
+
+use super::*;
+use crate::vulkan::oracle_fixtures::{
+    colour_fragment, cube_draw, draw, knob_read_lock, open_device,
+    sampler_vertex_program_coords, scene, textured_draw,
+};
+use crate::vulkan::{
+    Device, GxmChainOutcome, GxmSceneOutcome, GxmSceneRenderer,
+};
+use vitars_platform::gpu::{GuestMips, GxmDraw, GxmTexture, Texels};
+
+const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+const FACES: [[u8; 4]; 6] = [
+    [255, 0, 0, 255],
+    [0, 255, 0, 255],
+    [0, 0, 255, 255],
+    [255, 255, 0, 255],
+    [0, 255, 255, 255],
+    [255, 0, 255, 255],
+];
+
+fn eligible(mut draw: GxmDraw) -> GxmDraw {
+    let gxp = draw.gxp.as_mut().expect("gxp");
+    gxp.depth_write = false;
+    gxp.depth_func = 7 << 22;
+    draw
+}
+
+fn tex_mut(draw: &mut GxmDraw) -> &mut GxmTexture {
+    &mut std::sync::Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex
+}
+
+fn compare_scene(
+    guest: &mut GuestRecorder,
+    device: &Device,
+    shape: &RenderScene,
+    what: &str,
+) {
+    let mut renderer = GxmSceneRenderer::new(device);
+    let proven = match renderer.draw_scene(device, shape, CLEAR).expect("proven") {
+        GxmSceneOutcome::Drawn(pixels) => pixels,
+        GxmSceneOutcome::Ineligible(reason) => {
+            panic!("{what} proven refused: {}", reason.as_str())
+        }
+    };
+    let ours = guest
+        .execute_scene(shape, CLEAR)
+        .unwrap_or_else(|why| panic!("{what} refused: {why:?}"));
+    assert_eq!(ours, proven, "{what} pixels");
+    assert!(
+        proven.chunks_exact(4).any(|texel| texel != [0, 0, 0, 255]),
+        "{what} paints past the clear"
+    );
+}
+
+fn compare_chain(
+    guest: &mut GuestRecorder,
+    renderer: &mut GxmSceneRenderer,
+    device: &Device,
+    chain: &[RenderScene],
+    what: &str,
+) {
+    let proven = match renderer.draw_chain(device, chain, CLEAR, 64).expect("proven") {
+        GxmChainOutcome::Drawn(targets) => targets,
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("{what} proven refused: {}", reason.as_str())
+        }
+    };
+    let ours = guest
+        .execute_chain(chain, CLEAR, 64)
+        .unwrap_or_else(|why| panic!("{what} refused: {why:?}"));
+    assert_eq!(ours.len(), proven.len(), "{what} target count");
+    for (ours, proven) in ours.iter().zip(&proven) {
+        assert_eq!(ours.data_addr, proven.data_addr, "{what} addr");
+        assert_eq!(ours.rgba.as_slice(), &*proven.rgba, "{what} bytes");
+    }
+}
+
+fn refuse_scene(
+    guest: &mut GuestRecorder,
+    device: &Device,
+    shape: &RenderScene,
+    what: &str,
+) {
+    let mut renderer = GxmSceneRenderer::new(device);
+    match renderer.draw_scene(device, shape, CLEAR).expect("proven") {
+        GxmSceneOutcome::Ineligible(reason) => {
+            assert_eq!(reason, IneligibleReason::Texture, "{what} proven")
+        }
+        GxmSceneOutcome::Drawn(_) => panic!("{what} proven drew"),
+    }
+    match guest.execute_scene(shape, CLEAR) {
+        Err(GuestError::Refused { reason, .. }) => {
+            assert_eq!(reason, IneligibleReason::Texture, "{what} refounded")
+        }
+        other => panic!("{what} stands: {other:?}"),
+    }
+}
+
+/// One 4x4 cube declaring three levels, sampled pinned
+/// to its last level so the chain paints the picture.
+fn mip_cube(guest_chain: bool) -> GxmDraw {
+    let mut shape = eligible(cube_draw([1.0, 0.0, 0.0]));
+    let tex = tex_mut(&mut shape);
+    tex.width = 4;
+    tex.height = 4;
+    tex.row_bytes = 16;
+    tex.levels = 3;
+    tex.mip_filter = 1;
+    tex.min_filter_linear = true;
+    tex.mag_filter_linear = true;
+    tex.lod_min = 2;
+    tex.rgba = Texels::ready(
+        FACES
+            .into_iter()
+            .flat_map(|face| face.repeat(16))
+            .collect::<Vec<_>>(),
+    );
+    if guest_chain {
+        // Per face: level 1 is 2x2, level 2 the one
+        // texel the pinned sample must paint whole.
+        let mut mips = Vec::new();
+        for face in FACES {
+            mips.extend_from_slice(&face.repeat(4));
+            mips.extend_from_slice(&[face[0] / 2, face[1] / 2, 200, 255]);
+        }
+        tex.guest_mips = Some(GuestMips {
+            levels: 3,
+            bytes: mips.len(),
+            texels: Texels::ready(mips),
+        });
+    }
+    shape
+}
+
+#[test]
+fn cube_textures_upload_whole_and_paint_exact() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+
+    // Every face by its own direction, so a layer order
+    // or face spelling mistake paints another colour.
+    for direction in [
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ] {
+        compare_scene(
+            &mut guest,
+            &device,
+            &scene(vec![eligible(cube_draw(direction))]),
+            "cube face by direction",
+        );
+    }
+
+    // One flat square face replicates over every cube
+    // face rather than refusing the scene whole.
+    for direction in [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0]] {
+        let mut shape = eligible(cube_draw(direction));
+        let tex = tex_mut(&mut shape);
+        tex.faces = 1;
+        tex.rgba = Texels::ready([128, 64, 32, 255].repeat(4));
+        compare_scene(&mut guest, &device, &scene(vec![shape]), "flat cube replicate");
+    }
+
+    // A plain sampler takes face 0 of a cube, square or
+    // not: only the cube spelling names the square.
+    for (width, height) in [(2, 2), (4, 2)] {
+        let mut shape = eligible(textured_draw(2, 0.25, 0.25));
+        let tex = tex_mut(&mut shape);
+        tex.width = width;
+        tex.height = height;
+        tex.faces = 6;
+        tex.row_bytes = width * 4;
+        tex.rgba = Texels::ready(
+            FACES
+                .into_iter()
+                .flat_map(|face| face.repeat((width * height) as usize))
+                .collect::<Vec<_>>(),
+        );
+        compare_scene(&mut guest, &device, &scene(vec![shape]), "cube face 0 plain");
+    }
+
+    // Gamma through the sRGB spelling, the guest's own
+    // mip chain as written and a generated chain
+    // stopping at the guest count, pinned to the last
+    // level whole.
+    let mut shape = eligible(cube_draw([1.0, 0.0, 0.0]));
+    {
+        let tex = tex_mut(&mut shape);
+        tex.gamma = true;
+        tex.rgba = Texels::ready(
+            FACES
+                .into_iter()
+                .flat_map(|_| [128, 64, 32, 255].repeat(4))
+                .collect::<Vec<_>>(),
+        );
+    }
+    compare_scene(&mut guest, &device, &scene(vec![shape]), "gamma cube");
+    compare_scene(
+        &mut guest,
+        &device,
+        &scene(vec![mip_cube(true)]),
+        "guest mip cube",
+    );
+    compare_scene(
+        &mut guest,
+        &device,
+        &scene(vec![mip_cube(false)]),
+        "generated mip cube",
+    );
+
+    // The float seams upload whole over six faces: half
+    // lanes and the two 32-bit lanes.
+    let mut shape = eligible(cube_draw([-1.0, 0.0, 0.0]));
+    {
+        let tex = tex_mut(&mut shape);
+        tex.texel = TexelSeam::Rgba16Float;
+        tex.base_format = 0x1b;
+        tex.row_bytes = 16;
+        let lanes: [[u16; 4]; 6] = [
+            [0x3c00, 0, 0, 0x3c00],
+            [0, 0x3c00, 0, 0x3c00],
+            [0, 0, 0x3c00, 0x3c00],
+            [0x3c00, 0x3c00, 0, 0x3c00],
+            [0, 0x3c00, 0x3c00, 0x3c00],
+            [0x3c00, 0, 0x3c00, 0x3c00],
+        ];
+        tex.rgba = Texels::ready(
+            lanes
+                .into_iter()
+                .flat_map(|face| {
+                    face.repeat(4)
+                        .into_iter()
+                        .flat_map(|lane| lane.to_le_bytes())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    compare_scene(&mut guest, &device, &scene(vec![shape]), "float16 cube");
+
+    let mut shape = eligible(cube_draw([0.0, 1.0, 0.0]));
+    {
+        let tex = tex_mut(&mut shape);
+        tex.texel = TexelSeam::Rg32Float;
+        tex.base_format = 0x1e;
+        tex.row_bytes = 16;
+        let mut bytes = Vec::new();
+        for face in 0..6 {
+            for _ in 0..4 {
+                for lane in [face as f32 / 5.0, 0.5] {
+                    bytes.extend_from_slice(&lane.to_le_bytes());
+                }
+            }
+        }
+        tex.rgba = Texels::ready(bytes);
+    }
+    compare_scene(&mut guest, &device, &scene(vec![shape]), "rg32 cube");
+
+    // The vertex stage samples the cube by the colour
+    // attribute's direction and forwards the texel.
+    let mut shape = eligible(cube_draw([0.0, 0.0, 1.0]));
+    {
+        let gxp = shape.gxp.as_mut().expect("gxp");
+        gxp.vprog = sampler_vertex_program_coords(3, true).into();
+        gxp.fprog = colour_fragment().into();
+        gxp.vertex_textures = gxp.textures.clone();
+        gxp.textures = std::sync::Arc::from([]);
+    }
+    compare_scene(&mut guest, &device, &scene(vec![shape]), "vertex cube");
+
+    // A cube naming no retained bytes uploads whole
+    // inside a chain beside an earlier pass.
+    let writer = scene(vec![eligible(draw([0.5, 0.25, 0.125, 1.0]))]);
+    let mut reader = scene(vec![eligible(cube_draw([1.0, 0.0, 0.0]))]);
+    reader.target.as_mut().expect("target").data_addr = 0x3000;
+    compare_chain(
+        &mut guest,
+        &mut renderer,
+        &device,
+        &[writer, reader],
+        "cube upload in chain",
+    );
+    assert_eq!(guest.frames_held(), 0);
+}
+
+#[test]
+fn cube_shapes_no_spelling_serves_refuse_whole() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+
+    // A non-square cube, a flat non-square face over a
+    // cube sampler and a face count no sampler names
+    // refuse whole under Texture on both sides.
+    for (width, height, faces, what) in [
+        (4, 2, 6, "non-square cube"),
+        (4, 2, 1, "flat non-square cube"),
+        (2, 2, 3, "three faces"),
+    ] {
+        let mut shape = eligible(cube_draw([1.0, 0.0, 0.0]));
+        let tex = tex_mut(&mut shape);
+        tex.width = width;
+        tex.height = height;
+        tex.faces = faces;
+        tex.row_bytes = width * 4;
+        tex.rgba = Texels::ready(
+            [255, 0, 0, 255].repeat((width * height * faces) as usize),
+        );
+        refuse_scene(&mut guest, &device, &scene(vec![shape]), what);
+    }
+
+    // A cube over retained colour an earlier pass in
+    // its chain wrote, and a cube naming its own
+    // pass's target, refuse whole under Texture: no
+    // retained or self-window spelling serves six
+    // faces here, as the proven chain refuses them.
+    let writer = scene(vec![eligible(draw([0.5, 0.25, 0.125, 1.0]))]);
+    let mut reader = eligible(cube_draw([1.0, 0.0, 0.0]));
+    {
+        let tex = tex_mut(&mut reader);
+        tex.data_addr = 0x1000;
+        tex.width = 4;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 0, 255, 255].repeat(96));
+    }
+    let mut reader_scene = scene(vec![reader]);
+    reader_scene.target.as_mut().expect("target").data_addr = 0x3000;
+    let chain = [writer, reader_scene];
+    match renderer.draw_chain(&device, &chain, CLEAR, 64).expect("proven") {
+        GxmChainOutcome::Ineligible(reason) => {
+            assert_eq!(reason, IneligibleReason::Texture, "retained cube proven")
+        }
+        GxmChainOutcome::Drawn(_) => panic!("retained cube proven drew"),
+    }
+    match guest.execute_chain(&chain, CLEAR, 64) {
+        Err(GuestError::Refused { reason, .. }) => {
+            assert_eq!(reason, IneligibleReason::Texture, "retained cube refounded")
+        }
+        other => panic!("retained cube stands: {other:?}"),
+    }
+
+    let mut own = eligible(cube_draw([1.0, 0.0, 0.0]));
+    {
+        let tex = tex_mut(&mut own);
+        tex.data_addr = 0x1000;
+        tex.width = 4;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.rgba = Texels::ready([255, 0, 255, 255].repeat(96));
+    }
+    refuse_scene(&mut guest, &device, &scene(vec![own]), "own-target cube");
+    assert_eq!(guest.frames_held(), 0);
+}
+

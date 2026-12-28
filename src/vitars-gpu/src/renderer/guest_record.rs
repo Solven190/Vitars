@@ -673,13 +673,18 @@ impl Recorder {
     }
 
     /// One texture image whole - created, bound and
-    /// viewed, routed where a selector stands - or
-    /// nothing standing where any step fails.
+    /// viewed, routed where a selector stands, cube
+    /// compatible and viewed as a cube where six layers
+    /// stand for a cube sampler - or nothing standing
+    /// where any step fails.
+    #[allow(clippy::too_many_arguments)]
     fn guest_texture_image(
         &mut self,
         width: u32,
         height: u32,
         levels: u32,
+        layers: u32,
+        cube: bool,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
         components: Option<vk::ComponentMapping>,
@@ -687,6 +692,11 @@ impl Recorder {
         let image = unsafe {
             self.device.create_image(
                 &vk::ImageCreateInfo::default()
+                    .flags(if cube {
+                        vk::ImageCreateFlags::CUBE_COMPATIBLE
+                    } else {
+                        vk::ImageCreateFlags::empty()
+                    })
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(format)
                     .extent(vk::Extent3D {
@@ -695,7 +705,7 @@ impl Recorder {
                         depth: 1,
                     })
                     .mip_levels(levels.max(1))
-                    .array_layers(1)
+                    .array_layers(layers.max(1))
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage)
@@ -712,10 +722,15 @@ impl Recorder {
                 unsafe { self.device.bind_image_memory(image, memory, 0) }?;
                 let mut view_info = vk::ImageViewCreateInfo::default()
                     .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .view_type(if cube {
+                        vk::ImageViewType::CUBE
+                    } else {
+                        vk::ImageViewType::TYPE_2D
+                    })
                     .format(format)
                     .subresource_range(vk::ImageSubresourceRange {
                         level_count: levels.max(1),
+                        layer_count: layers.max(1),
                         ..colour_range()
                     });
                 if let Some(components) = components {
@@ -788,6 +803,8 @@ impl Recorder {
                     plan.width,
                     plan.height,
                     1,
+                    1,
+                    false,
                     vk::Format::from_raw(sample.format_word as i32),
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
                     None,
@@ -997,6 +1014,8 @@ impl Recorder {
                 plan.width,
                 plan.height,
                 plan.levels,
+                plan.layers,
+                plan.cube,
                 vk_upload_format(plan.format),
                 owned_usage,
                 Self::routed_components(selector),
@@ -1022,6 +1041,8 @@ impl Recorder {
                             plan.raw_width(),
                             plan.height,
                             1,
+                            1,
+                            false,
                             super::FORMAT,
                             raw_usage,
                             None,
@@ -1483,6 +1504,7 @@ impl Recorder {
         width: u32,
         height: u32,
         levels: u32,
+        layers: u32,
         level0_from: vk::ImageLayout,
     ) {
         let range = |level: u32| vk::ImageSubresourceRange {
@@ -1490,7 +1512,7 @@ impl Recorder {
             base_mip_level: level,
             level_count: 1,
             base_array_layer: 0,
-            layer_count: 1,
+            layer_count: layers.max(1),
         };
         let barrier =
             |level: u32, from: vk::ImageLayout, to: vk::ImageLayout| {
@@ -1541,11 +1563,11 @@ impl Recorder {
             for level in 1..levels {
                 let (src_w, src_h) = extent(level - 1);
                 let (dst_w, dst_h) = extent(level);
-                let layers = |mip_level: u32| vk::ImageSubresourceLayers {
+                let subresource = |mip_level: u32| vk::ImageSubresourceLayers {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     mip_level,
                     base_array_layer: 0,
-                    layer_count: 1,
+                    layer_count: layers.max(1),
                 };
                 self.device.cmd_blit_image(
                     self.prerender,
@@ -1554,7 +1576,7 @@ impl Recorder {
                     image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &[vk::ImageBlit::default()
-                        .src_subresource(layers(level - 1))
+                        .src_subresource(subresource(level - 1))
                         .src_offsets([
                             vk::Offset3D { x: 0, y: 0, z: 0 },
                             vk::Offset3D {
@@ -1563,7 +1585,7 @@ impl Recorder {
                                 z: 1,
                             },
                         ])
-                        .dst_subresource(layers(level))
+                        .dst_subresource(subresource(level))
                         .dst_offsets([
                             vk::Offset3D { x: 0, y: 0, z: 0 },
                             vk::Offset3D {
@@ -3674,6 +3696,7 @@ impl Recorder {
                                     texture_plan.width,
                                     texture_plan.height,
                                     texture_plan.levels,
+                                    texture_plan.layers,
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 );
                                 self.scene.note_prerender_op()?;
@@ -3697,6 +3720,7 @@ impl Recorder {
                         };
                         let range = vk::ImageSubresourceRange {
                             level_count: staged_levels.max(1),
+                            layer_count: texture_plan.layers.max(1),
                             ..colour_range()
                         };
                         let level_barrier =
@@ -3804,6 +3828,7 @@ impl Recorder {
                                 texture_plan.width,
                                 texture_plan.height,
                                 texture_plan.levels,
+                                texture_plan.layers,
                                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             );
                         } else {

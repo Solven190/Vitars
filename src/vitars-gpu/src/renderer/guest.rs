@@ -35,11 +35,13 @@
 //! denies (multisampled, the opt-out knob, a format or
 //! limit short of the in-place spelling; the dual-source
 //! and recovered-blend lowerings blend in the unit and
-//! read nothing), and plain 2D samplers in either stage
-//! at any unit the device's descriptor limits carry,
-//! each bound to a texture uploading whole as its
-//! descriptor spells it - gamma byte texels through
-//! the sRGB spelling, a declared mip chain
+//! read nothing), and plain and cube samplers in either
+//! stage at any unit the device's descriptor limits
+//! carry, each bound to a texture uploading whole as
+//! its descriptor spells it - six captured cube faces,
+//! one flat face replicated over a cube sampler, face
+//! 0 of a cube on a plain sampler, gamma byte texels
+//! through the sRGB spelling, a declared mip chain
 //! guest-authored or generated and stopping at the
 //! guest's count, the float seams in their exact
 //! formats with the RG32F half respelling where a
@@ -196,7 +198,7 @@ use super::state::{
 };
 use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
-    Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing, TextureLimits,
+    Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing,
     UploadFormat, anisotropy_cap, depth_spelling, filter_linear,
     judge_descriptor, judge_format, judge_mips, judge_sampler, plan_upload,
     retained_spelling, stage_into,
@@ -2591,6 +2593,8 @@ impl GuestRecorder {
                 tex.height,
                 shape.levels,
                 verdict.generate,
+                shape.layers,
+                shape.cube,
             ),
         )
         .map_err(|refusal| GuestError::Refused {
@@ -2667,6 +2671,8 @@ impl GuestRecorder {
             generate_mips: verdict.generate,
             upload_copies: shifted.copies,
             zero_base: false,
+            layers: shape.layers,
+            cube: shape.cube,
             depth: None,
         })
     }
@@ -2678,6 +2684,7 @@ impl GuestRecorder {
     fn plan_texture(
         &mut self,
         bound: &vitars_platform::gpu::GxpTex,
+        cube_sampler: bool,
         ranges: WindowRanges,
         in_chain: bool,
         self_read: &SelfRead<'_>,
@@ -2750,15 +2757,6 @@ impl GuestRecorder {
                 .iter()
                 .any(|key| surface_tight_intersects_descriptor(&sample_descriptor, key));
         let at_colour_base = standing.iter().any(|key| key.addr == tex.data_addr);
-        if tex.faces != 1 {
-            if chain_plane_claim || tight_touch {
-                return Err(plane_refusal(
-                    IneligibleReason::Texture,
-                    "texture samples a retained plane or surface in a shape no spelling serves",
-                ));
-            }
-            return Err(unsupported("texture is not a single face"));
-        }
         let descriptor = Descriptor {
             width: tex.width,
             height: tex.height,
@@ -2797,12 +2795,8 @@ impl GuestRecorder {
         };
         let mut shape = judge_descriptor(
             &descriptor,
-            false,
-            TextureLimits {
-                max_dimension_2d: self.recorder.max_image_dimension_2d(),
-                max_dimension_cube: self.recorder.max_image_dimension_2d(),
-                max_array_layers: 2048,
-            },
+            cube_sampler,
+            self.recorder.texture_limits(),
             Claims::default(),
             knobs,
         )
@@ -2830,6 +2824,8 @@ impl GuestRecorder {
                     tex.height,
                     shape.levels,
                     generate,
+                    shape.layers,
+                    shape.cube,
                 )
             },
         );
@@ -2837,6 +2833,37 @@ impl GuestRecorder {
             vitars_platform::knobs::texture_anisotropy(),
             self.recorder.anisotropy_ceiling(),
         );
+        // Whether the descriptor's span names the own
+        // target at all, priced as the proven own-surface
+        // judgement prices it: the pitched span whole,
+        // padding included, against the target's bytes.
+        let own_overlap = {
+            let span = u64::from(tex.row_bytes.max(tex.width.saturating_mul(4)))
+                .saturating_mul(u64::from(tex.height.max(1)));
+            u64::from(tex.data_addr) < u64::from(ranges.colour.0).saturating_add(ranges.colour.1)
+                && u64::from(ranges.colour.0) < u64::from(tex.data_addr).saturating_add(span)
+        };
+        // A cube uploads whole: six captured faces, one
+        // flat face replicated over them, or face 0 of a
+        // cube on a plain sampler, gamma, mip chain and
+        // float seam spelled by the same upload judgement
+        // as a flat texture. No retained, plane or
+        // self-window spelling serves six faces, so a
+        // cube naming bytes an earlier pass in its chain
+        // claimed, or its own pass's target, refuses
+        // whole under Texture, as the proven chain
+        // refuses it; a cube naming no claimed bytes
+        // uploads its captured texels in a chain beside
+        // earlier passes alike.
+        if shape.cube || tex.faces == 6 {
+            if chain_plane_claim || tight_touch || own_overlap {
+                return Err(plane_refusal(
+                    IneligibleReason::Texture,
+                    "cube texture samples a retained plane, surface or its own target",
+                ));
+            }
+            return self.upload_plan(tex, &descriptor, &shape, verdict, anisotropy);
+        }
         // A window of this pass's own target, judged
         // before any earlier answer: an exact translated
         // rectangle at the target's own pitch in a
@@ -2902,16 +2929,6 @@ impl GuestRecorder {
             };
             return self.self_window_plan(tex, &descriptor, &shape, spelling, rect, source, ranges);
         }
-        // Whether the descriptor's span names the own
-        // target at all, priced as the proven own-surface
-        // judgement prices it: the pitched span whole,
-        // padding included, against the target's bytes.
-        let own_overlap = {
-            let span = u64::from(tex.row_bytes.max(tex.width.saturating_mul(4)))
-                .saturating_mul(u64::from(tex.height.max(1)));
-            u64::from(tex.data_addr) < u64::from(ranges.colour.0).saturating_add(ranges.colour.1)
-                && u64::from(ranges.colour.0) < u64::from(tex.data_addr).saturating_add(span)
-        };
         // A descriptor naming a retained depth or
         // stencil plane exact - plane address, raster
         // extent or stored sample grid, pitch at or past
@@ -3011,6 +3028,8 @@ impl GuestRecorder {
                     generate_mips: false,
                     upload_copies: Vec::new(),
                     zero_base: false,
+                    layers: 1,
+                    cube: false,
                     depth: Some(GuestDepthSample {
                         key,
                         sample_only,
@@ -3553,6 +3572,8 @@ impl GuestRecorder {
                     tex.height,
                     levels,
                     generate_mips,
+                    1,
+                    false,
                 ),
             )
             .map_err(|refusal| GuestError::Refused {
@@ -3627,6 +3648,8 @@ impl GuestRecorder {
             generate_mips,
             upload_copies,
             zero_base,
+            layers: 1,
+            cube: false,
             depth: None,
         })
     }
@@ -3696,6 +3719,8 @@ impl GuestRecorder {
             generate_mips: false,
             upload_copies: Vec::new(),
             zero_base: false,
+            layers: 1,
+            cube: false,
             depth: None,
         })
     }
@@ -3705,9 +3730,10 @@ impl GuestRecorder {
     /// in: each declared sampler takes the first texture
     /// bound at its unit, as the proven path binds it,
     /// and a declared unit nothing binds refuses whole
-    /// rather than fetching a guessed texture. A cube,
-    /// raw or three-coordinate sampler is a later slice
-    /// and refuses named here.
+    /// rather than fetching a guessed texture. A cube
+    /// sampler takes its six faces whole; a raw sampler,
+    /// or a plain sampler past two coordinates, is a
+    /// later slice and refuses named here.
     fn plan_samplers(
         &mut self,
         declared: &[vitars_shader::wgsl::TexBinding],
@@ -3718,14 +3744,14 @@ impl GuestRecorder {
     ) -> Result<Vec<GuestTexturePlan>, GuestError> {
         let mut plans = Vec::with_capacity(declared.len());
         for sampler in declared {
-            if sampler.cube || sampler.raw || sampler.coords > 2 {
+            if sampler.raw || (!sampler.cube && sampler.coords > 2) {
                 return Err(unsupported("sampler is not a plain 2D sampler"));
             }
             let Some(texture) = bound.iter().find(|texture| texture.unit == sampler.unit)
             else {
                 return Err(unsupported("declared sampler has no bound texture"));
             };
-            plans.push(self.plan_texture(texture, ranges, in_chain, self_read)?);
+            plans.push(self.plan_texture(texture, sampler.cube, ranges, in_chain, self_read)?);
         }
         Ok(plans)
     }
@@ -4405,6 +4431,9 @@ mod depth_window_tests;
 #[cfg(test)]
 #[path = "guest_upload_test.rs"]
 mod upload_tests;
+#[cfg(test)]
+#[path = "guest_cube_test.rs"]
+mod cube_tests;
 
 #[cfg(test)]
 #[path = "guest_test.rs"]

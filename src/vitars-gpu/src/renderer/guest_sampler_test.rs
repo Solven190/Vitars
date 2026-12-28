@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::vulkan::oracle_fixtures::{
-    colour_fragment, cube_draw, knob_read_lock, open_device, sampler_fragment,
+    colour_fragment, knob_read_lock, open_device, sampler_fragment,
     sampler_vertex_program, scene, textured_draw,
 };
 use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
@@ -301,23 +301,20 @@ fn samplers_outside_the_shape_refuse_whole() {
             "declared sampler has no bound texture"
         ))
     ));
-    // A cube sampler is a later slice, named.
-    assert!(matches!(
-        guest.execute_scene(&scene(vec![eligible(cube_draw([1.0, 0.0, 0.0]))]), [0.0; 4]),
-        Err(GuestError::Unsupported(
-            "sampler is not a plain 2D sampler"
-        ))
-    ));
-    // A face count no plain sampler names is past
-    // the shape on the vertex stage, as on the
-    // fragment stage.
+    // A face count no sampler names refuses whole
+    // under Texture on the vertex stage, as on the
+    // fragment stage; cube samplers themselves stand
+    // in the cube tests whole.
     let mut faced = vertex_sampled(2, 0.25, 0.75);
     std::sync::Arc::make_mut(&mut faced.gxp.as_mut().expect("gxp").vertex_textures)[0]
         .tex
         .faces = 3;
     assert!(matches!(
         guest.execute_scene(&scene(vec![faced]), [0.0; 4]),
-        Err(GuestError::Unsupported("texture is not a single face"))
+        Err(GuestError::Refused {
+            reason: IneligibleReason::Texture,
+            ..
+        })
     ));
     // A declared vertex sampler with nothing bound
     // refuses rather than fetching a guessed texture.
@@ -330,7 +327,7 @@ fn samplers_outside_the_shape_refuse_whole() {
         ))
     ));
     assert_eq!(guest.scenes_recorded(), 0);
-    assert_eq!(guest.scenes_refused(), 4);
+    assert_eq!(guest.scenes_refused(), 3);
     assert_eq!(guest.frames_held(), 0);
 }
 
