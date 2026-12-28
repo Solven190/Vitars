@@ -198,14 +198,15 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
             ..
         })
     ));
-    // A mipmapped texture is past the single-level shape.
-    let mut mipmapped = eligible(textured_draw(2, 0.0, 1.0));
-    std::sync::Arc::make_mut(&mut mipmapped.gxp.as_mut().expect("gxp").textures)[0]
+    // A face count no plain sampler names is past
+    // the shape.
+    let mut faced = eligible(textured_draw(2, 0.0, 1.0));
+    std::sync::Arc::make_mut(&mut faced.gxp.as_mut().expect("gxp").textures)[0]
         .tex
-        .levels = 2;
+        .faces = 3;
     assert!(matches!(
-        guest.execute_scene(&scene(vec![mipmapped]), [0.0; 4]),
-        Err(GuestError::Unsupported("texture is not single-level RGBA8"))
+        guest.execute_scene(&scene(vec![faced]), [0.0; 4]),
+        Err(GuestError::Unsupported("texture is not a single face"))
     ));
     assert_eq!(guest.scenes_recorded(), 0);
     assert_eq!(guest.scenes_refused(), 4);

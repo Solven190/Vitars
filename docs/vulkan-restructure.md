@@ -3010,3 +3010,62 @@ and float decode in the conversion spelling beside
 the packed lanes it completes. Speed gain zero on a
 phone until it runs there, download no. Swap gate:
 0 pass, 8 partial, 2 blocked.
+
+Upload-shaped textures now stand whole where the
+depth-window slice named them. Probing the proven
+chain first pinned the semantics: gamma byte texels
+upload through the sRGB spelling, a declared mip
+chain uploads the guest's own levels as written
+where the snapshot held them and generates stopping
+at the guest's count where it did not, the float
+seams upload exact with the RG32F half respelling
+where a linear ask needs it, an exact retained
+surface under gamma binds through the sRGB view of
+its own image, a gamma window copies the overlay
+into the sRGB spelling, and a mip window or exact
+surface stands only under the guest's own levels
+below the reconstruction - a declared chain nobody
+authored over retained colour refuses whole under
+Texture, exact surface and window alike, rather
+than generating over the reconstruction. A captured
+float upload over a plane an earlier chain
+committed stands whole, the committed plane
+claiming nothing inexact, while the same descriptor
+at a window into a plane its own chain wrote
+refuses Texture on both. The texture plan now
+carries its upload format, levels, generation and
+staging copies whole, the recorder spelling the
+image at those levels and blitting a generated
+chain down in the format's own space, and the
+sampler spelling the anisotropy the Settings cap
+and device ceiling judge. Pixel-exact on lavapipe
+against the proven chain for gamma point and
+linear, guest and generated chains under gamma and
+not, an unfiltered declared chain, both float seams
+point and linear, a generated float chain, gamma
+exact and window, mip exact and window under guest
+levels, and the committed-plane float upload, and
+refusal-exact for generated chains over retained
+colour and the float window into a written plane,
+where this chain refused every one unnamed before
+this slice. The divergences that remain named:
+gamma or a mip chain over a packed conversion
+spelling, a narrow descriptor row or crop segment
+splitting a word, an overlay past the crop cap, the
+texel-unaligned seed, a pass whose draws all skip
+at an inexact address, a narrower-stride seed
+writer, and a raw grid blending over transparent
+texels landing at half alpha where the proven chain
+lands opaque. Full vitars-gpu suite 863 passed, 87
+ignored; Clippy vitars-gpu --all-targets clean with
+-D warnings, workspace Clippy blocked locally by
+the Dynarmic pin and Boost setup. Organisation: one
+new test file, `guest_upload_test.rs`, beside the
+sampler and retained tests it spells the family
+through, because the upload shapes stand as their
+own family and no existing file held them; no file
+deleted, the format and level judgement standing in
+the texture plan and the blit generation in the
+recorder beside the copies it completes. Speed gain
+zero on a phone until it runs there, download no.
+Swap gate: 0 pass, 8 partial, 2 blocked.

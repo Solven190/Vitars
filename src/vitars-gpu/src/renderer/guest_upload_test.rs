@@ -1,0 +1,462 @@
+//! Upload-shaped guest textures on a real device,
+//! written from zero for the refounded renderer: gamma
+//! and mip-chained byte textures and the float seams
+//! uploading their captured texels whole, the guest's
+//! own chain where it authored one and a generated
+//! chain where it did not, an exact retained surface
+//! under a gamma descriptor, a gamma or mip window
+//! over retained colour, and a captured float upload
+//! over a plane an earlier chain committed. Compared
+//! byte for byte against the proven renderer on
+//! lavapipe. Skips where no Vulkan device opens, unless
+//! `VITARS_REQUIRE_VULKAN` requires one.
+
+use super::*;
+use crate::vulkan::oracle_fixtures::{
+    draw, knob_read_lock, open_device, scene, textured_draw,
+};
+use crate::vulkan::{
+    Device, GxmChainOutcome, GxmSceneOutcome, GxmSceneRenderer,
+};
+use vitars_platform::gpu::{GuestMips, GxmDraw, GxmTexture, Texels};
+
+const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+fn eligible(mut draw: GxmDraw) -> GxmDraw {
+    let gxp = draw.gxp.as_mut().expect("gxp");
+    gxp.depth_write = false;
+    gxp.depth_func = 7 << 22;
+    draw
+}
+
+fn tex_mut(draw: &mut GxmDraw) -> &mut GxmTexture {
+    &mut std::sync::Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)
+        [0]
+    .tex
+}
+
+fn proven_pixels(device: &Device, shape: &RenderScene) -> Vec<u8> {
+    let mut renderer = GxmSceneRenderer::new(device);
+    match renderer.draw_scene(device, shape, CLEAR).expect("proven") {
+        GxmSceneOutcome::Drawn(pixels) => pixels,
+        GxmSceneOutcome::Ineligible(reason) => {
+            panic!("proven refused upload shape: {}", reason.as_str())
+        }
+    }
+}
+
+fn compare_scene(
+    guest: &mut GuestRecorder,
+    device: &Device,
+    shape: &RenderScene,
+    what: &str,
+) {
+    let proven = proven_pixels(device, shape);
+    let ours = guest
+        .execute_scene(shape, CLEAR)
+        .unwrap_or_else(|why| panic!("{what} refused: {why:?}"));
+    assert_eq!(ours, proven, "{what} pixels");
+    assert!(
+        proven.chunks_exact(4).any(|texel| texel != [0, 0, 0, 255]),
+        "{what} paints past the clear"
+    );
+}
+
+fn compare_chain(
+    guest: &mut GuestRecorder,
+    renderer: &mut GxmSceneRenderer,
+    device: &Device,
+    chain: &[RenderScene],
+    what: &str,
+) {
+    let proven = match renderer
+        .draw_chain(device, chain, CLEAR, 64)
+        .expect("proven")
+    {
+        GxmChainOutcome::Drawn(targets) => targets,
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("{what} proven refused: {}", reason.as_str())
+        }
+    };
+    let ours = guest
+        .execute_chain(chain, CLEAR, 64)
+        .unwrap_or_else(|why| panic!("{what} refused: {why:?}"));
+    assert_eq!(ours.len(), proven.len(), "{what} target count");
+    for (ours, proven) in ours.iter().zip(&proven) {
+        assert_eq!(ours.data_addr, proven.data_addr, "{what} addr");
+        assert_eq!(ours.rgba.as_slice(), &*proven.rgba, "{what} bytes");
+    }
+}
+
+/// One 4x4 byte texture declaring three levels, sampled
+/// pinned to its last level so the chain itself, not
+/// level 0, paints the picture.
+fn mip_draw(gamma: bool, guest_chain: bool) -> GxmDraw {
+    let mut shape = eligible(textured_draw(2, 0.0, 1.0));
+    let tex = tex_mut(&mut shape);
+    tex.width = 4;
+    tex.height = 4;
+    tex.row_bytes = 16;
+    tex.gamma = gamma;
+    tex.levels = 3;
+    tex.mip_filter = 1;
+    tex.min_filter_linear = true;
+    tex.mag_filter_linear = true;
+    tex.lod_min = 2;
+    let mut level0 = Vec::new();
+    for y in 0..4u8 {
+        for x in 0..4u8 {
+            level0.extend_from_slice(&[x * 60, y * 60, 200, 255]);
+        }
+    }
+    tex.rgba = Texels::ready(level0);
+    if guest_chain {
+        // Level 1 is 2x2, level 2 the one texel the
+        // pinned sample must paint whole.
+        let mut mips = Vec::new();
+        for texel in [
+            [10, 20, 30, 255],
+            [40, 50, 60, 255],
+            [70, 80, 90, 255],
+            [100, 110, 120, 255],
+        ] {
+            mips.extend_from_slice(&texel);
+        }
+        mips.extend_from_slice(&[12, 200, 90, 255]);
+        tex.guest_mips = Some(GuestMips {
+            levels: 3,
+            bytes: mips.len(),
+            texels: Texels::ready(mips),
+        });
+    }
+    shape
+}
+
+fn half_texels(texels: &[[u16; 4]]) -> Vec<u8> {
+    texels
+        .iter()
+        .flat_map(|texel| texel.iter().flat_map(|lane| lane.to_le_bytes()))
+        .collect()
+}
+
+#[test]
+fn gamma_mip_and_float_uploads_paint_exact() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+
+    // Gamma alone: the sRGB spelling decodes each texel
+    // before it paints, point and linear alike.
+    for linear in [false, true] {
+        let mut shape = eligible(textured_draw(2, 0.0, 1.0));
+        let tex = tex_mut(&mut shape);
+        tex.gamma = true;
+        tex.min_filter_linear = linear;
+        tex.mag_filter_linear = linear;
+        tex.rgba = Texels::ready(vec![128, 64, 32, 255, 255, 128, 0, 255]);
+        compare_scene(&mut guest, &device, &scene(vec![shape]), "gamma upload");
+    }
+
+    // Mip chains pinned to the last level: the guest's
+    // own levels as written, a generated chain, and a
+    // generated chain under gamma, whose levels average
+    // in linear light.
+    for (gamma, guest_chain, what) in [
+        (false, true, "guest mip chain"),
+        (false, false, "generated mip chain"),
+        (true, false, "generated gamma mip chain"),
+        (true, true, "guest gamma mip chain"),
+    ] {
+        compare_scene(
+            &mut guest,
+            &device,
+            &scene(vec![mip_draw(gamma, guest_chain)]),
+            what,
+        );
+    }
+
+    // A declared chain the sampler may not filter
+    // between still stands at its levels for the lod
+    // clamp, and a one-level texture under a mip ask
+    // keeps its one level.
+    let mut shape = mip_draw(false, false);
+    tex_mut(&mut shape).mip_filter = 0;
+    compare_scene(
+        &mut guest,
+        &device,
+        &scene(vec![shape]),
+        "unfiltered mip chain",
+    );
+
+    // The float seams upload whole: half lanes and the
+    // two 32-bit lanes, point and linear.
+    for linear in [false, true] {
+        let mut shape = eligible(textured_draw(2, 0.0, 1.0));
+        let tex = tex_mut(&mut shape);
+        tex.texel = TexelSeam::Rgba16Float;
+        tex.base_format = 0x1b;
+        tex.row_bytes = 16;
+        tex.min_filter_linear = linear;
+        tex.mag_filter_linear = linear;
+        tex.rgba = Texels::ready(half_texels(&[
+            [0x3c00, 0x3800, 0x3400, 0x3c00],
+            [0x0000, 0x3c00, 0x3800, 0x3c00],
+        ]));
+        compare_scene(
+            &mut guest,
+            &device,
+            &scene(vec![shape]),
+            "float16 upload",
+        );
+
+        let mut shape = eligible(textured_draw(2, 0.0, 1.0));
+        let tex = tex_mut(&mut shape);
+        tex.texel = TexelSeam::Rg32Float;
+        tex.base_format = 0x1e;
+        tex.row_bytes = 16;
+        tex.min_filter_linear = linear;
+        tex.mag_filter_linear = linear;
+        let mut bytes = Vec::new();
+        for lane in [1.0f32, 0.5, 0.25, 1.0] {
+            bytes.extend_from_slice(&lane.to_le_bytes());
+        }
+        tex.rgba = Texels::ready(bytes);
+        compare_scene(&mut guest, &device, &scene(vec![shape]), "rg32 upload");
+    }
+
+    // A float chain declared and generated, pinned to
+    // its last level.
+    let mut shape = eligible(textured_draw(2, 0.0, 1.0));
+    let tex = tex_mut(&mut shape);
+    tex.width = 2;
+    tex.height = 2;
+    tex.texel = TexelSeam::Rgba16Float;
+    tex.base_format = 0x1b;
+    tex.row_bytes = 16;
+    tex.levels = 2;
+    tex.mip_filter = 1;
+    tex.min_filter_linear = true;
+    tex.mag_filter_linear = true;
+    tex.lod_min = 1;
+    tex.rgba = Texels::ready(half_texels(&[
+        [0x3c00, 0x0000, 0x0000, 0x3c00],
+        [0x0000, 0x3c00, 0x0000, 0x3c00],
+        [0x0000, 0x0000, 0x3c00, 0x3c00],
+        [0x3c00, 0x3c00, 0x3c00, 0x3c00],
+    ]));
+    compare_scene(&mut guest, &device, &scene(vec![shape]), "float mip chain");
+}
+
+#[test]
+fn gamma_and_mip_windows_over_retained_colour_paint_exact() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+
+    // An exact retained surface under a gamma
+    // descriptor binds through the sRGB view of the
+    // same texels; the stale captured bytes never paint.
+    let writer = scene(vec![eligible(draw([0.5, 0.25, 0.125, 1.0]))]);
+    let mut reader = eligible(textured_draw(2, 0.0, 1.0));
+    {
+        let tex = tex_mut(&mut reader);
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 32;
+        tex.gamma = true;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 0, 255, 255].repeat(32));
+    }
+    compare_chain(
+        &mut guest,
+        &mut renderer,
+        &device,
+        &[writer.clone(), scene(vec![reader])],
+        "gamma exact retained",
+    );
+
+    // An exact retained surface under a mip descriptor
+    // stands its chain whole only where the guest
+    // authored the levels below the reconstruction;
+    // without them the proven chain refuses whole
+    // under Texture, gamma or not, rather than
+    // generating a chain over its own surface.
+    for (gamma, guest_chain, what) in [
+        (false, false, "mip exact retained generated"),
+        (false, true, "mip exact retained guest chain"),
+        (true, false, "gamma mip exact retained"),
+    ] {
+        let mut reader = eligible(textured_draw(2, 0.0, 1.0));
+        let tex = tex_mut(&mut reader);
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 32;
+        tex.gamma = gamma;
+        tex.levels = 3;
+        tex.mip_filter = 1;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.lod_min = 2;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 0, 255, 255].repeat(32));
+        if guest_chain {
+            // Level 1 is 4x2, level 2 is 2x1.
+            let mips = [200, 30, 90, 255].repeat(10);
+            tex.guest_mips = Some(GuestMips {
+                levels: 3,
+                bytes: mips.len(),
+                texels: Texels::ready(mips),
+            });
+        }
+        let chain = [writer.clone(), scene(vec![reader])];
+        if guest_chain {
+            compare_chain(&mut guest, &mut renderer, &device, &chain, what);
+        } else {
+            match renderer.draw_chain(&device, &chain, CLEAR, 64).expect("proven") {
+                GxmChainOutcome::Ineligible(reason) => {
+                    assert_eq!(reason, IneligibleReason::Texture, "{what} proven")
+                }
+                GxmChainOutcome::Drawn(_) => panic!("{what} proven drew"),
+            }
+            match guest.execute_chain(&chain, CLEAR, 64) {
+                Err(GuestError::Refused { reason, .. }) => {
+                    assert_eq!(reason, IneligibleReason::Texture, "{what} refounded")
+                }
+                other => panic!("{what} stands: {other:?}"),
+            }
+        }
+    }
+
+    // A gamma window and a mip window over the retained
+    // picture copy the overlay out and spell it as the
+    // descriptor asks; the mip window's chain generates
+    // from the reconstruction, pinned to its last level.
+    for (gamma, levels, guest_chain, what) in [
+        (true, 1, false, "gamma window"),
+        (false, 3, true, "mip window guest chain"),
+        (false, 3, false, "mip window generated"),
+        (true, 3, true, "gamma mip window guest chain"),
+        (true, 3, false, "gamma mip window generated"),
+    ] {
+        let mut reader = eligible(textured_draw(2, 0.0, 1.0));
+        let tex = tex_mut(&mut reader);
+        tex.data_addr = 0x1000;
+        tex.width = 4;
+        tex.height = 4;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 32;
+        tex.gamma = gamma;
+        tex.levels = levels;
+        tex.mip_filter = 1;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.lod_min = levels - 1;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 0, 255, 255].repeat(16));
+        if guest_chain {
+            let mips = [9, 99, 199, 255].repeat(5);
+            tex.guest_mips = Some(GuestMips {
+                levels,
+                bytes: mips.len(),
+                texels: Texels::ready(mips),
+            });
+        }
+        let chain = [writer.clone(), scene(vec![reader])];
+        if levels > 1 && !guest_chain {
+            // A declared chain nobody authored over
+            // retained colour refuses whole under
+            // Texture on both sides.
+            match renderer.draw_chain(&device, &chain, CLEAR, 64).expect("proven") {
+                GxmChainOutcome::Ineligible(reason) => {
+                    assert_eq!(reason, IneligibleReason::Texture, "{what} proven")
+                }
+                GxmChainOutcome::Drawn(_) => panic!("{what} proven drew"),
+            }
+            match guest.execute_chain(&chain, CLEAR, 64) {
+                Err(GuestError::Refused { reason, .. }) => {
+                    assert_eq!(reason, IneligibleReason::Texture, "{what} refounded")
+                }
+                other => panic!("{what} stands: {other:?}"),
+            }
+        } else {
+            compare_chain(&mut guest, &mut renderer, &device, &chain, what);
+        }
+    }
+}
+
+#[test]
+fn a_captured_float_upload_over_a_committed_plane_paints_exact() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+
+    // An earlier chain stores a depth plane at 0x4000
+    // and commits it; a later chain's plain float
+    // descriptor at that address with captured texels
+    // standing uploads them whole, the committed plane
+    // claiming nothing inexact.
+    let mut writer = scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]);
+    writer.depth_addr = 0x4000;
+    writer.zls_control = 0x0004_4000 | 0x4;
+    compare_chain(&mut guest, &mut renderer, &device, &[writer], "plane store");
+
+    let mut reader = eligible(textured_draw(2, 0.0, 1.0));
+    let tex = tex_mut(&mut reader);
+    tex.data_addr = 0x4000;
+    tex.texel = TexelSeam::Rgba16Float;
+    tex.base_format = 0x1b;
+    tex.row_bytes = 16;
+    tex.rgba = Texels::ready(half_texels(&[
+        [0x3800, 0x3400, 0x3c00, 0x3c00],
+        [0x3c00, 0x3800, 0x0000, 0x3c00],
+    ]));
+    compare_chain(
+        &mut guest,
+        &mut renderer,
+        &device,
+        &[scene(vec![reader])],
+        "float over committed plane",
+    );
+
+    // The same descriptor inside the chain that writes
+    // the plane, at a window into it, refuses whole
+    // under Texture on both sides: the plane this chain
+    // wrote claims its bytes inexact.
+    let mut writer = scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]);
+    writer.depth_addr = 0x4000;
+    writer.zls_control = 0x0004_4000 | 0x4;
+    let mut reader = eligible(textured_draw(2, 0.0, 1.0));
+    let tex = tex_mut(&mut reader);
+    tex.data_addr = 0x4010;
+    tex.texel = TexelSeam::Rgba16Float;
+    tex.base_format = 0x1b;
+    tex.row_bytes = 16;
+    tex.rgba = Texels::ready(half_texels(&[
+        [0x3800, 0x3400, 0x3c00, 0x3c00],
+        [0x3c00, 0x3800, 0x0000, 0x3c00],
+    ]));
+    let chain = [writer, scene(vec![reader])];
+    match renderer
+        .draw_chain(&device, &chain, CLEAR, 64)
+        .expect("proven")
+    {
+        GxmChainOutcome::Ineligible(reason) => {
+            assert_eq!(reason, IneligibleReason::Texture, "proven family")
+        }
+        GxmChainOutcome::Drawn(_) => {
+            panic!("proven drew a float window into its plane")
+        }
+    }
+    match guest.execute_chain(&chain, CLEAR, 64) {
+        Err(GuestError::Refused { reason, .. }) => {
+            assert_eq!(reason, IneligibleReason::Texture, "refounded family")
+        }
+        other => panic!("float window into plane stands: {other:?}"),
+    }
+}

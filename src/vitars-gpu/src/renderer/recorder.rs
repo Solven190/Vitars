@@ -65,6 +65,7 @@ use super::device::{
 };
 use super::guest_window::WindowLimits;
 use super::scene::SceneRecorder;
+use super::texture::{FormatFeatures, UploadFormat};
 use super::vertex::VertexLimits;
 use super::{RendererChoice, select_renderer};
 
@@ -217,6 +218,17 @@ pub fn judge_plan(plan: &RecordPlan, max_image_dimension_2d: u32) -> Result<(), 
 }
 
 const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
+/// The Vulkan spelling of one judged upload format.
+pub(super) fn vk_upload_format(format: UploadFormat) -> vk::Format {
+    match format {
+        UploadFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        UploadFormat::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
+        UploadFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        UploadFormat::Rg32Float => vk::Format::R32G32_SFLOAT,
+        UploadFormat::Rg16Float => vk::Format::R16G16_SFLOAT,
+    }
+}
 /// Position (vec2) plus payload (vec4: colour, or uv in xy).
 const VERTEX_BYTES: u64 = 24;
 const MAX_TEXTURED_DRAWS: u32 = 64;
@@ -997,6 +1009,73 @@ impl Recorder {
     /// The judged device limit plans spell against.
     pub fn max_image_dimension_2d(&self) -> u32 {
         self.max_image_dimension_2d
+    }
+
+    /// What one upload format's optimal tiling carries
+    /// on this device, as the plain values the texture
+    /// judgement reads.
+    pub(crate) fn upload_format_features(
+        &self,
+        format: UploadFormat,
+    ) -> FormatFeatures {
+        let flags = unsafe {
+            self.instance.get_physical_device_format_properties(
+                self.physical,
+                vk_upload_format(format),
+            )
+        }
+        .optimal_tiling_features;
+        FormatFeatures {
+            sampled: flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            transfer_dst: flags.contains(vk::FormatFeatureFlags::TRANSFER_DST),
+            filter_linear: flags
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+            blit_src: flags.contains(vk::FormatFeatureFlags::BLIT_SRC),
+            blit_dst: flags.contains(vk::FormatFeatureFlags::BLIT_DST),
+        }
+    }
+
+    /// Whether this device's image answer carries one
+    /// upload shape whole: extent, levels and the usage
+    /// its spelling records, generation reading the
+    /// image back as a blit source where it stands.
+    pub(crate) fn upload_image_fits(
+        &self,
+        format: UploadFormat,
+        width: u32,
+        height: u32,
+        levels: u32,
+        generate: bool,
+    ) -> bool {
+        let usage = vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | if generate {
+                vk::ImageUsageFlags::TRANSFER_SRC
+            } else {
+                vk::ImageUsageFlags::empty()
+            };
+        let properties = unsafe {
+            self.instance.get_physical_device_image_format_properties(
+                self.physical,
+                vk_upload_format(format),
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                usage,
+                vk::ImageCreateFlags::empty(),
+            )
+        };
+        properties.is_ok_and(|properties| {
+            width <= properties.max_extent.width
+                && height <= properties.max_extent.height
+                && levels <= properties.max_mip_levels
+                && properties.max_array_layers >= 1
+        })
+    }
+
+    /// The anisotropy ceiling creation enabled, floored
+    /// at the single sample every sampler may spell.
+    pub(crate) fn anisotropy_ceiling(&self) -> f32 {
+        self.decision.features.sampler_anisotropy.max(1.0)
     }
 
     pub fn scenes_executed(&self) -> u64 {

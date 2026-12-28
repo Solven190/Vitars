@@ -37,12 +37,23 @@
 //! and recovered-blend lowerings blend in the unit and
 //! read nothing), and plain 2D samplers in either stage
 //! at any unit the device's descriptor limits carry,
-//! each bound to a single-level RGBA8 texture, the
-//! pairs standing fragment first in ascending unit
-//! order and vertex after them whole, each fragment
-//! unit's LOD bias in its own clip-block lane, a texture
-//! naming an earlier retained colour surface exact
-//! sampling that surface's image in place, one naming a
+//! each bound to a texture uploading whole as its
+//! descriptor spells it - gamma byte texels through
+//! the sRGB spelling, a declared mip chain
+//! guest-authored or generated and stopping at the
+//! guest's count, the float seams in their exact
+//! formats with the RG32F half respelling where a
+//! linear ask needs it - the pairs standing fragment
+//! first in ascending unit order and vertex after them
+//! whole, each fragment unit's LOD bias in its own
+//! clip-block lane, a texture naming an earlier
+//! retained colour surface exact sampling that
+//! surface's image in place, through the sRGB view
+//! where gamma stands and under the guest's own mip
+//! levels where it authored them, a declared chain
+//! nobody authored over retained colour refusing whole
+//! under Texture as the proven chain refuses it, one
+//! naming a
 //! window over retained surfaces copying the overlay
 //! of their meeting row segments out of them in record
 //! order, at the surfaces' row pitch or a differing
@@ -185,8 +196,10 @@ use super::state::{
 };
 use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
-    Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing, TextureLimits, depth_spelling,
-    judge_descriptor, judge_sampler, retained_spelling,
+    Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing, TextureLimits,
+    UploadFormat, anisotropy_cap, depth_spelling, filter_linear,
+    judge_descriptor, judge_format, judge_mips, judge_sampler, plan_upload,
+    retained_spelling, stage_into,
 };
 use super::transform::{GuestGeometry, Orientation, SceneTransform, judge as judge_transform};
 use super::uniforms::{SaStage, UniformLimits, UniformRing, judge_sa, sa_range};
@@ -2549,10 +2562,119 @@ impl GuestRecorder {
         })
     }
 
+    /// One captured upload whole: the staging pieces
+    /// the `texture` judgement places in the ring -
+    /// the guest's own chain level for level, the CPU
+    /// chain where nobody authored one and the device
+    /// does not generate, level 0 alone where generation
+    /// or one level stands - staged into the plan's
+    /// texels at the copies' own offsets, the format
+    /// judged usable on this device before anything
+    /// records.
+    fn upload_plan(
+        &mut self,
+        tex: &vitars_platform::gpu::GxmTexture,
+        descriptor: &Descriptor,
+        shape: &super::texture::Shape,
+        verdict: super::texture::MipVerdict,
+        anisotropy: u32,
+    ) -> Result<GuestTexturePlan, GuestError> {
+        let features = self.recorder.upload_format_features(shape.format);
+        let linear =
+            filter_linear(descriptor, shape.levels) && features.filter_linear;
+        judge_format(
+            linear,
+            features,
+            self.recorder.upload_image_fits(
+                shape.format,
+                tex.width,
+                tex.height,
+                shape.levels,
+                verdict.generate,
+            ),
+        )
+        .map_err(|refusal| GuestError::Refused {
+            reason: refusal.reason,
+            detail: format!("texture format detail {}", refusal.detail),
+        })?;
+        let guest_len = tex.guest_mips.as_ref().map(|mips| mips.texels.len());
+        let upload = plan_upload(
+            &mut self.staging,
+            descriptor,
+            shape,
+            verdict,
+            guest_len,
+        )
+        .map_err(|refusal| GuestError::Refused {
+            reason: refusal.reason,
+            detail: format!("staging detail {}", refusal.detail),
+        })?;
+        // The pieces stand in the ring at its head; the
+        // plan's texels carry them from zero, copies and
+        // pieces shifted whole by the first placement.
+        let base = upload.pieces.first().map_or(0, |piece| piece.offset);
+        let end = upload
+            .pieces
+            .iter()
+            .map(|piece| piece.offset + piece.len as u64)
+            .max()
+            .unwrap_or(base);
+        let mut texels = vec![0; (end - base) as usize];
+        let shifted = super::texture::UploadPlan {
+            pieces: upload
+                .pieces
+                .iter()
+                .map(|piece| super::texture::Piece {
+                    offset: piece.offset - base,
+                    ..*piece
+                })
+                .collect(),
+            copies: upload
+                .copies
+                .iter()
+                .map(|copy| super::texture::Copy {
+                    offset: copy.offset - base,
+                    ..*copy
+                })
+                .collect(),
+            chain_bytes: upload.chain_bytes,
+        };
+        stage_into(
+            &mut texels,
+            &tex.rgba,
+            tex.guest_mips.as_ref().map(|mips| &**mips.texels),
+            descriptor,
+            shape,
+            &shifted,
+        );
+        Ok(GuestTexturePlan {
+            width: tex.width,
+            height: tex.height,
+            texels,
+            sampler: judge_sampler(
+                descriptor,
+                shape.levels,
+                features.filter_linear,
+                anisotropy,
+            ),
+            source: None,
+            crops: Vec::new(),
+            retained: None,
+            injections: Vec::new(),
+            self_live: false,
+            format: shape.format,
+            levels: shape.levels,
+            generate_mips: verdict.generate,
+            upload_copies: shifted.copies,
+            zero_base: false,
+            depth: None,
+        })
+    }
+
     /// One bound texture judged whole for either stage:
-    /// single-level tight RGBA8, descriptor and sampler
-    /// from the `texture` judgement, staging placed in
-    /// the ring the slot rewinds.
+    /// descriptor and sampler from the `texture`
+    /// judgement, staging placed in the ring the slot
+    /// rewinds.
     fn plan_texture(
         &mut self,
         bound: &vitars_platform::gpu::GxpTex,
@@ -2562,24 +2684,29 @@ impl GuestRecorder {
     ) -> Result<GuestTexturePlan, GuestError> {
         let own = ranges.own;
         let tex = &bound.tex;
-        // The byte seam whole, and the half seam only
-        // where a float descriptor names a retained
-        // depth plane exact or stands at a colour base
-        // below: an ordinary half-seam texture is a
-        // later slice and refuses named. A descriptor
-        // no spelling here serves still refuses under
-        // Texture where an earlier pass in the chain
-        // claimed the bytes it names - a plane it
-        // wrote, stored or not, or standing colour its
-        // tight rows touch - as the proven chain
-        // refuses it; a plane only an earlier chain
-        // stored claims nothing inexact.
+        // Every seam whole as an upload: gamma byte
+        // texels through the sRGB spelling, a declared
+        // mip chain guest-authored or generated, and
+        // the float seams in their exact formats, the
+        // half seam also where a float descriptor names
+        // a retained depth plane exact or stands at a
+        // colour base below. A descriptor no spelling
+        // here serves still refuses under Texture where
+        // an earlier pass in the chain claimed the bytes
+        // it names - a plane it wrote, stored or not, or
+        // standing colour its tight rows touch - as the
+        // proven chain refuses it; a plane only an
+        // earlier chain stored claims nothing inexact,
+        // so a captured upload over it stands whole.
         let float_plane = tex.texel == TexelSeam::Rgba16Float
             && matches!(tex.base_format, 0x12 | 0x13);
         let desc_bpp = descriptor_bytes(tex.base_format).unwrap_or(4);
         let tight_row = u64::from(tex.width).saturating_mul(desc_bpp as u64);
         let priced_span = u64::from(tex.row_bytes)
-            .max(u64::from(tex.width).saturating_mul(if float_plane { 8 } else { 4 }))
+            .max(
+                u64::from(tex.width)
+                    .saturating_mul(tex.texel.bytes_per_texel() as u64),
+            )
             .saturating_mul(u64::from(tex.height.max(1)));
         let chain_plane_claim =
             in_chain && self.recorder.guest_chain_plane_claim(tex.data_addr, priced_span);
@@ -2596,8 +2723,12 @@ impl GuestRecorder {
             row_bytes: tex.row_bytes,
             base_format: tex.base_format,
             selector: tex.swizzle,
-            seam_bytes: if float_plane { 8 } else { 4 },
-            seam: if float_plane { Seam::Half } else { Seam::Byte },
+            seam_bytes: tex.texel.bytes_per_texel(),
+            seam: match tex.texel {
+                TexelSeam::Rgba8 => Seam::Byte,
+                TexelSeam::Rgba16Float => Seam::Half,
+                TexelSeam::Rg32Float => Seam::FloatPair,
+            },
             gamma: tex.gamma,
             mips: tex.levels != 1,
             float_chain: false,
@@ -2619,18 +2750,14 @@ impl GuestRecorder {
                 .iter()
                 .any(|key| surface_tight_intersects_descriptor(&sample_descriptor, key));
         let at_colour_base = standing.iter().any(|key| key.addr == tex.data_addr);
-        if (tex.texel != TexelSeam::Rgba8 && !float_plane)
-            || tex.gamma
-            || tex.levels != 1
-            || tex.faces != 1
-        {
+        if tex.faces != 1 {
             if chain_plane_claim || tight_touch {
                 return Err(plane_refusal(
                     IneligibleReason::Texture,
                     "texture samples a retained plane or surface in a shape no spelling serves",
                 ));
             }
-            return Err(unsupported("texture is not single-level RGBA8"));
+            return Err(unsupported("texture is not a single face"));
         }
         let descriptor = Descriptor {
             width: tex.width,
@@ -2647,9 +2774,28 @@ impl GuestRecorder {
             levels: tex.levels,
             mip_filter: tex.mip_filter,
             guest_bytes_unwritten: tex.guest_bytes_unwritten,
-            guest_mips: None,
+            guest_mips: tex
+                .guest_mips
+                .as_ref()
+                .map(|mips| (mips.levels, mips.bytes)),
         };
-        let shape = judge_descriptor(
+        // The mip knobs as the proven planner reads
+        // them: the guest's own levels selected and
+        // generated chains on, each with its diagnostic
+        // arm back to the older spelling.
+        let knobs = MipKnobs {
+            guest_levels: vitars_platform::knobs::var(
+                "VITARS_GXP_MIPS_GUEST_LEVELS",
+            )
+            .ok()
+            .as_deref()
+                != Some("0"),
+            generated: vitars_platform::knobs::var("VITARS_GXP_MIPS")
+                .ok()
+                .as_deref()
+                != Some("0"),
+        };
+        let mut shape = judge_descriptor(
             &descriptor,
             false,
             TextureLimits {
@@ -2658,15 +2804,39 @@ impl GuestRecorder {
                 max_array_layers: 2048,
             },
             Claims::default(),
-            MipKnobs::default(),
+            knobs,
         )
         .map_err(|refusal| GuestError::Refused {
             reason: refusal.reason,
             detail: format!("texture detail {}", refusal.detail),
         })?;
-        if shape.levels != 1 || tex.rgba.len() != shape.expected_bytes {
+        if tex.rgba.len() != shape.expected_bytes {
             return Err(unsupported("texture texels do not match its shape"));
         }
+        // The chain and the RG32F respelling judged
+        // against this device whole, before any serving
+        // below names its levels: a float chain the
+        // device cannot generate or hold keeps one
+        // level, as the proven planner downgrades it.
+        let verdict = judge_mips(
+            &descriptor,
+            &mut shape,
+            knobs,
+            |format| self.recorder.upload_format_features(format),
+            |shape, generate| {
+                self.recorder.upload_image_fits(
+                    shape.format,
+                    tex.width,
+                    tex.height,
+                    shape.levels,
+                    generate,
+                )
+            },
+        );
+        let anisotropy = anisotropy_cap(
+            vitars_platform::knobs::texture_anisotropy(),
+            self.recorder.anisotropy_ceiling(),
+        );
         // A window of this pass's own target, judged
         // before any earlier answer: an exact translated
         // rectangle at the target's own pitch in a
@@ -2690,7 +2860,14 @@ impl GuestRecorder {
             }
             _ => tex.width,
         };
+        // A gamma, mip-chained or float spelling over
+        // the own target is no self window here: it
+        // meets the own-surface refusal below whole, as
+        // the named remainder spells it.
         let self_rect = if desc_bpp == 4
+            && tex.texel == TexelSeam::Rgba8
+            && !tex.gamma
+            && tex.levels == 1
             && spelling.is_some()
             && tex.compressed.is_none()
             && tex.raw.is_none()
@@ -2759,6 +2936,8 @@ impl GuestRecorder {
         // where no retained colour claim answers.
         let mut recycled_plane = false;
         if in_chain
+            && !tex.gamma
+            && tex.levels == 1
             && tex.width > 0
             && tex.height > 0
             && tex.compressed.is_none()
@@ -2821,12 +3000,17 @@ impl GuestRecorder {
                     width: tex.width,
                     height: tex.height,
                     texels: Vec::new(),
-                    sampler: judge_sampler(&descriptor, shape.levels, linear_supported, 1),
+                    sampler: judge_sampler(&descriptor, 1, linear_supported, anisotropy),
                     source: None,
                     crops: Vec::new(),
                     retained: None,
                     injections: Vec::new(),
                     self_live: false,
+                    format: UploadFormat::Rgba8Unorm,
+                    levels: 1,
+                    generate_mips: false,
+                    upload_copies: Vec::new(),
+                    zero_base: false,
                     depth: Some(GuestDepthSample {
                         key,
                         sample_only,
@@ -2845,15 +3029,27 @@ impl GuestRecorder {
             // away from it touching standing colour, or
             // meeting a plane this chain wrote, it
             // refuses whole named, and with no claim
-            // standing the captured float upload is a
-            // named remainder.
+            // standing - a plane only an earlier chain
+            // committed included - the captured float
+            // texels upload whole.
             if chain_plane_claim || tight_touch {
                 return Err(plane_refusal(
                     IneligibleReason::Texture,
                     "texture samples a retained depth plane away from a colour base",
                 ));
             }
-            return Err(unsupported("texture is not single-level RGBA8"));
+            if self_rect.is_none() && own_overlap {
+                return Err(unsupported(
+                    "texture samples the scene's own target",
+                ));
+            }
+            return self.upload_plan(
+                tex,
+                &descriptor,
+                &shape,
+                verdict,
+                anisotropy,
+            );
         }
         if plane_spelling.is_some() && !at_colour_base && tight_touch {
             // A plane-shaped descriptor is a colour
@@ -2867,9 +3063,11 @@ impl GuestRecorder {
                 "texture samples a retained depth plane away from a colour base",
             ));
         }
-        if self_rect.is_none() && own_overlap {
-            return Err(unsupported("texture samples the scene's own target"));
-        }
+        // The own-target refusal stands below, where no
+        // earlier retained answer spells the descriptor:
+        // a gamma or mip window over a surface an
+        // earlier pass wrote answers from that surface
+        // even where this pass writes the same address.
         // In a chain, a texture naming an earlier
         // retained colour surface exact - address, extent,
         // tight pitch, four byte lanes - samples that
@@ -2907,7 +3105,17 @@ impl GuestRecorder {
         } else {
             u64::from(tex.height - 1)
                 .saturating_mul(u64::from(tex.row_bytes))
-                .saturating_add(u64::from(raw_width) * 4)
+                .saturating_add(
+                    u64::from(raw_width)
+                        * if matches!(
+                            spelling,
+                            Some(RetainedSpelling::Convert { .. })
+                        ) {
+                            4
+                        } else {
+                            tex.texel.bytes_per_texel() as u64
+                        },
+                )
         };
         let meeting = if in_chain {
             self.recorder
@@ -2928,8 +3136,34 @@ impl GuestRecorder {
         // Another texel width spells nothing here and
         // the meeting below refuses it inexact.
         let routed = matches!(spelling, Some(RetainedSpelling::Routed(_)));
+        // An exact surface binds in place only at one
+        // level, through the sRGB view where gamma
+        // stands; a mip descriptor copies the overlay
+        // out under the guest's own levels where it
+        // authored them, and refuses whole under
+        // Texture where it did not, as the proven chain
+        // refuses a generated chain over its own exact
+        // surface. A window generates instead.
+        let exact_shape = routed
+            && meeting.len() == 1
+            && meeting.iter().any(|key| {
+                key.addr == tex.data_addr
+                    && key.width == tex.width
+                    && key.height == tex.height
+                    && key.stride_px == tex.width
+                    && tex.row_bytes == key.stride_px * 4
+                    && key.format == 0
+                    && !key.gamma
+            });
+        if exact_shape && shape.levels > 1 && !verdict.guest_chain {
+            return Err(plane_refusal(
+                IneligibleReason::Texture,
+                "mip descriptor over an exact retained surface without a guest chain",
+            ));
+        }
         let exact = meeting.iter().copied().find(|key| {
             routed
+                && shape.levels == 1
                 && key.addr == tex.data_addr
                 && key.width == tex.width
                 && key.height == tex.height
@@ -2966,10 +3200,14 @@ impl GuestRecorder {
             row_bytes: tex.row_bytes,
             base_format: tex.base_format,
             selector: tex.swizzle,
-            seam_bytes: if float_plane { 8 } else { 4 },
-            seam: if float_plane { Seam::Half } else { Seam::Byte },
+            seam_bytes: tex.texel.bytes_per_texel(),
+            seam: match tex.texel {
+                TexelSeam::Rgba8 => Seam::Byte,
+                TexelSeam::Rgba16Float => Seam::Half,
+                TexelSeam::Rg32Float => Seam::FloatPair,
+            },
             gamma: tex.gamma,
-            mips: false,
+            mips: tex.levels != 1,
             float_chain: false,
             guest_unwritten: tex.guest_bytes_unwritten,
         };
@@ -3168,6 +3406,12 @@ impl GuestRecorder {
             // rather than patching over a guessed base.
             return Err(unsupported("texture meets a retained surface inexactly"));
         }
+        if self_rect.is_none() && own_overlap && meeting.is_empty() {
+            // No earlier surface answers and no window
+            // spells the own target: the grace anchored
+            // on the pass's own surface is no answer.
+            return Err(unsupported("texture samples the scene's own target"));
+        }
         let (source, crops, zero_base) = match (exact, crops) {
             (Some(key), Some(crops))
                 if key != own && crops.len() <= 1 && injections.is_empty() =>
@@ -3254,32 +3498,135 @@ impl GuestRecorder {
             // captured texels upload whole at whatever
             // pitch it spells, the pitch naming guest
             // layout no retained surface stands behind.
+            return self.upload_plan(
+                tex,
+                &descriptor,
+                &shape,
+                verdict,
+                anisotropy,
+            );
         }
-        let texels = if zero_base {
-            vec![0; raw_width as usize * tex.height as usize * 4]
-        } else if retained {
-            Vec::new()
-        } else {
-            tex.rgba.to_vec()
+        // A retained serving spells its image as the
+        // descriptor asks: gamma through the sRGB
+        // spelling, a declared chain generated from the
+        // reconstruction once it stands whole. A packed
+        // conversion under gamma or a chain is the named
+        // remainder: its decode writes the byte image
+        // alone here.
+        if matches!(spelling, Some(RetainedSpelling::Convert { .. }))
+            && (tex.gamma || shape.levels > 1)
+        {
+            return Err(unsupported(
+                "gamma or mip-chained packed conversion over retained surfaces",
+            ));
+        }
+        let format = match spelling {
+            Some(RetainedSpelling::Convert { .. }) => UploadFormat::Rgba8Unorm,
+            _ => shape.format,
         };
+        let levels = if source.is_some() { 1 } else { shape.levels };
+        let features = self.recorder.upload_format_features(format);
+        // The guest's own chain uploads below the
+        // reconstruction where it authored one, as the
+        // proven chain spells it; a declared chain
+        // nobody authored over retained colour refuses
+        // whole under Texture there, exact surface and
+        // window alike, rather than generating over
+        // pixels the guest chain did not spell.
+        let guest_chain = levels > 1 && verdict.guest_chain;
+        let generate_mips = false;
+        if levels > 1 && !guest_chain {
+            return Err(plane_refusal(
+                IneligibleReason::Texture,
+                "mip descriptor over retained colour without a guest chain",
+            ));
+        }
+        if source.is_none() {
+            let linear =
+                filter_linear(&descriptor, levels) && features.filter_linear;
+            judge_format(
+                linear,
+                features,
+                self.recorder.upload_image_fits(
+                    format,
+                    tex.width,
+                    tex.height,
+                    levels,
+                    generate_mips,
+                ),
+            )
+            .map_err(|refusal| GuestError::Refused {
+                reason: refusal.reason,
+                detail: format!("texture format detail {}", refusal.detail),
+            })?;
+        }
+        let mut texels = if zero_base {
+            vec![0; raw_width as usize * tex.height as usize * 4]
+        } else {
+            Vec::new()
+        };
+        let mut upload_copies = Vec::new();
+        if guest_chain {
+            let Some(mips) = tex.guest_mips.as_ref() else {
+                return Err(unsupported(
+                    "guest mip chain stands without its texels",
+                ));
+            };
+            if mips.texels.len() != mips.bytes {
+                return Err(GuestError::Refused {
+                    reason: IneligibleReason::Texture,
+                    detail: format!(
+                        "guest mip texels {} of {}",
+                        mips.texels.len(),
+                        mips.bytes
+                    ),
+                });
+            }
+            let mut at = 0usize;
+            for level in 1..levels {
+                let (width, height) =
+                    ((tex.width >> level).max(1), (tex.height >> level).max(1));
+                let bytes =
+                    width as usize * height as usize * format.staging_bytes();
+                upload_copies.push(super::texture::Copy {
+                    offset: (texels.len() + at) as u64,
+                    width,
+                    height,
+                    level,
+                    layer: 0,
+                });
+                at += bytes;
+            }
+            texels.extend_from_slice(&mips.texels[..at.min(mips.texels.len())]);
+        }
         if !texels.is_empty() {
-            self.staging
-                .place(texels.len(), 4)
-                .map_err(|refusal| GuestError::Refused {
+            self.staging.place(texels.len(), 4).map_err(|refusal| {
+                GuestError::Refused {
                     reason: refusal.reason,
                     detail: format!("staging detail {}", refusal.detail),
-                })?;
+                }
+            })?;
         }
         Ok(GuestTexturePlan {
             width: tex.width,
             height: tex.height,
             texels,
-            sampler: judge_sampler(&descriptor, shape.levels, true, 1),
+            sampler: judge_sampler(
+                &descriptor,
+                levels,
+                features.filter_linear,
+                anisotropy,
+            ),
             source,
             crops,
-            retained: if retained { spelling } else { None },
+            retained: spelling,
             injections,
             self_live: false,
+            format,
+            levels,
+            generate_mips,
+            upload_copies,
+            zero_base,
             depth: None,
         })
     }
@@ -3338,12 +3685,17 @@ impl GuestRecorder {
             width: tex.width,
             height: tex.height,
             texels,
-            sampler: judge_sampler(descriptor, shape.levels, true, 1),
+            sampler: judge_sampler(descriptor, 1, true, 1),
             source: None,
             crops,
             retained: spelling,
             injections: Vec::new(),
             self_live,
+            format: UploadFormat::Rgba8Unorm,
+            levels: 1,
+            generate_mips: false,
+            upload_copies: Vec::new(),
+            zero_base: false,
             depth: None,
         })
     }
@@ -4050,6 +4402,9 @@ mod seed_tests;
 #[cfg(test)]
 #[path = "guest_depth_window_test.rs"]
 mod depth_window_tests;
+#[cfg(test)]
+#[path = "guest_upload_test.rs"]
+mod upload_tests;
 
 #[cfg(test)]
 #[path = "guest_test.rs"]

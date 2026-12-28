@@ -303,11 +303,11 @@ fn refusal_and_overlap_retire_what_they_overwrite() {
     guest
         .execute_scene(&first, [0.0, 0.0, 0.0, 1.0])
         .expect("retained before refusal");
-    let mut mipmapped = eligible(textured_draw(2, 0.0, 1.0));
-    std::sync::Arc::make_mut(&mut mipmapped.gxp.as_mut().expect("gxp").textures)[0]
+    let mut faced = eligible(textured_draw(2, 0.0, 1.0));
+    std::sync::Arc::make_mut(&mut faced.gxp.as_mut().expect("gxp").textures)[0]
         .tex
-        .levels = 2;
-    let refused = at_addr(scene(vec![mipmapped]), 0x1000);
+        .faces = 3;
+    let refused = at_addr(scene(vec![faced]), 0x1000);
     assert!(guest.execute_scene(&refused, [0.0; 4]).is_err());
     let next = at_addr(scene(strip([0.0, 1.0, 0.0, 1.0], false)), 0x1000);
     let pixels = guest

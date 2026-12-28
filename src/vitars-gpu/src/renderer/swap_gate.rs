@@ -308,7 +308,22 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    between drawn passes, a trailing pass \
                    naming another surface whole refusing \
                    ChainShape on both, pixel-exact against \
-                   the proven chain",
+                   the proven chain, and upload-shaped \
+                   textures whole: gamma through the sRGB \
+                   spelling, declared mip chains \
+                   guest-authored as written or generated \
+                   stopping at the guest count, the float \
+                   seams exact with the RG32F half \
+                   respelling, an exact retained surface \
+                   under gamma through its sRGB view, a \
+                   gamma window and a mip window under \
+                   the guest's own levels over retained \
+                   colour, a declared chain nobody \
+                   authored over retained colour refusing \
+                   Texture on both, and a captured float \
+                   upload over a plane an earlier chain \
+                   committed, pixel-exact and \
+                   refusal-exact against the proven chain",
         owed: "the rest of the guest shape: a texel-unaligned \
                overlapping composition refusing ChainShape where \
                the proven chain seeds it byte-shifted, a pass \
@@ -318,10 +333,9 @@ pub const SWAP_GATES: &[SwapGate] = &[
                seed writer refusing where the proven chain \
                seeds over it, an overlay past the crop cap \
                refusing where the proven CPU seed spells it, \
-               a captured float upload over a committed \
-               plane, gamma and mip-chained overlay or \
-               upload, a narrow descriptor row or crop \
-               segment splitting a word, and a raw grid \
+               gamma or a mip chain over a packed \
+               conversion spelling, a narrow descriptor \
+               row or crop segment splitting a word, and a raw grid \
                blending over transparent texels \
                landing at half alpha where the proven chain \
                lands opaque; the Android \

@@ -39,7 +39,8 @@ use super::super::state::{
     DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
 };
 use super::super::texture::{
-    DepthSpelling, RetainedSpelling, SamplerState, depth_spelling, retained_spelling,
+    Copy, DepthSpelling, RetainedSpelling, SamplerState, UploadFormat,
+    depth_spelling, retained_spelling,
 };
 use super::super::vertex::{FetchFormat, FetchKind};
 use super::guest_surface::{GuestImage, ImageShape};
@@ -164,6 +165,38 @@ pub struct GuestTexturePlan {
     /// the reader; `false` where every crop copies an
     /// earlier surface in the prerender half.
     pub self_live: bool,
+    /// The owned image's upload spelling: the sRGB
+    /// spelling where a gamma descriptor reads byte
+    /// texels, the float spelling where the seam stands
+    /// float, plain RGBA8 otherwise. An exact retained
+    /// source under a gamma descriptor names the sRGB
+    /// view of its own image here; a depth conversion
+    /// names its format word in the sample instead.
+    pub format: UploadFormat,
+    /// Mip levels the owned image carries, the chain
+    /// stopping at the guest's declared count; one
+    /// where no chain stands.
+    pub levels: u32,
+    /// The chain below level 0 generates on the GPU by
+    /// blit once level 0 stands, upload or overlay
+    /// alike; `false` where the guest's own levels or
+    /// the CPU chain already staged every level, and
+    /// where one level stands alone.
+    pub generate_mips: bool,
+    /// The staging copies an upload records, one a
+    /// level, offsets into `texels`; empty where the
+    /// texels stand as one level-0 base under crops or
+    /// a conversion, or no texels stand at all. Over a
+    /// retained reconstruction the guest's own levels
+    /// below level 0 copy from these beside the crops,
+    /// as the proven chain uploads them under its
+    /// reconstructed level 0.
+    pub upload_copies: Vec<Copy>,
+    /// The texels begin with the transparent-zero base
+    /// the overlay grace spells, whole at the raw
+    /// extent, under the crops and any guest levels
+    /// staged after it.
+    pub zero_base: bool,
 }
 
 impl GuestTexturePlan {
@@ -667,11 +700,10 @@ pub fn judge_guest_plan(
             // extent; a retained zero base stands in
             // reconstructed word rows at the raw width,
             // narrower where the spelling's texel is.
-            let zero_base = texture.retained.is_some()
+            let zero_base = texture.zero_base
+                && texture.retained.is_some()
                 && texture.source.is_none()
-                && texture.depth.is_none()
-                && !texture.texels.is_empty()
-                && texture.texels.iter().all(|&byte| byte == 0);
+                && texture.depth.is_none();
             let wanted = u64::from(if zero_base || !texture.crops.is_empty() {
                 texture.raw_width()
             } else {
@@ -683,6 +715,34 @@ pub fn judge_guest_plan(
                 || !texture.crops.is_empty()
                 || texture.depth.is_some()
                 || zero_base;
+            // An upload's staging copies stand whole
+            // inside its texels, one a level at the
+            // halving extent, and generation stands only
+            // over an owned chain below level 0. Over a
+            // retained reconstruction the copies name
+            // the guest levels below level 0 alone.
+            let upload_spelled = texture.upload_copies.iter().all(|copy| {
+                copy.layer == 0
+                    && copy.level < texture.levels
+                    && copy.width == (texture.width >> copy.level).max(1)
+                    && copy.height == (texture.height >> copy.level).max(1)
+                    && copy
+                        .offset
+                        .checked_add(
+                            u64::from(copy.width)
+                                * u64::from(copy.height)
+                                * texture.format.staging_bytes() as u64,
+                        )
+                        .is_some_and(|end| end <= texture.texels.len() as u64)
+            }) && (texture.upload_copies.is_empty()
+                || (texture.source.is_none()
+                    && texture.depth.is_none()
+                    && !texture.texels.is_empty()
+                    && (texture.retained.is_none()
+                        || texture
+                            .upload_copies
+                            .iter()
+                            .all(|copy| copy.level >= 1))));
             // A live self window stands alone whole: one
             // crop of this plan's own colour surface at
             // the texture's extent, single-sample, its
@@ -704,19 +764,40 @@ pub fn judge_guest_plan(
                     && texture.crops[0].width == texture.width
                     && texture.crops[0].height == texture.height);
             if !self_live_spelled
+                || !upload_spelled
                 || texture.width == 0
                 || texture.height == 0
-                || (!retained && wanted != Some(texture.texels.len() as u64))
+                || texture.levels == 0
+                || (texture.generate_mips
+                    && (texture.levels < 2
+                        || texture.source.is_some()
+                        || texture.depth.is_some()))
+                || (texture.source.is_some() && texture.levels != 1)
+                || (texture.depth.is_some() && texture.levels != 1)
+                || (!retained
+                    && texture.upload_copies.is_empty()
+                    && wanted != Some(texture.texels.len() as u64))
                 // Beside crops the texels stand only as
                 // the whole transparent-zero base the
-                // grace spells, never captured bytes; an
-                // exact source binds in place and carries
-                // none.
+                // grace spells and the guest levels staged
+                // after it, never captured level-0 bytes;
+                // an exact source binds in place and
+                // carries none.
                 || (retained
                     && !texture.texels.is_empty()
                     && (texture.source.is_some()
-                        || wanted != Some(texture.texels.len() as u64)
-                        || texture.texels.iter().any(|&byte| byte != 0)))
+                        || (texture.zero_base
+                            && wanted.is_none_or(|wanted| {
+                                wanted as usize > texture.texels.len()
+                                    || texture.texels[..wanted as usize]
+                                        .iter()
+                                        .any(|&byte| byte != 0)
+                            }))
+                        || (!texture.zero_base
+                            && texture.upload_copies.is_empty())
+                        || (texture.zero_base
+                            && texture.upload_copies.is_empty()
+                            && wanted != Some(texture.texels.len() as u64))))
                 || (texture.source.is_some() && !texture.crops.is_empty())
                 // A plane sample stands alone: no source,
                 // crops or colour spelling beside it, its

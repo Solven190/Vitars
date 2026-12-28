@@ -75,7 +75,9 @@ use super::guest_pass::{
 };
 use super::guest_surface::GuestAttachments;
 use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw};
-use super::{PlanRefusal, Recorder, RecorderError, colour_range};
+use super::{
+    PlanRefusal, Recorder, RecorderError, colour_range, vk_upload_format,
+};
 
 /// One cached guest pipeline with the set layouts it was
 /// created against. The words' `Arc` stands in the entry
@@ -634,6 +636,8 @@ impl Recorder {
                     .address_mode_w(vk::SamplerAddressMode::REPEAT)
                     .min_lod(sampler.lod_min as f32)
                     .max_lod(f32::from_bits(sampler.max_lod_bits))
+                    .anisotropy_enable(sampler.anisotropy > 1)
+                    .max_anisotropy(sampler.anisotropy.max(1) as f32)
                     .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK),
                 None,
             )
@@ -675,6 +679,7 @@ impl Recorder {
         &mut self,
         width: u32,
         height: u32,
+        levels: u32,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
         components: Option<vk::ComponentMapping>,
@@ -689,7 +694,7 @@ impl Recorder {
                         height,
                         depth: 1,
                     })
-                    .mip_levels(1)
+                    .mip_levels(levels.max(1))
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
@@ -709,7 +714,10 @@ impl Recorder {
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(format)
-                    .subresource_range(colour_range());
+                    .subresource_range(vk::ImageSubresourceRange {
+                        level_count: levels.max(1),
+                        ..colour_range()
+                    });
                 if let Some(components) = components {
                     view_info = view_info.components(components);
                 }
@@ -779,6 +787,7 @@ impl Recorder {
                 let (image, image_memory, view) = self.guest_texture_image(
                     plan.width,
                     plan.height,
+                    1,
                     vk::Format::from_raw(sample.format_word as i32),
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
                     None,
@@ -887,25 +896,28 @@ impl Recorder {
                 .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
             // The four-lane selector routes the view's
             // components whole, as the decode routes its
-            // lanes: the surface texels stand, only the
-            // sample's lanes move.
-            let (view, owned_view) = match Self::routed_components(selector) {
-                None => (view, None),
-                Some(components) => {
-                    let routed = unsafe {
-                        self.device.create_image_view(
-                            &vk::ImageViewCreateInfo::default()
-                                .image(image)
-                                .view_type(vk::ImageViewType::TYPE_2D)
-                                .format(super::FORMAT)
-                                .components(components)
-                                .subresource_range(colour_range()),
-                            None,
-                        )
-                    }?;
+            // lanes, and a gamma descriptor reads the
+            // same texels through the sRGB view: the
+            // surface stands, only the sample's spelling
+            // moves.
+            let components = Self::routed_components(selector);
+            let format = vk_upload_format(plan.format);
+            let (view, owned_view) =
+                if components.is_none() && format == super::FORMAT {
+                    (view, None)
+                } else {
+                    let mut info = vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(colour_range());
+                    if let Some(components) = components {
+                        info = info.components(components);
+                    }
+                    let routed =
+                        unsafe { self.device.create_image_view(&info, None) }?;
                     (routed, Some(routed))
-                }
-            };
+                };
             let sampler = match self.guest_sampler(plan.sampler) {
                 Ok(sampler) => sampler,
                 Err(why) => {
@@ -971,17 +983,21 @@ impl Recorder {
             let owned_usage = vk::ImageUsageFlags::SAMPLED
                 | if convert_spelling.is_some() {
                     vk::ImageUsageFlags::COLOR_ATTACHMENT
-                } else if plan.injections.is_empty() {
+                } else if plan.injections.is_empty() && !plan.generate_mips {
                     vk::ImageUsageFlags::TRANSFER_DST
                 } else {
                     // The patch crosses the reconstructed
-                    // rows through its scratch both ways.
-                    vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC
+                    // rows through its scratch both ways,
+                    // and generation blits each level down
+                    // from the one below it.
+                    vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::TRANSFER_SRC
                 };
             let (image, image_memory, view) = match self.guest_texture_image(
                 plan.width,
                 plan.height,
-                super::FORMAT,
+                plan.levels,
+                vk_upload_format(plan.format),
                 owned_usage,
                 Self::routed_components(selector),
             ) {
@@ -1005,6 +1021,7 @@ impl Recorder {
                         let (raw_image, raw_memory, raw_view) = self.guest_texture_image(
                             plan.raw_width(),
                             plan.height,
+                            1,
                             super::FORMAT,
                             raw_usage,
                             None,
@@ -1444,6 +1461,259 @@ impl Recorder {
             );
         }
         Ok(())
+    }
+
+    /// Generate one texture's mip chain in the
+    /// prerender half, level by level: level 0 stands
+    /// in `level0_from` whole - an upload's transfer
+    /// destination or an overlay's shader-read layout -
+    /// and every level below blits linearly down from
+    /// the one above it, in the image format's own
+    /// space, sRGB levels averaging in linear light and
+    /// float levels in float. The whole image stands
+    /// shader-read at the end, every level written.
+    ///
+    /// # Safety
+    /// The caller records inside the prerender command
+    /// buffer it began, and the image carries transfer
+    /// source and destination usage at `levels` levels.
+    unsafe fn record_mip_generation(
+        &self,
+        image: vk::Image,
+        width: u32,
+        height: u32,
+        levels: u32,
+        level0_from: vk::ImageLayout,
+    ) {
+        let range = |level: u32| vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: level,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let barrier =
+            |level: u32, from: vk::ImageLayout, to: vk::ImageLayout| {
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(from)
+                    .new_layout(to)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(range(level))
+                    .src_access_mask(
+                        vk::AccessFlags::MEMORY_READ
+                            | vk::AccessFlags::MEMORY_WRITE,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags::MEMORY_READ
+                            | vk::AccessFlags::MEMORY_WRITE,
+                    )
+            };
+        unsafe {
+            let mut transitions = vec![barrier(
+                0,
+                level0_from,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            )];
+            for level in 1..levels {
+                transitions.push(barrier(
+                    level,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                ));
+            }
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &transitions,
+            );
+            let extent = |level: u32| {
+                (
+                    (width >> level).max(1) as i32,
+                    (height >> level).max(1) as i32,
+                )
+            };
+            for level in 1..levels {
+                let (src_w, src_h) = extent(level - 1);
+                let (dst_w, dst_h) = extent(level);
+                let layers = |mip_level: u32| vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                self.device.cmd_blit_image(
+                    self.prerender,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::ImageBlit::default()
+                        .src_subresource(layers(level - 1))
+                        .src_offsets([
+                            vk::Offset3D { x: 0, y: 0, z: 0 },
+                            vk::Offset3D {
+                                x: src_w,
+                                y: src_h,
+                                z: 1,
+                            },
+                        ])
+                        .dst_subresource(layers(level))
+                        .dst_offsets([
+                            vk::Offset3D { x: 0, y: 0, z: 0 },
+                            vk::Offset3D {
+                                x: dst_w,
+                                y: dst_h,
+                                z: 1,
+                            },
+                        ])],
+                    vk::Filter::LINEAR,
+                );
+                let last = level + 1 == levels;
+                self.device.cmd_pipeline_barrier(
+                    self.prerender,
+                    vk::PipelineStageFlags::TRANSFER,
+                    if last {
+                        vk::PipelineStageFlags::VERTEX_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    } else {
+                        vk::PipelineStageFlags::TRANSFER
+                    },
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[
+                        barrier(
+                            level - 1,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        ),
+                        barrier(
+                            level,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            if last {
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                            } else {
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                            },
+                        ),
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Copy the guest's own levels below a retained
+    /// reconstruction into the owned image, each level
+    /// from its staging offset whole, standing
+    /// shader-read beside level 0 at the end.
+    ///
+    /// # Safety
+    /// The caller records inside the prerender command
+    /// buffer it began; the copies name levels the
+    /// image carries and offsets inside the staging
+    /// buffer, as the plan judgement spelled them.
+    unsafe fn record_guest_levels(
+        &self,
+        image: vk::Image,
+        staging: vk::Buffer,
+        copies: &[super::super::texture::Copy],
+    ) {
+        let barrier =
+            |level: u32, from: vk::ImageLayout, to: vk::ImageLayout| {
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(from)
+                    .new_layout(to)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: level,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .src_access_mask(
+                        vk::AccessFlags::MEMORY_READ
+                            | vk::AccessFlags::MEMORY_WRITE,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags::MEMORY_READ
+                            | vk::AccessFlags::MEMORY_WRITE,
+                    )
+            };
+        unsafe {
+            let transitions: Vec<_> = copies
+                .iter()
+                .map(|copy| {
+                    barrier(
+                        copy.level,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    )
+                })
+                .collect();
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &transitions,
+            );
+            let regions: Vec<_> = copies
+                .iter()
+                .map(|copy| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(copy.offset)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: copy.level,
+                            base_array_layer: copy.layer,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: copy.width,
+                            height: copy.height,
+                            depth: 1,
+                        })
+                })
+                .collect();
+            self.device.cmd_copy_buffer_to_image(
+                self.prerender,
+                staging,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &regions,
+            );
+            let restores: Vec<_> = copies
+                .iter()
+                .map(|copy| {
+                    barrier(
+                        copy.level,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    )
+                })
+                .collect();
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::VERTEX_SHADER
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &restores,
+            );
+        }
     }
 
     /// Record one packed-format conversion in the
@@ -3257,7 +3527,9 @@ impl Recorder {
                             // overlapping-destination barrier
                             // that orders them among
                             // themselves.
-                            if let Some(staging) = staging {
+                            if texture_plan.zero_base
+                                && let Some(staging) = staging
+                            {
                                 self.device.cmd_copy_buffer_to_image(
                                     self.prerender,
                                     staging.buffer,
@@ -3272,7 +3544,7 @@ impl Recorder {
                                         })],
                                 );
                             }
-                            let mut written: Vec<(u32, u32, u32, u32)> = if staging.is_some() {
+                            let mut written: Vec<(u32, u32, u32, u32)> = if texture_plan.zero_base {
                                 vec![(0, 0, texture_plan.raw_width(), texture_plan.height)]
                             } else {
                                 Vec::new()
@@ -3376,7 +3648,34 @@ impl Recorder {
                                 self.scene.note_prerender_op()?;
                             }
                             if let Some(convert) = &texture.convert {
-                                self.record_guest_convert(self.prerender, image, convert);
+                                self.record_guest_convert(
+                                    self.prerender,
+                                    image,
+                                    convert,
+                                );
+                                self.scene.note_prerender_op()?;
+                            }
+                            if !texture_plan.upload_copies.is_empty()
+                                && let Some(staging) = staging
+                            {
+                                self.record_guest_levels(
+                                    image,
+                                    staging.buffer,
+                                    &texture_plan.upload_copies,
+                                );
+                                self.scene.note_prerender_op()?;
+                            }
+                            if texture_plan.generate_mips {
+                                // The reconstruction stands
+                                // shader-read whole; its
+                                // chain generates from it.
+                                self.record_mip_generation(
+                                    image,
+                                    texture_plan.width,
+                                    texture_plan.height,
+                                    texture_plan.levels,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                );
                                 self.scene.note_prerender_op()?;
                             }
                             continue;
@@ -3385,6 +3684,35 @@ impl Recorder {
                             continue;
                         };
                         let staging = staging.buffer;
+                        // An upload's copies name every
+                        // level staging carries; a zero
+                        // base or a conversion's raw rows
+                        // stand as the one level-0 copy.
+                        // Generation leaves the levels below
+                        // undefined for its own transitions.
+                        let staged_levels = if texture_plan.generate_mips {
+                            1
+                        } else {
+                            texture_plan.levels
+                        };
+                        let range = vk::ImageSubresourceRange {
+                            level_count: staged_levels.max(1),
+                            ..colour_range()
+                        };
+                        let level_barrier =
+                            |from: vk::ImageLayout, to: vk::ImageLayout| {
+                                vk::ImageMemoryBarrier::default()
+                                    .old_layout(from)
+                                    .new_layout(to)
+                                    .src_queue_family_index(
+                                        vk::QUEUE_FAMILY_IGNORED,
+                                    )
+                                    .dst_queue_family_index(
+                                        vk::QUEUE_FAMILY_IGNORED,
+                                    )
+                                    .image(copy_image)
+                                    .subresource_range(range)
+                            };
                         self.device.cmd_pipeline_barrier(
                             self.prerender,
                             vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -3392,50 +3720,118 @@ impl Recorder {
                             vk::DependencyFlags::empty(),
                             &[],
                             &[],
-                            &[colour_barrier(
-                                copy_image,
+                            &[level_barrier(
                                 vk::ImageLayout::UNDEFINED,
                                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             )
                             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
                         );
+                        let copies: Vec<vk::BufferImageCopy> = if texture_plan
+                            .upload_copies
+                            .is_empty()
+                        {
+                            vec![
+                                vk::BufferImageCopy::default()
+                                    .image_subresource(
+                                        vk::ImageSubresourceLayers {
+                                            aspect_mask:
+                                                vk::ImageAspectFlags::COLOR,
+                                            mip_level: 0,
+                                            base_array_layer: 0,
+                                            layer_count: 1,
+                                        },
+                                    )
+                                    .image_extent(vk::Extent3D {
+                                        width: texture_plan.raw_width(),
+                                        height: texture_plan.height,
+                                        depth: 1,
+                                    }),
+                            ]
+                        } else {
+                            let mut copies: Vec<vk::BufferImageCopy> =
+                                Vec::new();
+                            if texture_plan.zero_base {
+                                copies.push(
+                                    vk::BufferImageCopy::default()
+                                        .image_subresource(
+                                            vk::ImageSubresourceLayers {
+                                                aspect_mask:
+                                                    vk::ImageAspectFlags::COLOR,
+                                                mip_level: 0,
+                                                base_array_layer: 0,
+                                                layer_count: 1,
+                                            },
+                                        )
+                                        .image_extent(vk::Extent3D {
+                                            width: texture_plan.raw_width(),
+                                            height: texture_plan.height,
+                                            depth: 1,
+                                        }),
+                                );
+                            }
+                            copies.extend(
+                                texture_plan.upload_copies.iter().map(|copy| {
+                                    vk::BufferImageCopy::default()
+                                        .buffer_offset(copy.offset)
+                                        .image_subresource(
+                                            vk::ImageSubresourceLayers {
+                                                aspect_mask:
+                                                    vk::ImageAspectFlags::COLOR,
+                                                mip_level: copy.level,
+                                                base_array_layer: copy.layer,
+                                                layer_count: 1,
+                                            },
+                                        )
+                                        .image_extent(vk::Extent3D {
+                                            width: copy.width,
+                                            height: copy.height,
+                                            depth: 1,
+                                        })
+                                }),
+                            );
+                            copies
+                        };
                         self.device.cmd_copy_buffer_to_image(
                             self.prerender,
                             staging,
                             copy_image,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            &[vk::BufferImageCopy::default()
-                                .image_subresource(vk::ImageSubresourceLayers {
-                                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                                    mip_level: 0,
-                                    base_array_layer: 0,
-                                    layer_count: 1,
-                                })
-                                .image_extent(vk::Extent3D {
-                                    width: texture_plan.raw_width(),
-                                    height: texture_plan.height,
-                                    depth: 1,
-                                })],
+                            &copies,
                         );
-                        self.device.cmd_pipeline_barrier(
-                            self.prerender,
-                            vk::PipelineStageFlags::TRANSFER,
-                            vk::PipelineStageFlags::VERTEX_SHADER
-                                | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                            vk::DependencyFlags::empty(),
-                            &[],
-                            &[],
-                            &[colour_barrier(
+                        if texture_plan.generate_mips {
+                            self.record_mip_generation(
                                 copy_image,
+                                texture_plan.width,
+                                texture_plan.height,
+                                texture_plan.levels,
                                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            )
-                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                            .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-                        );
+                            );
+                        } else {
+                            self.device.cmd_pipeline_barrier(
+                                self.prerender,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::VERTEX_SHADER
+                                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &[level_barrier(
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                )
+                                .src_access_mask(
+                                    vk::AccessFlags::TRANSFER_WRITE,
+                                )
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                            );
+                        }
                         self.scene.note_prerender_op()?;
                         if let Some(convert) = &texture.convert {
-                            self.record_guest_convert(self.prerender, image, convert);
+                            self.record_guest_convert(
+                                self.prerender,
+                                image,
+                                convert,
+                            );
                             self.scene.note_prerender_op()?;
                         }
                     }

@@ -308,15 +308,16 @@ fn samplers_outside_the_shape_refuse_whole() {
             "sampler is not a plain 2D sampler"
         ))
     ));
-    // A mipmapped vertex texture is past the
-    // single-level shape, as on the fragment stage.
-    let mut mipmapped = vertex_sampled(2, 0.25, 0.75);
-    std::sync::Arc::make_mut(&mut mipmapped.gxp.as_mut().expect("gxp").vertex_textures)[0]
+    // A face count no plain sampler names is past
+    // the shape on the vertex stage, as on the
+    // fragment stage.
+    let mut faced = vertex_sampled(2, 0.25, 0.75);
+    std::sync::Arc::make_mut(&mut faced.gxp.as_mut().expect("gxp").vertex_textures)[0]
         .tex
-        .levels = 2;
+        .faces = 3;
     assert!(matches!(
-        guest.execute_scene(&scene(vec![mipmapped]), [0.0; 4]),
-        Err(GuestError::Unsupported("texture is not single-level RGBA8"))
+        guest.execute_scene(&scene(vec![faced]), [0.0; 4]),
+        Err(GuestError::Unsupported("texture is not a single face"))
     ));
     // A declared vertex sampler with nothing bound
     // refuses rather than fetching a guessed texture.
