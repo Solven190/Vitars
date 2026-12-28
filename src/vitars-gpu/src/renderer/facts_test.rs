@@ -557,3 +557,243 @@ fn bench_extract_one_scene_synthetic() {
     );
     assert_eq!(undecided, rounds);
 }
+
+/// A stated device serving every format extraction
+/// names, as a lavapipe-class device answers.
+fn serving_device() -> ExtractionDevice {
+    let features = FormatFacts {
+        sampled: true,
+        colour_attachment: true,
+        colour_blend: true,
+        depth_stencil_attachment: true,
+        transfer_src: true,
+        transfer_dst: true,
+        filter_linear: true,
+        blit_src: true,
+        blit_dst: true,
+    };
+    let counts = Some((1 << 1) | (1 << 2) | (1 << 4));
+    let image_limits = Some(UploadImageLimits {
+        max_width: 16384,
+        max_height: 16384,
+        max_levels: 15,
+        max_layers: 256,
+    });
+    ExtractionDevice {
+        shader_float16: Some(true),
+        dual_source_blend: Some(true),
+        sample_rate_shading: Some(true),
+        colour_formats: [ColourFormatFacts {
+            features: Some(features),
+            attachment_counts: counts,
+            sampled_counts: counts,
+            dest_input_offered: Some(true),
+        }; 4],
+        depth_formats: [DepthFormatFacts {
+            features: Some(features),
+            attachment_counts: counts,
+            transfer_counts: counts,
+        }; 4],
+        upload_formats: [UploadFormatFacts {
+            features: Some(features),
+            image_limits,
+            cube_image_limits: image_limits,
+            generating_image_limits: image_limits,
+            generating_cube_image_limits: image_limits,
+        }; 5],
+        ..ExtractionDevice::FLOORS
+    }
+}
+
+/// The single-scene entry stated whole: clear start, no
+/// retained arms, fresh caches, knobs on.
+fn stated_entry(device: ExtractionDevice) -> ExtractionContext<'static> {
+    ExtractionContext {
+        single_scene: true,
+        device: Some(device),
+        depth_handoff: Some(DepthHandoffFacts::default()),
+        retained_colour: Some(&[]),
+        colour_loads: Some(false),
+        self_window_possible: Some(false),
+        retain_depth_sample: Some(false),
+        zls_on: Some(true),
+        dest_input_enabled: Some(true),
+        resources: Some(ResourceState::default()),
+        retain_colour: Some(false),
+        guest_mip_levels: Some(true),
+        generated_mips: Some(true),
+        ..ExtractionContext::default()
+    }
+}
+
+#[test]
+fn a_stated_device_decides_the_eligible_shapes_whole() {
+    // The two matrix shapes that stood undecided: with
+    // the device, format answers, cache occupancy and
+    // single-scene start stated, a clean draw and an
+    // empty scene prove no fact and leave no family
+    // undecided.
+    let context = stated_entry(serving_device());
+    for scene in [scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), scene(vec![])] {
+        let extracted = extract(&scene, &context);
+        assert_eq!(extracted.facts, SceneFacts::default());
+        assert_eq!(families(&extracted), []);
+    }
+    // A textured draw decides its texture whole too.
+    let extracted = extract(&scene(vec![textured_draw(2, 0.25, 0.75)]), &context);
+    assert_eq!(extracted.facts.texture, None);
+    assert!(!extracted.undecided.contains(IneligibleReason::Texture));
+    // Near a cache hard cap the bound stands undecided,
+    // never a guessed refusal: a hit could serve it.
+    let near_cap = ExtractionContext {
+        resources: Some(ResourceState {
+            pipeline_cache: 4096,
+            ..ResourceState::default()
+        }),
+        ..context
+    };
+    let extracted = extract(&scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), &near_cap);
+    assert_eq!(extracted.facts.resource_limit, None);
+    assert!(
+        extracted
+            .undecided
+            .contains(IneligibleReason::ResourceLimit)
+    );
+}
+
+#[test]
+fn format_features_refuse_at_their_proven_sites() {
+    // A colour format that cannot blend refuses the
+    // scene whole under the resource limit.
+    let mut device = serving_device();
+    device.colour_formats[0].features = Some(FormatFacts {
+        colour_blend: false,
+        ..device.colour_formats[0].features.expect("features")
+    });
+    let extracted = extract(
+        &scene(vec![draw([1.0, 0.0, 0.0, 1.0])]),
+        &stated_entry(device),
+    );
+    assert_eq!(extracted.reason(), Some(IneligibleReason::ResourceLimit));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::ResourceLimit),
+        Some("colour format R8G8B8A8_UNORM cannot attach, blend and read back")
+    );
+
+    // A destination reader whose format cannot sample
+    // or copy refuses under destination blend where the
+    // in-place spelling is denied, word exact; where
+    // the gate allows it in place, the same format
+    // decides absent.
+    let mut dest = draw([1.0, 0.0, 0.0, 1.0]);
+    dest.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    let mut device = serving_device();
+    device.colour_formats[0].features = Some(FormatFacts {
+        sampled: false,
+        ..device.colour_formats[0].features.expect("features")
+    });
+    let denied = ExtractionContext {
+        dest_input_enabled: Some(false),
+        ..stated_entry(device)
+    };
+    let extracted = extract(&scene(vec![dest.clone()]), &denied);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::DestinationBlend));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::DestinationBlend),
+        Some(
+            "colour format R8G8B8A8_UNORM cannot be sampled and copied \
+             for a destination read"
+        )
+    );
+    let in_place = stated_entry(device);
+    let extracted = extract(&scene(vec![dest]), &in_place);
+    assert_eq!(extracted.facts.destination_blend, None);
+    assert!(
+        !extracted
+            .undecided
+            .contains(IneligibleReason::DestinationBlend)
+    );
+
+    // A bound texture whose upload format cannot sample
+    // refuses under texture at its first binding, word
+    // exact; a cube past the stated dimension limit
+    // refuses at the shape.
+    let mut device = serving_device();
+    device.upload_formats[0].features = Some(FormatFacts {
+        sampled: false,
+        ..device.upload_formats[0].features.expect("features")
+    });
+    let extracted = extract(
+        &scene(vec![textured_draw(2, 0.25, 0.75)]),
+        &stated_entry(device),
+    );
+    assert_eq!(extracted.reason(), Some(IneligibleReason::Texture));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::Texture),
+        Some("format R8G8B8A8_UNORM not usable linear false")
+    );
+    let mut device = serving_device();
+    device.max_image_dimension_2d = 1;
+    let extracted = extract(
+        &scene(vec![textured_draw(2, 0.25, 0.75)]),
+        &stated_entry(device),
+    );
+    assert_eq!(extracted.reason(), Some(IneligibleReason::Texture));
+}
+
+#[test]
+fn the_depth_choice_decides_stencil_and_transfer() {
+    // No depth candidate attaching refuses as the
+    // resource limit at one sample.
+    let mut device = serving_device();
+    for candidate in &mut device.depth_formats {
+        candidate.features = Some(FormatFacts {
+            depth_stencil_attachment: false,
+            ..candidate.features.expect("features")
+        });
+    }
+    let extracted = extract(
+        &scene(vec![draw([1.0, 0.0, 0.0, 1.0])]),
+        &stated_entry(device),
+    );
+    assert_eq!(extracted.reason(), Some(IneligibleReason::ResourceLimit));
+
+    // A non-default stencil state beside a device whose
+    // stencil candidates do not attach chooses float
+    // depth alone and refuses under stencil state, the
+    // choice derived from the stated answers whole.
+    let mut stencil = draw([1.0, 0.0, 0.0, 1.0]);
+    stencil.gxp.as_mut().expect("gxp").stencil[0] = 1 << 25;
+    let mut device = serving_device();
+    for candidate in &mut device.depth_formats[..2] {
+        candidate.features = Some(FormatFacts {
+            depth_stencil_attachment: false,
+            ..candidate.features.expect("features")
+        });
+    }
+    let extracted = extract(&scene(vec![stencil]), &stated_entry(device));
+    assert_eq!(extracted.reason(), Some(IneligibleReason::StencilState));
+
+    // A hand-off arm beside a chosen format that cannot
+    // transfer refuses under depth load, the transfer
+    // derived where the caller left it open.
+    let mut device = serving_device();
+    for candidate in &mut device.depth_formats {
+        candidate.features = Some(FormatFacts {
+            transfer_src: false,
+            ..candidate.features.expect("features")
+        });
+    }
+    let context = ExtractionContext {
+        depth_handoff: Some(DepthHandoffFacts {
+            store: true,
+            ..DepthHandoffFacts::default()
+        }),
+        ..stated_entry(device)
+    };
+    let mut load = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    load.depth_addr = 0x9000;
+    load.zls_control = 0x4;
+    let extracted = extract(&load, &context);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::DepthLoad));
+}

@@ -3657,3 +3657,49 @@ harvest it clears, and the seed upscale in the
 contract shader it generalises; no file deleted.
 Speed gain zero on a phone until it runs there,
 download no. Swap gate: 0 pass, 8 partial, 2 blocked.
+
+Extraction now decides where its entry states the
+device whole. Probing the proven planner first pinned
+the sites: the depth format choice and its stencil
+plane, the framebuffer gate's colour counts, the raw
+expand and seed gates, the colour attachment's
+required features, the destination in-place gate
+against the copy spelling's sampled-and-transfer
+ask, the texture shape's dimension limits and format
+gate, the storage window's descriptor limits, and
+the arena, staging and cache hard caps behind the
+resource limit. The extraction entry now declares
+those answers as plain values matching the proven
+planner's queries - limits, colour, depth and upload
+format features, sample counts and image answers -
+beside the caller's start, retained arms, knobs and
+cache occupancy, and the recorder reads its own
+device the same way at opening. Where the entry
+states them whole, as the matrix entry states the
+proven device, a fresh renderer's empty caches and
+retained stores, and the single-scene clear start,
+the eligible shapes decide beside the refusing
+ones: the verdict matrix measures 117 shapes, 117
+agree, 0 undecided, 0 precedence and 0 eligibility
+differences, refusal counts identical family by
+family, where the two eligible shapes stood
+undecided before this slice. Detail words spell the
+proven formats at the new sites - the destination
+copy, the texture format, the multisampled depth
+transfer with its chosen format, the storage window
+- and the condition where the proven site logs file
+and line. What remains named: memory-window overlap
+and packing, chain composition, a depth hand-off's
+retained store and texture staging pricing where
+the caller does not state its entry whole, and the
+detail word against the proven log with its
+diagnostic lines. Full vitars-gpu suite 888 passed,
+87 ignored; Clippy vitars-gpu --all-targets clean
+with -D warnings, workspace Clippy blocked locally
+by the Dynarmic pin and Boost setup. Organisation:
+no new file, the device answers standing in facts
+beside the limits they complete and read at the
+recorder's opening beside its other device answers;
+no file deleted. Speed gain zero on a phone until
+it runs there, download no. Swap gate: 0 pass, 8
+partial, 2 blocked.

@@ -237,6 +237,185 @@ pub(super) fn vk_upload_format(format: UploadFormat) -> vk::Format {
         UploadFormat::Rg16Float => vk::Format::R16G16_SFLOAT,
     }
 }
+/// The device answers fact extraction judges against,
+/// read whole at opening from the same limit and format
+/// queries the proven planner reads at its gates: limits,
+/// framebuffer counts, and per-format features, sample
+/// counts and image answers for the colour kinds, depth
+/// candidates and upload formats extraction names.
+fn extraction_device(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    limits: vk::PhysicalDeviceLimits,
+    framebuffer_counts: (u32, u32, u32),
+    decision: DeviceDecision,
+) -> ExtractionDevice {
+    let features = |format: vk::Format| {
+        let flags = unsafe { instance.get_physical_device_format_properties(physical, format) }
+            .optimal_tiling_features;
+        Some(super::facts::FormatFacts {
+            sampled: flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            colour_attachment: flags.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT),
+            colour_blend: flags.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND),
+            depth_stencil_attachment: flags
+                .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT),
+            transfer_src: flags.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
+            transfer_dst: flags.contains(vk::FormatFeatureFlags::TRANSFER_DST),
+            filter_linear: flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+            blit_src: flags.contains(vk::FormatFeatureFlags::BLIT_SRC),
+            blit_dst: flags.contains(vk::FormatFeatureFlags::BLIT_DST),
+        })
+    };
+    let image_properties =
+        |format: vk::Format, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags| {
+            unsafe {
+                instance.get_physical_device_image_format_properties(
+                    physical,
+                    format,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    usage,
+                    flags,
+                )
+            }
+            .ok()
+        };
+    let counts = |format: vk::Format, usage: vk::ImageUsageFlags| {
+        image_properties(format, usage, vk::ImageCreateFlags::empty()).map(|properties| {
+            let mut mask = 0;
+            for (flag, count) in [
+                (vk::SampleCountFlags::TYPE_1, 1),
+                (vk::SampleCountFlags::TYPE_2, 2),
+                (vk::SampleCountFlags::TYPE_4, 4),
+            ] {
+                if properties.sample_counts.contains(flag) {
+                    mask |= 1 << count;
+                }
+            }
+            mask
+        })
+    };
+    let colour_formats = [
+        ColourKind::Unorm8,
+        ColourKind::Srgb8,
+        ColourKind::Float16,
+        ColourKind::Raw64,
+    ]
+    .map(|kind| {
+        let format = colour_format(kind);
+        super::facts::ColourFormatFacts {
+            features: features(format),
+            attachment_counts: counts(format, vk::ImageUsageFlags::COLOR_ATTACHMENT),
+            sampled_counts: counts(format, vk::ImageUsageFlags::SAMPLED),
+            dest_input_offered: Some(
+                image_properties(
+                    format,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::INPUT_ATTACHMENT
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageCreateFlags::empty(),
+                )
+                .is_some(),
+            ),
+        }
+    });
+    let depth_formats = [
+        vk::Format::D32_SFLOAT_S8_UINT,
+        vk::Format::D24_UNORM_S8_UINT,
+        vk::Format::D32_SFLOAT,
+        vk::Format::D16_UNORM,
+    ]
+    .map(|format| super::facts::DepthFormatFacts {
+        features: features(format),
+        attachment_counts: counts(format, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+        transfer_counts: counts(
+            format,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        ),
+    });
+    let upload_limits = |format: vk::Format, cube: bool, generating: bool| {
+        image_properties(
+            format,
+            vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | if generating {
+                    vk::ImageUsageFlags::TRANSFER_SRC
+                } else {
+                    vk::ImageUsageFlags::empty()
+                },
+            if cube {
+                vk::ImageCreateFlags::CUBE_COMPATIBLE
+            } else {
+                vk::ImageCreateFlags::empty()
+            },
+        )
+        .map(|properties| super::facts::UploadImageLimits {
+            max_width: properties.max_extent.width,
+            max_height: properties.max_extent.height,
+            max_levels: properties.max_mip_levels,
+            max_layers: properties.max_array_layers,
+        })
+    };
+    let upload_formats = [
+        UploadFormat::Rgba8Unorm,
+        UploadFormat::Rgba8Srgb,
+        UploadFormat::Rgba16Float,
+        UploadFormat::Rg32Float,
+        UploadFormat::Rg16Float,
+    ]
+    .map(|format| {
+        let vk_format = vk_upload_format(format);
+        super::facts::UploadFormatFacts {
+            features: features(vk_format),
+            image_limits: upload_limits(vk_format, false, false),
+            cube_image_limits: upload_limits(vk_format, true, false),
+            generating_image_limits: upload_limits(vk_format, false, true),
+            generating_cube_image_limits: upload_limits(vk_format, true, true),
+        }
+    });
+    ExtractionDevice {
+        max_target_width: limits
+            .max_image_dimension2_d
+            .min(limits.max_framebuffer_width)
+            .min(limits.max_viewport_dimensions[0]),
+        max_target_height: limits
+            .max_image_dimension2_d
+            .min(limits.max_framebuffer_height)
+            .min(limits.max_viewport_dimensions[1]),
+        max_image_dimension_2d: limits.max_image_dimension2_d,
+        max_image_dimension_cube: limits.max_image_dimension_cube,
+        max_image_array_layers: limits.max_image_array_layers,
+        max_bound_descriptor_sets: limits.max_bound_descriptor_sets,
+        max_vertex_input_attributes: limits.max_vertex_input_attributes,
+        max_vertex_input_binding_stride: limits.max_vertex_input_binding_stride,
+        max_vertex_input_attribute_offset: limits.max_vertex_input_attribute_offset,
+        max_per_stage_samplers: limits.max_per_stage_descriptor_samplers,
+        max_per_stage_sampled_images: limits.max_per_stage_descriptor_sampled_images,
+        max_set_samplers: limits.max_descriptor_set_samplers,
+        max_set_sampled_images: limits.max_descriptor_set_sampled_images,
+        max_per_stage_uniform_buffers: limits.max_per_stage_descriptor_uniform_buffers,
+        max_set_uniform_buffers: limits.max_descriptor_set_uniform_buffers,
+        max_uniform_buffer_range: limits.max_uniform_buffer_range,
+        max_per_stage_storage_buffers: limits.max_per_stage_descriptor_storage_buffers,
+        max_set_storage_buffers: limits.max_descriptor_set_storage_buffers,
+        max_per_stage_input_attachments: limits.max_per_stage_descriptor_input_attachments,
+        max_set_input_attachments: limits.max_descriptor_set_input_attachments,
+        framebuffer_colour_counts: framebuffer_counts.0,
+        framebuffer_depth_counts: framebuffer_counts.1,
+        framebuffer_stencil_counts: framebuffer_counts.2,
+        shader_float16: Some(decision.features.shader_float16),
+        dual_source_blend: Some(decision.features.dual_source_blend),
+        sample_rate_shading: Some(decision.features.sample_rate_shading),
+        colour_formats,
+        depth_formats,
+        upload_formats,
+    }
+}
+
 /// Position (vec2) plus payload (vec4: colour, or uv in xy).
 const VERTEX_BYTES: u64 = 24;
 const MAX_TEXTURED_DRAWS: u32 = 64;
@@ -848,6 +1027,8 @@ impl Recorder {
         }?;
 
         let limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
+        let extraction_device =
+            extraction_device(&instance, physical, limits, framebuffer_counts, decision);
         Ok(Self {
             _entry: entry,
             instance,
@@ -866,31 +1047,7 @@ impl Recorder {
                 limits.max_descriptor_set_samplers,
                 limits.max_descriptor_set_sampled_images,
             ),
-            extraction_device: ExtractionDevice {
-                max_target_width: limits
-                    .max_image_dimension2_d
-                    .min(limits.max_framebuffer_width)
-                    .min(limits.max_viewport_dimensions[0]),
-                max_target_height: limits
-                    .max_image_dimension2_d
-                    .min(limits.max_framebuffer_height)
-                    .min(limits.max_viewport_dimensions[1]),
-                max_bound_descriptor_sets: limits.max_bound_descriptor_sets,
-                max_vertex_input_attributes: limits.max_vertex_input_attributes,
-                max_per_stage_samplers: limits.max_per_stage_descriptor_samplers,
-                max_per_stage_sampled_images: limits.max_per_stage_descriptor_sampled_images,
-                max_set_samplers: limits.max_descriptor_set_samplers,
-                max_set_sampled_images: limits.max_descriptor_set_sampled_images,
-                max_per_stage_uniform_buffers: limits.max_per_stage_descriptor_uniform_buffers,
-                max_set_uniform_buffers: limits.max_descriptor_set_uniform_buffers,
-                max_uniform_buffer_range: limits.max_uniform_buffer_range,
-                framebuffer_colour_counts: framebuffer_counts.0,
-                framebuffer_depth_counts: framebuffer_counts.1,
-                framebuffer_stencil_counts: framebuffer_counts.2,
-                shader_float16: Some(decision.features.shader_float16),
-                dual_source_blend: Some(decision.features.dual_source_blend),
-                sample_rate_shading: Some(decision.features.sample_rate_shading),
-            },
+            extraction_device,
             device,
             queue,
             decision,

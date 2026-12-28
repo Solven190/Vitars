@@ -84,17 +84,22 @@ pub const SWAP_GATES: &[SwapGate] = &[
     SwapGate {
         name: "verdict dual-run on spelled shapes",
         status: GateStatus::Partial,
-        evidence: "117 shapes: 115 agree, 2 undecided by extraction (the \
-                   eligible shapes, resource cache and format features \
-                   unstated), 0 precedence differences, 0 eligibility \
-                   differences, refusal counts identical family by \
-                   family; extraction links each draw and judges the \
-                   earliest refusing site in proven order, eight \
-                   multi-draw pairs naming the first refusing draw, \
-                   16 of 21 refusal families spelled alone and in pairs, \
-                   a bound texture's retained claim deciding where the \
-                   caller states its retained colour ranges, priced at \
-                   the descriptor's guest span whole, and DepthLoad, \
+        evidence: "117 shapes: 117 agree, 0 undecided by extraction, 0 \
+                   precedence differences, 0 eligibility differences, \
+                   refusal counts identical family by family; the \
+                   entry states the proven device whole - limits, \
+                   colour, depth and upload format features, sample \
+                   counts and image answers, a fresh renderer's \
+                   cache occupancy and retained stores, and the \
+                   single-scene start - so the eligible shapes decide \
+                   beside the refusing ones, and extraction links \
+                   each draw and judges the earliest refusing site \
+                   in proven order, eight multi-draw pairs naming \
+                   the first refusing draw, 16 of 21 refusal families \
+                   spelled alone and in pairs, a bound texture's \
+                   retained claim deciding where the caller states \
+                   its retained colour ranges, priced at the \
+                   descriptor's guest span whole, and DepthLoad, \
                    ClipFixup, StencilState, DiagnosticKnob \
                    and ChainShape spelled at their own entries: the \
                    hand-off, stencil and sample-count gates against the \
@@ -104,13 +109,11 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    against the proven chain, drawn counterparts \
                    pixel-exact on lavapipe",
         owed: "the five families have no single-scene shape, and extraction \
-               still leaves cache and format-feature bounds, a bound \
-               texture's retained claim where its store is unstated, \
-               destination format features, \
-               memory-window overlap and packing, chain composition, \
-               an unstated depth hand-off or device past the floors, \
-               and the detail word against the proven log undecided \
-               or uncompared",
+               still leaves memory-window overlap and packing, chain \
+               composition, a depth hand-off's retained store and \
+               texture staging pricing where the caller does not \
+               state its entry whole, and the detail word against \
+               the proven log and its diagnostic lines uncompared",
     },
     SwapGate {
         name: "pixel dual-run on spelled shapes",
@@ -728,6 +731,15 @@ impl ShadowJudge {
             device: None,
             depth_handoff: None,
             retained_colour: None,
+            colour_loads: None,
+            self_window_possible: None,
+            retain_depth_sample: None,
+            zls_on: None,
+            dest_input_enabled: None,
+            resources: None,
+            retain_colour: None,
+            guest_mip_levels: None,
+            generated_mips: None,
         };
         let mut chain = ExtractedFacts::default();
         let mut refusing: Option<ExtractedFacts> = None;

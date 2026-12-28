@@ -2714,6 +2714,21 @@ impl GuestRecorder {
                 // retained claim whole, self window
                 // included; extraction leaves it open here.
                 retained_colour: None,
+                // The chain composition below resolves the
+                // start, the self window and the retained
+                // arms; extraction leaves those asks open
+                // and decides the device facts whole. The
+                // depth sample retention this pass was
+                // planned with stands stated.
+                colour_loads: None,
+                self_window_possible: None,
+                retain_depth_sample: Some(retain_depth_sample),
+                zls_on: None,
+                dest_input_enabled: None,
+                resources: None,
+                retain_colour: None,
+                guest_mip_levels: None,
+                generated_mips: None,
             },
         );
         if let Some(refusal) = &extracted.verdict {

@@ -65,17 +65,21 @@ use crate::vulkan::refusal::{IneligibleReason, RefusalCounts, record_refusal, re
 /// fixtures; until then a zero tally covers only the
 /// shapes actually run.
 pub const REMAINING: &[&str] = &[
-    "extraction undecided remainder: cache and format-feature bounds, a \
-     bound texture's retained claim where its store is unstated and its \
-     format features, the destination copy or \
-     in-place spelling's format features, memory-window overlap and \
-     packing, chain composition, a depth hand-off the caller does not \
-     state, device limits past the Vulkan floors unstated, and the \
-     stencil format unstated",
+    "extraction undecided remainder where the caller does not state its \
+     entry whole: memory-window overlap and packing, chain composition \
+     (the start, self window, retained arms and a bound texture naming \
+     its own target), a depth hand-off's retained store, texture and \
+     window staging pricing past the plain-draw memory bound, and \
+     device limits past the Vulkan floors unstated; stated whole, as \
+     the matrix entry states the proven device, its format answers, \
+     cache occupancy and the single-scene start, the resource, \
+     format-feature, destination, texture-format and depth-format \
+     families decide",
     "refusal detail-word spelling against the proven log (its outcome carries \
      only the family; extracted words spell the proven detail formats \
      where its site carries the shape and the condition where it logs \
-     file and line, pinned by extraction tests alone)",
+     file and line, pinned by extraction tests alone, and the \
+     diagnostic log lines past the refusal words)",
     "guest shapes outside the recorded shape: a \
      differing-pitch or multisampled own target, another texel width \
      over a self window, and a cube self window refuse whole named \
@@ -578,8 +582,8 @@ mod tests {
         let clean = extract(&scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), &context);
         let mut report = DualRunReport::new();
         // Proven drew, extraction proved no fact but left
-        // the resource remainder open: undecided, not
-        // agreement.
+        // the resource remainder open where no device
+        // stands stated: undecided, not agreement.
         assert_eq!(
             report.record_extracted("clean", &clean, None),
             Agreement::UndecidedByExtraction

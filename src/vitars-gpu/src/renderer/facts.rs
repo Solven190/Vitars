@@ -39,16 +39,23 @@
 //! guessed, in [`ExtractedFacts::undecided`] with the
 //! earliest site it could fire at: retained surfaces and
 //! chain composition, a depth hand-off's retained store
-//! and transfer features where the caller does not state
-//! them, format features and cache bounds, a bound
+//! where the caller does not state it, format features,
+//! cache occupancy and memory budgets where the caller
+//! does not state its device and resource state, a bound
 //! texture's retained claim where the caller does not
 //! state its retained colour ranges, a memory window's
 //! overlap and packing, and device limits past the
 //! Vulkan floors where the caller does not state the
-//! device. Settings and device answers the descriptor
-//! does not carry
-//! arrive in [`ExtractionContext`], stated by the caller,
-//! never read from globals here.
+//! device. Settings, device answers and caller state the
+//! descriptor does not carry arrive in
+//! [`ExtractionContext`], stated by the caller at the
+//! extraction entry as the proven planner reads them,
+//! never read from globals here. Where the caller states
+//! them whole - the dual-run entry states the proven
+//! device, its format answers, a fresh renderer's cache
+//! occupancy and the single-scene start - the resource,
+//! format-feature, destination and depth-format families
+//! decide from the descriptor and those facts together.
 //!
 //! A draw assembling no whole primitive, or clipped away
 //! whole, contributes nothing whatever its state: it
@@ -58,32 +65,144 @@
 
 use vitars_platform::gpu::{
     DrawSpace, GxmDraw, GxpRecompile, MAX_SURFACE_EXTENT, RegionClip, RenderScene,
-    raw64_color_format,
+    float_color_format, raw64_color_format,
 };
 use vitars_platform::knobs::MsaaMode;
 
 use super::eligibility::SceneFacts;
 use super::msaa::{Setting, StoredGrid, TargetGrid, sample_count};
 use super::state::{alpha_single_write_mask, colour_write_mask, judge_blend_spellable};
-use super::texture::{Descriptor, guest_span};
+use super::texture::{Descriptor, UploadFormat, guest_span, upload_format};
 use crate::vulkan::refusal::IneligibleReason;
 
+/// What one format's optimal tiling carries on the
+/// stated device, as plain values from the format query:
+/// the features the proven planner's colour, depth,
+/// destination and texture gates read, named one by one
+/// so no Vulkan flag word crosses into the judgement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FormatFacts {
+    pub sampled: bool,
+    pub colour_attachment: bool,
+    pub colour_blend: bool,
+    pub depth_stencil_attachment: bool,
+    pub transfer_src: bool,
+    pub transfer_dst: bool,
+    pub filter_linear: bool,
+    pub blit_src: bool,
+    pub blit_dst: bool,
+}
+
+impl FormatFacts {
+    /// Whether the format carries an uploaded sampled
+    /// image, filtering linearly where the served ask
+    /// still stands (a format that cannot filter
+    /// downgrades the sampler, never the scene).
+    fn usable(self, linear: bool) -> bool {
+        self.sampled && self.transfer_dst && (!linear || self.filter_linear)
+    }
+
+    /// Whether a mip chain generates on the GPU in this
+    /// format: blit both ways and filter linearly.
+    fn generates_mips(self) -> bool {
+        self.blit_src && self.blit_dst && self.filter_linear
+    }
+}
+
+/// One colour kind's device answers, in the kind order
+/// [`ExtractionDevice::colour_formats`] spells: byte,
+/// gamma byte, half float, raw64. Sample counts are
+/// masks, bit `n` for `n` samples, per usage; `None` is
+/// the image query refusing the usage whole, or the
+/// caller not stating the answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColourFormatFacts {
+    pub features: Option<FormatFacts>,
+    pub attachment_counts: Option<u32>,
+    pub sampled_counts: Option<u32>,
+    /// Whether the colour image creates with
+    /// input-attachment usage beside every use the
+    /// retained colour image already carries, the
+    /// destination in-place spelling's whole ask.
+    pub dest_input_offered: Option<bool>,
+}
+
+/// One depth candidate's device answers, in the
+/// candidate order [`ExtractionDevice::depth_formats`]
+/// spells: D32S8, D24S8, D32, D16.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DepthFormatFacts {
+    pub features: Option<FormatFacts>,
+    pub attachment_counts: Option<u32>,
+    /// Counts the format transfers both ways at, the
+    /// hand-off copy's ask.
+    pub transfer_counts: Option<u32>,
+}
+
+/// What one upload format's image answer carries for one
+/// usage spelling: the extent, levels and layers an
+/// image of it may take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadImageLimits {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_levels: u32,
+    pub max_layers: u32,
+}
+
+/// One upload format's device answers, in the
+/// [`UploadFormat`] declaration order. The image limits
+/// stand per spelling the texture gate asks: sampled
+/// and transfer-destination, cube-compatible or not,
+/// and each again with transfer-source beside them
+/// where a generated chain reads the image back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadFormatFacts {
+    pub features: Option<FormatFacts>,
+    pub image_limits: Option<UploadImageLimits>,
+    pub cube_image_limits: Option<UploadImageLimits>,
+    pub generating_image_limits: Option<UploadImageLimits>,
+    pub generating_cube_image_limits: Option<UploadImageLimits>,
+}
+
+/// The cache occupancy the caller's renderer stands at
+/// when the scene plans, against the hard caps creation
+/// refuses past: pipelines, samplers and depth
+/// conversions. A scene whose new entries cannot reach
+/// a cap decides the cache bound whole; near a cap a
+/// hit or miss is the cache's own answer and the bound
+/// stands undecided, never a guessed refusal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceState {
+    pub pipeline_cache: usize,
+    pub sampler_cache: usize,
+    pub depth_converts: usize,
+}
+
 /// The device answers extraction reads, as plain values
-/// the caller states from its limit and feature queries.
-/// A limit past the Vulkan floor refuses only where the
-/// stated device carries it; unstated, extraction judges
-/// against the floors every Vulkan device meets and
-/// leaves a shape past a floor undecided rather than
-/// refusing it on a guess. Feature answers are `None`
-/// where the caller does not state them.
+/// the caller states from its limit and feature queries,
+/// matching the answers the proven planner reads at its
+/// gates. A limit past the Vulkan floor refuses only
+/// where the stated device carries it; unstated,
+/// extraction judges against the floors every Vulkan
+/// device meets and leaves a shape past a floor
+/// undecided rather than refusing it on a guess.
+/// Feature answers are `None` where the caller does not
+/// state them, and the family they gate stands
+/// undecided beside the facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtractionDevice {
     /// The narrowest of image, framebuffer and viewport
     /// width the device carries.
     pub max_target_width: u32,
     pub max_target_height: u32,
+    pub max_image_dimension_2d: u32,
+    pub max_image_dimension_cube: u32,
+    pub max_image_array_layers: u32,
     pub max_bound_descriptor_sets: u32,
     pub max_vertex_input_attributes: u32,
+    pub max_vertex_input_binding_stride: u32,
+    pub max_vertex_input_attribute_offset: u32,
     pub max_per_stage_samplers: u32,
     pub max_per_stage_sampled_images: u32,
     pub max_set_samplers: u32,
@@ -91,6 +210,10 @@ pub struct ExtractionDevice {
     pub max_per_stage_uniform_buffers: u32,
     pub max_set_uniform_buffers: u32,
     pub max_uniform_buffer_range: u32,
+    pub max_per_stage_storage_buffers: u32,
+    pub max_set_storage_buffers: u32,
+    pub max_per_stage_input_attachments: u32,
+    pub max_set_input_attachments: u32,
     /// Framebuffer sample counts as a mask, bit `n` for
     /// `n` samples, per attachment kind.
     pub framebuffer_colour_counts: u32,
@@ -99,17 +222,32 @@ pub struct ExtractionDevice {
     pub shader_float16: Option<bool>,
     pub dual_source_blend: Option<bool>,
     pub sample_rate_shading: Option<bool>,
+    /// Colour format answers by kind: byte, gamma byte,
+    /// half float, raw64.
+    pub colour_formats: [ColourFormatFacts; 4],
+    /// Depth candidate answers: D32S8, D24S8, D32, D16.
+    pub depth_formats: [DepthFormatFacts; 4],
+    /// Upload format answers in [`UploadFormat`] order.
+    pub upload_formats: [UploadFormatFacts; 5],
 }
 
 impl ExtractionDevice {
     /// The Vulkan floors: every device meets these, so a
     /// shape inside them is decided and a shape past one
     /// is undecided until the caller states its device.
+    /// Format features have no floor extraction may
+    /// assume for the kinds it names, so they stand
+    /// unstated here.
     pub const FLOORS: Self = Self {
         max_target_width: 4096,
         max_target_height: 4096,
+        max_image_dimension_2d: 4096,
+        max_image_dimension_cube: 4096,
+        max_image_array_layers: 256,
         max_bound_descriptor_sets: 4,
         max_vertex_input_attributes: 16,
+        max_vertex_input_binding_stride: 2048,
+        max_vertex_input_attribute_offset: 2047,
         max_per_stage_samplers: 16,
         max_per_stage_sampled_images: 16,
         max_set_samplers: 32,
@@ -117,13 +255,73 @@ impl ExtractionDevice {
         max_per_stage_uniform_buffers: 12,
         max_set_uniform_buffers: 12,
         max_uniform_buffer_range: 16384,
+        max_per_stage_storage_buffers: 4,
+        max_set_storage_buffers: 4,
+        max_per_stage_input_attachments: 4,
+        max_set_input_attachments: 4,
         framebuffer_colour_counts: 1 << 1,
         framebuffer_depth_counts: 1 << 1,
         framebuffer_stencil_counts: 1 << 1,
         shader_float16: None,
         dual_source_blend: None,
         sample_rate_shading: None,
+        colour_formats: [ColourFormatFacts {
+            features: None,
+            attachment_counts: None,
+            sampled_counts: None,
+            dest_input_offered: None,
+        }; 4],
+        depth_formats: [DepthFormatFacts {
+            features: None,
+            attachment_counts: None,
+            transfer_counts: None,
+        }; 4],
+        upload_formats: [UploadFormatFacts {
+            features: None,
+            image_limits: None,
+            cube_image_limits: None,
+            generating_image_limits: None,
+            generating_cube_image_limits: None,
+        }; 5],
     };
+}
+
+/// The colour kind index one guest format and gamma ask
+/// spell, in [`ExtractionDevice::colour_formats`] order,
+/// with the Vulkan format name the proven detail words
+/// spell.
+fn colour_kind(format: u32, gamma: bool) -> (usize, &'static str) {
+    if raw64_color_format(format) {
+        (3, "R32G32_UINT")
+    } else if float_color_format(format) {
+        (2, "R16G16B16A16_SFLOAT")
+    } else if gamma {
+        (1, "R8G8B8A8_SRGB")
+    } else {
+        (0, "R8G8B8A8_UNORM")
+    }
+}
+
+/// The depth candidate names in
+/// [`ExtractionDevice::depth_formats`] order, as the
+/// proven detail words spell them.
+const DEPTH_FORMAT_NAMES: [&str; 4] = [
+    "D32_SFLOAT_S8_UINT",
+    "D24_UNORM_S8_UINT",
+    "D32_SFLOAT",
+    "D16_UNORM",
+];
+
+/// The upload format index and Vulkan name, in
+/// [`ExtractionDevice::upload_formats`] order.
+fn upload_index(format: UploadFormat) -> (usize, &'static str) {
+    match format {
+        UploadFormat::Rgba8Unorm => (0, "R8G8B8A8_UNORM"),
+        UploadFormat::Rgba8Srgb => (1, "R8G8B8A8_SRGB"),
+        UploadFormat::Rgba16Float => (2, "R16G16B16A16_SFLOAT"),
+        UploadFormat::Rg32Float => (3, "R32G32_SFLOAT"),
+        UploadFormat::Rg16Float => (4, "R16G16_SFLOAT"),
+    }
 }
 
 /// A depth hand-off as the caller's retained store and
@@ -181,6 +379,46 @@ pub struct ExtractionContext<'a> {
     /// at its guest span whole. Unstated, the claim
     /// stands undecided beside the facts.
     pub retained_colour: Option<&'a [(u32, u64)]>,
+    /// Whether the pass starts loading a retained colour
+    /// picture, as the chain composition resolved it:
+    /// the seeding copy asks the colour format to take
+    /// a transfer, sampled at a multisample count.
+    /// Unstated, that requirement stands undecided where
+    /// the format cannot meet it.
+    pub colour_loads: Option<bool>,
+    /// Whether a self window converts out of the colour
+    /// attachment in this scene, as the chain judgement
+    /// resolved it: the attachment format must sample.
+    pub self_window_possible: Option<bool>,
+    /// Whether a later pass samples this pass's depth
+    /// surface, so it is retained for the sample: a
+    /// stencil need in the depth format choice, and a
+    /// hand-off arm beside the guest's own.
+    pub retain_depth_sample: Option<bool>,
+    /// Whether depth hand-off stands enabled at all, the
+    /// knob the proven planner reads beside the guest's
+    /// hand-off bits.
+    pub zls_on: Option<bool>,
+    /// Whether destination reads may take the input
+    /// attachment in place, the opt-out knob's answer;
+    /// denied, the copy spelling's format features
+    /// decide the destination family whole.
+    pub dest_input_enabled: Option<bool>,
+    /// The cache occupancy the scene plans against,
+    /// where the caller holds the renderer whose caches
+    /// they are. Unstated, the cache bound stands
+    /// undecided beside the priced memory bound.
+    pub resources: Option<ResourceState>,
+    /// Whether the pass retains its colour surface for a
+    /// later pass: a raw multisample surface then
+    /// expands per sample through its format.
+    pub retain_colour: Option<bool>,
+    /// Whether the guest's own mip levels upload as
+    /// written where the snapshot held them, and whether
+    /// generated chains stand at all: the level count a
+    /// bound texture's image must carry.
+    pub guest_mip_levels: Option<bool>,
+    pub generated_mips: Option<bool>,
 }
 
 impl ExtractionContext<'_> {
@@ -356,10 +594,108 @@ mod site {
     pub const RESOURCE_DEVICE_EXTENT: u32 = 14;
     pub const TARGET_MSAA_RAW: u32 = 15;
     pub const RESOURCE_STORED_SETS: u32 = 16;
-    pub const TARGET_MSAA_FRAMEBUFFER: u32 = 17;
-    pub const DEPTH_LOAD: u32 = 18;
-    pub const RESOURCE_COLOUR: u32 = 19;
+    pub const DEPTH_FORMAT: u32 = 17;
+    pub const TARGET_MSAA_FRAMEBUFFER: u32 = 18;
+    pub const TARGET_MSAA_RAW_EXPAND: u32 = 19;
+    pub const TARGET_MSAA_RAW_SEED: u32 = 20;
+    pub const RESOURCE_COLOUR: u32 = 21;
+    pub const DEPTH_MISMATCH: u32 = 22;
+    pub const DEPTH_MSAA_TRANSFER: u32 = 23;
+    pub const DEPTH_LOAD: u32 = 24;
+    pub const RESOURCE_BOUND: u32 = 25;
     pub const DRAW_BASE: u32 = 1000;
+}
+
+/// The depth format the stated device chooses for this
+/// scene, as the proven choice spells it: stencil
+/// formats first where anything can touch a stencil
+/// plane, float depth alone first where nothing can,
+/// each candidate attaching at the scene's count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepthChoice {
+    /// Candidate index in [`DEPTH_FORMAT_NAMES`] order.
+    Chosen(usize),
+    /// No candidate attaches, on a stated device.
+    NoneOffered,
+    /// The stated facts do not settle the choice: a
+    /// candidate's answer is unstated, or a stencil need
+    /// the caller did not state could move it.
+    Undecided,
+}
+
+fn choose_depth_format(
+    scene: &RenderScene,
+    context: &ExtractionContext,
+    device: &ExtractionDevice,
+    extent: Option<(u32, u32)>,
+    samples: u32,
+) -> DepthChoice {
+    let draw_needs_stencil = scene
+        .draws
+        .iter()
+        .filter(|draw| draw_rasterises(draw, extent))
+        .any(|draw| {
+            draw.gxp
+                .as_ref()
+                .is_none_or(|gxp| !stencil_is_default(&gxp.stencil, gxp.two_sided))
+        });
+    let certain = scene.stencil_addr != 0
+        || context.retain_depth_sample == Some(true)
+        || (context.zls_on == Some(true)
+            && scene.depth_addr != 0
+            && !scene.draws.is_empty()
+            && scene.zls_control & 0x6 != 0)
+        || draw_needs_stencil;
+    let possible = context.retain_depth_sample.is_none()
+        || (context.zls_on.is_none()
+            && scene.depth_addr != 0
+            && !scene.draws.is_empty()
+            && scene.zls_control & 0x6 != 0);
+    let needs: &[bool] = if certain {
+        &[true]
+    } else if possible {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    let mut choice: Option<DepthChoice> = None;
+    for &needed in needs {
+        let order: [usize; 4] = if needed { [0, 1, 2, 3] } else { [2, 0, 1, 3] };
+        let mut this = DepthChoice::NoneOffered;
+        for index in order {
+            let facts = device.depth_formats[index];
+            let offered = match facts.features {
+                Some(features) if features.depth_stencil_attachment => {
+                    if samples <= 1 {
+                        Some(true)
+                    } else {
+                        facts
+                            .attachment_counts
+                            .map(|counts| counts & (1 << samples) != 0)
+                    }
+                }
+                Some(_) => Some(false),
+                None => None,
+            };
+            match offered {
+                Some(true) => {
+                    this = DepthChoice::Chosen(index);
+                    break;
+                }
+                Some(false) => {}
+                None => {
+                    this = DepthChoice::Undecided;
+                    break;
+                }
+            }
+        }
+        match choice {
+            None => choice = Some(this),
+            Some(held) if held == this => {}
+            Some(_) => return DepthChoice::Undecided,
+        }
+    }
+    choice.unwrap_or(DepthChoice::Undecided)
 }
 
 /// Extract every fact the descriptor proves, with the
@@ -373,6 +709,14 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
     };
     let draws_anything = scene.draws.iter().any(|draw| draw_rasterises(draw, extent));
     let device = context.device();
+    // The colour kind the pass rasterises into; a
+    // depth-only pass plans against the byte kind's
+    // spelling for its arithmetic alone.
+    let (kind, kind_name) = match scene.target.as_ref() {
+        Some(target) => colour_kind(target.format, target.gamma),
+        None => (0, "R8G8B8A8_UNORM"),
+    };
+    let colour_facts = device.colour_formats[kind];
 
     if !context.single_scene {
         out.undecided_at(site::CHAIN_SHAPE, IneligibleReason::ChainShape);
@@ -453,33 +797,53 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
             ),
         );
     }
-    if samples > 1 {
-        let mask = 1u32 << samples;
-        let carried = device.framebuffer_colour_counts & mask != 0
-            && device.framebuffer_depth_counts & mask != 0
-            && device.framebuffer_stencil_counts & mask != 0;
-        if !carried {
-            out.past_limit(
-                context,
-                site::TARGET_MSAA_FRAMEBUFFER,
-                IneligibleReason::TargetMsaa,
-                u64::from(samples),
-                format!("framebuffer counts cannot carry {samples} samples"),
-            );
+    // The depth format choice, before the framebuffer
+    // gate reads its stencil plane: no candidate
+    // attaching refuses as target MSAA at a multisample
+    // count and as the resource limit at one sample, as
+    // the proven sequence names it.
+    let depth_choice = choose_depth_format(scene, context, &device, extent, samples);
+    if depth_choice == DepthChoice::NoneOffered && context.stated() {
+        let reason = if samples > 1 {
+            IneligibleReason::TargetMsaa
         } else {
-            // The formats' own sample counts stand behind
-            // the framebuffer limits, unstated here.
-            out.undecided_at(site::TARGET_MSAA_FRAMEBUFFER, IneligibleReason::TargetMsaa);
-        }
+            IneligibleReason::ResourceLimit
+        };
+        out.fact(
+            site::DEPTH_FORMAT,
+            reason,
+            u64::from(samples),
+            format!("no depth format attaches at {samples} samples"),
+        );
     }
-    extract_depth_handoff(scene, context, samples, &mut out);
-    if scene.target.is_some() || draws_anything {
-        // Cache bounds, arena budgets and colour format
-        // features refuse past state the descriptor does
-        // not state; the limit facts above stand decided
-        // beside this remainder.
-        out.undecided_at(site::RESOURCE_COLOUR, IneligibleReason::ResourceLimit);
+    let depth_has_stencil = match depth_choice {
+        DepthChoice::Chosen(index) => Some(index < 2),
+        _ => context.depth_has_stencil,
+    };
+    if samples > 1 {
+        extract_framebuffer_gate(
+            context,
+            &device,
+            colour_facts,
+            depth_choice,
+            samples,
+            &mut out,
+        );
+        extract_raw_gates(
+            scene,
+            context,
+            &device,
+            kind_name,
+            colour_facts,
+            samples,
+            &mut out,
+        );
     }
+    if depth_only.is_none() && scene.target.is_some() {
+        extract_colour_features(context, kind, kind_name, colour_facts, samples, &mut out);
+    }
+    extract_depth_handoff(scene, context, &device, depth_choice, samples, &mut out);
+    extract_resource_bound(scene, context, extent, draws_anything, &mut out);
 
     for (index, draw) in scene.draws.iter().enumerate() {
         if draw_rasterises(draw, extent) {
@@ -488,6 +852,7 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
                 scene,
                 context,
                 depth_only.is_some(),
+                depth_has_stencil,
                 samples,
                 base,
                 draw,
@@ -505,8 +870,266 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
     out
 }
 
+/// The multisample framebuffer gate: the colour
+/// format's own attachment counts and the framebuffer
+/// limits, the stencil limit only where the chosen
+/// depth format carries a stencil plane.
+fn extract_framebuffer_gate(
+    context: &ExtractionContext,
+    device: &ExtractionDevice,
+    colour_facts: ColourFormatFacts,
+    depth_choice: DepthChoice,
+    samples: u32,
+    out: &mut ExtractedFacts,
+) {
+    let mask = 1u32 << samples;
+    let word = format!("framebuffer counts cannot carry {samples} samples");
+    match colour_facts.attachment_counts {
+        Some(counts) if counts & mask == 0 => {
+            out.fact(
+                site::TARGET_MSAA_FRAMEBUFFER,
+                IneligibleReason::TargetMsaa,
+                u64::from(samples),
+                word.clone(),
+            );
+        }
+        Some(_) => {}
+        // A stated device whose image query refused the
+        // attachment usage refuses whole; unstated, the
+        // format's counts stand undecided.
+        None if context.stated() => {
+            out.fact(
+                site::TARGET_MSAA_FRAMEBUFFER,
+                IneligibleReason::TargetMsaa,
+                u64::from(samples),
+                word.clone(),
+            );
+        }
+        None => out.undecided_at(site::TARGET_MSAA_FRAMEBUFFER, IneligibleReason::TargetMsaa),
+    }
+    if device.framebuffer_colour_counts & mask == 0 || device.framebuffer_depth_counts & mask == 0 {
+        out.past_limit(
+            context,
+            site::TARGET_MSAA_FRAMEBUFFER,
+            IneligibleReason::TargetMsaa,
+            u64::from(samples),
+            word.clone(),
+        );
+    }
+    if device.framebuffer_stencil_counts & mask == 0 {
+        match depth_choice {
+            DepthChoice::Chosen(index) if index < 2 => out.past_limit(
+                context,
+                site::TARGET_MSAA_FRAMEBUFFER,
+                IneligibleReason::TargetMsaa,
+                u64::from(samples),
+                word,
+            ),
+            DepthChoice::Chosen(_) | DepthChoice::NoneOffered => {}
+            DepthChoice::Undecided => {
+                out.undecided_at(site::TARGET_MSAA_FRAMEBUFFER, IneligibleReason::TargetMsaa)
+            }
+        }
+    }
+}
+
+/// The raw multisample gates behind the framebuffer
+/// gate: a retained raw surface expands per sample
+/// through the colour format's sampled spelling, and a
+/// raw composition seed shades per sample.
+fn extract_raw_gates(
+    scene: &RenderScene,
+    context: &ExtractionContext,
+    device: &ExtractionDevice,
+    kind_name: &str,
+    colour_facts: ColourFormatFacts,
+    samples: u32,
+    out: &mut ExtractedFacts,
+) {
+    let raw = scene
+        .target
+        .as_ref()
+        .is_some_and(|target| !target.msaa_downscale);
+    if !raw {
+        return;
+    }
+    let _ = device;
+    let expand_word =
+        format!("raw msaa samples {samples} colour format {kind_name} cannot sample per-sample");
+    let sampled_ok = match (colour_facts.features, colour_facts.sampled_counts) {
+        (Some(features), Some(counts)) => Some(features.sampled && counts & (1 << samples) != 0),
+        (Some(features), None) if context.stated() => Some(features.sampled && false),
+        _ => None,
+    };
+    match (context.retain_colour, sampled_ok) {
+        (Some(true), Some(false)) => out.fact(
+            site::TARGET_MSAA_RAW_EXPAND,
+            IneligibleReason::TargetMsaa,
+            u64::from(samples),
+            expand_word,
+        ),
+        (Some(true), None) | (None, Some(false)) | (None, None) => {
+            out.undecided_at(site::TARGET_MSAA_RAW_EXPAND, IneligibleReason::TargetMsaa)
+        }
+        _ => {}
+    }
+    let seed_word =
+        format!("raw msaa samples {samples} composition seed needs sample-rate shading");
+    match (context.colour_loads, device.sample_rate_shading) {
+        (Some(true), Some(false)) => out.fact(
+            site::TARGET_MSAA_RAW_SEED,
+            IneligibleReason::TargetMsaa,
+            u64::from(samples),
+            seed_word,
+        ),
+        (Some(true), None) | (None, Some(false)) => {
+            out.undecided_at(site::TARGET_MSAA_RAW_SEED, IneligibleReason::TargetMsaa)
+        }
+        _ => {}
+    }
+}
+
+/// The colour attachment's required features, judged
+/// up front as the proven gate spells them: attach and
+/// read back always, blend unless the colour is raw64
+/// words, take the seeding copy where the pass loads -
+/// sampled as the seed texture at a multisample count -
+/// and sample where a self window converts out of it.
+/// An ask the caller did not state refuses nothing: it
+/// stands undecided where the format cannot meet it.
+fn extract_colour_features(
+    context: &ExtractionContext,
+    kind: usize,
+    kind_name: &str,
+    colour_facts: ColourFormatFacts,
+    samples: u32,
+    out: &mut ExtractedFacts,
+) {
+    let Some(features) = colour_facts.features else {
+        out.undecided_at(site::RESOURCE_COLOUR, IneligibleReason::ResourceLimit);
+        return;
+    };
+    let base =
+        features.colour_attachment && features.transfer_src && (kind == 3 || features.colour_blend);
+    if !base {
+        out.fact(
+            site::RESOURCE_COLOUR,
+            IneligibleReason::ResourceLimit,
+            kind as u64,
+            format!("colour format {kind_name} cannot attach, blend and read back"),
+        );
+        return;
+    }
+    let load_ok = features.transfer_dst && (samples <= 1 || features.sampled);
+    match context.colour_loads {
+        Some(true) if !load_ok => out.fact(
+            site::RESOURCE_COLOUR,
+            IneligibleReason::ResourceLimit,
+            kind as u64,
+            format!("colour format {kind_name} cannot take the seeding copy"),
+        ),
+        None if !load_ok => {
+            out.undecided_at(site::RESOURCE_COLOUR, IneligibleReason::ResourceLimit)
+        }
+        _ => {}
+    }
+    match context.self_window_possible {
+        Some(true) if !features.sampled => out.fact(
+            site::RESOURCE_COLOUR,
+            IneligibleReason::ResourceLimit,
+            kind as u64,
+            format!("colour format {kind_name} cannot sample for a self window"),
+        ),
+        None if !features.sampled => {
+            out.undecided_at(site::RESOURCE_COLOUR, IneligibleReason::ResourceLimit)
+        }
+        _ => {}
+    }
+}
+
+/// The resource-memory bound: the arena and staging
+/// budgets and the cache hard caps, priced from the
+/// descriptor where the shape prices whole. A scene
+/// binding textures or memory windows stages and
+/// converts past pricing this judgement spells, so its
+/// bound stands undecided beside the texture and window
+/// families; a scene of plain draws prices its SA
+/// banks, indices and packed vertices at a generous
+/// upper bound, and the bound decides absent where it
+/// fits the budgets and the stated cache occupancy
+/// cannot reach a hard cap with this scene's entries.
+fn extract_resource_bound(
+    scene: &RenderScene,
+    context: &ExtractionContext,
+    extent: Option<(u32, u32)>,
+    draws_anything: bool,
+    out: &mut ExtractedFacts,
+) {
+    if scene.target.is_none() && !draws_anything {
+        return;
+    }
+    let undecided = |out: &mut ExtractedFacts| {
+        out.undecided_at(site::RESOURCE_BOUND, IneligibleReason::ResourceLimit);
+    };
+    let mut arena: u64 = 0;
+    let mut draws = 0usize;
+    for draw in scene
+        .draws
+        .iter()
+        .filter(|draw| draw_rasterises(draw, extent))
+    {
+        draws += 1;
+        let Some(gxp) = draw.gxp.as_ref() else {
+            undecided(out);
+            return;
+        };
+        if !gxp.textures.is_empty()
+            || !gxp.vertex_textures.is_empty()
+            || !gxp.mem_windows.is_empty()
+            || !gxp.frag_mem_windows.is_empty()
+            || !gxp.frag_store_windows.is_empty()
+        {
+            undecided(out);
+            return;
+        }
+        let vertex_count = if gxp.vertex_stride == 0 {
+            0
+        } else {
+            gxp.vertices.len() as u64 / u64::from(gxp.vertex_stride)
+        };
+        let packed_stride = (gxp.attributes.len().max(1) as u64) * 16 + 16;
+        arena = arena
+            .saturating_add(gxp.vert_sa.len() as u64)
+            .saturating_add(gxp.frag_sa.len() as u64)
+            .saturating_add(gxp.indices.len() as u64)
+            .saturating_add(vertex_count.saturating_mul(packed_stride))
+            .saturating_add(packed_stride)
+            // Alignment padding and the per-draw blocks
+            // beside the priced pieces, generously.
+            .saturating_add(4096);
+    }
+    let (width, height) = extent.unwrap_or((0, 0));
+    let staging = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(16);
+    const BUDGET: u64 = 512 * 1024 * 1024;
+    if arena > BUDGET || staging > BUDGET {
+        undecided(out);
+        return;
+    }
+    match context.resources {
+        Some(state)
+            if state.pipeline_cache + draws * 2 + 4 < 4096
+                && state.sampler_cache + 4 < 2048
+                && state.depth_converts + 2 < 128 => {}
+        _ => undecided(out),
+    }
+}
+
 /// The depth hand-off: decided whole where the caller
-/// resolved it against its retained store, undecided
+/// resolved it against its retained store, its transfer
+/// arms derived from the chosen depth format's stated
+/// answers where the caller left them open, undecided
 /// where the descriptor names one and no resolution
 /// stands. A load mismatch and a multisampled transfer
 /// refuse as target MSAA ahead of the transfer arm's
@@ -514,6 +1137,8 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
 fn extract_depth_handoff(
     scene: &RenderScene,
     context: &ExtractionContext,
+    device: &ExtractionDevice,
+    depth_choice: DepthChoice,
     samples: u32,
     out: &mut ExtractedFacts,
 ) {
@@ -525,40 +1150,60 @@ fn extract_depth_handoff(
         if named {
             out.undecided_at(site::DEPTH_LOAD, IneligibleReason::DepthLoad);
             if scene.depth_load_addr != 0 || scene.zls_control & 0x2 != 0 {
-                out.undecided_at(site::TARGET_MSAA_FRAMEBUFFER, IneligibleReason::TargetMsaa);
+                out.undecided_at(site::DEPTH_MSAA_TRANSFER, IneligibleReason::TargetMsaa);
             }
         }
         return;
     };
     if handoff.load_mismatch {
         out.fact(
-            site::TARGET_MSAA_FRAMEBUFFER,
+            site::DEPTH_MISMATCH,
             IneligibleReason::TargetMsaa,
             u64::from(handoff.load_addr),
             format!(
                 "depth load {:#x} {}x{} samples {} retained at another count or format",
-                handoff.load_addr, handoff.load_width, handoff.load_height, handoff.samples
+                handoff.load_addr, handoff.load_width, handoff.load_height, samples
             ),
         );
     }
+    // The transfer answers the chosen format carries,
+    // where the caller did not state its own: transfer
+    // both ways, and at the scene's count where the
+    // hand-off is multisampled.
+    let (derived_transfer, derived_msaa, depth_name) = match depth_choice {
+        DepthChoice::Chosen(index) => {
+            let facts = device.depth_formats[index];
+            let transfer = facts
+                .features
+                .map(|features| features.transfer_src && features.transfer_dst);
+            let msaa = match (transfer, facts.transfer_counts) {
+                (Some(true), Some(counts)) => Some(counts & (1 << samples) != 0),
+                (Some(false), _) => Some(false),
+                (Some(true), None) if context.stated() => Some(false),
+                _ => None,
+            };
+            (transfer, msaa, DEPTH_FORMAT_NAMES[index])
+        }
+        _ => (None, None, "depth format"),
+    };
     let arms = handoff.store || handoff.load_served || handoff.sample_store;
-    if arms && handoff.samples > 1 {
-        match handoff.msaa_transfer_ok {
+    if arms && samples > 1 {
+        match handoff.msaa_transfer_ok.or(derived_msaa) {
             Some(false) => out.fact(
-                site::TARGET_MSAA_FRAMEBUFFER,
+                site::DEPTH_MSAA_TRANSFER,
                 IneligibleReason::TargetMsaa,
-                u64::from(handoff.samples),
+                u64::from(samples),
                 format!(
-                    "msaa depth hand-off samples {} cannot transfer per-sample",
-                    handoff.samples
+                    "msaa depth hand-off samples {samples} format {depth_name} \
+                     cannot transfer per-sample"
                 ),
             ),
             Some(true) => {}
-            None => out.undecided_at(site::TARGET_MSAA_FRAMEBUFFER, IneligibleReason::TargetMsaa),
+            None => out.undecided_at(site::DEPTH_MSAA_TRANSFER, IneligibleReason::TargetMsaa),
         }
     }
     if arms {
-        match handoff.transfer_ok {
+        match handoff.transfer_ok.or(derived_transfer) {
             Some(false) => out.fact(
                 site::DEPTH_LOAD,
                 IneligibleReason::DepthLoad,
@@ -572,7 +1217,6 @@ fn extract_depth_handoff(
             None => out.undecided_at(site::DEPTH_LOAD, IneligibleReason::DepthLoad),
         }
     }
-    let _ = samples;
 }
 
 /// The target multisample judgement: an unknown guest mode
@@ -748,6 +1392,7 @@ fn extract_draw(
     scene: &RenderScene,
     context: &ExtractionContext,
     depth_only: bool,
+    depth_has_stencil: Option<bool>,
     samples: u32,
     base: u32,
     draw: &GxmDraw,
@@ -791,7 +1436,7 @@ fn extract_draw(
             format!("cull mode {}", gxp.cull_mode),
         );
     }
-    extract_stencil(context, base + 4, gxp, out);
+    extract_stencil(depth_has_stencil, base + 4, gxp, out);
 
     let target = scene.target.as_ref();
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
@@ -985,21 +1630,60 @@ fn extract_linked(
             );
         }
     } else if linked.reads_dest_color && !fragment_elided && !linked.dual_source {
-        if samples > 1 {
-            match device.sample_rate_shading {
+        if samples > 1 && device.sample_rate_shading == Some(false) {
+            out.fact(
+                base + 7,
+                IneligibleReason::DestinationBlend,
+                u64::from(samples),
+                "multisampled destination read needs sample-rate shading".to_string(),
+            );
+        } else if samples > 1 && device.sample_rate_shading.is_none() {
+            out.undecided_at(base + 7, IneligibleReason::DestinationBlend);
+        } else {
+            // The in-place spelling where the gate allows
+            // it whole - single-sample, a blending kind,
+            // the knob on, the format carrying input
+            // attachment beside its other uses, and the
+            // descriptor limits binding one - else the
+            // copy, which asks the colour format to sample
+            // and transfer both ways.
+            let (kind, kind_name) = target.map_or((0, "R8G8B8A8_UNORM"), |target| {
+                colour_kind(target.format, target.gamma)
+            });
+            let colour_facts = device.colour_formats[kind];
+            let limits_carry = device.max_per_stage_input_attachments >= 1
+                && device.max_set_input_attachments >= 1;
+            let in_place_certain = samples == 1
+                && !raw64
+                && context.dest_input_enabled == Some(true)
+                && colour_facts.dest_input_offered == Some(true)
+                && limits_carry;
+            let in_place_possible = samples == 1
+                && !raw64
+                && context.dest_input_enabled != Some(false)
+                && colour_facts.dest_input_offered != Some(false)
+                && limits_carry;
+            let copy_ok = colour_facts
+                .features
+                .map(|features| features.sampled && features.transfer_dst && features.transfer_src);
+            match copy_ok {
+                Some(true) => {}
+                Some(false) if in_place_certain => {}
+                Some(false) if in_place_possible => {
+                    out.undecided_at(base + 7, IneligibleReason::DestinationBlend)
+                }
                 Some(false) => out.fact(
                     base + 7,
                     IneligibleReason::DestinationBlend,
-                    u64::from(samples),
-                    "multisampled destination read needs sample-rate shading".to_string(),
+                    kind as u64,
+                    format!(
+                        "colour format {kind_name} cannot be sampled and copied \
+                         for a destination read"
+                    ),
                 ),
-                Some(true) => out.undecided_at(base + 7, IneligibleReason::DestinationBlend),
+                None if in_place_certain => {}
                 None => out.undecided_at(base + 7, IneligibleReason::DestinationBlend),
             }
-        } else {
-            // The copy or in-place spelling stands on the
-            // colour format's features, unstated here.
-            out.undecided_at(base + 7, IneligibleReason::DestinationBlend);
         }
     }
     if gxp.frag_store_windows.is_empty() && !linked.fragment_bindings.store_windows.is_empty() {
@@ -1041,8 +1725,26 @@ fn extract_linked(
             );
         } else {
             // Overlap against retained surfaces and the
-            // block's packing stand behind planning.
+            // block's packing stand behind planning; the
+            // storage spelling's descriptor limits decide
+            // here, as the proven window plan names them.
             out.undecided_at(base + 20, IneligibleReason::MemoryWindow);
+            let storage = vitars_shader::module::mem_window_storage(spec);
+            if storage
+                && (device.max_per_stage_storage_buffers < 1 || device.max_set_storage_buffers < 1)
+            {
+                out.past_limit(
+                    context,
+                    base + 20,
+                    IneligibleReason::ResourceLimit,
+                    u64::from(device.max_per_stage_storage_buffers),
+                    format!(
+                        "stage {stage} storage window, device storage descriptors \
+                         per-stage {} set {}",
+                        device.max_per_stage_storage_buffers, device.max_set_storage_buffers
+                    ),
+                );
+            }
         }
     }
     for attr in &linked.vertex_bindings.attributes {
@@ -1087,6 +1789,20 @@ fn extract_linked(
                 device.max_vertex_input_attributes
             ),
         );
+    }
+    // The packed vertex row: native where the device
+    // fetches the guest format, repacked to four lanes
+    // where it cannot, so the row stands inside the
+    // attribute count's sixteen bytes a lane plus the
+    // zero vertex's tail. Inside the stated stride and
+    // offset limits that bound decides the family;
+    // past them the packing itself could still fit and
+    // the bound stands undecided.
+    let packed_bound = (linked.vertex_bindings.attributes.len().max(1) as u32) * 16 + 16;
+    if packed_bound > device.max_vertex_input_binding_stride
+        || packed_bound > device.max_vertex_input_attribute_offset
+    {
+        out.undecided_at(base + 11, IneligibleReason::ResourceLimit);
     }
     for binding in &linked.fragment_bindings.samplers {
         if binding.raw || (binding.coords >= 3 && !binding.cube) {
@@ -1169,11 +1885,11 @@ fn extract_linked(
     }
     // Bound textures the declared units fetch: an unbound
     // unit binds the zero texel and decides whole; a bound
-    // one's face count and extent spell from the
-    // descriptor, its retained claim decides where the
-    // caller states its store, its format features stand
-    // undecided, and an address mode past the guest's
-    // eight refuses after the shape.
+    // one's shape, dimension limits, format features and
+    // image answer decide where the caller states its
+    // device, its retained claim where it states its
+    // store, and an address mode past the guest's eight
+    // refuses after the shape.
     for (declared, bound_list) in [
         (&linked.fragment_bindings.samplers, &gxp.textures),
         (&linked.vertex_bindings.samplers, &gxp.vertex_textures),
@@ -1182,91 +1898,283 @@ fn extract_linked(
             let Some(bound) = bound_list.iter().find(|bound| bound.unit == binding.unit) else {
                 continue;
             };
-            let tex = &bound.tex;
-            let cube_sampler = binding.cube && binding.coords >= 3;
-            let faces_spell = if cube_sampler {
-                matches!(tex.faces, 1 | 6)
-            } else {
-                matches!(tex.faces, 1 | 6)
-            };
-            if !faces_spell || tex.width == 0 || tex.height == 0 {
-                out.fact(
-                    base + 22,
-                    IneligibleReason::Texture,
-                    u64::from(tex.faces),
-                    format!(
-                        "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
-                        tex.width, tex.height, tex.faces, tex.base_format, tex.texel
-                    ),
-                );
-            } else {
-                out.undecided_at(base + 22, IneligibleReason::Texture);
-            }
-            // The retained claim, where the caller
-            // states its store: an unwritten descriptor
-            // meeting a retained colour range at its
-            // priced guest span refuses whole, after the
-            // shape and before the address modes, as the
-            // proven shape gate refuses it. A written
-            // descriptor is a recycled allocation's own
-            // bytes and claims nothing.
-            if tex.guest_bytes_unwritten
-                && let Some(ranges) = context.retained_colour
-            {
-                let span = guest_span(&Descriptor {
-                    width: tex.width,
-                    height: tex.height,
-                    faces: tex.faces,
-                    seam: tex.texel,
-                    gamma: tex.gamma,
-                    base_format: tex.base_format,
-                    min_filter_linear: tex.min_filter_linear,
-                    mag_filter_linear: tex.mag_filter_linear,
-                    addr_mode_u: tex.addr_mode_u,
-                    addr_mode_v: tex.addr_mode_v,
-                    lod_min: tex.lod_min,
-                    levels: tex.levels,
-                    mip_filter: tex.mip_filter,
-                    row_bytes: tex.row_bytes,
-                    raw_linear: tex
-                        .raw
-                        .as_ref()
-                        .map(|raw| raw.src_levels.iter().all(|level| !level.swizzled)),
-                    guest_bytes_unwritten: tex.guest_bytes_unwritten,
-                    guest_mips: tex
-                        .guest_mips
-                        .as_ref()
-                        .map(|mips| (mips.levels, mips.bytes)),
-                });
-                if ranges.iter().any(|&(addr, bytes)| {
-                    u64::from(tex.data_addr) < u64::from(addr).saturating_add(bytes)
-                        && u64::from(addr) < u64::from(tex.data_addr).saturating_add(span)
-                }) {
-                    out.fact(
-                        base + 22,
-                        IneligibleReason::Texture,
-                        u64::from(tex.data_addr),
-                        format!(
-                            "unwritten retained claim addr {:#x} {}x{}",
-                            tex.data_addr, tex.width, tex.height
-                        ),
-                    );
-                }
-            }
-            if tex.addr_mode_u > 7 || tex.addr_mode_v > 7 {
-                out.fact(
-                    base + 23,
-                    IneligibleReason::SamplerState,
-                    u64::from(tex.addr_mode_u.max(tex.addr_mode_v)),
-                    format!(
-                        "addr modes {} {} format {:#x}",
-                        tex.addr_mode_u, tex.addr_mode_v, tex.base_format
-                    ),
-                );
-            }
+            extract_bound_texture(
+                scene,
+                context,
+                &device,
+                base,
+                binding.cube && binding.coords >= 3,
+                &bound.tex,
+                out,
+            );
         }
     }
     let _ = draw;
+}
+
+/// One bound texture's facts at its proven sites: the
+/// shape gate, the retained claim, the address modes,
+/// then the format gate the dedup hit stands in front
+/// of - a hit never reaches it, so a format refusal is
+/// a fact only where the shape itself already refuses,
+/// and undecided beside a shape a cache could serve.
+/// Where the stated device serves the format whole the
+/// family decides absent either way.
+fn extract_bound_texture(
+    scene: &RenderScene,
+    context: &ExtractionContext,
+    device: &ExtractionDevice,
+    base: u32,
+    cube_sampler: bool,
+    tex: &vitars_platform::gpu::GxmTexture,
+    out: &mut ExtractedFacts,
+) {
+    let shape_word = format!(
+        "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
+        tex.width, tex.height, tex.faces, tex.base_format, tex.texel
+    );
+    let cube = cube_sampler;
+    if !matches!(tex.faces, 1 | 6) || tex.width == 0 || tex.height == 0 {
+        out.fact(
+            base + 22,
+            IneligibleReason::Texture,
+            u64::from(tex.faces),
+            shape_word,
+        );
+        return;
+    }
+    if cube && tex.width != tex.height {
+        out.fact(
+            base + 22,
+            IneligibleReason::Texture,
+            u64::from(tex.width),
+            shape_word,
+        );
+        return;
+    }
+    // Dimension limits: a fact on the stated device,
+    // undecided past the floor where none stands.
+    let past_dimension = if cube {
+        tex.width > device.max_image_dimension_cube || device.max_image_array_layers < 6
+    } else {
+        tex.width > device.max_image_dimension_2d || tex.height > device.max_image_dimension_2d
+    };
+    if past_dimension {
+        out.past_limit(
+            context,
+            base + 22,
+            IneligibleReason::Texture,
+            u64::from(tex.width.max(tex.height)),
+            shape_word.clone(),
+        );
+    }
+    // The retained claim, where the caller states its
+    // store: an unwritten descriptor meeting a retained
+    // colour range at its priced guest span refuses
+    // whole, after the shape and before the address
+    // modes, as the proven shape gate refuses it. A
+    // written descriptor is a recycled allocation's own
+    // bytes and claims nothing; an unwritten one beside
+    // an unstated store, and a descriptor naming the
+    // scene's own target where a self window or
+    // conversion could serve it, stand undecided.
+    let descriptor = Descriptor {
+        width: tex.width,
+        height: tex.height,
+        faces: tex.faces,
+        seam: tex.texel,
+        gamma: tex.gamma,
+        base_format: tex.base_format,
+        min_filter_linear: tex.min_filter_linear,
+        mag_filter_linear: tex.mag_filter_linear,
+        addr_mode_u: tex.addr_mode_u,
+        addr_mode_v: tex.addr_mode_v,
+        lod_min: tex.lod_min,
+        levels: tex.levels,
+        mip_filter: tex.mip_filter,
+        row_bytes: tex.row_bytes,
+        raw_linear: tex
+            .raw
+            .as_ref()
+            .map(|raw| raw.src_levels.iter().all(|level| !level.swizzled)),
+        guest_bytes_unwritten: tex.guest_bytes_unwritten,
+        guest_mips: tex
+            .guest_mips
+            .as_ref()
+            .map(|mips| (mips.levels, mips.bytes)),
+    };
+    let span = guest_span(&descriptor);
+    let overlaps = |addr: u32, bytes: u64| {
+        u64::from(tex.data_addr) < u64::from(addr).saturating_add(bytes)
+            && u64::from(addr) < u64::from(tex.data_addr).saturating_add(span)
+    };
+    if tex.guest_bytes_unwritten {
+        match context.retained_colour {
+            Some(ranges) if ranges.iter().any(|&(addr, bytes)| overlaps(addr, bytes)) => {
+                out.fact(
+                    base + 22,
+                    IneligibleReason::Texture,
+                    u64::from(tex.data_addr),
+                    format!(
+                        "unwritten retained claim addr {:#x} {}x{}",
+                        tex.data_addr, tex.width, tex.height
+                    ),
+                );
+            }
+            Some(_) => {}
+            None => out.undecided_at(base + 22, IneligibleReason::Texture),
+        }
+    }
+    if let Some(target) = scene.target.as_ref() {
+        let target_bytes = u64::from(target.stride_px.max(target.width))
+            .saturating_mul(u64::from(target.height))
+            .saturating_mul(8);
+        if overlaps(target.data_addr, target_bytes) {
+            out.undecided_at(base + 22, IneligibleReason::Texture);
+        }
+    }
+    if tex.addr_mode_u > 7 || tex.addr_mode_v > 7 {
+        out.fact(
+            base + 23,
+            IneligibleReason::SamplerState,
+            u64::from(tex.addr_mode_u.max(tex.addr_mode_v)),
+            format!(
+                "addr modes {} {} format {:#x}",
+                tex.addr_mode_u, tex.addr_mode_v, tex.base_format
+            ),
+        );
+    }
+    // The format gate. The level count the image must
+    // carry: the declared chain where a chain stands,
+    // one level where none does, and the full chain
+    // where an unstated knob could restore it.
+    let full_levels = 32 - tex.width.max(tex.height).max(1).leading_zeros();
+    let declared_levels = if tex.levels > 1 {
+        full_levels.min(tex.levels)
+    } else {
+        1
+    };
+    let (min_levels, max_levels) = match (context.guest_mip_levels, context.generated_mips) {
+        (Some(true), Some(true)) => (declared_levels, declared_levels),
+        (Some(_), Some(false)) => (1, 1),
+        _ => (1, full_levels.max(declared_levels)),
+    };
+    let linear_ask = tex.min_filter_linear
+        || tex.mag_filter_linear
+        || (tex.mip_filter != 0 && declared_levels > 1);
+    // The upload spelling, the RG32F respelling judged
+    // against the stated features where they stand.
+    let base_format = upload_format(tex.texel, tex.gamma);
+    let spellings: &[UploadFormat] = if base_format == UploadFormat::Rg32Float && linear_ask {
+        let rg32 = device.upload_formats[upload_index(UploadFormat::Rg32Float).0].features;
+        let rg16 = device.upload_formats[upload_index(UploadFormat::Rg16Float).0].features;
+        match (rg32, rg16) {
+            (Some(features), _) if features.filter_linear => &[UploadFormat::Rg32Float],
+            (Some(_), Some(features)) if features.usable(true) => &[UploadFormat::Rg16Float],
+            (Some(_), Some(_)) => &[UploadFormat::Rg32Float],
+            _ => &[UploadFormat::Rg32Float, UploadFormat::Rg16Float],
+        }
+    } else {
+        &[base_format]
+    };
+    let layers = if cube { 6 } else { 1 };
+    // A dedup hit stands in front of the format gate: a
+    // descriptor an earlier draw in this scene already
+    // bound could answer from it, so the gate's refusal
+    // is a fact only at the first binding.
+    let dedup_possible = scene
+        .draws
+        .iter()
+        .filter_map(|draw| draw.gxp.as_ref())
+        .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
+        .filter(|bound| {
+            bound.tex.key == tex.key
+                && bound.tex.width == tex.width
+                && bound.tex.height == tex.height
+                && bound.tex.faces == tex.faces
+                && bound.tex.texel == tex.texel
+                && bound.tex.gamma == tex.gamma
+        })
+        .count()
+        > 1;
+    let gate_refusal = |out: &mut ExtractedFacts, word: String| {
+        if dedup_possible {
+            out.undecided_at(base + 22, IneligibleReason::Texture);
+        } else {
+            out.fact(
+                base + 22,
+                IneligibleReason::Texture,
+                u64::from(tex.data_addr),
+                word,
+            );
+        }
+    };
+    for &format in spellings {
+        let (index, name) = upload_index(format);
+        let facts = device.upload_formats[index];
+        // Usable: sampled and transfer-destination; a
+        // linear ask the format cannot filter downgrades
+        // the sampler, never the scene.
+        match facts.features {
+            Some(features) if features.sampled && features.transfer_dst => {}
+            Some(features) => {
+                let linear = linear_ask && features.filter_linear;
+                gate_refusal(out, format!("format {name} not usable linear {linear}"));
+            }
+            None => {
+                out.undecided_at(base + 22, IneligibleReason::Texture);
+            }
+        }
+        // The image answer for the spellings generation
+        // could ask: plain, and with transfer-source
+        // where a generated chain reads it back.
+        let generates = facts
+            .features
+            .is_some_and(|features| features.generates_mips());
+        let guest_chain = context.guest_mip_levels == Some(true)
+            && tex
+                .guest_mips
+                .as_ref()
+                .is_some_and(|mips| mips.levels == declared_levels);
+        let variants: &[Option<UploadImageLimits>] = if cube {
+            if generates && !guest_chain && max_levels > 1 {
+                &[facts.cube_image_limits, facts.generating_cube_image_limits]
+            } else {
+                &[facts.cube_image_limits]
+            }
+        } else if generates && !guest_chain && max_levels > 1 {
+            &[facts.image_limits, facts.generating_image_limits]
+        } else {
+            &[facts.image_limits]
+        };
+        let fits = |limits: UploadImageLimits, levels: u32| {
+            tex.width <= limits.max_width
+                && tex.height <= limits.max_height
+                && levels <= limits.max_levels
+                && layers <= limits.max_layers
+        };
+        let all_fit = variants
+            .iter()
+            .all(|limits| limits.is_some_and(|limits| fits(limits, max_levels)));
+        if !all_fit {
+            // A fact only where no spelling the stated
+            // facts allow fits at the fewest levels the
+            // chain could carry; a fit at those levels
+            // beside a miss at the most stands undecided.
+            let none_fit = variants
+                .iter()
+                .all(|limits| limits.is_none_or(|limits| !fits(limits, min_levels)));
+            let word = format!(
+                "format {name} cannot carry {}x{} layers {layers} levels {declared_levels}",
+                tex.width, tex.height
+            );
+            if none_fit && context.stated() {
+                gate_refusal(out, word);
+            } else {
+                out.undecided_at(base + 22, IneligibleReason::Texture);
+            }
+        }
+    }
 }
 
 /// Whether a colour format stores a single alpha channel
@@ -1280,7 +2188,7 @@ fn alpha_single_candidate(format: u32) -> bool {
 /// decided only where the caller states the chosen depth
 /// format carries one or not.
 fn extract_stencil(
-    context: &ExtractionContext,
+    depth_has_stencil: Option<bool>,
     rank: u32,
     gxp: &GxpRecompile,
     out: &mut ExtractedFacts,
@@ -1288,7 +2196,7 @@ fn extract_stencil(
     if stencil_is_default(&gxp.stencil, gxp.two_sided) {
         return;
     }
-    match context.depth_has_stencil {
+    match depth_has_stencil {
         Some(true) => {}
         Some(false) => out.fact(
             rank,

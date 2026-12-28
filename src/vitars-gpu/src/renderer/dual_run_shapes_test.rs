@@ -42,7 +42,15 @@ struct Shape {
     extracted: ExtractedFacts,
 }
 
+/// The proven device's answers stated whole at the
+/// extraction entry, as its planner reads them: limits,
+/// framebuffer counts, and per-format features, sample
+/// counts and image answers for the colour kinds, depth
+/// candidates and upload formats extraction names.
 fn extraction_device(device: &Device) -> ExtractionDevice {
+    use super::super::facts::{
+        ColourFormatFacts, DepthFormatFacts, FormatFacts, UploadFormatFacts, UploadImageLimits,
+    };
     let limits = device.limits();
     let counts = |flags: ash::vk::SampleCountFlags| {
         let mut mask = 0;
@@ -57,6 +65,102 @@ fn extraction_device(device: &Device) -> ExtractionDevice {
         }
         mask
     };
+    let features = |format: ash::vk::Format| {
+        let flags = device.format_features(format);
+        Some(FormatFacts {
+            sampled: flags.contains(ash::vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            colour_attachment: flags.contains(ash::vk::FormatFeatureFlags::COLOR_ATTACHMENT),
+            colour_blend: flags.contains(ash::vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND),
+            depth_stencil_attachment: flags
+                .contains(ash::vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT),
+            transfer_src: flags.contains(ash::vk::FormatFeatureFlags::TRANSFER_SRC),
+            transfer_dst: flags.contains(ash::vk::FormatFeatureFlags::TRANSFER_DST),
+            filter_linear: flags.contains(ash::vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+            blit_src: flags.contains(ash::vk::FormatFeatureFlags::BLIT_SRC),
+            blit_dst: flags.contains(ash::vk::FormatFeatureFlags::BLIT_DST),
+        })
+    };
+    let usage_counts = |format: ash::vk::Format, usage: ash::vk::ImageUsageFlags| {
+        device.image_sample_counts(format, usage).map(counts)
+    };
+    let colour_formats = [
+        ash::vk::Format::R8G8B8A8_UNORM,
+        ash::vk::Format::R8G8B8A8_SRGB,
+        ash::vk::Format::R16G16B16A16_SFLOAT,
+        ash::vk::Format::R32G32_UINT,
+    ]
+    .map(|format| ColourFormatFacts {
+        features: features(format),
+        attachment_counts: usage_counts(format, ash::vk::ImageUsageFlags::COLOR_ATTACHMENT),
+        sampled_counts: usage_counts(format, ash::vk::ImageUsageFlags::SAMPLED),
+        dest_input_offered: Some(
+            device
+                .image_format_properties(
+                    format,
+                    ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | ash::vk::ImageUsageFlags::INPUT_ATTACHMENT
+                        | ash::vk::ImageUsageFlags::TRANSFER_SRC
+                        | ash::vk::ImageUsageFlags::TRANSFER_DST
+                        | ash::vk::ImageUsageFlags::SAMPLED,
+                    ash::vk::ImageCreateFlags::empty(),
+                )
+                .is_some(),
+        ),
+    });
+    let depth_formats = [
+        ash::vk::Format::D32_SFLOAT_S8_UINT,
+        ash::vk::Format::D24_UNORM_S8_UINT,
+        ash::vk::Format::D32_SFLOAT,
+        ash::vk::Format::D16_UNORM,
+    ]
+    .map(|format| DepthFormatFacts {
+        features: features(format),
+        attachment_counts: usage_counts(format, ash::vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+        transfer_counts: usage_counts(
+            format,
+            ash::vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | ash::vk::ImageUsageFlags::TRANSFER_SRC
+                | ash::vk::ImageUsageFlags::TRANSFER_DST,
+        ),
+    });
+    let upload_limits = |format: ash::vk::Format, cube: bool, generating: bool| {
+        device
+            .image_format_properties(
+                format,
+                ash::vk::ImageUsageFlags::SAMPLED
+                    | ash::vk::ImageUsageFlags::TRANSFER_DST
+                    | if generating {
+                        ash::vk::ImageUsageFlags::TRANSFER_SRC
+                    } else {
+                        ash::vk::ImageUsageFlags::empty()
+                    },
+                if cube {
+                    ash::vk::ImageCreateFlags::CUBE_COMPATIBLE
+                } else {
+                    ash::vk::ImageCreateFlags::empty()
+                },
+            )
+            .map(|properties| UploadImageLimits {
+                max_width: properties.max_extent.width,
+                max_height: properties.max_extent.height,
+                max_levels: properties.max_mip_levels,
+                max_layers: properties.max_array_layers,
+            })
+    };
+    let upload_formats = [
+        ash::vk::Format::R8G8B8A8_UNORM,
+        ash::vk::Format::R8G8B8A8_SRGB,
+        ash::vk::Format::R16G16B16A16_SFLOAT,
+        ash::vk::Format::R32G32_SFLOAT,
+        ash::vk::Format::R16G16_SFLOAT,
+    ]
+    .map(|format| UploadFormatFacts {
+        features: features(format),
+        image_limits: upload_limits(format, false, false),
+        cube_image_limits: upload_limits(format, true, false),
+        generating_image_limits: upload_limits(format, false, true),
+        generating_cube_image_limits: upload_limits(format, true, true),
+    });
     ExtractionDevice {
         max_target_width: limits
             .max_image_dimension2_d
@@ -66,8 +170,13 @@ fn extraction_device(device: &Device) -> ExtractionDevice {
             .max_image_dimension2_d
             .min(limits.max_framebuffer_height)
             .min(limits.max_viewport_dimensions[1]),
+        max_image_dimension_2d: limits.max_image_dimension2_d,
+        max_image_dimension_cube: limits.max_image_dimension_cube,
+        max_image_array_layers: limits.max_image_array_layers,
         max_bound_descriptor_sets: limits.max_bound_descriptor_sets,
         max_vertex_input_attributes: limits.max_vertex_input_attributes,
+        max_vertex_input_binding_stride: limits.max_vertex_input_binding_stride,
+        max_vertex_input_attribute_offset: limits.max_vertex_input_attribute_offset,
         max_per_stage_samplers: limits.max_per_stage_descriptor_samplers,
         max_per_stage_sampled_images: limits.max_per_stage_descriptor_sampled_images,
         max_set_samplers: limits.max_descriptor_set_samplers,
@@ -75,24 +184,89 @@ fn extraction_device(device: &Device) -> ExtractionDevice {
         max_per_stage_uniform_buffers: limits.max_per_stage_descriptor_uniform_buffers,
         max_set_uniform_buffers: limits.max_descriptor_set_uniform_buffers,
         max_uniform_buffer_range: limits.max_uniform_buffer_range,
+        max_per_stage_storage_buffers: limits.max_per_stage_descriptor_storage_buffers,
+        max_set_storage_buffers: limits.max_descriptor_set_storage_buffers,
+        max_per_stage_input_attachments: limits.max_per_stage_descriptor_input_attachments,
+        max_set_input_attachments: limits.max_descriptor_set_input_attachments,
         framebuffer_colour_counts: counts(limits.framebuffer_color_sample_counts),
         framebuffer_depth_counts: counts(limits.framebuffer_depth_sample_counts),
         framebuffer_stencil_counts: counts(limits.framebuffer_stencil_sample_counts),
         shader_float16: Some(device.shader_float16()),
         dual_source_blend: Some(device.dual_src_blend()),
         sample_rate_shading: Some(device.sample_rate_shading()),
+        colour_formats,
+        depth_formats,
+        upload_formats,
     }
 }
 
 fn shape(name: String, scene: RenderScene, device: &Device) -> Shape {
+    // The single-scene entry stated whole, matching the
+    // proven run beside it: a fresh renderer (empty
+    // caches, no retained colour or depth), a clear
+    // start loading nothing, no depth sample retained,
+    // and the knobs the proven planner reads.
+    let zls_on = vitars_platform::knobs::var("VITARS_GXM_ZLS")
+        .map(|value| value.trim() != "0")
+        .unwrap_or(true);
+    let extent = scene
+        .target
+        .as_ref()
+        .map(|target| (target.width, target.height))
+        .or(scene.depth_extent)
+        .unwrap_or((0, 0));
+    let handoff = super::super::facts::DepthHandoffFacts {
+        store: zls_on
+            && scene.depth_addr != 0
+            && !scene.draws.is_empty()
+            && scene.zls_control & 0x4 != 0,
+        load_served: false,
+        sample_store: false,
+        load_mismatch: false,
+        load_addr: scene.depth_load_addr,
+        load_width: extent.0,
+        load_height: extent.1,
+        samples: 1,
+        transfer_ok: None,
+        msaa_transfer_ok: None,
+    };
+    let retained: [(u32, u64); 0] = [];
     let context = ExtractionContext {
         msaa_mode: vitars_platform::knobs::msaa_mode(),
         diagnostic_knob: diagnostic_knob_set(),
         single_scene: true,
         depth_has_stencil: None,
         device: Some(extraction_device(device)),
-        depth_handoff: None,
-        retained_colour: None,
+        depth_handoff: Some(handoff),
+        retained_colour: Some(&retained),
+        colour_loads: Some(false),
+        self_window_possible: Some(scene.target.as_ref().is_some_and(|target| {
+            scene.draws.iter().any(|draw| {
+                draw.gxp.as_ref().is_some_and(|gxp| {
+                    gxp.textures
+                        .iter()
+                        .chain(gxp.vertex_textures.iter())
+                        .any(|bound| bound.tex.data_addr == target.data_addr)
+                })
+            })
+        })),
+        retain_depth_sample: Some(false),
+        zls_on: Some(zls_on),
+        dest_input_enabled: Some(!vitars_platform::knobs::flag("VITARS_GXM_NO_INPUT_DEST")),
+        resources: Some(super::super::facts::ResourceState::default()),
+        retain_colour: Some(false),
+        guest_mip_levels: Some(
+            vitars_platform::knobs::var("VITARS_GXP_MIPS_GUEST_LEVELS")
+                .ok()
+                .as_deref()
+                != Some("0"),
+        ),
+        generated_mips: Some(
+            vitars_platform::knobs::var("VITARS_GXP_MIPS")
+                .ok()
+                .as_deref()
+                != Some("0"),
+        ),
     };
     let extracted = extract(&scene, &context);
     Shape {
@@ -454,10 +628,12 @@ fn verdict_matrix_agrees_where_extraction_decides() {
         117
     );
     // The undecided tally extraction honestly carries:
-    // the two eligible shapes, whose resource limit
-    // remainder (cache and format features) no stated
-    // context prices, pinned so a slice closing it moves
-    // this count in the open.
+    // none. The entry states the proven device whole -
+    // limits, format features and image answers, a fresh
+    // renderer's cache occupancy and retained stores,
+    // and the single-scene start - so the eligible
+    // shapes decide beside the refusing ones, pinned so
+    // a shape reopening moves this count in the open.
     assert_eq!(
         report.undecided().len(),
         EXPECTED_UNDECIDED,
@@ -480,11 +656,10 @@ const EXPECTED_PRECEDENCE_DIFFERENCES: &[(
 )] = &[];
 
 /// Undecided shapes in the measured matrix, pinned with
-/// the difference above: the two eligible shapes alone,
-/// whose resource limit remainder extraction leaves to
-/// the cache and format features no context states.
-/// Every refusing shape's family extraction decides.
-const EXPECTED_UNDECIDED: usize = 2;
+/// the difference above: none, where the entry states
+/// the proven device and the single-scene start whole.
+/// Every shape's family extraction decides.
+const EXPECTED_UNDECIDED: usize = 0;
 
 #[test]
 fn multi_draw_verdicts_name_the_first_refusing_draw() {
