@@ -35,7 +35,7 @@ use super::super::retained::{ColourKey, DepthKey};
 use super::super::state::{
     DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
 };
-use super::super::texture::SamplerState;
+use super::super::texture::{RetainedSpelling, SamplerState, retained_spelling};
 use super::super::vertex::{FetchFormat, FetchKind};
 use super::guest_surface::{GuestImage, ImageShape};
 use super::{PlanRefusal, Recorder, RecorderError};
@@ -74,7 +74,12 @@ pub struct GuestTextureCrop {
 /// no captured texels; where the overlay's zero grace
 /// completes a partial window, or covers the descriptor
 /// whole, the texels stand as its transparent-zero base,
-/// uploaded first under the crops.
+/// uploaded first under the crops. A descriptor in
+/// another base format at the surface's texel width
+/// reads those reconstructed bytes converted: its
+/// packed lanes decode per texel before any draw
+/// samples the image, where the four-byte siblings
+/// route their lanes through the view alone.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestTexturePlan {
     pub width: u32,
@@ -83,11 +88,11 @@ pub struct GuestTexturePlan {
     pub sampler: SamplerState,
     pub source: Option<ColourKey>,
     pub crops: Vec<GuestTextureCrop>,
-    /// The four-lane channel selector a retained source
-    /// samples through, zero for the plain spelling; an
-    /// uploaded texture's texels already stand decoded
-    /// through it, so it spells nothing there.
-    pub swizzle: u32,
+    /// How the retained bytes spell the descriptor,
+    /// where a retained serving stands; `None` for an
+    /// upload, whose texels already stand decoded
+    /// through the descriptor whole.
+    pub retained: Option<RetainedSpelling>,
 }
 
 impl GuestTexturePlan {
@@ -503,7 +508,27 @@ pub fn judge_guest_plan(
                         || texture.texels.iter().any(|&byte| byte != 0)))
                 || (texture.source.is_some() && !texture.crops.is_empty())
                 || texture.crops.len() > MAX_TEXTURE_CROPS
-                || texture.swizzle > 3
+                // The retained spelling stands normalised
+                // as the texture judgement spells it: a
+                // routed selector names one of the four
+                // routings, and a conversion names a
+                // packed spelling over reconstructed
+                // bytes, never an exact source bound in
+                // place.
+                || match texture.retained {
+                    None => false,
+                    Some(RetainedSpelling::Routed(selector)) => selector > 3,
+                    Some(
+                        spelling @ RetainedSpelling::Convert {
+                            base_format,
+                            selector,
+                        },
+                    ) => {
+                        retained_spelling(base_format, selector << 12) != Some(spelling)
+                            || texture.source.is_some()
+                            || (texture.crops.is_empty() && texture.texels.is_empty())
+                    }
+                }
                 || texture.source.is_some_and(|key| {
                     key.format != 0
                         || key.gamma

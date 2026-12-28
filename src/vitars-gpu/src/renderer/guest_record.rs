@@ -36,7 +36,11 @@
 //! prerender half: its tight rows copy from the retained
 //! image into the packed window block over the stale
 //! captured bytes, in record order, before any draw
-//! reads the block. A named depth writeback's plane
+//! reads the block. A texture in a packed base format
+//! over retained surfaces copies its overlay into a raw
+//! image and decodes it whole in the prerender half, so
+//! the draw samples the descriptor's texels and never
+//! the stale captured bytes. A named depth writeback's plane
 //! copies queue after the pass in the same submission
 //! (`guest_depth_record`), harvesting at the finish.
 //!
@@ -61,7 +65,7 @@ use ash::vk;
 use super::super::input::{PassSpelling, reader_barrier};
 use super::super::msaa::sample_flag_word;
 use super::super::shader::{BindingShape, DescriptorKind, Stage, guest_bindings};
-use super::super::texture::AddressMode;
+use super::super::texture::{AddressMode, RetainedSpelling};
 use super::super::vertex::FetchFormat;
 use super::super::guest_depth::GuestDepthWriteback;
 use super::guest_pass::{
@@ -70,6 +74,7 @@ use super::guest_pass::{
     vertex_format,
 };
 use super::guest_surface::GuestAttachments;
+use super::guest_surface_aux::{AuxDraw, AuxKind};
 use super::{PlanRefusal, Recorder, RecorderError, colour_range};
 
 /// One cached guest pipeline with the set layouts it was
@@ -198,8 +203,25 @@ struct GuestTextureObjects {
     /// this scene's alone; the surface's own view
     /// stands untouched beside it.
     owned_view: Option<vk::ImageView>,
+    /// The packed-format conversion standing over the
+    /// owned image: the raw image the overlay copies
+    /// land in, and the auxiliary draw decoding it
+    /// into the owned image before any draw samples
+    /// it. `None` where the texture uploads, binds or
+    /// routes whole.
+    convert: Option<GuestTextureConvert>,
     view: vk::ImageView,
     sampler: vk::Sampler,
+}
+
+/// One packed-format conversion's per-scene objects:
+/// the raw reconstructed image and the draw decoding
+/// it. Both die after the fence with the texture.
+struct GuestTextureConvert {
+    raw_image: vk::Image,
+    raw_memory: vk::DeviceMemory,
+    raw_view: vk::ImageView,
+    draw: AuxDraw,
 }
 
 /// One guest submission standing whole and not yet
@@ -601,7 +623,96 @@ impl Recorder {
         }
     }
 
-    fn guest_texture(&mut self, plan: &GuestTexturePlan) -> Result<GuestTextureObjects, RecorderError> {
+    /// One texture image whole - created, bound and
+    /// viewed, routed where a selector stands - or
+    /// nothing standing where any step fails.
+    fn guest_texture_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        usage: vk::ImageUsageFlags,
+        components: Option<vk::ComponentMapping>,
+    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), RecorderError> {
+        let image = unsafe {
+            self.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(super::FORMAT)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+        }?;
+        let built = (|| -> Result<(vk::DeviceMemory, vk::ImageView), RecorderError> {
+            let memory = self.allocate(
+                unsafe { self.device.get_image_memory_requirements(image) },
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?;
+            let bound = (|| -> Result<vk::ImageView, RecorderError> {
+                unsafe { self.device.bind_image_memory(image, memory, 0) }?;
+                let mut view_info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(super::FORMAT)
+                    .subresource_range(colour_range());
+                if let Some(components) = components {
+                    view_info = view_info.components(components);
+                }
+                Ok(unsafe { self.device.create_image_view(&view_info, None) }?)
+            })();
+            match bound {
+                Ok(view) => Ok((memory, view)),
+                Err(why) => {
+                    unsafe { self.device.free_memory(memory, None) };
+                    Err(why)
+                }
+            }
+        })();
+        match built {
+            Ok((memory, view)) => Ok((image, memory, view)),
+            Err(why) => {
+                unsafe { self.device.destroy_image(image, None) };
+                Err(why)
+            }
+        }
+    }
+
+    fn destroy_texture_image(
+        &self,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        view: vk::ImageView,
+    ) {
+        unsafe {
+            self.device.destroy_image_view(view, None);
+            self.device.destroy_image(image, None);
+            self.device.free_memory(memory, None);
+        }
+    }
+
+    fn guest_texture(
+        &mut self,
+        pool: vk::DescriptorPool,
+        plan: &GuestTexturePlan,
+    ) -> Result<GuestTextureObjects, RecorderError> {
+        // The selector a routed spelling names, zero
+        // where the descriptor uploads or converts: an
+        // upload's texels stand decoded through it
+        // already, and the conversion shader routes its
+        // own lanes.
+        let selector = match plan.retained {
+            Some(RetainedSpelling::Routed(selector)) => selector,
+            _ => 0,
+        };
         // An exact retained source binds its own image:
         // no upload stands, and the captured texels are
         // stale. A source that no longer stands refuses
@@ -614,7 +725,7 @@ impl Recorder {
             // components whole, as the decode routes its
             // lanes: the surface texels stand, only the
             // sample's lanes move.
-            let (view, owned_view) = match Self::routed_components(plan.swizzle) {
+            let (view, owned_view) = match Self::routed_components(selector) {
                 None => (view, None),
                 Some(components) => {
                     let routed = unsafe {
@@ -644,6 +755,7 @@ impl Recorder {
                 owned: None,
                 crops: Vec::new(),
                 owned_view,
+                convert: None,
                 view,
                 sampler,
             });
@@ -652,9 +764,13 @@ impl Recorder {
         // and copies its overlay rectangles out of the
         // retained sources at record; texels stage where
         // they stand, an upload whole or the zero base
-        // under partial crops. Every crop source resolves
-        // before anything is created, so a surface that
-        // no longer stands refuses whole.
+        // under partial crops. A packed spelling copies
+        // into a raw image instead and decodes it into
+        // the owned image, so the owned image attaches
+        // where an upload's receives transfers. Every
+        // crop source resolves before anything is
+        // created, so a surface that no longer stands
+        // refuses whole.
         let mut crops = Vec::with_capacity(plan.crops.len());
         for crop in &plan.crops {
             let (image, _, _) = self
@@ -665,92 +781,99 @@ impl Recorder {
         let staging = if plan.texels.is_empty() {
             None
         } else {
-            let staging = self.take_host_buffer(
-                plan.texels.len() as u64,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-            )?;
+            let staging = self
+                .take_host_buffer(plan.texels.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
             if let Err(why) = self.write_host(staging.memory, &plan.texels) {
                 self.release_host_buffer(staging);
                 return Err(why);
             }
             Some(staging)
         };
-        let image = unsafe {
-            self.device.create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(super::FORMAT)
-                    .extent(vk::Extent3D {
-                        width: plan.width,
-                        height: plan.height,
-                        depth: 1,
-                    })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
-                    .initial_layout(vk::ImageLayout::UNDEFINED),
-                None,
-            )
-        };
-        let image = match image {
-            Ok(image) => image,
-            Err(why) => {
-                if let Some(staging) = staging {
-                    self.release_host_buffer(staging);
-                }
-                return Err(why.into());
-            }
-        };
-        // Every failure past the image's creation
-        // destroys what stands: a sampler, view, bind or
-        // allocation failure leaks neither the image nor
-        // its staging buffer.
+        // Every failure past here destroys what stands:
+        // a sampler, image, view, bind, allocation or
+        // auxiliary failure leaks neither image nor the
+        // staging buffer.
         let built = (|| -> Result<GuestTextureObjects, RecorderError> {
-            let image_memory = match self.allocate(
-                unsafe { self.device.get_image_memory_requirements(image) },
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            let sampler = self.guest_sampler(plan.sampler)?;
+            let convert_spelling = match plan.retained {
+                Some(RetainedSpelling::Convert {
+                    base_format,
+                    selector,
+                }) => Some((base_format, selector)),
+                _ => None,
+            };
+            let owned_usage = vk::ImageUsageFlags::SAMPLED
+                | if convert_spelling.is_some() {
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                } else {
+                    vk::ImageUsageFlags::TRANSFER_DST
+                };
+            let (image, image_memory, view) = match self.guest_texture_image(
+                plan.width,
+                plan.height,
+                owned_usage,
+                Self::routed_components(selector),
             ) {
-                Ok(memory) => memory,
+                Ok(owned) => owned,
                 Err(why) => {
-                    unsafe { self.device.destroy_image(image, None) };
+                    unsafe { self.device.destroy_sampler(sampler, None) };
                     return Err(why);
                 }
             };
-            let bound = (|| -> Result<GuestTextureObjects, RecorderError> {
-                unsafe { self.device.bind_image_memory(image, image_memory, 0) }?;
-                let mut view_info = vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(super::FORMAT)
-                    .subresource_range(colour_range());
-                if let Some(components) = Self::routed_components(plan.swizzle) {
-                    view_info = view_info.components(components);
-                }
-                let view = unsafe { self.device.create_image_view(&view_info, None) }?;
-                let sampler = match self.guest_sampler(plan.sampler) {
-                    Ok(sampler) => sampler,
-                    Err(why) => {
-                        unsafe { self.device.destroy_image_view(view, None) };
-                        return Err(why);
+            let convert = match convert_spelling {
+                None => None,
+                Some((base_format, selector)) => {
+                    let built = (|| -> Result<GuestTextureConvert, RecorderError> {
+                        let (raw_image, raw_memory, raw_view) = self.guest_texture_image(
+                            plan.width,
+                            plan.height,
+                            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                            None,
+                        )?;
+                        let draw = match self.prepare_aux(
+                            pool,
+                            AuxKind::Convert {
+                                base_format,
+                                selector,
+                            },
+                            1,
+                            false,
+                            raw_view,
+                            view,
+                            plan.width,
+                            plan.height,
+                        ) {
+                            Ok(draw) => draw,
+                            Err(why) => {
+                                self.destroy_texture_image(raw_image, raw_memory, raw_view);
+                                return Err(why);
+                            }
+                        };
+                        Ok(GuestTextureConvert {
+                            raw_image,
+                            raw_memory,
+                            raw_view,
+                            draw,
+                        })
+                    })();
+                    match built {
+                        Ok(convert) => Some(convert),
+                        Err(why) => {
+                            self.destroy_texture_image(image, image_memory, view);
+                            unsafe { self.device.destroy_sampler(sampler, None) };
+                            return Err(why);
+                        }
                     }
-                };
-                Ok(GuestTextureObjects {
-                    owned: Some((image, image_memory, view, None)),
-                    crops,
-                    owned_view: None,
-                    view,
-                    sampler,
-                })
-            })();
-            if bound.is_err() {
-                unsafe {
-                    self.device.destroy_image(image, None);
-                    self.device.free_memory(image_memory, None);
                 }
-            }
-            bound
+            };
+            Ok(GuestTextureObjects {
+                owned: Some((image, image_memory, view, None)),
+                crops,
+                owned_view: None,
+                convert,
+                view,
+                sampler,
+            })
         })();
         match built {
             Ok(mut texture) => {
@@ -768,16 +891,48 @@ impl Recorder {
         }
     }
 
+    /// Record one packed-format conversion in the
+    /// prerender half: the raw reconstruction stands
+    /// shader-read where its copies left it, the
+    /// auxiliary pass decodes it whole into the owned
+    /// image, and the owned image returns to the
+    /// shader-read layout the draw binds it in.
+    fn record_guest_convert(&self, image: vk::Image, convert: &GuestTextureConvert) {
+        self.record_aux(self.prerender, &convert.draw);
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(colour_range())
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+            );
+        }
+    }
+
     fn destroy_guest_texture(&mut self, texture: GuestTextureObjects) {
         unsafe {
             self.device.destroy_sampler(texture.sampler, None);
             if let Some(view) = texture.owned_view {
                 self.device.destroy_image_view(view, None);
             }
+            if let Some(convert) = texture.convert {
+                self.device
+                    .destroy_framebuffer(convert.draw.framebuffer, None);
+                self.destroy_texture_image(convert.raw_image, convert.raw_memory, convert.raw_view);
+            }
             if let Some((image, image_memory, view, staging)) = texture.owned {
-                self.device.destroy_image_view(view, None);
-                self.device.destroy_image(image, None);
-                self.device.free_memory(image_memory, None);
+                self.destroy_texture_image(image, image_memory, view);
                 if let Some(staging) = staging {
                     self.release_host_buffer(staging);
                 }
@@ -1001,6 +1156,14 @@ impl Recorder {
             .map(|draw| draw.fragment_textures.len() + draw.vertex_textures.len())
             .max()
             .unwrap_or(0) as u32;
+        // One auxiliary set a packed-format conversion,
+        // beside the draws' own sets whole.
+        let conversions = plan
+            .draws
+            .iter()
+            .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
+            .filter(|texture| matches!(texture.retained, Some(RetainedSpelling::Convert { .. })))
+            .count() as u32;
         let mut pool_sizes = vec![
             vk::DescriptorPoolSize {
                 // Three SA and clip blocks, and a uniform
@@ -1014,7 +1177,7 @@ impl Recorder {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (draws * (pairs + 1)).max(1),
+                descriptor_count: (draws * (pairs + 1) + conversions).max(1),
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -1030,7 +1193,7 @@ impl Recorder {
         let pool = unsafe {
             self.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets((draws * 4).max(1))
+                    .max_sets((draws * 4 + conversions).max(1))
                     .pool_sizes(&pool_sizes),
                 None,
             )
@@ -1480,7 +1643,7 @@ impl Recorder {
             .enumerate()
         {
             let pair = pair as u32;
-            let objects = match self.guest_texture(plan) {
+            let objects = match self.guest_texture(pool, plan) {
                 Ok(objects) => objects,
                 Err(why) => {
                     for built in textures {
@@ -2013,6 +2176,14 @@ impl Recorder {
                         let Some((image, _, _, ref staging)) = texture.owned else {
                             continue;
                         };
+                        // The reconstruction lands in the
+                        // raw image where a packed spelling
+                        // converts it, and in the owned
+                        // image itself otherwise.
+                        let copy_image = texture
+                            .convert
+                            .as_ref()
+                            .map_or(image, |convert| convert.raw_image);
                         if !texture.crops.is_empty() {
                             // The window copies its overlay
                             // rectangles out of their retained
@@ -2059,7 +2230,7 @@ impl Recorder {
                             }
                             transitions.push(
                                 colour_barrier(
-                                    image,
+                                    copy_image,
                                     vk::ImageLayout::UNDEFINED,
                                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                 )
@@ -2090,7 +2261,7 @@ impl Recorder {
                                 self.device.cmd_copy_buffer_to_image(
                                     self.prerender,
                                     staging.buffer,
-                                    image,
+                                    copy_image,
                                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                     &[vk::BufferImageCopy::default()
                                         .image_subresource(layers)
@@ -2124,7 +2295,7 @@ impl Recorder {
                                         &[],
                                         &[],
                                         &[colour_barrier(
-                                            image,
+                                            copy_image,
                                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                         )
@@ -2138,7 +2309,7 @@ impl Recorder {
                                     self.prerender,
                                     source,
                                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                                    image,
+                                    copy_image,
                                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                     &[vk::ImageCopy::default()
                                         .src_subresource(layers)
@@ -2162,7 +2333,7 @@ impl Recorder {
                             }
                             let mut restores: Vec<vk::ImageMemoryBarrier> = vec![
                                 colour_barrier(
-                                    image,
+                                    copy_image,
                                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 )
@@ -2194,6 +2365,10 @@ impl Recorder {
                                 &restores,
                             );
                             self.scene.note_prerender_op()?;
+                            if let Some(convert) = &texture.convert {
+                                self.record_guest_convert(image, convert);
+                                self.scene.note_prerender_op()?;
+                            }
                             continue;
                         }
                         let Some(staging) = staging else {
@@ -2208,7 +2383,7 @@ impl Recorder {
                             &[],
                             &[],
                             &[colour_barrier(
-                                image,
+                                copy_image,
                                 vk::ImageLayout::UNDEFINED,
                                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             )
@@ -2217,7 +2392,7 @@ impl Recorder {
                         self.device.cmd_copy_buffer_to_image(
                             self.prerender,
                             staging,
-                            image,
+                            copy_image,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             &[vk::BufferImageCopy::default()
                                 .image_subresource(vk::ImageSubresourceLayers {
@@ -2241,7 +2416,7 @@ impl Recorder {
                             &[],
                             &[],
                             &[colour_barrier(
-                                image,
+                                copy_image,
                                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             )
@@ -2249,6 +2424,10 @@ impl Recorder {
                             .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                         );
                         self.scene.note_prerender_op()?;
+                        if let Some(convert) = &texture.convert {
+                            self.record_guest_convert(image, convert);
+                            self.scene.note_prerender_op()?;
+                        }
                     }
                 }
                 // The seed: the retained picture samples

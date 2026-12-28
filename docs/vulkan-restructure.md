@@ -2524,3 +2524,43 @@ added or deleted, the judgement staying in `guest.rs`
 beside the exact and window servings it completes.
 Swap gate: 0 pass, 8 partial, 2 blocked. Speed gain
 zero on a phone until it runs there, download no.
+
+Another base format over a retained surface landed
+next, behind the same knob, at the surface's own
+texel width. A descriptor whose texel stands four
+bytes wide reads the retained bytes whole: the
+four-byte spellings (0x0c and its 0x14/0x16
+siblings) bind or copy the texels with the selector
+routing the view's components, and the packed
+spellings - U2U10U10U10, U16U16, X8U24 and U32 -
+copy the overlay reconstruction into a raw image
+and decode it per texel in an auxiliary pass in the
+prerender half, exact, window, overlay,
+differing-pitch and zero-grace shapes alike, the
+selector normalised as each format's routing reads
+it. The selector now stands in the descriptor's
+selector bits as the capture carries it; the routed
+serving before read it unshifted, so a real
+selector refused inexact while the proven chain
+drew, and the swizzle test spells it shifted now.
+A descriptor at another texel width - one, two,
+three or eight bytes over the four-byte surface -
+a half-seam spelling, gamma and a mip chain still
+refuse whole named, as do a retained depth plane,
+mixed plane injection and self-window servings.
+Pixel-exact on lavapipe against the proven chain
+for every packed spelling at its routing selectors
+over an exact surface, a U16U16 window, a U32
+overlay of two surfaces and a U16U16 grace row
+decoding zero bytes opaque, where the refounded
+chain refused inexact before this slice while the
+proven chain drew. Full vitars-gpu suite 844
+passed, 87 ignored; Clippy vitars-gpu --all-targets
+clean with -D warnings, workspace Clippy blocked
+locally by the Dynarmic pin and Boost setup.
+Organisation: no file added or deleted, the spelling
+judgement and conversion shader staying in
+`texture.rs` beside the format table, the pass in
+the auxiliary spellings beside seed and expansion.
+Swap gate: 0 pass, 8 partial, 2 blocked. Speed gain
+zero on a phone until it runs there, download no.

@@ -1039,21 +1039,17 @@ fn a_swizzled_texture_samples_the_retained_surface_routed() {
     let clear = [0.0, 0.0, 0.0, 1.0];
 
     // Each four-lane selector over an exact retained
-    // surface: the sample's lanes route whole as the
-    // guest decode routes them, and the stale captured
-    // bytes never paint. The proven chain binds the
-    // surface plain here and returns the unrouted
-    // colour, so the routed values stand asserted
-    // explicit instead of against its bytes.
-    for (swizzle, routed) in [
+    // surface, spelled in the descriptor's selector
+    // bits as the capture carries it: the sample's
+    // lanes route whole as the guest decode routes
+    // them, pixel-exact against the proven chain, and
+    // the stale captured bytes never paint.
+    for (selector, routed) in [
         (1, [191, 128, 64, 255]),
         (2, [255, 191, 128, 64]),
         (3, [128, 191, 255, 64]),
     ] {
-        let writer = at_addr(
-            scene(vec![eligible(draw([0.25, 0.5, 0.75, 1.0]))]),
-            0x4000,
-        );
+        let writer = at_addr(scene(vec![eligible(draw([0.25, 0.5, 0.75, 1.0]))]), 0x4000);
         let mut sample = eligible(textured_draw(2, 0.25, 0.75));
         {
             let tex =
@@ -1064,19 +1060,19 @@ fn a_swizzled_texture_samples_the_retained_surface_routed() {
             tex.height = 4;
             tex.row_bytes = 32;
             tex.base_format = 0x0c;
-            tex.swizzle = swizzle;
+            tex.swizzle = selector << 12;
             tex.guest_bytes_unwritten = true;
             tex.rgba = Texels::ready([0, 255, 0, 255].repeat(32));
         }
         let chain = vec![writer, at_addr(scene(vec![sample]), 0x8000)];
-        let _proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
-        let ours = guest.execute_chain(&chain, clear, 64).expect("swizzle chain");
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .expect("swizzle chain");
+        assert_same_targets(&ours, &proven, "selector routed");
         assert!(
-            ours[1]
-                .rgba
-                .chunks_exact(4)
-                .all(|texel| texel == routed),
-            "swizzle {swizzle} routed exact"
+            ours[1].rgba.chunks_exact(4).all(|texel| texel == routed),
+            "selector {selector} routed exact"
         );
     }
 }
@@ -1353,6 +1349,217 @@ fn a_descriptor_one_row_past_the_retained_surface_samples_zero() {
         format!("{refused:?}").contains("texture meets a retained surface inexactly"),
         "the refusal names the inexact meeting: {refused:?}"
     );
+}
+
+#[test]
+fn another_base_format_over_the_retained_surface_converts() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // One exact descriptor over the retained surface in
+    // each four-byte base format the byte seam spells,
+    // at the selectors that route it differently: the
+    // retained bytes decode as the descriptor declares,
+    // pixel-exact against the proven chain, and the
+    // stale captured bytes never paint. The writer's
+    // lanes stand distinct so a routing or a packed
+    // lane landing wrong names itself in the texel.
+    let reader = |base: u32, selector: u32| {
+        let mut sample = eligible(textured_draw(2, 0.0625, 0.0625));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = base;
+        tex.swizzle = selector << 12;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(32));
+        at_addr(scene(vec![sample]), 0x8000)
+    };
+    // Writer bytes [64, 128, 191, 128] a texel.
+    let writer = || at_addr(scene(vec![eligible(draw([0.25, 0.5, 0.75, 0.5]))]), 0x4000);
+    for (base, selector, want) in [
+        // The four-byte siblings route their lanes as
+        // the plain spelling does.
+        (0x14, 1, [191, 128, 64, 128]),
+        (0x16, 2, [128, 191, 128, 64]),
+        // U2U10U10U10: packed lanes under a 2-bit alpha.
+        (0x0e, 0, [16, 247, 3, 170]),
+        (0x0e, 1, [3, 247, 16, 170]),
+        // X8U24: the stencil byte over the depth lane.
+        (0x15, 0, [128, 191, 0, 255]),
+        (0x15, 1, [191, 128, 0, 255]),
+        // U32: one lane under its selector routing.
+        (0x17, 0, [128, 0, 0, 255]),
+        (0x17, 7, [255, 255, 255, 128]),
+    ] {
+        let chain = vec![writer(), reader(base, selector)];
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("base {base:#x} selector {selector}: {why:?}"));
+        assert_same_targets(&ours, &proven, "converted exact");
+        assert!(
+            ours[1].rgba.chunks_exact(4).all(|texel| texel == want),
+            "base {base:#x} selector {selector} decodes exact"
+        );
+    }
+    // U16U16 over writer bytes [0, 128, 255, 64]: the
+    // two 16-bit lanes quantise to 128 and 65, routed
+    // by the two-lane selector.
+    let writer = || at_addr(scene(vec![eligible(draw([0.0, 0.5, 1.0, 0.25]))]), 0x4000);
+    for (selector, want) in [
+        (0, [128, 65, 0, 255]),
+        (2, [128, 128, 128, 65]),
+        (5, [65, 128, 0, 0]),
+    ] {
+        let chain = vec![writer(), reader(0x0f, selector)];
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("base 0x0f selector {selector}: {why:?}"));
+        assert_same_targets(&ours, &proven, "converted U16U16");
+        assert!(
+            ours[1].rgba.chunks_exact(4).all(|texel| texel == want),
+            "base 0x0f selector {selector} decodes exact"
+        );
+    }
+
+    // A window inside the surface converts the same
+    // way: the green half's bytes [0, 255, 0, 255] as
+    // U16U16 lanes quantise to 254 and 254.
+    let mut window = eligible(textured_draw(2, 0.125, 0.875));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut window.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000 + 8 * 4 + 4 * 4;
+        tex.width = 4;
+        tex.height = 2;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0f;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(8));
+    }
+    let chain = vec![
+        at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+        at_addr(scene(vec![window]), 0x8000),
+    ];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("converted window");
+    assert_same_targets(&ours, &proven, "converted window");
+    assert!(
+        ours[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|texel| texel == [254, 254, 0, 255]),
+        "window converts the green half exact"
+    );
+
+    // The overlay of two surfaces converts whole: the
+    // exact first surface under the second's lower rows
+    // decodes as U32, the later surface winning where
+    // it wrote, never the stale yellow.
+    let mut lower = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x4040);
+    lower.target.as_mut().expect("target").height = 2;
+    let chain = vec![
+        at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+        lower,
+        reader(0x17, 0),
+    ];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("converted overlay");
+    assert_same_targets(&ours, &proven, "converted overlay");
+    assert!(
+        ours[2]
+            .rgba
+            .chunks_exact(4)
+            .all(|texel| texel != [255, 255, 0, 255]),
+        "overlay converts, never stale yellow"
+    );
+
+    // The zero grace converts too: one row past the
+    // surface stands zero bytes, which U16U16 decodes
+    // opaque black, under the covered rows' conversion.
+    let grace_reader = |v: f32| {
+        let mut sample = eligible(textured_draw(2, 0.0625, 0.9375));
+        let gxp = sample.gxp.as_mut().expect("gxp");
+        let mut vertices = gxp.vertices.to_vec();
+        for corner in 0..4 {
+            let at = corner * 32 + 20;
+            vertices[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        gxp.vertices = vertices.into();
+        let tex = &mut std::sync::Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 8;
+        tex.height = 5;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0f;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(40));
+        at_addr(scene(vec![sample]), 0x8000)
+    };
+    for (v, grace_row) in [(0.5f32, false), (0.9, true)] {
+        let chain = vec![
+            at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
+            grace_reader(v),
+        ];
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .expect("converted grace chain");
+        assert_same_targets(&ours, &proven, "converted grace");
+        if grace_row {
+            assert!(
+                ours[1]
+                    .rgba
+                    .chunks_exact(4)
+                    .all(|texel| texel == [0, 0, 0, 255]),
+                "grace row decodes zero bytes exact"
+            );
+        }
+    }
+
+    // A texel width the surface's does not match - a
+    // one-byte, three-byte or eight-byte descriptor
+    // over the four-byte surface - still refuses whole
+    // named inexact, as does a half-seam spelling the
+    // guest shape does not carry yet.
+    for (base, width) in [(0x00u32, 32u32), (0x98, 8), (0x1c, 4)] {
+        let mut sample = eligible(textured_draw(2, 0.0625, 0.0625));
+        {
+            let tex =
+                &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0]
+                    .tex;
+            tex.data_addr = 0x4000;
+            tex.width = width;
+            tex.height = 4;
+            tex.row_bytes = 32;
+            tex.base_format = base;
+            tex.guest_bytes_unwritten = true;
+            tex.rgba = Texels::ready(vec![255u8; (width * 4 * 4) as usize]);
+        }
+        let chain = vec![
+            at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+            at_addr(scene(vec![sample]), 0x8000),
+        ];
+        let refused = guest
+            .execute_chain(&chain, clear, 64)
+            .expect_err("another texel width refuses whole");
+        assert!(
+            format!("{refused:?}").contains("texture meets a retained surface inexactly"),
+            "base {base:#x} refusal names the inexact meeting: {refused:?}"
+        );
+    }
 }
 
 /// Speed shape, run explicitly. Synthetic lavapipe

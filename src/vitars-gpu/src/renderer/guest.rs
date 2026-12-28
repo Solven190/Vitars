@@ -49,9 +49,13 @@
 //! pitch whose rows stand whole inside them, a
 //! slack-anchored descriptor's bytes in a surface's
 //! pitch padding or the one guest row past its end
-//! standing transparent zero under those copies, and
-//! one meeting a retained surface inexactly, a retained
-//! depth plane or the scene's own target refusing whole
+//! standing transparent zero under those copies, a
+//! descriptor in another base format at the surface's
+//! own texel width routing its four byte lanes whole
+//! or decoding its packed lanes per texel over that
+//! reconstruction, and one meeting a retained surface
+//! inexactly, at another texel width, a retained depth
+//! plane or the scene's own target refusing whole
 //! named. The
 //! colour picture is retained at its stored extent and
 //! a later scene composes onto it; a raw grid seeds and
@@ -144,7 +148,8 @@ use super::state::{
 };
 use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
-    Claims, Descriptor, MipKnobs, StagingRing, TextureLimits, judge_descriptor, judge_sampler,
+    Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing, TextureLimits, judge_descriptor,
+    judge_sampler, retained_spelling,
 };
 use super::transform::{GuestGeometry, Orientation, SceneTransform, judge as judge_transform};
 use super::uniforms::{SaStage, UniformLimits, UniformRing, judge_sa, sa_range};
@@ -2018,7 +2023,7 @@ impl GuestRecorder {
         }
         // In a chain, a texture naming an earlier
         // retained colour surface exact - address, extent,
-        // tight pitch, plain format - samples that
+        // tight pitch, four byte lanes - samples that
         // surface's image, and one naming a window over
         // retained surfaces at their row pitch copies the
         // overlay of their rectangles out of them in
@@ -2029,7 +2034,7 @@ impl GuestRecorder {
         // surface any other way, or a retained depth
         // plane, or this scene's own target, reads pixels
         // no upload spells and refuses whole named rather
-        // than guessing: another base format over a
+        // than guessing: another texel width over a
         // retained surface, plane conversion, mixed and
         // self-window servings are
         // later slices; a differing pitch whose rows
@@ -2059,14 +2064,19 @@ impl GuestRecorder {
             // substitution is the chain's judgement.
             Vec::new()
         };
-        // The plain RGBA8 spelling binds or copies the
-        // retained texels whole, its four-lane selector
-        // routing the view's components; another base
-        // format reads the surface converted, which is
-        // the serving still owed.
-        let plain = tex.base_format == 0x0c && tex.swizzle <= 3;
+        // A descriptor at the surface's own texel width
+        // reads the retained bytes whole: the four-byte
+        // spellings bind or copy the texels with their
+        // selector routing the view's components, and
+        // the packed spellings copy the reconstruction
+        // and decode it per texel, an exact surface
+        // included, since no view binds packed lanes.
+        // Another texel width spells nothing here and
+        // the meeting below refuses it inexact.
+        let spelling = retained_spelling(tex.base_format, tex.swizzle);
+        let routed = matches!(spelling, Some(RetainedSpelling::Routed(_)));
         let exact = meeting.iter().copied().find(|key| {
-            plain
+            routed
                 && key.addr == tex.data_addr
                 && key.width == tex.width
                 && key.height == tex.height
@@ -2082,13 +2092,13 @@ impl GuestRecorder {
         // tight rows touch the descriptor's spells the
         // meeting row segments in the guest byte space,
         // at whatever pitch the descriptor walks it:
-        // plain format both sides, texel-aligned
+        // four-byte texels both sides, texel-aligned
         // addresses. A
         // surface meeting only pitch padding claims no
         // sampled texel and stands aside; one touching
         // tight rows any other way makes the overlay
         // unspellable whole, never half-copied.
-        let crops = if meeting.is_empty() || !plain {
+        let crops = if meeting.is_empty() || spelling.is_none() {
             None
         } else if exact.is_some() && meeting.len() == 1 {
             // The exact surface alone: no neighbour
@@ -2212,7 +2222,7 @@ impl GuestRecorder {
         // here spells, or the crop cap, still refuses
         // inexact below, grace or none.
         let grace = in_chain
-            && plain
+            && spelling.is_some()
             && crops.as_ref().is_none_or(|crops| {
                 !crops_cover(tex.width, tex.height, crops)
                     && !(exact.is_some() && crops.len() <= 1)
@@ -2248,7 +2258,7 @@ impl GuestRecorder {
                         compressed: tex.compressed.is_some(),
                         planar_yuv: tex.planar_yuv.is_some(),
                         raw_identity: tex.raw.is_none(),
-                        supported: plain,
+                        supported: spelling.is_some(),
                         row_bytes: tex.row_bytes,
                         base_format: tex.base_format,
                         selector: tex.swizzle,
@@ -2323,7 +2333,7 @@ impl GuestRecorder {
             sampler: judge_sampler(&descriptor, shape.levels, true, 1),
             source,
             crops,
-            swizzle: if retained { tex.swizzle } else { 0 },
+            retained: if retained { spelling } else { None },
         })
     }
 

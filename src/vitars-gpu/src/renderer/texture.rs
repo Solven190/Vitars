@@ -18,7 +18,13 @@
 //!   decoded seam and the gamma ask name the upload format
 //!   in one row each, gamma selecting the sRGB spelling for
 //!   the byte seam alone, because gamma is a property of
-//!   colour and nothing on a float seam is colour. The one
+//!   colour and nothing on a float seam is colour. A
+//!   descriptor naming retained bytes in another base
+//!   format at the surface's own texel width routes its
+//!   four byte lanes whole or decodes its packed lanes
+//!   per texel in the conversion shader spelled here; a
+//!   texel width the surface's does not match spells
+//!   nothing yet. The one
 //!   respelling is RG32F as half float, only where a linear
 //!   ask meets a device that cannot filter the 32-bit
 //!   lanes but can sample, receive and filter the half
@@ -128,6 +134,146 @@ pub fn upload_format(seam: TexelSeam, gamma: bool) -> UploadFormat {
         .find(|(row_seam, row_gamma, _)| *row_seam == seam && *row_gamma == gamma)
         .map(|(_, _, format)| *format)
         .expect("every seam and gamma ask has a row")
+}
+
+/// How a descriptor reads a retained surface's bytes
+/// where its texel stands the surface's own four bytes
+/// wide, so every descriptor texel names one surface
+/// texel whole and the overlay geometry stands
+/// unchanged. A narrower or wider texel shifts every
+/// later texel's bytes across surface texels and
+/// spells nothing here; a half-seam spelling waits on
+/// the guest shape carrying that seam at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RetainedSpelling {
+    /// Four byte lanes routed whole by the selector,
+    /// normalised: past the four routings the identity
+    /// stands, as the guest decode spells it.
+    Routed(u32),
+    /// Packed lanes decoded per texel by the
+    /// conversion pass, at the selector normalised the
+    /// way that format's routing reads it.
+    Convert { base_format: u32, selector: u32 },
+}
+
+/// The retained spelling one descriptor declares, or
+/// `None` where no spelling here reads the surface
+/// whole. The selector stands in the descriptor's
+/// selector bits, as the capture carries it.
+pub fn retained_spelling(base_format: u32, swizzle: u32) -> Option<RetainedSpelling> {
+    let selector = (swizzle >> 12) & 0x7;
+    Some(match base_format {
+        // U8U8U8U8 and its four-byte siblings: the
+        // lanes themselves, permuted by the selector.
+        0x0c | 0x14 | 0x16 => RetainedSpelling::Routed(if selector <= 3 { selector } else { 0 }),
+        // U2U10U10U10 and X8U24: selector 1 alone
+        // swaps the outer lanes.
+        0x0e | 0x15 => RetainedSpelling::Convert {
+            base_format,
+            selector: u32::from(selector == 1),
+        },
+        // U16U16: the two-lane routing, its last two
+        // selector values the identity.
+        0x0f => RetainedSpelling::Convert {
+            base_format,
+            selector: if selector <= 5 { selector } else { 0 },
+        },
+        // U32: the one-lane routing, every selector
+        // value its own.
+        0x17 => RetainedSpelling::Convert {
+            base_format,
+            selector,
+        },
+        _ => return None,
+    })
+}
+
+/// The conversion shader for one packed spelling: a
+/// fullscreen triangle loading each reconstructed
+/// texel's four guest bytes whole and writing the
+/// texel the descriptor declares, quantised to the
+/// byte as the guest decode spells it, so the UNORM
+/// store lands exact. The byte lanes recover from the
+/// normalised load scaled back and rounded, which is
+/// the byte the surface held.
+pub fn retained_convert_wgsl(base_format: u32, selector: u32) -> String {
+    let swizzle1 = |lane: &str| match selector {
+        0 => format!("vec4<u32>({lane}, 0u, 0u, 255u)"),
+        1 => format!("vec4<u32>({lane}, 0u, 0u, 0u)"),
+        2 => format!("vec4<u32>({lane}, 255u, 255u, 255u)"),
+        3 => format!("vec4<u32>({lane}, {lane}, {lane}, {lane})"),
+        4 => format!("vec4<u32>({lane}, {lane}, {lane}, 0u)"),
+        5 => format!("vec4<u32>({lane}, {lane}, {lane}, 255u)"),
+        6 => format!("vec4<u32>(0u, 0u, 0u, {lane})"),
+        _ => format!("vec4<u32>(255u, 255u, 255u, {lane})"),
+    };
+    let swizzle2 = |r: &str, g: &str| match selector {
+        1 => format!("vec4<u32>({r}, {g}, 0u, 0u)"),
+        2 => format!("vec4<u32>({r}, {r}, {r}, {g})"),
+        3 => format!("vec4<u32>({g}, {g}, {g}, {r})"),
+        4 => format!("vec4<u32>({r}, {g}, {r}, {g})"),
+        5 => format!("vec4<u32>({g}, {r}, 0u, 0u)"),
+        _ => format!("vec4<u32>({r}, {g}, 0u, 255u)"),
+    };
+    let (helper, decode) = match base_format {
+        // U2U10U10U10: three 10-bit lanes rounded to
+        // the byte under a 2-bit alpha.
+        0x0e => {
+            let ten =
+                |sh: u32| format!("u32(floor(f32((w >> {sh}u) & 0x3ffu) / 1023.0 * 255.0 + 0.5))");
+            let alpha = "((w >> 30u) & 0x3u) * 85u";
+            let decode = if selector == 1 {
+                format!("vec4<u32>({}, {}, {}, {alpha})", ten(20), ten(10), ten(0))
+            } else {
+                format!("vec4<u32>({}, {}, {}, {alpha})", ten(0), ten(10), ten(20))
+            };
+            ("", decode)
+        }
+        // U16U16: each lane quantised over its whole
+        // range, rounded half up in integer arithmetic.
+        0x0f => (
+            "",
+            swizzle2(
+                "(((w & 0xffffu) * 255u + 32767u) / 65535u)",
+                "(((w >> 16u) * 255u + 32767u) / 65535u)",
+            ),
+        ),
+        // X8U24: the stencil byte over a 24-bit depth
+        // lane rounded to the byte.
+        0x15 => {
+            let depth = "u32(floor(f32(w & 0xffffffu) / 16777215.0 * 255.0 + 0.5))";
+            let decode = if selector == 1 {
+                format!("vec4<u32>({depth}, w >> 24u, 0u, 255u)")
+            } else {
+                format!("vec4<u32>(w >> 24u, {depth}, 0u, 255u)")
+            };
+            ("", decode)
+        }
+        // U32: one lane over its whole range, rounded
+        // half up on the fraction itself.
+        _ => (
+            "fn unorm32_byte(w: u32) -> u32 {\n\
+             \x20   let x = f32(w) / 4294967295.0 * 255.0;\n\
+             \x20   let f = floor(x);\n\
+             \x20   return u32(f) + select(0u, 1u, x - f >= 0.5);\n\
+             }\n",
+            swizzle1("unorm32_byte(w)"),
+        ),
+    };
+    format!(
+        "@group(0) @binding(0) var raw_src: texture_2d<f32>;\n\
+         {helper}\
+         @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
+         \x20   let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
+         \x20   return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);\n\
+         }}\n\
+         @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
+         \x20   let c = textureLoad(raw_src, vec2<i32>(pos.xy), 0);\n\
+         \x20   let g = vec4<u32>(floor(c * 255.0 + 0.5));\n\
+         \x20   let w = g.x | (g.y << 8u) | (g.z << 16u) | (g.w << 24u);\n\
+         \x20   return vec4<f32>({decode}) / 255.0;\n\
+         }}\n"
+    )
 }
 
 /// One guest address mode as the sampler spells it.

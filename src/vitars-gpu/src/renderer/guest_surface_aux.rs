@@ -1,14 +1,17 @@
-//! Seed and expansion passes for retained guest surfaces,
-//! written from zero for the refounded renderer: the
-//! fullscreen contract that seeds a multisampled colour
-//! attachment from its retained stored image (each sample
-//! its own stored texel where the grid is raw), and the
-//! expansion that writes a raw grid back per sample.
-//! Split from `guest_surface` by responsibility: this file
-//! owns the auxiliary pass and pipeline spellings, cached
-//! by kind and sample count; `guest_surface` owns the
-//! retained images they read and write. The shaders are
-//! the `msaa` judgements' own spellings, translated
+//! Seed, expansion and conversion passes for retained
+//! guest surfaces, written from zero for the refounded
+//! renderer: the fullscreen contract that seeds a
+//! multisampled colour attachment from its retained
+//! stored image (each sample its own stored texel where
+//! the grid is raw), the expansion that writes a raw
+//! grid back per sample, and the conversion that
+//! decodes a reconstructed texture's packed lanes as
+//! its descriptor declares. Split from `guest_surface`
+//! by responsibility: this file owns the auxiliary pass
+//! and pipeline spellings, cached by kind and sample
+//! count; `guest_surface` owns the retained images they
+//! read and write. The shaders are the `msaa` and
+//! `texture` judgements' own spellings, translated
 //! through the recorder's SPIR-V path.
 
 use ash::vk;
@@ -18,14 +21,19 @@ use super::super::msaa::{
     resolve_wgsl, sample_flag_word,
 };
 use super::super::state::ColourKind;
+use super::super::texture::retained_convert_wgsl;
 use super::{Recorder, RecorderError};
 
-/// Which auxiliary pass one spelling stands.
+/// Which auxiliary pass one spelling stands. A
+/// conversion stands by its descriptor's base format
+/// and normalised selector, the spelling the texture
+/// judgement named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AuxKind {
     Seed,
     Expand,
     Resolve,
+    Convert { base_format: u32, selector: u32 },
 }
 
 /// One cached auxiliary render pass: a single colour
@@ -118,10 +126,14 @@ impl Recorder {
             AuxKind::Seed => contract_wgsl(samples, raw, ColourKind::Unorm8, false),
             AuxKind::Expand => expand_wgsl(samples),
             AuxKind::Resolve => resolve_wgsl(samples),
+            AuxKind::Convert {
+                base_format,
+                selector,
+            } => retained_convert_wgsl(base_format, selector),
         };
         let spelling = match kind {
             AuxKind::Seed => contract_spelling(samples, raw),
-            AuxKind::Expand | AuxKind::Resolve => expand_spelling(),
+            AuxKind::Expand | AuxKind::Resolve | AuxKind::Convert { .. } => expand_spelling(),
         };
         let (set_layout, layout, pipeline) =
             self.build_aux_pipeline(&wgsl, spelling, pass, 0)?;
@@ -291,7 +303,7 @@ impl Recorder {
     ) -> Result<AuxDraw, RecorderError> {
         let pass_samples = match kind {
             AuxKind::Seed => samples,
-            AuxKind::Expand | AuxKind::Resolve => 1,
+            AuxKind::Expand | AuxKind::Resolve | AuxKind::Convert { .. } => 1,
         };
         let pass = self.aux_pass(kind, pass_samples)?;
         let at = self.aux_pipeline(kind, samples, raw, pass)?;
