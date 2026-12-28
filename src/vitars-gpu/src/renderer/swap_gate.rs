@@ -48,7 +48,6 @@
 use vitars_platform::gpu::RenderScene;
 
 use super::dual_run::{Agreement, DualRunReport};
-use super::eligibility::judge_final;
 use super::facts::{ExtractedFacts, ExtractionContext, extract};
 use super::{RendererChoice, select_renderer};
 use crate::vulkan::refusal::{IneligibleReason, diagnostic_knob_set};
@@ -85,22 +84,29 @@ pub const SWAP_GATES: &[SwapGate] = &[
     SwapGate {
         name: "verdict dual-run on spelled shapes",
         status: GateStatus::Partial,
-        evidence: "117 shapes: 89 agree, 27 undecided by extraction, \
-                   1 precedence difference, 0 eligibility differences; \
+        evidence: "117 shapes: 115 agree, 2 undecided by extraction (the \
+                   eligible shapes, resource cache and format features \
+                   unstated), 0 precedence differences, 0 eligibility \
+                   differences, refusal counts identical family by \
+                   family; extraction links each draw and judges the \
+                   earliest refusing site in proven order, eight \
+                   multi-draw pairs naming the first refusing draw, \
                    16 of 21 refusal families spelled alone and in pairs, \
                    and DepthLoad, ClipFixup, StencilState, DiagnosticKnob \
                    and ChainShape spelled at their own entries: the \
                    hand-off, stencil and sample-count gates against the \
                    proven gates, the linked module against the proven \
-                   clip fixup, extraction's stated knob, and chains \
+                   clip fixup, a repeated assignment wrapping its \
+                   first on both, extraction's stated knob, and chains \
                    against the proven chain, drawn counterparts \
                    pixel-exact on lavapipe",
-        owed: "the five families have no single-scene shape, extraction \
-               still leaves link, depth load, clip fixup, declared \
-               sampler units, linked attribute locations and device \
-               limits undecided on guest descriptors, and a repeated \
-               clip assignment refuses here where the proven fixup \
-               wraps the first",
+        owed: "the five families have no single-scene shape, and extraction \
+               still leaves cache and format-feature bounds, a bound \
+               texture's retained claim, destination format features, \
+               memory-window overlap and packing, chain composition, \
+               an unstated depth hand-off or device past the floors, \
+               and the detail word against the proven log undecided \
+               or uncompared",
     },
     SwapGate {
         name: "pixel dual-run on spelled shapes",
@@ -528,7 +534,8 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    format stores none, exact against the \
                    proven chain",
         owed: "materialisation where the CPU must \
-               read a surface",
+               read a surface, and the remaining readback \
+               types past the spelled byte kinds",
     },
     SwapGate {
         name: "graveyard, pools and drop",
@@ -682,18 +689,22 @@ impl ShadowJudge {
             diagnostic_knob: diagnostic_knob_set(),
             single_scene: false,
             depth_has_stencil: None,
+            device: None,
+            depth_handoff: None,
         };
         let mut chain = ExtractedFacts::default();
         let mut refusing: Option<ExtractedFacts> = None;
         for scene in scenes {
             let extracted = extract(scene, &context);
             chain.undecided = chain.undecided.union(extracted.undecided);
-            if refusing.is_none() && judge_final(&extracted.facts).reason().is_some() {
+            if refusing.is_none() && extracted.reason().is_some() {
                 refusing = Some(extracted);
             }
         }
         if let Some(first) = refusing {
             chain.facts = first.facts;
+            chain.verdict = first.verdict;
+            chain.detail_words = first.detail_words;
             // A family the chain proves is decided, whatever
             // another scene left open about it.
             for reason in IneligibleReason::ALL {

@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use vitars_platform::gpu::{GxmDraw, RenderScene};
 
-use super::super::facts::{ExtractedFacts, ExtractionContext, extract};
+use super::super::facts::{ExtractedFacts, ExtractionContext, ExtractionDevice, extract};
 use super::*;
 use crate::vulkan::oracle_fixtures::{
     colour_fragment, dest_kill_fragment, draw, knob_read_lock, mem_vertex_program, open_device,
@@ -42,12 +42,56 @@ struct Shape {
     extracted: ExtractedFacts,
 }
 
-fn shape(name: String, scene: RenderScene) -> Shape {
+fn extraction_device(device: &Device) -> ExtractionDevice {
+    let limits = device.limits();
+    let counts = |flags: ash::vk::SampleCountFlags| {
+        let mut mask = 0;
+        for (flag, count) in [
+            (ash::vk::SampleCountFlags::TYPE_1, 1),
+            (ash::vk::SampleCountFlags::TYPE_2, 2),
+            (ash::vk::SampleCountFlags::TYPE_4, 4),
+        ] {
+            if flags.contains(flag) {
+                mask |= 1 << count;
+            }
+        }
+        mask
+    };
+    ExtractionDevice {
+        max_target_width: limits
+            .max_image_dimension2_d
+            .min(limits.max_framebuffer_width)
+            .min(limits.max_viewport_dimensions[0]),
+        max_target_height: limits
+            .max_image_dimension2_d
+            .min(limits.max_framebuffer_height)
+            .min(limits.max_viewport_dimensions[1]),
+        max_bound_descriptor_sets: limits.max_bound_descriptor_sets,
+        max_vertex_input_attributes: limits.max_vertex_input_attributes,
+        max_per_stage_samplers: limits.max_per_stage_descriptor_samplers,
+        max_per_stage_sampled_images: limits.max_per_stage_descriptor_sampled_images,
+        max_set_samplers: limits.max_descriptor_set_samplers,
+        max_set_sampled_images: limits.max_descriptor_set_sampled_images,
+        max_per_stage_uniform_buffers: limits.max_per_stage_descriptor_uniform_buffers,
+        max_set_uniform_buffers: limits.max_descriptor_set_uniform_buffers,
+        max_uniform_buffer_range: limits.max_uniform_buffer_range,
+        framebuffer_colour_counts: counts(limits.framebuffer_color_sample_counts),
+        framebuffer_depth_counts: counts(limits.framebuffer_depth_sample_counts),
+        framebuffer_stencil_counts: counts(limits.framebuffer_stencil_sample_counts),
+        shader_float16: Some(device.shader_float16()),
+        dual_source_blend: Some(device.dual_src_blend()),
+        sample_rate_shading: Some(device.sample_rate_shading()),
+    }
+}
+
+fn shape(name: String, scene: RenderScene, device: &Device) -> Shape {
     let context = ExtractionContext {
         msaa_mode: vitars_platform::knobs::msaa_mode(),
         diagnostic_knob: diagnostic_knob_set(),
         single_scene: true,
         depth_has_stencil: None,
+        device: Some(extraction_device(device)),
+        depth_handoff: None,
     };
     let extracted = extract(&scene, &context);
     Shape {
@@ -312,16 +356,17 @@ fn fault_scene(faults: &[&Fault]) -> RenderScene {
 /// The eligible shapes, every family alone, and every
 /// feasible pair: the matrix the precedence list is
 /// judged against.
-fn verdict_shapes() -> Vec<Shape> {
+fn verdict_shapes(device: &Device) -> Vec<Shape> {
     let mut shapes = vec![
         shape(
             "eligible solid".to_string(),
             scene(vec![draw([1.0, 0.0, 0.0, 1.0])]),
+            device,
         ),
-        shape("eligible empty".to_string(), scene(vec![])),
+        shape("eligible empty".to_string(), scene(vec![]), device),
     ];
     for fault in FAULTS {
-        shapes.push(shape(fault.name.to_string(), fault_scene(&[fault])));
+        shapes.push(shape(fault.name.to_string(), fault_scene(&[fault]), device));
     }
     for (index, a) in FAULTS.iter().enumerate() {
         for b in &FAULTS[index + 1..] {
@@ -329,6 +374,7 @@ fn verdict_shapes() -> Vec<Shape> {
                 shapes.push(shape(
                     format!("{} and {}", a.name, b.name),
                     fault_scene(&[a, b]),
+                    device,
                 ));
             }
         }
@@ -351,7 +397,7 @@ fn proven_reason(device: &Device, shape: &Shape) -> Option<IneligibleReason> {
 fn verdict_matrix_agrees_where_extraction_decides() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
-    let shapes = verdict_shapes();
+    let shapes = verdict_shapes(&device);
     // Two eligible, sixteen families alone, and the
     // feasible pairs of sixteen: 120 pairs less the 21 no
     // descriptor spells together (nine named above and
@@ -407,10 +453,10 @@ fn verdict_matrix_agrees_where_extraction_decides() {
         117
     );
     // The undecided tally extraction honestly carries:
-    // shapes whose proven family needs the link, the
-    // declared sampler units or the device, pinned so a
-    // wiring slice closing one moves this count in the
-    // open.
+    // the two eligible shapes, whose resource limit
+    // remainder (cache and format features) no stated
+    // context prices, pinned so a slice closing it moves
+    // this count in the open.
     assert_eq!(
         report.undecided().len(),
         EXPECTED_UNDECIDED,
@@ -419,28 +465,71 @@ fn verdict_matrix_agrees_where_extraction_decides() {
     );
 }
 
-/// The precedence difference measured on lavapipe
-/// (2026-12-27) over the full feasible pair matrix, after
-/// `eligibility` reordered to first-firing-site order:
-/// the one residual the multi-site families leave. Blend
-/// state fires at cull judgement before the link and at
-/// the blend equation after it, so the list places it
-/// before link failed for the cull site and this
-/// equation-spelled shape names the other site. No family
-/// order matches both; the difference changes the refusal
-/// name and count only, never whether the scene draws.
+/// No precedence difference stands in the measured
+/// matrix (2026-12-28): extraction links each draw and
+/// judges its verdict at the first refusing site in
+/// proven order, so the multi-site families (blend
+/// state at cull judgement and at the equation, link
+/// failed at the link and at pipeline judgement) name
+/// the site that fires, never a family list's guess.
 const EXPECTED_PRECEDENCE_DIFFERENCES: &[(
     &str,
     Option<IneligibleReason>,
     Option<IneligibleReason>,
-)] = &[(
-    "link failed and blend state",
-    Some(IneligibleReason::LinkFailed),
-    Some(IneligibleReason::BlendState),
-)];
+)] = &[];
 
 /// Undecided shapes in the measured matrix, pinned with
-/// the difference above: the two eligible shapes and
-/// every shape whose proven family extraction leaves to
-/// the link, the declared sampler units or the device.
-const EXPECTED_UNDECIDED: usize = 27;
+/// the difference above: the two eligible shapes alone,
+/// whose resource limit remainder extraction leaves to
+/// the cache and format features no context states.
+/// Every refusing shape's family extraction decides.
+const EXPECTED_UNDECIDED: usize = 2;
+
+#[test]
+fn multi_draw_verdicts_name_the_first_refusing_draw() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let fault = |name: &str| {
+        FAULTS
+            .iter()
+            .find(|fault| fault.name == name)
+            .expect("fault")
+    };
+    let two = |a: &str, b: &str| {
+        let mut first = draw([1.0, 0.0, 0.0, 1.0]);
+        let mut second = draw([0.0, 1.0, 0.0, 1.0]);
+        // Apply each fault to its own draw through a
+        // one-draw scene, then stand them in guest order.
+        let mut one = scene(vec![first.clone()]);
+        (fault(a).apply)(&mut one);
+        first = one.draws.remove(0);
+        let mut other = scene(vec![second.clone()]);
+        (fault(b).apply)(&mut other);
+        second = other.draws.remove(0);
+        shape(format!("{a} then {b}"), scene(vec![first, second]), &device)
+    };
+    for (a, b, proven) in [
+        ("viewport", "primitive", IneligibleReason::Viewport),
+        ("primitive", "viewport", IneligibleReason::Primitive),
+        ("blend state", "link failed", IneligibleReason::BlendState),
+        ("link failed", "blend state", IneligibleReason::LinkFailed),
+        ("texture", "attribute", IneligibleReason::Texture),
+        ("attribute", "texture", IneligibleReason::Attribute),
+        ("index", "store window", IneligibleReason::Index),
+        ("store window", "index", IneligibleReason::StoreWindow),
+    ] {
+        let shape = two(a, b);
+        assert_eq!(
+            proven_reason(&device, &shape),
+            Some(proven),
+            "{a} then {b} proven"
+        );
+        let mut report = DualRunReport::new();
+        assert_eq!(
+            report.record_extracted(&shape.name, &shape.extracted, Some(proven)),
+            Agreement::Agree,
+            "{a} then {b}: {}",
+            report.summary()
+        );
+    }
+}

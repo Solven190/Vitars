@@ -3461,3 +3461,57 @@ the plain spellings they generalise; no file
 deleted. Speed gain zero on a phone until it runs
 there, download no. Swap gate: 0 pass, 8 partial,
 2 blocked.
+
+Extraction now decides the verdict families it used
+to leave open. Each effective draw links inside
+extraction under the options the proven planner
+spells for its scene - guest attributes, zero-bias
+units, the patched program, the destination spelling
+the stated device serves - memoised, and the verdict
+is the earliest refusing site in the proven order:
+scene gates in sequence, then each draw in guest
+order through its gates, link, blend, destination,
+windows, attributes, sampler units and counts, clip
+fixup, geometry, bound textures and viewport. Link,
+clip fixup, declared sampler units, linked attribute
+locations and formats, the destination read and its
+replacement blend decide from the descriptor whole;
+device limits and features decide where the caller
+states the device (the recorder states its own) and
+stand at the Vulkan floors, undecided past them,
+where it does not; a depth hand-off decides where
+the caller states its resolution against the retained
+store. Detail words spell the proven detail formats
+where its site carries the shape - link, blend,
+binding, counts, address modes, store windows,
+diagnostic - and the condition where the proven site
+logs file and line. A repeated clip assignment wraps
+its first and leaves the second as written on both
+paths, words exact; a declared sampler unit nothing
+binds fetches the 1x1 zero texel, six zero faces for
+a cube unit, and a unit past the clip block's bias
+lanes samples at no bias, pixel-exact on lavapipe.
+The verdict matrix measures 117 shapes: 115 agree, 2
+undecided (the eligible shapes, resource cache and
+format features unstated), 0 precedence and 0
+eligibility differences, refusal counts identical
+family by family, and eight multi-draw pairs name
+the first refusing draw in guest order. What remains
+named: extraction's cache and format-feature bounds,
+a bound texture's retained claim, destination format
+features, memory-window overlap and packing, chain
+composition, an unstated depth hand-off or device
+past the floors, the detail word against the proven
+log, a cube claim over a compressed or mip-chained
+descriptor, a superseded surface, or a retained
+surface in a single scene, CPU materialisation, and
+the remaining readback types. Full vitars-gpu suite
+878 passed, 87 ignored; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and Boost
+setup. Organisation: no new file, extraction standing
+in facts beside the eligibility judgement it feeds,
+the dead precedence rank and repeated-assignment
+refusal deleted whole; no file deleted. Speed gain
+zero on a phone until it runs there, download no.
+Swap gate: 0 pass, 8 partial, 2 blocked.

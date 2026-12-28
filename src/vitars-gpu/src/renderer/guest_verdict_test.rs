@@ -507,35 +507,39 @@ fn clip_fixup_judges_the_linked_module_whole() {
     let refusal = translate_guest(&missing, spelling, device).expect_err("missing refuses");
     assert_eq!(refusal.family(), IneligibleReason::ClipFixup);
 
-    // A repeated assignment is the named divergence:
-    // the proven fixup wraps the first and leaves the
-    // second uncorrected, this judgement refuses whole
-    // under the family. The linker spells exactly one
-    // assignment, so no guest descriptor reaches either
-    // arm; the difference stands in the honesty list.
+    // A repeated assignment wraps its first and leaves
+    // the second as written, both paths whole: the
+    // words agree exactly. The linker spells exactly
+    // one assignment, so no guest descriptor reaches
+    // this arm; the judgement matches regardless.
     let repeated = guest_module.replace(
         "out.position = position;",
         "out.position = position;\n  out.position = position;",
     );
-    assert!(
-        proven_clip_fixup(
-            &repeated,
-            ZFix::Viewport,
-            true,
-            false,
-            None,
-            true,
-            Some(false)
-        )
-        .is_some(),
-        "proven wraps the first assignment"
+    let proven_patched = proven_clip_fixup(
+        &repeated,
+        ZFix::Viewport,
+        true,
+        false,
+        None,
+        true,
+        Some(false),
+    )
+    .expect("proven wraps the first assignment");
+    let proven_words = wgsl_to_spirv_entry(
+        &vitars_shader::wgsl::hoist_diagnostics(&proven_patched),
+        None,
+    )
+    .expect("proven words");
+    assert_eq!(
+        translate_guest(&repeated, spelling, device).expect("repeated wraps first"),
+        proven_words,
+        "repeated clip words"
     );
-    let refusal = translate_guest(&repeated, spelling, device).expect_err("repeated refuses");
-    assert_eq!(refusal.family(), IneligibleReason::ClipFixup);
 
-    // Extraction leaves the family undecided on a guest
-    // descriptor: the link spells the assignment, and
-    // extraction does not link.
+    // Extraction links the clean draw and decides the
+    // family: the assignment stands in the linker's
+    // spelling, wrapped whole.
     let extracted = extract(
         &scene(vec![draw([1.0, 0.0, 0.0, 1.0])]),
         &ExtractionContext {
@@ -544,7 +548,7 @@ fn clip_fixup_judges_the_linked_module_whole() {
         },
     );
     assert_eq!(extracted.facts.clip_fixup, None);
-    assert!(extracted.undecided.contains(IneligibleReason::ClipFixup));
+    assert!(!extracted.undecided.contains(IneligibleReason::ClipFixup));
 }
 
 #[test]

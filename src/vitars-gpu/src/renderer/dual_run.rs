@@ -20,14 +20,17 @@
 //! proven chain on the shapes that stand, named in
 //! `swap_gate`. Verdicts
 //! compare whole: a guest descriptor the proven renderer
-//! judges, against the facts [`super::facts::extract`]
-//! derives from the same descriptor, judged by
-//! [`eligibility::judge_final`]. Extraction proves a fact
-//! only where the descriptor decides it and names the
+//! judges, against the verdict [`super::facts::extract`]
+//! derives from the same descriptor: extraction links
+//! each draw and judges the earliest refusing site in
+//! the proven order, guest draw order included, so the
+//! multi-site families name the site that fires.
+//! Extraction proves a fact only where the descriptor
+//! and its stated context decide it and names the
 //! families it cannot decide beside the facts, so a shape
 //! can stand undecided by extraction: the proven family
 //! is one extraction left open, ahead of any fact it did
-//! prove in precedence order, and the shape is tallied
+//! prove in site order, and the shape is tallied
 //! apart from agreements and from precedence differences,
 //! named by shape either way. A precedence difference is
 //! the graver naming failure the matrix exists to find:
@@ -37,9 +40,12 @@
 //! difference is graver still: extraction proved a
 //! refusal the proven renderer drew through, or missed a
 //! family it claims to decide. The detail word is not
-//! compared: the proven outcome carries only the family,
-//! so extracted details are pinned by the extraction
-//! tests and stay unproven against the proven log until
+//! compared: the proven outcome carries only the family.
+//! Extracted words spell the proven detail formats where
+//! its site carries the shape, pinned by the extraction
+//! tests; where the proven site logs its own file and
+//! line, the extracted word spells the condition instead,
+//! and both stay unproven against the proven log until
 //! an outcome carries them.
 //!
 //! [`REMAINING`] names exactly what is not yet comparable.
@@ -49,7 +55,7 @@
 //! pin; when a phone log names a new shape, it lands here
 //! as a fixture.
 
-use super::eligibility::{SceneFacts, Verdict, judge_final, precedence_rank};
+use super::eligibility::{SceneFacts, Verdict, judge_final};
 use super::facts::ExtractedFacts;
 use crate::vulkan::refusal::{IneligibleReason, RefusalCounts, record_refusal, refusal_counts};
 
@@ -59,10 +65,16 @@ use crate::vulkan::refusal::{IneligibleReason, RefusalCounts, record_refusal, re
 /// fixtures; until then a zero tally covers only the
 /// shapes actually run.
 pub const REMAINING: &[&str] = &[
-    "extraction undecided families: link, clip fixup, declared sampler units, \
-     linked attribute locations, device limits and features",
+    "extraction undecided remainder: cache and format-feature bounds, a \
+     bound texture's retained claim and format, the destination copy or \
+     in-place spelling's format features, memory-window overlap and \
+     packing, chain composition, a depth hand-off the caller does not \
+     state, device limits past the Vulkan floors unstated, and the \
+     stencil format unstated",
     "refusal detail-word spelling against the proven log (its outcome carries \
-     only the family; extracted details are pinned by extraction tests alone)",
+     only the family; extracted words spell the proven detail formats \
+     where its site carries the shape and the condition where it logs \
+     file and line, pinned by extraction tests alone)",
     "guest shapes outside the recorded shape: a \
      differing-pitch or multisampled own target, another texel width \
      over a self window, and a cube self window refuse whole named \
@@ -73,17 +85,16 @@ pub const REMAINING: &[&str] = &[
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
      families as single-scene verdict shapes: each spells at its own \
      entry instead (the hand-off and stencil gates, the linked module, \
-     the sample-count gate and extraction's stated knob, and chains), \
-     extraction still leaves depth load, clip fixup and chain shape \
-     undecided from a descriptor alone, and a repeated clip \
-     assignment refuses here where the proven fixup wraps the \
-     first",
+     the sample-count gate and extraction's stated knob, and chains); \
+     extraction decides clip fixup and the diagnostic knob from the \
+     descriptor, depth load where the caller states the hand-off, and \
+     leaves chain shape undecided from a descriptor alone",
     "precedence pairs no single descriptor spells together (a draw without \
      a shader pair against per-draw families, depth-only against target \
-     families, one vertex program against two of its spellings) and the \
-     multi-site families no family order matches at every site",
-    "multi-draw precedence (the proven renderer names the first refusing \
-     draw in guest order, whole-scene facts the first family in list order)",
+     families, one vertex program against two of its spellings) and \
+     precedence shapes outside the spelled matrix",
+    "multi-draw precedence past the eight spelled pairs (the first \
+     refusing draw in guest order, site order inside it)",
     "a real guest workload's speed old against new and phone frame times \
      (the synthetic six-pass workload benches on lavapipe only)",
     "phone proof of the wired loop, the hold and the pools on a real \
@@ -289,7 +300,7 @@ impl DualRunReport {
         proven: Option<IneligibleReason>,
     ) -> Agreement {
         self.shapes += 1;
-        let refounded = judge_final(&extracted.facts).reason();
+        let refounded = extracted.reason();
         if let Some(reason) = proven {
             record_refusal(&mut self.proven_refusals, reason);
         }
@@ -304,9 +315,13 @@ impl DualRunReport {
                     Agreement::Agree
                 }
             }
-            (Some(proven_family), Some(refounded_family))
-                if extracted.undecided.contains(proven_family)
-                    && precedence_rank(proven_family) < precedence_rank(refounded_family) =>
+            (Some(proven_family), Some(_))
+                if extracted
+                    .undecided
+                    .rank_of(proven_family)
+                    .is_some_and(|rank| {
+                        rank < extracted.verdict.as_ref().map_or(u32::MAX, |v| v.rank)
+                    }) =>
             {
                 Agreement::UndecidedByExtraction
             }
@@ -560,7 +575,8 @@ mod tests {
         let clean = extract(&scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), &context);
         let mut report = DualRunReport::new();
         // Proven drew, extraction proved no fact but left
-        // the link open: undecided, not agreement.
+        // the resource remainder open: undecided, not
+        // agreement.
         assert_eq!(
             report.record_extracted("clean", &clean, None),
             Agreement::UndecidedByExtraction
@@ -568,7 +584,11 @@ mod tests {
         // Proven refused under a family extraction left
         // undecided: undecided, named with both sides.
         assert_eq!(
-            report.record_extracted("clean link", &clean, Some(IneligibleReason::LinkFailed)),
+            report.record_extracted(
+                "clean resource",
+                &clean,
+                Some(IneligibleReason::ResourceLimit)
+            ),
             Agreement::UndecidedByExtraction
         );
         // Proven refused under a family extraction claims
@@ -582,8 +602,8 @@ mod tests {
         assert_eq!(
             report.undecided()[1],
             Difference {
-                shape: "clean link".to_string(),
-                proven: Some(IneligibleReason::LinkFailed),
+                shape: "clean resource".to_string(),
+                proven: Some(IneligibleReason::ResourceLimit),
                 refounded: None,
             }
         );

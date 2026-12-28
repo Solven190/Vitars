@@ -12,8 +12,8 @@ use vitars_platform::knobs::MsaaMode;
 
 use super::*;
 use crate::vulkan::oracle_fixtures::{
-    colour_fragment, dest_fragment, dest_kill_fragment, draw, mem_vertex_program, scene,
-    textured_draw,
+    colour_fragment, dest_fragment, dest_kill_fragment, draw, dual_dest_fragment,
+    mem_vertex_program, sampler_fragment, sampler_vertex_program_coords, scene, textured_draw,
 };
 
 fn single() -> ExtractionContext {
@@ -31,23 +31,13 @@ fn families(extracted: &ExtractedFacts) -> Vec<IneligibleReason> {
 fn a_clean_draw_proves_no_fact_and_names_what_the_link_decides() {
     let extracted = extract(&scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), &single());
     assert_eq!(extracted.facts, SceneFacts::default());
-    // The descriptor alone cannot prove this scene draws:
-    // the link, its clip fixup, the sampler units it
-    // declares, the attribute locations it feeds, a
-    // destination read and the device limits all stand
-    // undecided, named in contract order.
-    assert_eq!(
-        families(&extracted),
-        [
-            IneligibleReason::VertexSampler,
-            IneligibleReason::DestinationBlend,
-            IneligibleReason::LinkFailed,
-            IneligibleReason::ClipFixup,
-            IneligibleReason::Attribute,
-            IneligibleReason::Texture,
-            IneligibleReason::ResourceLimit,
-        ]
-    );
+    assert_eq!(extracted.reason(), None);
+    // The link decides its own families whole: link,
+    // clip fixup, sampler units, attribute locations and
+    // the destination read stand decided, and only the
+    // cache and format-feature remainder of the resource
+    // limit stands undecided.
+    assert_eq!(families(&extracted), [IneligibleReason::ResourceLimit]);
 }
 
 #[test]
@@ -147,6 +137,19 @@ fn facts_accumulate_whole_with_first_details() {
     assert_eq!(extracted.facts.store_window, Some(0x9000));
     assert_eq!(extracted.facts.blend_state, Some(11));
     assert_eq!(extracted.facts.viewport, Some(20000));
+    // The detail words spell the proven formats whole.
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::Primitive),
+        Some("primitive 0x18000000")
+    );
+    assert!(
+        extracted
+            .detail_word(IneligibleReason::StoreWindow)
+            .is_some_and(|word| word.starts_with("store windows class ")),
+        "{:?}",
+        extracted.detail_words
+    );
+    assert_eq!(extracted.reason(), Some(IneligibleReason::Primitive));
 }
 
 #[test]
@@ -170,8 +173,8 @@ fn draw_facts_spell_their_details_exactly() {
     assert_eq!(extracted.facts.index, Some(6));
 
     // A zero vertex stride refuses under attribute from
-    // the descriptor; an unknown guest format stays
-    // undecided, the linked locations being the link's.
+    // the descriptor; an unknown guest format at a linked
+    // lane refuses there too, the link naming the lane.
     let mut stride = draw([1.0, 0.0, 0.0, 1.0]);
     stride.gxp.as_mut().expect("gxp").vertex_stride = 0;
     let extracted = extract(&scene(vec![stride]), &single());
@@ -180,17 +183,31 @@ fn draw_facts_spell_their_details_exactly() {
     let mut format = draw([1.0, 0.0, 0.0, 1.0]);
     Arc::make_mut(&mut format.gxp.as_mut().expect("gxp").attributes)[0].gxm_format = 11;
     let extracted = extract(&scene(vec![format]), &single());
-    assert_eq!(extracted.facts.attribute, None);
-    assert!(extracted.undecided.contains(IneligibleReason::Attribute));
+    assert_eq!(extracted.facts.attribute, Some(11));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::Attribute),
+        Some("attribute format 11 at lane 0")
+    );
+    assert!(!extracted.undecided.contains(IneligibleReason::Attribute));
 
     // A bound address mode past the guest's eight refuses
-    // only where a linked unit samples it: undecided, and
-    // spellable modes decide the family.
+    // where a linked unit samples it, with the proven
+    // detail word; spellable modes decide the family, and
+    // a declared unit nothing binds fetches the zero
+    // texel, no texture fact or undecided family.
     let extracted = extract(&scene(vec![textured_draw(8, 0.25, 0.75)]), &single());
-    assert_eq!(extracted.facts.sampler_state, None);
-    assert!(extracted.undecided.contains(IneligibleReason::SamplerState));
+    assert_eq!(extracted.facts.sampler_state, Some(8));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::SamplerState),
+        Some("addr modes 8 2 format 0x0")
+    );
     let extracted = extract(&scene(vec![textured_draw(2, 0.25, 0.75)]), &single());
     assert!(!extracted.undecided.contains(IneligibleReason::SamplerState));
+    let mut unbound = textured_draw(2, 0.25, 0.75);
+    unbound.gxp.as_mut().expect("gxp").textures = Arc::from([]);
+    let extracted = extract(&scene(vec![unbound]), &single());
+    assert_eq!(extracted.facts.texture, None);
+    assert!(!extracted.undecided.contains(IneligibleReason::Texture));
 }
 
 #[test]
@@ -206,9 +223,8 @@ fn blend_and_stencil_need_their_stated_context() {
     assert_eq!(extracted.facts.blend_state, Some(9));
 
     // An unspellable equation beside a destination read
-    // may blend through the lowering that replaces it:
-    // undecided, where the same equation without the read
-    // is the fact.
+    // no lowering replaces is the fact whole: the link
+    // names the replacement, or its absence.
     let mut dest = draw([1.0, 0.0, 0.0, 1.0]);
     {
         let gxp = dest.gxp.as_mut().expect("gxp");
@@ -216,8 +232,42 @@ fn blend_and_stencil_need_their_stated_context() {
         gxp.blend_state = [15, 1, 1, 11, 5, 4, 5];
     }
     let extracted = extract(&scene(vec![dest]), &single());
+    assert_eq!(extracted.facts.blend_state, Some(11));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::BlendState),
+        Some("blend state [15, 1, 1, 11, 5, 4, 5]")
+    );
+    // A dual-source lowering the stated device serves
+    // replaces the equation whole; unstated, the same
+    // equation stands undecided beside the destination.
+    let mut dual = draw([0.0, 1.0, 0.0, 0.0]);
+    {
+        let gxp = dual.gxp.as_mut().expect("gxp");
+        gxp.fprog = dual_dest_fragment().into();
+        gxp.blend_state = [15, 1, 1, 11, 5, 4, 5];
+    }
+    // The device opening raises the linker's plan gate
+    // before any draw is classified; extraction judges
+    // the lowering from it.
+    vitars_shader::module::set_dual_source_blend(true);
+    let extracted = extract(&scene(vec![dual.clone()]), &single());
     assert_eq!(extracted.facts.blend_state, None);
     assert!(extracted.undecided.contains(IneligibleReason::BlendState));
+    let stated = ExtractionContext {
+        device: Some(ExtractionDevice {
+            dual_source_blend: Some(true),
+            ..ExtractionDevice::FLOORS
+        }),
+        ..single()
+    };
+    let extracted = extract(&scene(vec![dual]), &stated);
+    assert_eq!(extracted.facts.blend_state, None);
+    assert!(!extracted.undecided.contains(IneligibleReason::BlendState));
+    assert!(
+        !extracted
+            .undecided
+            .contains(IneligibleReason::DestinationBlend)
+    );
 
     // A masked-off equation refuses nothing, and the alpha
     // saturate factor spells one in the alpha equation.
@@ -309,6 +359,148 @@ fn skipped_draws_contribute_nothing() {
 /// renderer: nothing records through the foundation yet,
 /// so there is no old-against-new speed to measure, and
 /// this bench must not be read as one.
+
+#[test]
+fn link_and_binding_families_decide_with_their_words() {
+    // A fragment the linker refuses is the link fact,
+    // its detail word the proven spelling.
+    let mut broken = draw([1.0, 0.0, 0.0, 1.0]);
+    broken.gxp.as_mut().expect("gxp").vprog = vec![0u8; 64].into();
+    let extracted = extract(&scene(vec![broken]), &single());
+    assert!(extracted.facts.link_failed.is_some());
+    assert_eq!(extracted.reason(), Some(IneligibleReason::LinkFailed));
+    assert!(
+        extracted
+            .detail_word(IneligibleReason::LinkFailed)
+            .is_some_and(|word| word.starts_with("link failed: ")),
+        "{:?}",
+        extracted.detail_words
+    );
+    assert!(!extracted.undecided.contains(IneligibleReason::LinkFailed));
+
+    // A declared plain sampler past two coordinates is
+    // the binding fact in its stage, word exact.
+    let mut coords = textured_draw(2, 0.25, 0.75);
+    coords.gxp.as_mut().expect("gxp").fprog = sampler_fragment(3, false).into();
+    let extracted = extract(&scene(vec![coords]), &single());
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::Texture),
+        Some("binding unit 0 raw false coords 3 cube false")
+    );
+    let mut vertex = draw([1.0, 0.0, 0.0, 1.0]);
+    vertex.gxp.as_mut().expect("gxp").vprog = sampler_vertex_program_coords(3, false).into();
+    let extracted = extract(&scene(vec![vertex]), &single());
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::VertexSampler),
+        Some("binding unit 0 raw false coords 3 cube false")
+    );
+}
+
+#[test]
+fn stated_device_limits_decide_and_unstated_floors_stay_open() {
+    // An attribute location past the stated device is
+    // the attribute fact; inside the Vulkan floor the
+    // same draw decides unstated.
+    let stated = ExtractionContext {
+        device: Some(ExtractionDevice {
+            max_vertex_input_attributes: 1,
+            ..ExtractionDevice::FLOORS
+        }),
+        ..single()
+    };
+    let extracted = extract(&scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), &stated);
+    assert_eq!(extracted.facts.attribute, Some(1));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::Attribute),
+        Some("attribute location 1 past device limit 1")
+    );
+
+    // Sampler counts past the stated per-stage limit
+    // are the resource fact, word exact.
+    let stated = ExtractionContext {
+        device: Some(ExtractionDevice {
+            max_per_stage_samplers: 0,
+            ..ExtractionDevice::FLOORS
+        }),
+        ..single()
+    };
+    let extracted = extract(&scene(vec![textured_draw(2, 0.25, 0.75)]), &stated);
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::ResourceLimit),
+        Some("samplers fragment 1 vertex 0 per-stage 0 set 32")
+    );
+
+    // A target past the stated extent is the resource
+    // fact; the same target inside the floor decides.
+    let stated = ExtractionContext {
+        device: Some(ExtractionDevice {
+            max_target_width: 4,
+            ..ExtractionDevice::FLOORS
+        }),
+        ..single()
+    };
+    let extracted = extract(&scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), &stated);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::ResourceLimit));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::ResourceLimit),
+        Some("target extent 8x4 past device limit 4x4096")
+    );
+}
+
+#[test]
+fn a_stated_depth_handoff_decides_its_arms() {
+    let mut load = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    load.depth_load_addr = 0x9000;
+    let handoff = |transfer_ok, load_mismatch| ExtractionContext {
+        depth_handoff: Some(DepthHandoffFacts {
+            store: false,
+            load_served: true,
+            sample_store: false,
+            load_mismatch,
+            load_addr: 0x9000,
+            load_width: 8,
+            load_height: 4,
+            samples: 1,
+            transfer_ok,
+            msaa_transfer_ok: Some(true),
+        }),
+        ..single()
+    };
+    // A transfer that cannot serve the load refuses
+    // under depth load, word exact.
+    let extracted = extract(&load, &handoff(Some(false), false));
+    assert_eq!(extracted.reason(), Some(IneligibleReason::DepthLoad));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::DepthLoad),
+        Some("depth hand-off store false load true sample false format cannot transfer")
+    );
+    // A mismatched load target refuses under target
+    // MSAA, earlier than the transfer.
+    let extracted = extract(&load, &handoff(Some(false), true));
+    assert_eq!(extracted.reason(), Some(IneligibleReason::TargetMsaa));
+    // A served transfer decides both families.
+    let extracted = extract(&load, &handoff(Some(true), false));
+    assert_eq!(extracted.facts.depth_load, None);
+    assert!(!extracted.undecided.contains(IneligibleReason::DepthLoad));
+    assert!(!extracted.undecided.contains(IneligibleReason::TargetMsaa));
+    // An unanswered transfer stays undecided, named.
+    let extracted = extract(&load, &handoff(None, false));
+    assert!(extracted.undecided.contains(IneligibleReason::DepthLoad));
+}
+
+#[test]
+fn multi_draw_verdicts_follow_guest_order() {
+    let mut viewport = draw([1.0, 0.0, 0.0, 1.0]);
+    viewport.gxp.as_mut().expect("gxp").viewport = [20000.0, 20000.0, 20000.0, -20000.0, 0.5, 0.5];
+    viewport.viewport = viewport.gxp.as_ref().expect("gxp").viewport;
+    let mut primitive = draw([1.0, 0.0, 0.0, 1.0]);
+    primitive.gxp.as_mut().expect("gxp").primitive = 0x1800_0000;
+    let extracted = extract(&scene(vec![viewport.clone(), primitive.clone()]), &single());
+    assert_eq!(extracted.reason(), Some(IneligibleReason::Viewport));
+    let extracted = extract(&scene(vec![primitive, viewport]), &single());
+    assert_eq!(extracted.reason(), Some(IneligibleReason::Primitive));
+}
+
 #[test]
 #[ignore = "bench: run with --ignored"]
 fn bench_extract_one_scene_synthetic() {
@@ -324,5 +516,5 @@ fn bench_extract_one_scene_synthetic() {
         "fact extraction (synthetic): one scene x{rounds} {:?}",
         start.elapsed()
     );
-    assert_eq!(undecided, rounds * 7);
+    assert_eq!(undecided, rounds);
 }

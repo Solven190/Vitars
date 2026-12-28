@@ -11,8 +11,8 @@
 
 use super::*;
 use crate::vulkan::oracle_fixtures::{
-    colour_fragment, knob_read_lock, open_device, sampler_fragment,
-    sampler_vertex_program, scene, textured_draw,
+    colour_fragment, knob_read_lock, open_device, sampler_fragment, sampler_vertex_program, scene,
+    textured_draw,
 };
 use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
 use vitars_platform::gpu::{GxmDraw, Texels};
@@ -262,6 +262,38 @@ fn sampler_unit_scenes_record_pixel_exact_against_the_proven() {
         gxp.textures = std::sync::Arc::from([declared, duplicate, undeclared]);
     }
     shapes.push(("extra bound textures", scene(vec![extra])));
+    // A declared unit nothing binds fetches the 1x1
+    // zero texel, either stage, a cube unit over its
+    // six zero faces: the proven dummy bind whole.
+    let mut unbound_fragment = eligible(textured_draw(2, 0.25, 0.75));
+    unbound_fragment.gxp.as_mut().expect("gxp").textures = std::sync::Arc::from([]);
+    shapes.push(("unbound fragment unit", scene(vec![unbound_fragment])));
+    let mut unbound_vertex = vertex_sampled(2, 0.25, 0.75);
+    unbound_vertex.gxp.as_mut().expect("gxp").vertex_textures = std::sync::Arc::from([]);
+    shapes.push(("unbound vertex unit", scene(vec![unbound_vertex])));
+    let mut unbound_cube = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let gxp = unbound_cube.gxp.as_mut().expect("gxp");
+        gxp.fprog = sampler_fragment(3, true).into();
+        gxp.textures = std::sync::Arc::from([]);
+    }
+    shapes.push(("unbound cube unit", scene(vec![unbound_cube])));
+    let mut missing_second = eligible(textured_draw(2, 0.25, 0.75));
+    missing_second.gxp.as_mut().expect("gxp").fprog = two_unit_fragment().into();
+    shapes.push(("second unit unbound", scene(vec![missing_second])));
+    // A declared unit past the clip block's bias lanes
+    // samples at no bias, as the proven block spells it.
+    let mut unit16 = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let gxp = unit16.gxp.as_mut().expect("gxp");
+        gxp.fprog = two_unit_fragment().into();
+        let first = gxp.textures[0].clone();
+        let mut second = first.clone();
+        second.unit = 16;
+        second.lod_bias = 2.0;
+        gxp.textures = std::sync::Arc::from([first, second]);
+    }
+    shapes.push(("unit past the bias lanes", scene(vec![unit16])));
 
     let shapes: Vec<(&str, RenderScene)> = shapes
         .into_iter()
@@ -290,17 +322,6 @@ fn samplers_outside_the_shape_refuse_whole() {
     let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
 
-    // A declared second unit with only the first bound
-    // refuses whole named, rather than fetching the
-    // first unit's texture twice.
-    let mut missing = eligible(textured_draw(2, 0.25, 0.75));
-    missing.gxp.as_mut().expect("gxp").fprog = two_unit_fragment().into();
-    assert!(matches!(
-        guest.execute_scene(&scene(vec![missing]), [0.0; 4]),
-        Err(GuestError::Unsupported(
-            "declared sampler has no bound texture"
-        ))
-    ));
     // A face count no sampler names refuses whole
     // under Texture on the vertex stage, as on the
     // fragment stage; cube samplers themselves stand
@@ -316,18 +337,8 @@ fn samplers_outside_the_shape_refuse_whole() {
             ..
         })
     ));
-    // A declared vertex sampler with nothing bound
-    // refuses rather than fetching a guessed texture.
-    let mut unbound = vertex_sampled(2, 0.25, 0.75);
-    unbound.gxp.as_mut().expect("gxp").vertex_textures = std::sync::Arc::from([]);
-    assert!(matches!(
-        guest.execute_scene(&scene(vec![unbound]), [0.0; 4]),
-        Err(GuestError::Unsupported(
-            "declared sampler has no bound texture"
-        ))
-    ));
     assert_eq!(guest.scenes_recorded(), 0);
-    assert_eq!(guest.scenes_refused(), 3);
+    assert_eq!(guest.scenes_refused(), 1);
     assert_eq!(guest.frames_held(), 0);
 }
 

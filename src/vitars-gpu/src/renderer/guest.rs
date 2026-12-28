@@ -180,7 +180,6 @@ use vitars_platform::knobs::MsaaMode;
 
 use super::chain_finish::{ChainSceneMeta, DeferRefusal, GuestPendingChain, judge_deferral};
 use super::clip::{ClipFeed, FeedDraw};
-use super::eligibility::judge_final;
 use super::facts::{ExtractionContext, draw_effective, draw_rasterises, extract};
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
 pub use super::guest_depth::GuestDepthWriteback;
@@ -2538,12 +2537,16 @@ impl GuestRecorder {
                 // and `judge_state` refuses it by name where
                 // no stencil format is offered.
                 depth_has_stencil: None,
+                device: Some(self.recorder.extraction_device()),
+                // The retained resolution below decides the
+                // hand-off whole; extraction leaves it open.
+                depth_handoff: None,
             },
         );
-        if let Some(reason) = judge_final(&extracted.facts).reason() {
+        if let Some(refusal) = &extracted.verdict {
             return Err(GuestError::Refused {
-                reason,
-                detail: format!("extracted fact detail {:?}", extracted.facts.fact(reason)),
+                reason: refusal.reason,
+                detail: refusal.word.clone(),
             });
         }
         let target = scene.target.as_ref();
@@ -4541,12 +4544,57 @@ impl GuestRecorder {
         })
     }
 
+    /// The 1x1 zero texel an unbound declared unit
+    /// fetches, six layers deep for a cube unit, nearest
+    /// and clamped as the proven dummy bind spells it.
+    fn dummy_texture_plan(cube: bool) -> GuestTexturePlan {
+        let layers = if cube { 6 } else { 1 };
+        GuestTexturePlan {
+            width: 1,
+            height: 1,
+            texels: vec![0; 4],
+            sampler: super::texture::SamplerState {
+                min_linear: false,
+                mag_linear: false,
+                mip_linear: false,
+                addr_u: super::texture::AddressMode::ClampToEdge,
+                addr_v: super::texture::AddressMode::ClampToEdge,
+                lod_min: 0,
+                max_lod_bits: 0.0f32.to_bits(),
+                anisotropy: 1,
+            },
+            source: None,
+            crops: Vec::new(),
+            overlay_bytes: Vec::new(),
+            retained: None,
+            injections: Vec::new(),
+            self_live: false,
+            format: UploadFormat::Rgba8Unorm,
+            levels: 1,
+            generate_mips: false,
+            upload_copies: (0..layers)
+                .map(|layer| super::texture::Copy {
+                    offset: 0,
+                    width: 1,
+                    height: 1,
+                    level: 0,
+                    layer,
+                })
+                .collect(),
+            zero_base: false,
+            layers,
+            cube,
+            depth: None,
+        }
+    }
+
     /// One stage's samplers judged whole in ascending
     /// unit order, the order the link spells their pairs
     /// in: each declared sampler takes the first texture
     /// bound at its unit, as the proven path binds it,
-    /// and a declared unit nothing binds refuses whole
-    /// rather than fetching a guessed texture. A cube
+    /// and a declared unit nothing binds fetches the 1x1
+    /// zero texel, six zero faces for a cube unit, as
+    /// the proven dummy bind spells it. A cube
     /// sampler takes its six faces whole; a raw sampler,
     /// or a plain sampler past two coordinates, is a
     /// later slice and refuses named here.
@@ -4563,10 +4611,18 @@ impl GuestRecorder {
             if sampler.raw || (!sampler.cube && sampler.coords > 2) {
                 return Err(unsupported("sampler is not a plain 2D sampler"));
             }
-            let Some(texture) = bound.iter().find(|texture| texture.unit == sampler.unit) else {
-                return Err(unsupported("declared sampler has no bound texture"));
-            };
-            plans.push(self.plan_texture(texture, sampler.cube, ranges, in_chain, self_read)?);
+            match bound.iter().find(|texture| texture.unit == sampler.unit) {
+                Some(texture) => plans.push(self.plan_texture(
+                    texture,
+                    sampler.cube,
+                    ranges,
+                    in_chain,
+                    self_read,
+                )?),
+                None => plans.push(Self::dummy_texture_plan(
+                    sampler.cube && sampler.coords >= 3,
+                )),
+            }
         }
         Ok(plans)
     }
@@ -4640,6 +4696,9 @@ impl GuestRecorder {
                 colour_output_masked_off: ranges.depth_only || written_mask == 0,
                 raw64_output: raw64 && !ranges.depth_only,
                 alpha_to_red: ranges.alpha_single && !ranges.depth_only,
+                zero_bias_units: super::facts::zero_bias_units(gxp),
+                patched_against: (!gxp.fprog_patched_vprog.is_empty())
+                    .then(|| gxp.fprog_patched_vprog.clone()),
                 ..Default::default()
             },
         )
@@ -4673,14 +4732,9 @@ impl GuestRecorder {
                 ),
             });
         }
-        if linked
-            .fragment_bindings
-            .samplers
-            .iter()
-            .any(|sampler| sampler.unit >= 16)
-        {
-            return Err(unsupported("fragment sampler unit has no bias lane"));
-        }
+        // A fragment unit past the clip block's bias
+        // lanes samples at no bias, as the proven block
+        // spells it: the lane is dropped, never a refusal.
         // The destination verdicts by name. A reader the
         // gate denied (multisampled, the opt-out knob, a
         // format or limit short of the in-place spelling)

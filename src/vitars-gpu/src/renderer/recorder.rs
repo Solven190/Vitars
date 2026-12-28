@@ -63,6 +63,7 @@ use ash::vk;
 use super::device::{
     Candidate, DeviceDecision, DeviceKind, DeviceLimits, FeatureBits, QueueFamily, select_device,
 };
+use super::facts::ExtractionDevice;
 use super::guest_window::WindowLimits;
 use super::scene::SceneRecorder;
 use super::state::ColourKind;
@@ -342,6 +343,9 @@ pub struct Recorder {
     /// per-stage sampled images, set samplers, set
     /// sampled images, read once at opening.
     sampler_limits: (u32, u32, u32, u32),
+    /// The device answers fact extraction judges
+    /// against, read once at opening whole.
+    extraction_device: ExtractionDevice,
     device: ash::Device,
     queue: vk::Queue,
     decision: DeviceDecision,
@@ -731,6 +735,13 @@ impl Recorder {
         memory: vk::PhysicalDeviceMemoryProperties,
         family: u32,
     ) -> Result<Self, RecorderError> {
+        if decision.features.dual_source_blend {
+            // The linker's dual-source plan gate, raised
+            // before any draw is classified, as the proven
+            // device opening raises it: extraction and the
+            // guest plan judge the lowering from it.
+            vitars_shader::module::set_dual_source_blend(true);
+        }
         let pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(family);
@@ -855,6 +866,31 @@ impl Recorder {
                 limits.max_descriptor_set_samplers,
                 limits.max_descriptor_set_sampled_images,
             ),
+            extraction_device: ExtractionDevice {
+                max_target_width: limits
+                    .max_image_dimension2_d
+                    .min(limits.max_framebuffer_width)
+                    .min(limits.max_viewport_dimensions[0]),
+                max_target_height: limits
+                    .max_image_dimension2_d
+                    .min(limits.max_framebuffer_height)
+                    .min(limits.max_viewport_dimensions[1]),
+                max_bound_descriptor_sets: limits.max_bound_descriptor_sets,
+                max_vertex_input_attributes: limits.max_vertex_input_attributes,
+                max_per_stage_samplers: limits.max_per_stage_descriptor_samplers,
+                max_per_stage_sampled_images: limits.max_per_stage_descriptor_sampled_images,
+                max_set_samplers: limits.max_descriptor_set_samplers,
+                max_set_sampled_images: limits.max_descriptor_set_sampled_images,
+                max_per_stage_uniform_buffers: limits.max_per_stage_descriptor_uniform_buffers,
+                max_set_uniform_buffers: limits.max_descriptor_set_uniform_buffers,
+                max_uniform_buffer_range: limits.max_uniform_buffer_range,
+                framebuffer_colour_counts: framebuffer_counts.0,
+                framebuffer_depth_counts: framebuffer_counts.1,
+                framebuffer_stencil_counts: framebuffer_counts.2,
+                shader_float16: Some(decision.features.shader_float16),
+                dual_source_blend: Some(decision.features.dual_source_blend),
+                sample_rate_shading: Some(decision.features.sample_rate_shading),
+            },
             device,
             queue,
             decision,
@@ -1009,6 +1045,12 @@ impl Recorder {
     /// The opening judgement this recorder executes under.
     pub fn decision(&self) -> DeviceDecision {
         self.decision
+    }
+
+    /// The device answers fact extraction judges a
+    /// guest scene against, as plain values.
+    pub(crate) fn extraction_device(&self) -> ExtractionDevice {
+        self.extraction_device
     }
 
     /// The judged device limit plans spell against.

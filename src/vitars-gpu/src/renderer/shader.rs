@@ -22,9 +22,11 @@
 //!   same uniform block, and the depth clamp spelled in
 //!   the rasteriser per fragment where the device offers
 //!   it, in the vertex stage per vertex only where it does
-//!   not. A module whose clip assignment cannot be found
-//!   exactly once refuses by name rather than recording
-//!   with a correction missing or doubled;
+//!   not. A module with no clip assignment in the
+//!   linker's spelling refuses by name rather than
+//!   recording with the correction missing; a repeated
+//!   assignment wraps its first and leaves the rest as
+//!   written, as the proven fixup spells it;
 //! - translated words are cached by program identity: the
 //!   vertex and fragment program hashes, the module
 //!   spelling (depth-clamp arm, fragment elision,
@@ -517,9 +519,6 @@ pub enum ShaderRefusal {
     /// No clip assignment to wrap: recording without the
     /// correction would clip the guest's far half away.
     ClipAssignmentMissing,
-    /// More than one clip assignment: wrapping one leaves
-    /// the other uncorrected, a wrong picture whole.
-    ClipAssignmentRepeated { count: usize },
     /// The module enables f16 on a device without the
     /// feature: refuse by name rather than fail creation.
     F16WithoutFeature,
@@ -543,9 +542,7 @@ impl ShaderRefusal {
     /// the contract the dual-run gate compares.
     pub fn family(&self) -> IneligibleReason {
         match self {
-            Self::ClipAssignmentMissing | Self::ClipAssignmentRepeated { .. } => {
-                IneligibleReason::ClipFixup
-            }
+            Self::ClipAssignmentMissing => IneligibleReason::ClipFixup,
             _ => IneligibleReason::LinkFailed,
         }
     }
@@ -555,9 +552,6 @@ impl ShaderRefusal {
         match self {
             Self::ClipAssignmentMissing => {
                 "no out.position assignment to wrap with the clip fixup".to_string()
-            }
-            Self::ClipAssignmentRepeated { count } => {
-                format!("{count} out.position assignments, the clip fixup wraps one")
             }
             Self::F16WithoutFeature => "linked module enables f16".to_string(),
             Self::F16WithoutSpirv13 => "linked module enables f16 without SPIR-V 1.3".to_string(),
@@ -572,9 +566,11 @@ impl ShaderRefusal {
     }
 }
 
-/// The clip assignment the linker spells exactly once in
-/// a linked module's vertex entry.
-const CLIP_ASSIGNMENT: &str = "out.position =";
+/// The clip assignment as the linker spells it in a
+/// linked module's vertex entry, two spaces and all:
+/// the proven fixup searches this exact spelling and
+/// wraps the first it finds.
+const CLIP_ASSIGNMENT: &str = "\n  out.position = ";
 
 /// Wrap the vertex stage's clip assignment in the clip
 /// correction, judged from the spelling alone: clip-w
@@ -588,24 +584,9 @@ const CLIP_ASSIGNMENT: &str = "out.position =";
 /// the clip block `transform` judged; nothing here
 /// re-derives a sense.
 pub fn inject_clip_fixup(wgsl: &str, spelling: Spelling) -> Result<String, ShaderRefusal> {
-    let mut found = None;
-    let mut count = 0;
-    let mut offset = 0;
-    for line in wgsl.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with(CLIP_ASSIGNMENT) {
-            count += 1;
-            found = Some(offset + (line.len() - trimmed.len()));
-        }
-        offset += line.len();
-    }
-    if count == 0 {
-        return Err(ShaderRefusal::ClipAssignmentMissing);
-    }
-    if count > 1 {
-        return Err(ShaderRefusal::ClipAssignmentRepeated { count });
-    }
-    let at = found.expect("counted above");
+    let at = wgsl
+        .find(CLIP_ASSIGNMENT)
+        .ok_or(ShaderRefusal::ClipAssignmentMissing)?;
     let rhs = at + CLIP_ASSIGNMENT.len();
     let end = rhs
         + wgsl[rhs..]
@@ -633,7 +614,7 @@ pub fn inject_clip_fixup(wgsl: &str, spelling: Spelling) -> Result<String, Shade
     );
     let mut patched = String::with_capacity(wgsl.len() + helper.len() + 16);
     patched.push_str(&wgsl[..rhs]);
-    patched.push_str(" gxp_clipfix(");
+    patched.push_str("gxp_clipfix(");
     patched.push_str(wgsl[rhs..end].trim());
     patched.push(')');
     patched.push_str(&wgsl[end..]);
@@ -1179,10 +1160,11 @@ mod tests {
             "out.position = position;",
             "out.position = position;\n  out.position = position;",
         );
-        match inject_clip_fixup(&repeated, spelling()) {
-            Err(ShaderRefusal::ClipAssignmentRepeated { count: 2 }) => {}
-            other => panic!("expected repeated refusal, got {other:?}"),
-        }
+        // A repeated assignment wraps its first and
+        // leaves the second as written, the proven arm.
+        let patched = inject_clip_fixup(&repeated, spelling()).expect("repeated wraps first");
+        assert_eq!(patched.matches("gxp_clipfix(position)").count(), 1);
+        assert!(patched.contains("\n  out.position = position;"));
     }
 
     #[test]

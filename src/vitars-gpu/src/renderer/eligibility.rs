@@ -118,19 +118,6 @@ pub const PRECEDENCE: [IneligibleReason; 21] = [
     IneligibleReason::Viewport,
 ];
 
-/// One family's place in [`PRECEDENCE`], for the dual-run
-/// gate to tell an order disagreement from a fact the
-/// extractor could not decide: a proven family ahead of the
-/// extracted one in this list, named by the proven renderer
-/// where extraction named the later family, is the order
-/// working and the fact missing, not a precedence failure.
-pub(crate) fn precedence_rank(reason: IneligibleReason) -> usize {
-    PRECEDENCE
-        .iter()
-        .position(|candidate| *candidate == reason)
-        .unwrap_or(PRECEDENCE.len())
-}
-
 impl SceneFacts {
     /// The fact refusing under `reason`, if it refuses.
     pub fn fact(&self, reason: IneligibleReason) -> Option<u64> {
@@ -157,6 +144,34 @@ impl SceneFacts {
             R::DiagnosticKnob => self.diagnostic_knob,
             R::ResourceLimit => self.resource_limit,
             R::ChainShape => self.chain_shape,
+        }
+    }
+
+    /// Record one family's refusing detail.
+    pub(crate) fn set(&mut self, reason: IneligibleReason, detail: u64) {
+        use IneligibleReason as R;
+        match reason {
+            R::NoTarget => self.no_target = Some(detail),
+            R::TargetMsaa => self.target_msaa = Some(detail),
+            R::DepthLoad => self.depth_load = Some(detail),
+            R::DrawWithoutGxp => self.draw_without_gxp = Some(detail),
+            R::Primitive => self.primitive = Some(detail),
+            R::MemoryWindow => self.memory_window = Some(detail),
+            R::StoreWindow => self.store_window = Some(detail),
+            R::VertexSampler => self.vertex_sampler = Some(detail),
+            R::DestinationBlend => self.destination_blend = Some(detail),
+            R::LinkFailed => self.link_failed = Some(detail),
+            R::ClipFixup => self.clip_fixup = Some(detail),
+            R::Attribute => self.attribute = Some(detail),
+            R::Index => self.index = Some(detail),
+            R::Texture => self.texture = Some(detail),
+            R::SamplerState => self.sampler_state = Some(detail),
+            R::BlendState => self.blend_state = Some(detail),
+            R::StencilState => self.stencil_state = Some(detail),
+            R::Viewport => self.viewport = Some(detail),
+            R::DiagnosticKnob => self.diagnostic_knob = Some(detail),
+            R::ResourceLimit => self.resource_limit = Some(detail),
+            R::ChainShape => self.chain_shape = Some(detail),
         }
     }
 
@@ -368,7 +383,6 @@ mod tests {
                 },
                 "slot {slot}"
             );
-            assert_eq!(precedence_rank(PRECEDENCE[slot]), slot);
         }
         for reason in IneligibleReason::ALL {
             assert!(PRECEDENCE.contains(&reason), "{reason:?} in precedence");
