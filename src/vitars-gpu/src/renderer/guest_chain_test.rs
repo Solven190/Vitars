@@ -2019,6 +2019,55 @@ fn a_steady_chain_reuses_every_host_buffer_it_created() {
     );
 }
 
+/// One retained serving a pass: eight draws sampling
+/// the same retained surface copy and decode it once
+/// in the prerender half and bind that one image,
+/// pixel-exact against the proven chain, where every
+/// draw rebuilt the whole serving before.
+#[test]
+fn a_retained_serving_copies_once_for_every_draw_in_a_pass() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    let tex =
+        &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x4000;
+    tex.width = 8;
+    tex.height = 4;
+    tex.row_bytes = 32;
+    tex.base_format = 0x0c;
+    tex.guest_bytes_unwritten = true;
+    tex.rgba = Texels::ready(vec![0u8; 8 * 4 * 4]);
+    let chain = vec![
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+        at_addr(scene((0..8).map(|_| sample.clone()).collect()), 0x8000),
+    ];
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("retained serving chain");
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "tex_servings="), 1, "{summary}");
+    assert_eq!(count(&summary, "tex_serving_dedup="), 7, "{summary}");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets[1].rgba, &*proven[1].rgba, "serving pixels");
+}
+
 /// Heavy speed shape, run explicitly. Synthetic
 /// lavapipe workload at the Vita panel extent: the
 /// six-pass chain - solid, blended compose, retained

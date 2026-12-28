@@ -582,6 +582,8 @@ pub struct Recorder {
     guest_texture_uploads: u64,
     guest_texture_evicted: u64,
     guest_texture_invalidated: u64,
+    guest_texture_servings: u64,
+    guest_texture_serving_dedup: u64,
     guest_texture_staged: u64,
     /// Samplers kept by their exact state, with the
     /// clock of their last use for the cap's eviction.
@@ -1124,6 +1126,8 @@ impl Recorder {
             guest_texture_uploads: 0,
             guest_texture_evicted: 0,
             guest_texture_invalidated: 0,
+            guest_texture_servings: 0,
+            guest_texture_serving_dedup: 0,
             guest_texture_staged: 0,
             guest_samplers: Vec::new(),
             present: None,

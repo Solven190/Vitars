@@ -93,6 +93,34 @@ use super::guest_surface::GuestAttachments;
 use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw, PatchKind};
 use super::{PlanRefusal, Recorder, RecorderError, colour_format, colour_range, vk_upload_format};
 
+/// Whether two texture plans spell one retained
+/// serving: every field whole, the unit and sampler
+/// aside - the sampler caches by state and binds
+/// beside the shared image - and the zero base aside
+/// where it stands alone, its texels spelled by the
+/// shape and dropped from the held key whole.
+fn same_serving(held: &GuestTexturePlan, plan: &GuestTexturePlan) -> bool {
+    held.width == plan.width
+        && held.height == plan.height
+        && held.source == plan.source
+        && held.crops == plan.crops
+        && held.overlay_bytes == plan.overlay_bytes
+        && held.retained == plan.retained
+        && held.depth == plan.depth
+        && held.injections == plan.injections
+        && held.self_live == plan.self_live
+        && held.format == plan.format
+        && held.levels == plan.levels
+        && held.generate_mips == plan.generate_mips
+        && held.upload_copies == plan.upload_copies
+        && held.zero_base == plan.zero_base
+        && held.layers == plan.layers
+        && held.cube == plan.cube
+        && held.dummy == plan.dummy
+        && held.resident == plan.resident
+        && ((held.zero_base && held.upload_copies.is_empty()) || held.texels == plan.texels)
+}
+
 fn srgb_decode(value: f32) -> f32 {
     let value = value.clamp(0.0, 1.0);
     if value <= 0.04045 {
@@ -1110,7 +1138,7 @@ impl Recorder {
     /// retained-overwrite invalidations, samplers held.
     pub(crate) fn guest_texture_summary(
         &self,
-    ) -> (u64, u64, u64, usize, u64, u64, u64, usize, u64) {
+    ) -> (u64, u64, u64, usize, u64, u64, u64, usize, u64, u64, u64) {
         (
             self.guest_texture_hits,
             self.guest_texture_misses,
@@ -1120,6 +1148,8 @@ impl Recorder {
             self.guest_texture_evicted,
             self.guest_texture_invalidated,
             self.guest_samplers.len(),
+            self.guest_texture_servings,
+            self.guest_texture_serving_dedup,
             self.guest_texture_staged,
         )
     }
@@ -3552,11 +3582,17 @@ impl Recorder {
             }
             Err(why) => Err(why),
         };
+        // One retained serving a pass: the same window,
+        // conversion or plane plan named by many draws
+        // copies and decodes once in the prerender half
+        // and every later draw binds that image, where
+        // each draw rebuilt the whole serving before.
+        let mut serving_cache: Vec<(GuestTexturePlan, vk::ImageView)> = Vec::new();
         for draw in &plan.draws {
             if built.is_err() {
                 break;
             }
-            match self.guest_objects(pool, &plan, pass, &attachments, draw) {
+            match self.guest_objects(pool, &plan, pass, &attachments, draw, &mut serving_cache) {
                 Ok(built_draw) => objects.push(built_draw),
                 Err(why) => {
                     built = Err(why);
@@ -3907,6 +3943,7 @@ impl Recorder {
         pass: vk::RenderPass,
         attachments: &GuestAttachments,
         draw: &GuestDrawPlan,
+        serving_cache: &mut Vec<(GuestTexturePlan, vk::ImageView)>,
     ) -> Result<GuestObjects, RecorderError> {
         let pipeline = self.guest_pipeline(plan, pass, draw)?;
         let set_layouts = self.guest_pipelines[pipeline].set_layouts;
@@ -4055,7 +4092,60 @@ impl Recorder {
             .enumerate()
         {
             let pair = pair as u32;
-            let objects = match self.guest_texture(pool, plan) {
+            // A retained serving stands whole for the
+            // pass: its source surfaces cannot change
+            // while the pass records, so an identical
+            // plan (unit and sampler aside, the sampler
+            // cached by state) binds the first draw's
+            // image and records no second copy, decode
+            // or patch. Live self windows refill per
+            // reader and plain uploads answer from the
+            // resident cache, so neither dedups here.
+            let serving = plan.resident.is_none() && !plan.self_live;
+            let mut normalized = None;
+            let objects = if serving {
+                let hit = serving_cache
+                    .iter()
+                    .find(|(held, _)| same_serving(held, plan))
+                    .map(|(_, view)| *view);
+                match hit {
+                    Some(view) => match self.guest_sampler(plan.sampler) {
+                        Ok(sampler) => {
+                            self.guest_texture_serving_dedup += 1;
+                            Ok(GuestTextureObjects {
+                                owned: None,
+                                crops: Vec::new(),
+                                owned_view: None,
+                                convert: None,
+                                depth_convert: None,
+                                patch: None,
+                                overlay_patch: None,
+                                view,
+                                sampler,
+                                resident: false,
+                            })
+                        }
+                        Err(why) => Err(why),
+                    },
+                    None => {
+                        // The held key stands once a pass,
+                        // its zero base dropped whole: the
+                        // shape beside it spells those
+                        // texels, and no draw clones or
+                        // compares them to find its hit.
+                        let mut key = plan.clone();
+                        key.unit = 0;
+                        if key.zero_base && key.upload_copies.is_empty() {
+                            key.texels = Vec::new();
+                        }
+                        normalized = Some(key);
+                        self.guest_texture(pool, plan)
+                    }
+                }
+            } else {
+                self.guest_texture(pool, plan)
+            };
+            let objects = match objects {
                 Ok(objects) => objects,
                 Err(why) => {
                     for built in textures {
@@ -4084,6 +4174,10 @@ impl Recorder {
                     ],
                     &[],
                 );
+            }
+            if let Some(key) = normalized {
+                self.guest_texture_servings += 1;
+                serving_cache.push((key, objects.view));
             }
             textures.push(objects);
         }

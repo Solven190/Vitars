@@ -1412,6 +1412,8 @@ impl GuestRecorder {
             tex_evicted,
             tex_invalidated,
             samplers,
+            tex_servings,
+            tex_serving_dedup,
             tex_staged,
         ) = self.recorder.guest_texture_summary();
         format!(
@@ -1422,7 +1424,8 @@ impl GuestRecorder {
              graveyard={} pool={} pool_created={} pool_reused={} \
              host_pool={} host_created={} host_reused={} dummy_binds={} finish_wait_ms={:.1} \
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
-             tex_evicted={} tex_invalidated={} samplers={} tex_staged={} \
+             tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
+             tex_staged={} \
              modules={} module_hits={} pipelines={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
@@ -1466,6 +1469,8 @@ impl GuestRecorder {
             tex_evicted,
             tex_invalidated,
             samplers,
+            tex_servings,
+            tex_serving_dedup,
             tex_staged,
             self.modules.len(),
             self.modules.hits(),

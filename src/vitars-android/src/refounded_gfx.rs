@@ -365,7 +365,7 @@ impl RefoundedGfx {
         }
         let landed = self.present_quad()?;
         self.frames += 1;
-        if self.frames.is_multiple_of(30)
+        if (self.frames.is_multiple_of(30) || self.frames.is_power_of_two())
             && let Some(recorder) = self.recorder.as_ref()
         {
             tracing::info!(target: "vitars::gxm", "{}", recorder.summary());

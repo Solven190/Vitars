@@ -4136,3 +4136,34 @@ setup. Organisation: no new file, no file deleted;
 the old tree and wgpu deletion stay gated on phone
 proof, Dynarmic untouched. Swap gate: 0 pass, 8
 partial, 2 blocked.
+
+One retained serving a pass. The first phone chain
+that drew whole took about eighteen seconds a frame
+in the held chain's finish: recording and the guest
+frame stood fast, and the fence drained a prerender
+half that rebuilt every retained serving per draw -
+the window crops, the packed decode, the plane patch
+- beside plain textures uploading per draw, the
+resident cache above answering those. A retained
+serving now stands whole for its pass: the first
+draw naming a plan copies and decodes it, every
+later draw with the identical plan (unit and sampler
+aside, the sampler cached by state) binds that one
+image and records no second copy, decode or patch,
+its sources unable to change while the pass records.
+Live self windows still refill per reader. The
+summary counts tex_servings and tex_serving_dedup,
+and Android logs it at power-of-two frame counts
+beside every thirtieth, so a slow first frame names
+its finish wait and serving counts in the same log
+instead of stranding them past thirty frames.
+Fail-before: eight draws sampling one retained
+surface built eight servings. After: one serving,
+seven dedup binds, pixels exact against the proven
+chain on lavapipe. Full vitars-gpu suite 907 passed,
+89 ignored; Clippy vitars-gpu --all-targets clean
+with -D warnings, workspace Clippy blocked locally
+by the Dynarmic pin and Boost setup. Organisation:
+no new file, no file deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate: 0 pass, 8 partial, 2 blocked.
