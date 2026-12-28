@@ -27,7 +27,8 @@ use vitars_platform::gpu::{GxmDraw, RenderScene};
 use super::super::facts::{ExtractedFacts, ExtractionContext, ExtractionDevice, extract};
 use super::*;
 use crate::vulkan::oracle_fixtures::{
-    colour_fragment, dest_kill_fragment, draw, knob_read_lock, mem_vertex_program, open_device,
+    colour_fragment, dest_kill_fragment, draw, knob_read_lock, mem_fragment_program,
+    mem_vertex_program, open_device,
     sampler_fragment, sampler_vertex_program_coords, scene, textured_draw,
 };
 use crate::vulkan::refusal::diagnostic_knob_set;
@@ -184,6 +185,7 @@ fn extraction_device(device: &Device) -> ExtractionDevice {
         max_per_stage_uniform_buffers: limits.max_per_stage_descriptor_uniform_buffers,
         max_set_uniform_buffers: limits.max_descriptor_set_uniform_buffers,
         max_uniform_buffer_range: limits.max_uniform_buffer_range,
+        max_storage_buffer_range: limits.max_storage_buffer_range,
         max_per_stage_storage_buffers: limits.max_per_stage_descriptor_storage_buffers,
         max_set_storage_buffers: limits.max_descriptor_set_storage_buffers,
         max_per_stage_input_attachments: limits.max_per_stage_descriptor_input_attachments,
@@ -267,6 +269,12 @@ fn shape(name: String, scene: RenderScene, device: &Device) -> Shape {
                 .as_deref()
                 != Some("0"),
         ),
+        earlier_colour: Some(&[]),
+        chain_colour: Some(&[]),
+        earlier_depth_ranges: Some(&[]),
+        retained_depth: Some(&[]),
+        disposition: None,
+        store_complete: true,
     };
     let extracted = extract(&scene, &context);
     Shape {
@@ -539,6 +547,25 @@ fn verdict_shapes(device: &Device) -> Vec<Shape> {
             device,
         ),
         shape("eligible empty".to_string(), scene(vec![]), device),
+        // Eligible windows in either stage and a textured
+        // draw: the window overlap and packing and the
+        // texture staging pricing decide whole at the
+        // stated entry beside the plain shapes.
+        shape(
+            "eligible vertex window".to_string(),
+            window_shape(true),
+            device,
+        ),
+        shape(
+            "eligible fragment window".to_string(),
+            window_shape(false),
+            device,
+        ),
+        shape(
+            "eligible textured".to_string(),
+            scene(vec![textured_draw(2, 0.25, 0.75)]),
+            device,
+        ),
     ];
     for fault in FAULTS {
         shapes.push(shape(fault.name.to_string(), fault_scene(&[fault]), device));
@@ -557,6 +584,115 @@ fn verdict_shapes(device: &Device) -> Vec<Shape> {
     shapes
 }
 
+
+/// One eligible memory-window scene in the named stage,
+/// its window meeting no own or earlier surface.
+fn window_shape(vertex: bool) -> RenderScene {
+    let mut d = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = d.gxp.as_mut().expect("gxp");
+        if vertex {
+            gxp.vprog = mem_vertex_program().into();
+            gxp.mem_windows = vec![(0x8000, vec![0u8; 64].into())];
+        } else {
+            gxp.fprog = mem_fragment_program().into();
+            gxp.frag_mem_windows = vec![(0x8000, vec![0u8; 64].into())];
+        }
+    }
+    scene(vec![d])
+}
+
+/// The proven refusal log lines one shape spells, captured
+/// on this thread: the detail word extraction derives
+/// stands against the line the proven renderer logs for
+/// the same descriptor, never a spelling copied beside
+/// it. Unique addresses keep the process-wide dedup from
+/// swallowing a line another shape already logged.
+fn proven_log_lines(device: &Device, shape: &Shape) -> Vec<String> {
+    use std::sync::{Arc as StdArc, Mutex};
+    struct Capture(StdArc<Mutex<Vec<String>>>);
+    struct Visitor(String);
+    impl tracing::field::Visit for Visitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = value.to_string();
+            }
+        }
+    }
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = Visitor(String::new());
+            event.record(&mut visitor);
+            if !visitor.0.is_empty() {
+                self.0.lock().expect("capture").push(visitor.0);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    let lines = StdArc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Capture(lines.clone()), || {
+        let _ = proven_reason(device, shape);
+    });
+    lines.lock().expect("capture").clone()
+}
+
+#[test]
+fn detail_words_match_the_proven_log_lines() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    // A window over its own target at a unique address,
+    // a store window at another, and a primitive no
+    // spelling carries: each extraction detail word
+    // stands inside the proven log line whole.
+    let mut own = window_shape(true);
+    own.target.as_mut().expect("target").data_addr = 0x1357_0000;
+    own.draws[0]
+        .gxp
+        .as_mut()
+        .expect("gxp")
+        .mem_windows = vec![(0x1357_0000, vec![0u8; 64].into())];
+    let mut store = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    store.draws[0]
+        .gxp
+        .as_mut()
+        .expect("gxp")
+        .frag_store_windows = vec![(0x2468_0000, vec![0u8; 16].into())];
+    let mut primitive = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    primitive.draws[0].gxp.as_mut().expect("gxp").primitive = 0x1800_1234;
+    for (name, scene) in [
+        ("own window", own),
+        ("store window", store),
+        ("primitive", primitive),
+    ] {
+        let shape = shape(name.to_string(), scene, &device);
+        let reason = shape.extracted.reason().expect("refusing shape");
+        let word = shape
+            .extracted
+            .detail_word(reason)
+            .expect("detail word")
+            .to_string();
+        let lines = proven_log_lines(&device, &shape);
+        assert!(
+            lines.iter().any(|line| line.contains(&word)),
+            "{name}: word {word:?} not in proven lines {lines:?}"
+        );
+    }
+}
+
 fn proven_reason(device: &Device, shape: &Shape) -> Option<IneligibleReason> {
     let mut renderer = GxmSceneRenderer::new(device);
     match renderer
@@ -573,11 +709,11 @@ fn verdict_matrix_agrees_where_extraction_decides() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let shapes = verdict_shapes(&device);
-    // Two eligible, sixteen families alone, and the
+    // Five eligible, sixteen families alone, and the
     // feasible pairs of sixteen: 120 pairs less the 21 no
     // descriptor spells together (nine named above and
     // twelve a draw without a shader pair cannot carry).
-    assert_eq!(shapes.len(), 117, "dual-run verdict shape count");
+    assert_eq!(shapes.len(), 120, "dual-run verdict shape count");
 
     let mut report = DualRunReport::new();
     for shape in &shapes {
@@ -622,10 +758,10 @@ fn verdict_matrix_agrees_where_extraction_decides() {
         "{}",
         report.summary()
     );
-    assert_eq!(report.shapes(), 117);
+    assert_eq!(report.shapes(), 120);
     assert_eq!(
         report.agreements() + report.precedence_differences().len() + report.undecided().len(),
-        117
+        120
     );
     // The undecided tally extraction honestly carries:
     // none. The entry states the proven device whole -

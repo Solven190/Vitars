@@ -400,6 +400,7 @@ fn extraction_device(
         max_per_stage_uniform_buffers: limits.max_per_stage_descriptor_uniform_buffers,
         max_set_uniform_buffers: limits.max_descriptor_set_uniform_buffers,
         max_uniform_buffer_range: limits.max_uniform_buffer_range,
+        max_storage_buffer_range: limits.max_storage_buffer_range,
         max_per_stage_storage_buffers: limits.max_per_stage_descriptor_storage_buffers,
         max_set_storage_buffers: limits.max_descriptor_set_storage_buffers,
         max_per_stage_input_attachments: limits.max_per_stage_descriptor_input_attachments,

@@ -203,7 +203,10 @@ use super::chain_finish::{
     judge_deferral, log_surface_stats,
 };
 use super::clip::{ClipFeed, FeedDraw};
-use super::facts::{ExtractionContext, draw_effective, draw_rasterises, extract};
+use super::facts::{
+    ExtractionContext, PassDisposition, chain_pass_disposition, colour_read_flags,
+    draw_effective, draw_rasterises, extract, trailing_names_other,
+};
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
 pub use super::guest_depth::GuestDepthWriteback;
 use super::guest_depth::judge_chain_depth;
@@ -481,111 +484,11 @@ fn depth_only_extent(scene: &RenderScene) -> Option<(u32, u32)> {
         .then_some((width, height))
 }
 
-/// Whether any draw in one scene rasterises: a whole
-/// primitive to assemble and a region clip with area at
-/// the scene's extent. A pass of only skipping draws
-/// paints and samples nothing itself.
-fn scene_rasterises(scene: &RenderScene) -> bool {
-    let extent = scene_extent(scene);
-    scene.draws.iter().any(|draw| draw_rasterises(draw, extent))
-}
-
-/// Whether one scene's depth FORCE_STORE would act: the
-/// store a skipped pass must not lose. A load alone
-/// writes nothing and does not block a skip.
-fn depth_store_acts(scene: &RenderScene) -> bool {
-    !scene.draws.is_empty()
-        && scene.depth_addr != 0
-        && scene.zls_control & 0x4 != 0
-        && crate::gpu_state::zls_on()
-}
-
-/// One target's guest byte range at its stored extent:
-/// the pitch its stride or width spells, its height,
-/// and the raw sample grid's scale where it stores
-/// samples, at the guest format's own texel width.
-fn target_range_bytes(target: &vitars_platform::gpu::RttTarget) -> u64 {
-    let samples = match target.multisample {
-        1 => 2,
-        2 => 4,
-        _ => 1,
-    };
-    let stored = if target.msaa_downscale { 1 } else { samples };
-    u64::from(target.stride_px.max(target.width))
-        .saturating_mul(u64::from(target.height))
-        .saturating_mul(guest_bytes_per_pixel(target.format).unwrap_or(4) as u64)
-        .saturating_mul(stored)
-}
-
 fn ranges_meet(addr: u32, bytes: u64, other: u32, other_bytes: u64) -> bool {
     bytes > 0
         && other_bytes > 0
         && u64::from(addr) < u64::from(other).saturating_add(other_bytes)
         && u64::from(other) < u64::from(addr).saturating_add(bytes)
-}
-
-/// Which passes a later pass reads the colour surface
-/// of, by composing onto a target overlapping it or by
-/// a rasterising draw's texture binding or memory
-/// window overlapping its guest range. Only a pass
-/// whose draws all skip needs the verdict: it records
-/// its start - the seed, the exact load or the clear
-/// its address spells - where the read stands, and
-/// skips exact where nothing reads the surface it
-/// would have started from, whatever address it names.
-fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
-    scenes
-        .iter()
-        .enumerate()
-        .map(|(index, scene)| {
-            let Some(target) = scene.target.as_ref().filter(|target| target.data_addr != 0) else {
-                return false;
-            };
-            if scene.draws.is_empty() || scene_rasterises(scene) {
-                return false;
-            }
-            let bytes = target_range_bytes(target);
-            scenes[index + 1..].iter().any(|later| {
-                let composes = later.target.as_ref().is_some_and(|later_target| {
-                    later_target.data_addr != 0
-                        && ranges_meet(
-                            later_target.data_addr,
-                            target_range_bytes(later_target),
-                            target.data_addr,
-                            bytes,
-                        )
-                }) && later.draws.iter().any(draw_effective);
-                composes
-                    || later
-                        .draws
-                        .iter()
-                        .filter(|draw| draw_rasterises(draw, scene_extent(later)))
-                        .any(|draw| {
-                            let Some(gxp) = draw.gxp.as_ref() else {
-                                return false;
-                            };
-                            gxp.textures
-                                .iter()
-                                .chain(gxp.vertex_textures.iter())
-                                .any(|bound| {
-                                    let tex = &bound.tex;
-                                    ranges_meet(
-                                        tex.data_addr,
-                                        u64::from(tex.row_bytes.max(tex.width.saturating_mul(4)))
-                                            .saturating_mul(u64::from(tex.height)),
-                                        target.data_addr,
-                                        bytes,
-                                    )
-                                })
-                                || gxp
-                                    .mem_windows
-                                    .iter()
-                                    .chain(gxp.frag_mem_windows.iter())
-                                    .any(|window| window_meets(window, target.data_addr, bytes))
-                        })
-            })
-        })
-        .collect()
 }
 
 /// What one pass contributes to a chain, as the proven
@@ -608,127 +511,22 @@ fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
 /// store window, and no later pass samples its depth; a
 /// depth-only pass whose store or sample stands draws.
 /// Every other shape draws.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChainPass {
-    Draw,
-    Clear,
-    Skip,
-    Refuse(&'static str),
-}
+type ChainPass = PassDisposition;
 
-impl ChainPass {
-    fn records(self) -> bool {
-        matches!(self, ChainPass::Draw | ChainPass::Clear)
-    }
-}
-
+/// One pass's disposition with the retain flag and the
+/// depth knob stated whole, as fact extraction judges
+/// it at its entry: one spelling for the chain submit
+/// and the extraction verdict alike.
 fn chain_pass(scene: &RenderScene, retain_depth: bool, colour_read: bool) -> ChainPass {
-    if scene.draws.is_empty() {
-        if retain_depth
-            && scene.target.is_none()
-            && (scene.depth_addr != 0 || scene.stencil_addr != 0)
-        {
-            return if depth_only_extent(scene).is_some() {
-                ChainPass::Draw
-            } else {
-                ChainPass::Refuse("empty depth-only pass a later pass samples its plane exact")
-            };
-        }
-        return ChainPass::Skip;
-    }
-    if !scene_rasterises(scene) {
-        if depth_only_extent(scene).is_some() && (depth_store_acts(scene) || retain_depth) {
-            return ChainPass::Draw;
-        }
-        if depth_store_acts(scene) {
-            return ChainPass::Refuse("pass whose draws all skip carries a depth store");
-        }
-        if retain_depth {
-            return ChainPass::Refuse(
-                "pass whose draws all skip a later pass samples its plane exact",
-            );
-        }
-        if colour_read
-            && scene
-                .target
-                .as_ref()
-                .is_some_and(|target| target.data_addr != 0)
-        {
-            return ChainPass::Clear;
-        }
-        return ChainPass::Skip;
-    }
-    match scene.target.as_ref() {
-        Some(target) if target.data_addr != 0 => ChainPass::Draw,
-        _ => {
-            let extent = scene_extent(scene);
-            let store_window = scene.draws.iter().any(|draw| {
-                draw_rasterises(draw, extent)
-                    && draw.gxp.as_ref().is_some_and(|gxp| {
-                        !gxp.frag_store_windows.is_empty()
-                            || !vitars_shader::store_windows_for_fragment_blob(&gxp.fprog)
-                                .is_empty()
-                    })
-            });
-            if store_window {
-                ChainPass::Refuse("unnamed drawn pass writes through a store window")
-            } else if depth_only_extent(scene).is_some() {
-                if depth_store_acts(scene) || retain_depth {
-                    ChainPass::Draw
-                } else {
-                    ChainPass::Skip
-                }
-            } else if depth_store_acts(scene) {
-                ChainPass::Refuse("unnamed drawn pass carries a depth store")
-            } else if retain_depth {
-                ChainPass::Refuse("unnamed drawn pass a later pass samples its plane exact")
-            } else {
-                ChainPass::Skip
-            }
-        }
-    }
+    chain_pass_disposition(
+        scene,
+        Some(retain_depth),
+        colour_read,
+        Some(crate::gpu_state::zls_on()),
+    )
+    .expect("a stated retain flag and depth knob decide every disposition")
 }
 
-/// Whether a trailing pass names another colour
-/// surface whole than the presented pass: a named
-/// target differing in address, extent, stride,
-/// format, gamma or sample shape leaves that
-/// surface's old contents on screen where the drawn
-/// picture should present, so the chain refuses whole
-/// as the proven chain refuses it. No surface, or the
-/// presented surface whole, presents the drawn
-/// picture exact.
-fn trailing_names_other(
-    scene: &RenderScene,
-    presented: Option<&vitars_platform::gpu::RttTarget>,
-) -> bool {
-    let Some(target) = scene.target.as_ref().filter(|target| target.data_addr != 0) else {
-        return false;
-    };
-    !presented.is_some_and(|presented| {
-        target.data_addr == presented.data_addr
-            && target.width == presented.width
-            && target.height == presented.height
-            && target.stride_px == presented.stride_px
-            && target.format == presented.format
-            && target.gamma == presented.gamma
-            && target.multisample == presented.multisample
-            && target.msaa_downscale == presented.msaa_downscale
-    })
-}
-
-/// The injectable plane writer one scene spells, where
-/// its guest form is known exact: a published format,
-/// one guest sample (a multisampled plane's guest grid
-/// is the sample rows, whose bytes the mixed
-/// reconstruction does not inject), a stated extent,
-/// and the stencil plane named where the format writes
-/// one separately. The type field spells linear, whose
-/// tight rows inject whole, or tiled, whose origin
-/// segment alone injects and the rest of its span
-/// blocks. An unknown format, a type value neither of
-/// those, or a multisampled plane answers `None`: its
-/// bytes have no established guest form here and a
 /// descriptor crossing it refuses whole named.
 fn plane_writer_of(scene: &RenderScene, samples: u32) -> Option<PlaneWriter> {
     let tiled = match scene.zls_control & 0x0001_1000 {
@@ -2105,6 +1903,7 @@ impl GuestRecorder {
                 depth_writeback,
                 retain_depth[at],
                 requested_scale,
+                Some(passes[at]),
             );
             let (presentable, named) = match &planned {
                 Ok(plan) => {
@@ -2484,7 +2283,7 @@ impl GuestRecorder {
         // before either, so nothing it sampled dies or
         // changes under it.
         self.wait_presented()?;
-        let plan = match self.plan_scene(scene, clear, in_chain, false, false, true, None, false, 1)
+        let plan = match self.plan_scene(scene, clear, in_chain, false, false, true, None, false, 1, None)
         {
             Ok(plan) => plan,
             Err(why) => {
@@ -2686,6 +2485,7 @@ impl GuestRecorder {
         depth_writeback: Option<DepthWriteback>,
         retain_depth_sample: bool,
         requested_scale: u32,
+        disposition: Option<PassDisposition>,
     ) -> Result<GuestScenePlan, GuestError> {
         let extent = scene_extent(scene);
         let rasterising: Vec<&GxmDraw> = scene
@@ -2695,40 +2495,72 @@ impl GuestRecorder {
             .collect();
         let draws_anything = !rasterising.is_empty() || clear_pass;
         let msaa_mode = vitars_platform::knobs::msaa_mode();
+        // The entry stated whole: the retained store and
+        // cache occupancy standing here, the knobs this
+        // plan reads, and the pass disposition the chain
+        // judged, so extraction decides the window,
+        // chain, depth hand-off and resource facts at
+        // their sites instead of leaving them open beside
+        // the judgements below. The colour load and the
+        // depth hand-off derive from the stated store;
+        // the self window scan prices the target at its
+        // widest guest range, as extraction bounds it.
+        let store = self.recorder.extraction_store();
+        let resources = self.recorder.extraction_resources();
+        let self_window_possible = scene.target.as_ref().is_some_and(|target| {
+            let bytes = u64::from(target.stride_px.max(target.width))
+                .saturating_mul(u64::from(target.height))
+                .saturating_mul(8);
+            scene.draws.iter().any(|draw| {
+                draw.gxp.as_ref().is_some_and(|gxp| {
+                    gxp.textures
+                        .iter()
+                        .chain(gxp.vertex_textures.iter())
+                        .any(|bound| {
+                            ranges_meet(
+                                bound.tex.data_addr,
+                                u64::from(bound.tex.width)
+                                    .saturating_mul(u64::from(bound.tex.height))
+                                    .saturating_mul(8),
+                                target.data_addr,
+                                bytes,
+                            )
+                        })
+                })
+            })
+        });
         let extracted = extract(
             scene,
             &ExtractionContext {
                 msaa_mode,
                 diagnostic_knob: diagnostic_knob_set(),
                 single_scene: !in_chain,
-                // The format choice below reads the device;
-                // extraction leaves the stencil family open
-                // and `judge_state` refuses it by name where
-                // no stencil format is offered.
                 depth_has_stencil: None,
                 device: Some(self.recorder.extraction_device()),
-                // The retained resolution below decides the
-                // hand-off whole; extraction leaves it open.
                 depth_handoff: None,
-                // The texture judgement below decides the
-                // retained claim whole, self window
-                // included; extraction leaves it open here.
                 retained_colour: None,
-                // The chain composition below resolves the
-                // start, the self window and the retained
-                // arms; extraction leaves those asks open
-                // and decides the device facts whole. The
-                // depth sample retention this pass was
-                // planned with stands stated.
                 colour_loads: None,
-                self_window_possible: None,
+                self_window_possible: Some(self_window_possible),
                 retain_depth_sample: Some(retain_depth_sample),
-                zls_on: None,
-                dest_input_enabled: None,
-                resources: None,
-                retain_colour: None,
-                guest_mip_levels: None,
-                generated_mips: None,
+                zls_on: Some(crate::gpu_state::zls_on()),
+                dest_input_enabled: Some(dest_input_enabled()),
+                resources: Some(resources),
+                retain_colour: Some(draws_anything && scene.target.is_some()),
+                guest_mip_levels: Some(
+                    vitars_platform::knobs::var("VITARS_GXP_MIPS_GUEST_LEVELS")
+                        .ok()
+                        .as_deref()
+                        != Some("0"),
+                ),
+                generated_mips: Some(
+                    vitars_platform::knobs::var("VITARS_GXP_MIPS").ok().as_deref() != Some("0"),
+                ),
+                earlier_colour: Some(&store.earlier_colour),
+                chain_colour: Some(&store.chain_colour),
+                earlier_depth_ranges: Some(&store.earlier_depth_ranges),
+                retained_depth: Some(&store.retained_depth),
+                disposition,
+                store_complete: true,
             },
         );
         if let Some(refusal) = &extracted.verdict {

@@ -28,7 +28,20 @@ use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
 use super::guest_pass::GuestScenePlan;
 use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline, PatchPipeline};
+use super::super::facts::{EarlierColourSurface, ResourceState, RetainedDepthSurface};
 use super::{Recorder, RecorderError, colour_format};
+
+/// The retained store as fact extraction reads it at
+/// its entry, stated whole from the surfaces standing
+/// here: earlier colour standing and superseded, the
+/// chain surfaces earlier passes wrote, earlier depth
+/// plane ranges, and the retained depth store.
+pub(crate) struct ExtractionStore {
+    pub earlier_colour: Vec<EarlierColourSurface>,
+    pub chain_colour: Vec<EarlierColourSurface>,
+    pub earlier_depth_ranges: Vec<(u32, u64)>,
+    pub retained_depth: Vec<RetainedDepthSurface>,
+}
 
 /// One guest image's exact shape: a pooled image is
 /// reused whole only where every field agrees, so a
@@ -690,6 +703,105 @@ impl Recorder {
                     surface.layout,
                 )
             })
+    }
+
+    /// The retained store stated whole for fact
+    /// extraction, in record order: colour surfaces
+    /// standing, the ranges a depth store superseded in
+    /// this chain claiming as surfaces no fill serves,
+    /// the chain-written colour the seed reads, depth
+    /// plane ranges earlier passes named, and the depth
+    /// store a load resolves against.
+    pub(crate) fn extraction_store(&self) -> ExtractionStore {
+        let surface = |key: ColourKey, standing: bool| EarlierColourSurface {
+            addr: key.addr,
+            width: key.width,
+            height: key.height,
+            stride_px: key.stride_px,
+            format: key.format,
+            gamma: key.gamma,
+            standing,
+        };
+        let mut earlier_colour: Vec<EarlierColourSurface> = self
+            .guest_surfaces
+            .colour
+            .iter()
+            .map(|held| surface(held.key, true))
+            .collect();
+        earlier_colour.extend(self.guest_surfaces.chain_superseded.iter().map(
+            |&(addr, bytes)| EarlierColourSurface {
+                addr,
+                // One byte a texel at the alpha spelling:
+                // the priced range stands exact whole.
+                width: u32::try_from(bytes).unwrap_or(u32::MAX),
+                height: 1,
+                stride_px: u32::try_from(bytes).unwrap_or(u32::MAX),
+                format: 0x8080_0000,
+                gamma: false,
+                standing: false,
+            },
+        ));
+        let chain = self.guest_surfaces.chain;
+        let chain_colour = if chain == 0 {
+            Vec::new()
+        } else {
+            self.guest_surfaces
+                .colour
+                .iter()
+                .filter(|held| held.written_chain == chain)
+                .map(|held| surface(held.key, true))
+                .collect()
+        };
+        let mut earlier_depth_ranges: Vec<(u32, u64)> = self
+            .guest_surfaces
+            .depth
+            .iter()
+            .flat_map(|held| held.ranges)
+            .filter(|&(addr, bytes)| addr != 0 && bytes > 0)
+            .collect();
+        earlier_depth_ranges.extend(
+            self.guest_surfaces
+                .chain_planes
+                .iter()
+                .flat_map(|ranges| *ranges)
+                .filter(|&(addr, bytes)| addr != 0 && bytes > 0),
+        );
+        let retained_depth = self
+            .guest_surfaces
+            .depth
+            .iter()
+            .filter(|held| !held.sample_only)
+            .map(|held| RetainedDepthSurface {
+                addr: held.key.addr,
+                width: held.key.width,
+                height: held.key.height,
+                format_word: held.key.format_word as u32,
+                samples: held.key.samples,
+                stencil_addr: held.stencil_addr,
+                pending: chain != 0 && held.written_chain == chain,
+            })
+            .collect();
+        ExtractionStore {
+            earlier_colour,
+            chain_colour,
+            earlier_depth_ranges,
+            retained_depth,
+        }
+    }
+
+    /// The cache occupancy extraction prices its hard
+    /// caps against: guest pipelines held, no sampler
+    /// cache standing beside the bound textures priced
+    /// per scene, and the auxiliary conversion pipelines
+    /// as the depth-convert occupancy.
+    pub(crate) fn extraction_resources(&self) -> ResourceState {
+        ResourceState {
+            pipeline_cache: self.guest_pipelines.len(),
+            sampler_cache: 0,
+            depth_converts: self.guest_surfaces.aux_pipelines.len()
+                + self.guest_surfaces.depth_aux_pipelines.len()
+                + self.guest_surfaces.patch_pipelines.len(),
+        }
     }
 
     /// Retained counts and accounted bytes, for the

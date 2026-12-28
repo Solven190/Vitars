@@ -39,14 +39,14 @@
 //! have reached later or decided. An eligibility
 //! difference is graver still: extraction proved a
 //! refusal the proven renderer drew through, or missed a
-//! family it claims to decide. The detail word is not
-//! compared: the proven outcome carries only the family.
-//! Extracted words spell the proven detail formats where
-//! its site carries the shape, pinned by the extraction
-//! tests; where the proven site logs its own file and
-//! line, the extracted word spells the condition instead,
-//! and both stay unproven against the proven log until
-//! an outcome carries them.
+//! family it claims to decide. The detail word compares
+//! where the proven site carries the shape: the shapes
+//! test captures the proven refusal log line on its
+//! thread and pins the extracted word inside it whole;
+//! where the proven site logs its own file and line, the
+//! extracted word spells the condition instead, and the
+//! diagnostic lines past the refusal words stay named
+//! in [`REMAINING`].
 //!
 //! [`REMAINING`] names exactly what is not yet comparable.
 //! No raw logged-descriptor files live in this repository,
@@ -65,21 +65,24 @@ use crate::vulkan::refusal::{IneligibleReason, RefusalCounts, record_refusal, re
 /// fixtures; until then a zero tally covers only the
 /// shapes actually run.
 pub const REMAINING: &[&str] = &[
-    "extraction undecided remainder where the caller does not state its \
-     entry whole: memory-window overlap and packing, chain composition \
-     (the start, self window, retained arms and a bound texture naming \
-     its own target), a depth hand-off's retained store, texture and \
-     window staging pricing past the plain-draw memory bound, and \
-     device limits past the Vulkan floors unstated; stated whole, as \
-     the matrix entry states the proven device, its format answers, \
-     cache occupancy and the single-scene start, the resource, \
-     format-feature, destination, texture-format and depth-format \
-     families decide",
-    "refusal detail-word spelling against the proven log (its outcome carries \
-     only the family; extracted words spell the proven detail formats \
-     where its site carries the shape and the condition where it logs \
-     file and line, pinned by extraction tests alone, and the \
-     diagnostic log lines past the refusal words)",
+    "extraction undecided remainder where the caller cannot state its \
+     entry whole: the store before a shadow chain (a window or bound \
+     texture meeting only a pre-chain surface, a depth load only a \
+     pre-chain store answers), a bound texture naming its own target \
+     past the self-window scan, the full plane-writer detail a chain \
+     window refusal logs past its class and claim counts, and device \
+     limits past the Vulkan floors unstated; stated whole, as the \
+     guest entry states its retained store, cache occupancy, knobs \
+     and pass disposition and the matrix entry states the proven \
+     device beside an empty store, the window overlap and packing, \
+     chain composition, depth hand-off, texture and window staging \
+     pricing and the format families decide",
+    "refusal detail-word spelling past the shapes whose proven site \
+     carries the shape (own-target window, store window and primitive \
+     words stand inside the captured proven log lines whole; where \
+     the proven site logs file and line the extracted word spells \
+     the condition instead, and the diagnostic log lines past the \
+     refusal words stay uncompared)",
     "guest shapes outside the recorded shape: a \
      differing-pitch or multisampled own target, another texel width \
      over a self window, and a cube self window refuse whole named \
@@ -89,8 +92,9 @@ pub const REMAINING: &[&str] = &[
      entry instead (the hand-off and stencil gates, the linked module, \
      the sample-count gate and extraction's stated knob, and chains); \
      extraction decides clip fixup and the diagnostic knob from the \
-     descriptor, depth load where the caller states the hand-off, and \
-     leaves chain shape undecided from a descriptor alone",
+     descriptor, depth load from the stated retained store, and chain \
+     shape from the stated disposition and seed store, undecided from \
+     a descriptor alone",
     "precedence pairs no single descriptor spells together (a draw without \
      a shader pair against per-draw families, depth-only against target \
      families, one vertex program against two of its spellings) and \

@@ -70,9 +70,18 @@ use vitars_platform::gpu::{
 use vitars_platform::knobs::MsaaMode;
 
 use super::eligibility::SceneFacts;
+use super::guest_window::{FillSurface, judge_window_fill, window_meets};
 use super::msaa::{Setting, StoredGrid, TargetGrid, sample_count};
-use super::state::{alpha_single_write_mask, colour_write_mask, judge_blend_spellable};
-use super::texture::{Descriptor, UploadFormat, guest_span, upload_format};
+use super::retained::{
+    ColourKey, DepthKey, DepthSource, HeldDepth, SampleDescriptor, Seam, SeedNeed,
+    descriptor_bytes, guest_bytes_per_pixel, overlay_covers, overlay_shape, resolve_depth,
+    seed_need,
+};
+use super::state::{
+    DepthFormat, DepthIntentFacts, alpha_single_write_mask, colour_write_mask, depth_intent,
+    depth_sample_store_stands, judge_blend_spellable,
+};
+use super::texture::{Descriptor, UploadFormat, guest_span, retained_spelling, upload_format};
 use crate::vulkan::refusal::IneligibleReason;
 
 /// What one format's optimal tiling carries on the
@@ -210,6 +219,7 @@ pub struct ExtractionDevice {
     pub max_per_stage_uniform_buffers: u32,
     pub max_set_uniform_buffers: u32,
     pub max_uniform_buffer_range: u32,
+    pub max_storage_buffer_range: u32,
     pub max_per_stage_storage_buffers: u32,
     pub max_set_storage_buffers: u32,
     pub max_per_stage_input_attachments: u32,
@@ -255,6 +265,7 @@ impl ExtractionDevice {
         max_per_stage_uniform_buffers: 12,
         max_set_uniform_buffers: 12,
         max_uniform_buffer_range: 16384,
+        max_storage_buffer_range: 1 << 27,
         max_per_stage_storage_buffers: 4,
         max_set_storage_buffers: 4,
         max_per_stage_input_attachments: 4,
@@ -321,6 +332,79 @@ fn upload_index(format: UploadFormat) -> (usize, &'static str) {
         UploadFormat::Rgba16Float => (2, "R16G16B16A16_SFLOAT"),
         UploadFormat::Rg32Float => (3, "R32G32_SFLOAT"),
         UploadFormat::Rg16Float => (4, "R16G16_SFLOAT"),
+    }
+}
+
+/// One colour surface an earlier pass or chain left in
+/// the guest byte space, at its stored extent, as the
+/// caller states it at the extraction entry: the seed,
+/// window-fill and retained-claim judgements read these
+/// whole. `standing` is false where a later store
+/// superseded the surface: its bytes still claim a
+/// descriptor no standing surface answers, and a window
+/// over it fills from nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EarlierColourSurface {
+    pub addr: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride_px: u32,
+    pub format: u32,
+    pub gamma: bool,
+    pub standing: bool,
+}
+
+impl EarlierColourSurface {
+    fn key(self) -> ColourKey {
+        ColourKey {
+            addr: self.addr,
+            width: self.width,
+            height: self.height,
+            stride_px: self.stride_px,
+            format: self.format,
+            gamma: self.gamma,
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        self.key().bytes()
+    }
+}
+
+/// One depth surface the caller's retained store holds,
+/// as plain values: the hand-off resolution reads the
+/// key whole, pending (staged earlier in this chain)
+/// before committed, exactly as the retained judgement
+/// resolves it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetainedDepthSurface {
+    pub addr: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format_word: u32,
+    pub samples: u32,
+    pub stencil_addr: u32,
+    pub pending: bool,
+}
+
+/// What one pass contributes to its chain, as the chain
+/// judgement spells it: it draws, records its start
+/// alone where a later pass reads its surface, skips
+/// exact where nothing reads what it would have
+/// written, or refuses the chain whole under the chain
+/// shape family with the class named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassDisposition {
+    Draw,
+    Clear,
+    Skip,
+    Refuse(&'static str),
+}
+
+impl PassDisposition {
+    /// Whether the pass records into the chain.
+    pub fn records(self) -> bool {
+        matches!(self, Self::Draw | Self::Clear)
     }
 }
 
@@ -419,6 +503,46 @@ pub struct ExtractionContext<'a> {
     /// bound texture's image must carry.
     pub guest_mip_levels: Option<bool>,
     pub generated_mips: Option<bool>,
+    /// Every earlier colour surface standing or
+    /// superseded in the guest byte space, in record
+    /// order, where the caller holds the store: a memory
+    /// window meeting one fills, refuses or draws stale
+    /// as the proven chain judges it, and an unwritten
+    /// bound texture meeting one claims it whole.
+    /// Unstated, both stand undecided where they could
+    /// meet a surface.
+    pub earlier_colour: Option<&'a [EarlierColourSurface]>,
+    /// The colour surfaces earlier passes in this chain
+    /// wrote, in record order: the overlay a composing
+    /// pass seeds from. A required seed no spelling
+    /// serves exact refuses under the chain shape.
+    /// Unstated inside a chain, the seed stands
+    /// undecided beside the composition.
+    pub chain_colour: Option<&'a [EarlierColourSurface]>,
+    /// The guest ranges earlier depth and stencil planes
+    /// occupy, priced as their storing scenes priced
+    /// them: a memory window meeting one refuses whole,
+    /// no colour copy spelling those bytes.
+    pub earlier_depth_ranges: Option<&'a [(u32, u64)]>,
+    /// The retained depth store whole, where the caller
+    /// holds it: the hand-off arms and load mismatch
+    /// derive from it beside the guest bits, instead of
+    /// the caller resolving them first.
+    pub retained_depth: Option<&'a [RetainedDepthSurface]>,
+    /// This pass's chain disposition, where the caller
+    /// judged the whole chain: a refusing disposition
+    /// is the chain-shape fact, a drawing, clearing or
+    /// skipping one decides the family absent for this
+    /// pass. Unstated inside a chain, chain shape
+    /// stands undecided.
+    pub disposition: Option<PassDisposition>,
+    /// Whether the earlier-surface and retained-store
+    /// lists above state the caller's whole store, so
+    /// meeting nothing in them decides absence. A known
+    /// subset (the earlier passes of a chain whose
+    /// retained start stands unstated) still proves the
+    /// facts it names, and absence stands undecided.
+    pub store_complete: bool,
 }
 
 impl ExtractionContext<'_> {
@@ -698,6 +822,420 @@ fn choose_depth_format(
     choice.unwrap_or(DepthChoice::Undecided)
 }
 
+
+/// The scene's own colour surface at its stored extent,
+/// priced as the proven chain prices its guest range:
+/// the raw sample grid where the target stores samples,
+/// the raster picture otherwise.
+fn own_colour_key(scene: &RenderScene) -> Option<ColourKey> {
+    let target = scene.target.as_ref()?;
+    let raw = !target.msaa_downscale
+        && matches!(target.multisample, 1 | 2)
+        && !raw64_color_format(target.format);
+    let (scale_x, scale_y) = if raw {
+        match target.multisample {
+            1 => (2, 1),
+            _ => (2, 2),
+        }
+    } else {
+        (1, 1)
+    };
+    Some(ColourKey {
+        addr: target.data_addr,
+        width: target.width.saturating_mul(scale_x),
+        height: target.height.saturating_mul(scale_y),
+        stride_px: target.stride_px,
+        format: target.format,
+        gamma: target.gamma,
+    })
+}
+
+/// The guest ranges the scene's own depth and stencil
+/// planes occupy, priced as the proven planner prices
+/// them: stride from the depth control word, sample
+/// rows where multisampled, the sample size the format
+/// field spells. An extentless plane claims one widest
+/// sample at each address it names.
+fn own_plane_ranges(
+    scene: &RenderScene,
+    extent: Option<(u32, u32)>,
+    samples: u32,
+) -> [(u32, u64); 2] {
+    let Some((width, height)) = extent else {
+        return [(scene.depth_addr, 4), (scene.stencil_addr, 1)];
+    };
+    let (scale_x, scale_y): (u32, u32) = match samples {
+        2 => (2, 1),
+        4 => (2, 2),
+        _ => (1, 1),
+    };
+    let stride = ((((scene.zls_control >> 3) & 0xff) + 1) * 32)
+        .max(width.saturating_mul(scale_x));
+    let rows = |sample: u64| {
+        u64::from(stride)
+            .saturating_mul(sample)
+            .saturating_mul(u64::from(height) * u64::from(scale_y))
+    };
+    let (depth_sample, stencil) = match scene.zls_control & 0x07EE_E000 {
+        0x0002_2000 => (0, true),
+        0x0126_6000 => (4, false),
+        0x0244_4000 => (2, false),
+        0x0004_4000 | 0x000C_C000 => (4, false),
+        _ => (4, true),
+    };
+    [
+        (scene.depth_addr, rows(depth_sample)),
+        (
+            if stencil { scene.stencil_addr } else { 0 },
+            if stencil { rows(1) } else { 0 },
+        ),
+    ]
+}
+
+/// Whether a colour surface's guest bytes stand in the
+/// identity layout an image copy spells whole: raw64
+/// words, and the four-byte formats at selector zero.
+fn encode_identity(surface: &EarlierColourSurface) -> bool {
+    if raw64_color_format(surface.format) {
+        return true;
+    }
+    if float_color_format(surface.format) {
+        return false;
+    }
+    (surface.format >> 20) & 3 == 0
+        && matches!(
+            surface.format & 0xF180_0000,
+            0x0000_0000 | 0xD080_0000 | 0xE080_0000
+        )
+}
+
+/// What a composing pass's overlay seed answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeedVerdict {
+    NotNeeded,
+    Served,
+    Refused,
+    Undecided,
+}
+
+/// The overlay seed judgement whole, as the guest chain
+/// spells it over the surfaces earlier passes in the
+/// chain wrote: a required seed whose target spelling
+/// no decode serves exact, or whose overlay covers
+/// short, refuses under the chain shape rather than
+/// blending over the clear.
+fn seed_verdict(
+    scene: &RenderScene,
+    context: &ExtractionContext,
+    draws_anything: bool,
+) -> SeedVerdict {
+    if context.single_scene || !draws_anything {
+        return SeedVerdict::NotNeeded;
+    }
+    let Some(key) = own_colour_key(scene) else {
+        return SeedVerdict::NotNeeded;
+    };
+    let Some(chain) = context.chain_colour else {
+        return SeedVerdict::Undecided;
+    };
+    let earlier: Vec<ColourKey> = chain.iter().map(|surface| surface.key()).collect();
+    if seed_need(key, &earlier) != SeedNeed::Required {
+        return SeedVerdict::NotNeeded;
+    }
+    let guest_bpp = guest_bytes_per_pixel(key.format);
+    let (tex_format, exact) =
+        vitars_platform::gpu::color_format_to_texture_format(key.format);
+    let base_format = (tex_format >> 24) & 0xff;
+    let selector = (tex_format >> 12) & 0x7;
+    let decode_ok = match (key.format, guest_bpp) {
+        (0, Some(_)) => true,
+        (_, Some(_)) if raw64_color_format(key.format) => true,
+        (_, Some(bpp)) => {
+            exact
+                && descriptor_bytes(base_format) == Some(bpp)
+                && retained_spelling(base_format, selector << 12).is_some()
+        }
+        _ => false,
+    };
+    if !decode_ok {
+        return SeedVerdict::Refused;
+    }
+    let guest_bpp = guest_bpp.unwrap_or(4);
+    let descriptor = SampleDescriptor {
+        addr: key.addr,
+        width: key.width,
+        height: key.height,
+        faces: 1,
+        compressed: false,
+        planar_yuv: false,
+        raw_identity: true,
+        supported: true,
+        row_bytes: key.pitch_px().saturating_mul(guest_bpp as u32),
+        base_format: if key.format == 0 { 0x0c } else { base_format },
+        selector: if key.format == 0 { 0 } else { selector },
+        seam_bytes: guest_bpp,
+        seam: Seam::Byte,
+        gamma: false,
+        mips: false,
+        float_chain: false,
+        guest_unwritten: false,
+    };
+    let covered = overlay_shape(&descriptor, &earlier)
+        .is_some_and(|shape| overlay_covers(&shape, &earlier, &[]));
+    if covered {
+        SeedVerdict::Served
+    } else {
+        SeedVerdict::Refused
+    }
+}
+
+/// Whether one scene rasterises anything into its
+/// extent, as the chain disposition reads it.
+pub(crate) fn scene_rasterises(scene: &RenderScene) -> bool {
+    let extent = scene
+        .target
+        .as_ref()
+        .map(|target| (target.width, target.height))
+        .or_else(|| depth_only_extent(scene));
+    scene.draws.iter().any(|draw| draw_rasterises(draw, extent))
+}
+
+/// Whether this scene's depth FORCE_STORE would act:
+/// the store a skipped pass must not lose. A load alone
+/// writes nothing and does not block a skip.
+fn depth_store_acts(scene: &RenderScene, zls_on: bool) -> bool {
+    !scene.draws.is_empty()
+        && scene.depth_addr != 0
+        && scene.zls_control & 0x4 != 0
+        && zls_on
+}
+
+/// One target's guest byte range at its stored extent,
+/// as the chain prices it.
+fn target_range_bytes(target: &vitars_platform::gpu::RttTarget) -> u64 {
+    let samples = match target.multisample {
+        1 => 2,
+        2 => 4,
+        _ => 1,
+    };
+    let stored = if target.msaa_downscale { 1 } else { samples };
+    u64::from(target.stride_px.max(target.width))
+        .saturating_mul(u64::from(target.height))
+        .saturating_mul(guest_bytes_per_pixel(target.format).unwrap_or(4) as u64)
+        .saturating_mul(stored)
+}
+
+fn ranges_meet(addr: u32, bytes: u64, other: u32, other_bytes: u64) -> bool {
+    bytes > 0
+        && other_bytes > 0
+        && u64::from(addr) < u64::from(other).saturating_add(other_bytes)
+        && u64::from(other) < u64::from(addr).saturating_add(bytes)
+}
+
+/// Which passes a later pass reads the colour surface
+/// of, by composing onto a target overlapping it or by
+/// a rasterising draw's texture binding or memory
+/// window overlapping its guest range. Only a pass
+/// whose draws all skip needs the verdict.
+pub(crate) fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
+    scenes
+        .iter()
+        .enumerate()
+        .map(|(index, scene)| {
+            let Some(target) = scene.target.as_ref().filter(|target| target.data_addr != 0)
+            else {
+                return false;
+            };
+            if scene.draws.is_empty() || scene_rasterises(scene) {
+                return false;
+            }
+            let bytes = target_range_bytes(target);
+            scenes[index + 1..].iter().any(|later| {
+                let composes = later.target.as_ref().is_some_and(|later_target| {
+                    later_target.data_addr != 0
+                        && ranges_meet(
+                            later_target.data_addr,
+                            target_range_bytes(later_target),
+                            target.data_addr,
+                            bytes,
+                        )
+                }) && later.draws.iter().any(draw_effective);
+                composes
+                    || later
+                        .draws
+                        .iter()
+                        .filter(|draw| {
+                            draw_rasterises(
+                                draw,
+                                later
+                                    .target
+                                    .as_ref()
+                                    .map(|target| (target.width, target.height))
+                                    .or_else(|| depth_only_extent(later)),
+                            )
+                        })
+                        .any(|draw| {
+                            let Some(gxp) = draw.gxp.as_ref() else {
+                                return false;
+                            };
+                            gxp.textures
+                                .iter()
+                                .chain(gxp.vertex_textures.iter())
+                                .any(|bound| {
+                                    let tex = &bound.tex;
+                                    ranges_meet(
+                                        tex.data_addr,
+                                        u64::from(
+                                            tex.row_bytes.max(tex.width.saturating_mul(4)),
+                                        )
+                                        .saturating_mul(u64::from(tex.height)),
+                                        target.data_addr,
+                                        bytes,
+                                    )
+                                })
+                                || gxp
+                                    .mem_windows
+                                    .iter()
+                                    .chain(gxp.frag_mem_windows.iter())
+                                    .any(|window| window_meets(window, target.data_addr, bytes))
+                        })
+            })
+        })
+        .collect()
+}
+
+/// What one pass contributes to a chain, as the proven
+/// chain judges it, where the caller states whether a
+/// later pass samples its depth plane and whether
+/// depth hand-off stands enabled. `None` where an
+/// unstated answer decides the disposition: the pass
+/// stands undecided, never guessed. The guest chain
+/// states both answers whole and records by this same
+/// judgement.
+pub(crate) fn chain_pass_disposition(
+    scene: &RenderScene,
+    retain_depth: Option<bool>,
+    colour_read: bool,
+    zls_on: Option<bool>,
+) -> Option<PassDisposition> {
+    // The store acts only where the knob stands on; an
+    // unstated knob beside a named store leaves every
+    // arm it gates undecided.
+    let store = if scene.depth_addr != 0 && scene.zls_control & 0x4 != 0 && !scene.draws.is_empty()
+    {
+        zls_on.map(|on| depth_store_acts(scene, on))
+    } else {
+        Some(false)
+    };
+    if scene.draws.is_empty() {
+        if scene.target.is_none() && (scene.depth_addr != 0 || scene.stencil_addr != 0) {
+            return match retain_depth {
+                Some(true) => Some(if depth_only_extent(scene).is_some() {
+                    PassDisposition::Draw
+                } else {
+                    PassDisposition::Refuse(
+                        "empty depth-only pass a later pass samples its plane exact",
+                    )
+                }),
+                Some(false) => Some(PassDisposition::Skip),
+                None => None,
+            };
+        }
+        return Some(PassDisposition::Skip);
+    }
+    if !scene_rasterises(scene) {
+        if depth_only_extent(scene).is_some() {
+            return match (store, retain_depth) {
+                (Some(true), _) | (_, Some(true)) => Some(PassDisposition::Draw),
+                (Some(false), Some(false)) => Some(PassDisposition::Skip),
+                _ => None,
+            };
+        }
+        return match (store, retain_depth) {
+            (Some(true), _) => Some(PassDisposition::Refuse(
+                "pass whose draws all skip carries a depth store",
+            )),
+            (_, Some(true)) => Some(PassDisposition::Refuse(
+                "pass whose draws all skip a later pass samples its plane exact",
+            )),
+            (Some(false), Some(false)) => Some(
+                if colour_read
+                    && scene
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| target.data_addr != 0)
+                {
+                    PassDisposition::Clear
+                } else {
+                    PassDisposition::Skip
+                },
+            ),
+            _ => None,
+        };
+    }
+    match scene.target.as_ref() {
+        Some(target) if target.data_addr != 0 => Some(PassDisposition::Draw),
+        _ => {
+            let extent = scene
+                .target
+                .as_ref()
+                .map(|target| (target.width, target.height))
+                .or_else(|| depth_only_extent(scene));
+            let store_window = scene.draws.iter().any(|draw| {
+                draw_rasterises(draw, extent)
+                    && draw.gxp.as_ref().is_some_and(|gxp| {
+                        !gxp.frag_store_windows.is_empty()
+                            || !vitars_shader::store_windows_for_fragment_blob(&gxp.fprog)
+                                .is_empty()
+                    })
+            });
+            if store_window {
+                Some(PassDisposition::Refuse(
+                    "unnamed drawn pass writes through a store window",
+                ))
+            } else if depth_only_extent(scene).is_some() {
+                match (store, retain_depth) {
+                    (Some(true), _) | (_, Some(true)) => Some(PassDisposition::Draw),
+                    (Some(false), Some(false)) => Some(PassDisposition::Skip),
+                    _ => None,
+                }
+            } else {
+                match (store, retain_depth) {
+                    (Some(true), _) => Some(PassDisposition::Refuse(
+                        "unnamed drawn pass carries a depth store",
+                    )),
+                    (_, Some(true)) => Some(PassDisposition::Refuse(
+                        "unnamed drawn pass a later pass samples its plane exact",
+                    )),
+                    (Some(false), Some(false)) => Some(PassDisposition::Skip),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+/// Whether a trailing pass names another colour surface
+/// whole than the presented pass.
+pub(crate) fn trailing_names_other(
+    scene: &RenderScene,
+    presented: Option<&vitars_platform::gpu::RttTarget>,
+) -> bool {
+    let Some(target) = scene.target.as_ref().filter(|target| target.data_addr != 0) else {
+        return false;
+    };
+    !presented.is_some_and(|presented| {
+        target.data_addr == presented.data_addr
+            && target.width == presented.width
+            && target.height == presented.height
+            && target.stride_px == presented.stride_px
+            && target.format == presented.format
+            && target.gamma == presented.gamma
+            && target.multisample == presented.multisample
+            && target.msaa_downscale == presented.msaa_downscale
+    })
+}
+
 /// Extract every fact the descriptor proves, with the
 /// families it cannot decide named beside them.
 pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFacts {
@@ -718,9 +1256,76 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
     };
     let colour_facts = device.colour_formats[kind];
 
+    // The composition the entry states whole: the pass
+    // disposition, and the overlay seed over the chain
+    // surfaces earlier passes wrote. A refusing
+    // disposition or a required seed no spelling serves
+    // is the chain-shape fact at its site; an unstated
+    // disposition or seed stands undecided beside it.
+    let seed = seed_verdict(scene, context, draws_anything);
     if !context.single_scene {
-        out.undecided_at(site::CHAIN_SHAPE, IneligibleReason::ChainShape);
+        match context.disposition {
+            Some(PassDisposition::Refuse(class)) => out.fact(
+                site::CHAIN_SHAPE,
+                IneligibleReason::ChainShape,
+                0,
+                class.to_string(),
+            ),
+            Some(_) => {}
+            None => out.undecided_at(site::CHAIN_SHAPE, IneligibleReason::ChainShape),
+        }
+        match seed {
+            SeedVerdict::Refused => {
+                let target = scene.target.as_ref().expect("seed names a target");
+                out.fact(
+                    site::CHAIN_SHAPE,
+                    IneligibleReason::ChainShape,
+                    u64::from(target.data_addr),
+                    format!(
+                        "required overlay seed unavailable target {:#x} {}x{} stride {} \
+                         format {:#x} gamma {}",
+                        target.data_addr,
+                        target.width,
+                        target.height,
+                        target.stride_px,
+                        target.format,
+                        target.gamma
+                    ),
+                );
+            }
+            SeedVerdict::Undecided => {
+                out.undecided_at(site::CHAIN_SHAPE, IneligibleReason::ChainShape)
+            }
+            SeedVerdict::NotNeeded | SeedVerdict::Served => {}
+        }
     }
+    // The colour start derived where the caller left it
+    // open and stated the store: a served seed or the
+    // exact retained picture standing latest over the
+    // target loads; a complete store holding neither
+    // clears. The diagnostic knob already refuses a
+    // clear-every-frame run whole, so no other start
+    // stands behind it.
+    let mut derived = *context;
+    if derived.colour_loads.is_none() && !context.diagnostic_knob {
+        let exact_load = match (own_colour_key(scene), context.earlier_colour) {
+            (Some(key), Some(earlier)) => earlier
+                .iter()
+                .rposition(|surface| {
+                    ranges_meet(key.addr, key.bytes(), surface.addr, surface.bytes())
+                })
+                .is_some_and(|at| earlier[at].standing && earlier[at].key() == key),
+            _ => false,
+        };
+        derived.colour_loads = if seed == SeedVerdict::Served || exact_load {
+            Some(true)
+        } else if context.store_complete && context.earlier_colour.is_some() {
+            Some(false)
+        } else {
+            None
+        };
+    }
+    let context = &derived;
     if scene.target.is_none() && depth_only.is_none() {
         out.fact(
             site::NO_TARGET,
@@ -843,7 +1448,7 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
         extract_colour_features(context, kind, kind_name, colour_facts, samples, &mut out);
     }
     extract_depth_handoff(scene, context, &device, depth_choice, samples, &mut out);
-    extract_resource_bound(scene, context, extent, draws_anything, &mut out);
+    extract_resource_bound(scene, context, extent, draws_anything, samples, &mut out);
 
     for (index, draw) in scene.draws.iter().enumerate() {
         if draw_rasterises(draw, extent) {
@@ -1049,20 +1654,19 @@ fn extract_colour_features(
 
 /// The resource-memory bound: the arena and staging
 /// budgets and the cache hard caps, priced from the
-/// descriptor where the shape prices whole. A scene
-/// binding textures or memory windows stages and
-/// converts past pricing this judgement spells, so its
-/// bound stands undecided beside the texture and window
-/// families; a scene of plain draws prices its SA
-/// banks, indices and packed vertices at a generous
-/// upper bound, and the bound decides absent where it
-/// fits the budgets and the stated cache occupancy
-/// cannot reach a hard cap with this scene's entries.
+/// descriptor at generous upper bounds whole - SA
+/// banks, indices, packed vertices, window blocks at
+/// their declared or reach lengths, and bound textures'
+/// decoded chains beside the target - so the bound
+/// decides absent where the upper bounds fit the
+/// budgets and the stated cache occupancy cannot reach
+/// a hard cap with this scene's entries.
 fn extract_resource_bound(
     scene: &RenderScene,
     context: &ExtractionContext,
     extent: Option<(u32, u32)>,
     draws_anything: bool,
+    samples: u32,
     out: &mut ExtractedFacts,
 ) {
     if scene.target.is_none() && !draws_anything {
@@ -1071,8 +1675,25 @@ fn extract_resource_bound(
     let undecided = |out: &mut ExtractedFacts| {
         out.undecided_at(site::RESOURCE_BOUND, IneligibleReason::ResourceLimit);
     };
+    // Upper bounds, never estimates: the arena prices
+    // every draw's SA banks, indices, packed vertices
+    // and window blocks at the lengths planning reserves
+    // (a fixed block at its declared bind bytes, a
+    // per-draw block at its reach spans with the fill
+    // alignment padding whole), and staging prices the
+    // target beside every distinct bound texture's
+    // decoded chain at eight bytes a texel twice over -
+    // the upload and the conversion scratch beside it.
+    // A scene whose upper bounds fit the budgets and
+    // whose stated cache occupancy cannot reach a hard
+    // cap with this scene's entries decides the bound
+    // absent; past an upper bound a dedup or cache hit
+    // could still serve it, so it stands undecided.
     let mut arena: u64 = 0;
+    let mut staging_textures: u64 = 0;
     let mut draws = 0usize;
+    let mut bound_textures = 0usize;
+    let mut priced_textures: Vec<(u64, u32, u32, u32)> = Vec::new();
     for draw in scene
         .draws
         .iter()
@@ -1083,15 +1704,6 @@ fn extract_resource_bound(
             undecided(out);
             return;
         };
-        if !gxp.textures.is_empty()
-            || !gxp.vertex_textures.is_empty()
-            || !gxp.mem_windows.is_empty()
-            || !gxp.frag_mem_windows.is_empty()
-            || !gxp.frag_store_windows.is_empty()
-        {
-            undecided(out);
-            return;
-        }
         let vertex_count = if gxp.vertex_stride == 0 {
             0
         } else {
@@ -1104,14 +1716,64 @@ fn extract_resource_bound(
             .saturating_add(gxp.indices.len() as u64)
             .saturating_add(vertex_count.saturating_mul(packed_stride))
             .saturating_add(packed_stride)
+            .saturating_add(
+                gxp.frag_store_windows
+                    .iter()
+                    .map(|(_, bytes)| bytes.len() as u64)
+                    .sum::<u64>(),
+            )
             // Alignment padding and the per-draw blocks
             // beside the priced pieces, generously.
             .saturating_add(4096);
+        if !gxp.mem_windows.is_empty() || !gxp.frag_mem_windows.is_empty() {
+            let Ok(linked) = link_draw(scene, context, scene.target.is_none(), samples, gxp)
+            else {
+                undecided(out);
+                return;
+            };
+            for (spec, captured) in [
+                (&linked.vertex_bindings.mem_windows, &gxp.mem_windows),
+                (&linked.fragment_bindings.mem_windows, &gxp.frag_mem_windows),
+            ] {
+                if spec.is_empty() {
+                    continue;
+                }
+                if spec.len() != captured.len() {
+                    // The count refusal stands at its own
+                    // site; the block never reserves.
+                    continue;
+                }
+                arena = arena.saturating_add(window_block_upper(
+                    spec,
+                    captured,
+                    gxp,
+                    extent.unwrap_or((0, 0)),
+                ));
+            }
+        }
+        for bound in gxp.textures.iter().chain(gxp.vertex_textures.iter()) {
+            bound_textures += 1;
+            let tex = &bound.tex;
+            let identity = (tex.key, tex.width, tex.height, tex.faces);
+            if priced_textures.contains(&identity) {
+                continue;
+            }
+            priced_textures.push(identity);
+            let texels = u64::from(tex.width)
+                .saturating_mul(u64::from(tex.height))
+                .saturating_mul(u64::from(tex.faces.max(1)));
+            // Eight bytes a texel, the whole mip chain
+            // under twice level zero, upload and scratch.
+            staging_textures = staging_textures.saturating_add(
+                texels.saturating_mul(8).saturating_mul(2).saturating_mul(2),
+            );
+        }
     }
     let (width, height) = extent.unwrap_or((0, 0));
     let staging = u64::from(width)
         .saturating_mul(u64::from(height))
-        .saturating_mul(16);
+        .saturating_mul(16)
+        .saturating_add(staging_textures);
     const BUDGET: u64 = 512 * 1024 * 1024;
     if arena > BUDGET || staging > BUDGET {
         undecided(out);
@@ -1120,10 +1782,34 @@ fn extract_resource_bound(
     match context.resources {
         Some(state)
             if state.pipeline_cache + draws * 2 + 4 < 4096
-                && state.sampler_cache + 4 < 2048
+                && state.sampler_cache + bound_textures + 4 < 2048
                 && state.depth_converts + 2 < 128 => {}
         _ => undecided(out),
     }
+}
+
+/// One window block's priced length upper bound: a fixed
+/// block at its declared bind bytes whole, a per-draw
+/// block at its reach spans with one alignment word a
+/// span beside them, as packing spells it.
+fn window_block_upper(
+    spec: &[vitars_shader::module::MemWindow],
+    captured: &[(u32, std::sync::Arc<[u8]>)],
+    gxp: &GxpRecompile,
+    extent: (u32, u32),
+) -> u64 {
+    if !vitars_shader::module::mem_window_per_draw(spec) {
+        return vitars_shader::module::mem_window_bind_bytes(spec);
+    }
+    let addrs: Vec<u32> = captured.iter().map(|(addr, _)| *addr).collect();
+    let extents =
+        vitars_shader::reach::per_draw_extents(&gxp.fprog, spec, &gxp.frag_sa, &addrs, extent);
+    let (spans, _) = vitars_platform::gpu::per_draw_window_spans(&addrs, &extents);
+    let mut word = captured.len() as u64 * 4;
+    for &(start, end) in &spans {
+        word += 1 + (end - start).div_ceil(4).div_ceil(4) * 4;
+    }
+    word.saturating_mul(4)
 }
 
 /// The depth hand-off: decided whole where the caller
@@ -1134,6 +1820,201 @@ fn extract_resource_bound(
 /// stands. A load mismatch and a multisampled transfer
 /// refuse as target MSAA ahead of the transfer arm's
 /// depth load, in the proven order.
+/// The depth hand-off derived from the retained store
+/// the caller stated whole, where it did not resolve
+/// the arms first: the intent the guest bits spell at
+/// the chosen format, resolved pending before committed
+/// by the retained judgement, a load a retained surface
+/// at another spelling alone answers mismatching whole.
+/// `None` where an unstated knob, sample retention or
+/// format choice decides an arm: the hand-off stands
+/// undecided, never guessed.
+fn derive_depth_handoff(
+    scene: &RenderScene,
+    context: &ExtractionContext,
+    device: &ExtractionDevice,
+    depth_choice: DepthChoice,
+    samples: u32,
+) -> Option<DepthHandoffFacts> {
+    let retained = context.retained_depth?;
+    let extent = scene
+        .target
+        .as_ref()
+        .map(|target| (target.width, target.height))
+        .or_else(|| depth_only_extent(scene))?;
+    let depth_only = scene.target.is_none();
+    let draws_anything = scene_rasterises(scene);
+    let depth_acts = depth_only
+        || (!scene.draws.is_empty() && (draws_anything || context.single_scene));
+    let hand_off_named = scene.depth_addr != 0 && depth_acts && scene.zls_control & 0x6 != 0;
+    let zls_on = match context.zls_on {
+        Some(on) => on,
+        None if hand_off_named => return None,
+        None => false,
+    };
+    let format = match depth_choice {
+        DepthChoice::Chosen(index) => [
+            DepthFormat::D32S8,
+            DepthFormat::D24S8,
+            DepthFormat::D32,
+            DepthFormat::D16,
+        ][index],
+        _ if hand_off_named => return None,
+        _ => DepthFormat::D32,
+    };
+    // A load an exact retained surface answers keeps
+    // that surface's format where the device still
+    // offers it at this count, as the guest choice
+    // spells it; the resolution then names it served,
+    // never mismatched against the fresh choice.
+    let load_addr = if scene.depth_load_addr != 0 {
+        scene.depth_load_addr
+    } else {
+        scene.depth_addr
+    };
+    let format = if zls_on && hand_off_named && scene.zls_control & 0x2 != 0 {
+        retained
+            .iter()
+            .filter(|held| {
+                held.addr == load_addr
+                    && held.width == extent.0
+                    && held.height == extent.1
+                    && held.samples == samples
+            })
+            .find_map(|held| {
+                let candidate = DepthFormat::from_word(held.format_word)?;
+                let index = match candidate {
+                    DepthFormat::D32S8 => 0,
+                    DepthFormat::D24S8 => 1,
+                    DepthFormat::D32 => 2,
+                    DepthFormat::D16 => 3,
+                };
+                // A format without a stencil plane is
+                // adopted only where nothing needs one.
+                let stencil_need = scene.stencil_addr != 0
+                    || scene.draws.iter().any(|draw| {
+                        draw.gxp.as_ref().is_none_or(|gxp| {
+                            !stencil_is_default(&gxp.stencil, gxp.two_sided)
+                        })
+                    });
+                if stencil_need && matches!(candidate, DepthFormat::D32 | DepthFormat::D16) {
+                    return None;
+                }
+                let facts = device.depth_formats[index];
+                let offered = facts.features.is_some_and(|features| {
+                    features.depth_stencil_attachment
+                        && (samples <= 1
+                            || facts
+                                .attachment_counts
+                                .is_some_and(|counts| counts & (1 << samples) != 0))
+                });
+                offered.then_some(candidate)
+            })
+            .unwrap_or(format)
+    } else {
+        format
+    };
+    let intent = depth_intent(&DepthIntentFacts {
+        zls_on,
+        depth_addr: scene.depth_addr,
+        depth_load_addr: scene.depth_load_addr,
+        zls_control: scene.zls_control,
+        has_draws: depth_acts,
+        width: extent.0,
+        height: extent.1,
+        format,
+        samples,
+    });
+    let sample_store = match context.retain_depth_sample {
+        Some(retain) => {
+            depth_sample_store_stands(retain, intent.store.is_some(), scene.depth_addr != 0)
+                && (depth_only || !scene.draws.is_empty())
+        }
+        None if scene.depth_addr != 0 && (depth_only || !scene.draws.is_empty()) => return None,
+        None => false,
+    };
+    let key = |key: Option<super::state::DepthSurfaceKey>| {
+        key.map(|key| DepthKey {
+            addr: key.addr,
+            width: key.width,
+            height: key.height,
+            format_word: key.format.word() as i32,
+            samples: key.samples,
+        })
+    };
+    let store_key = key(intent.store).or_else(|| {
+        sample_store.then_some(DepthKey {
+            addr: scene.depth_addr,
+            width: extent.0,
+            height: extent.1,
+            format_word: format.word() as i32,
+            samples,
+        })
+    });
+    let held = |pending: bool| -> Vec<HeldDepth> {
+        retained
+            .iter()
+            .filter(|held| held.pending == pending)
+            .map(|held| HeldDepth {
+                key: DepthKey {
+                    addr: held.addr,
+                    width: held.width,
+                    height: held.height,
+                    format_word: held.format_word as i32,
+                    samples: held.samples,
+                },
+                stencil_addr: held.stencil_addr,
+            })
+            .collect()
+    };
+    let resolution = resolve_depth(key(intent.load), store_key, &held(true), &held(false));
+    Some(DepthHandoffFacts {
+        store: intent.store.is_some(),
+        load_served: matches!(
+            resolution.source,
+            DepthSource::Pending(_) | DepthSource::Committed(_)
+        ),
+        sample_store,
+        load_mismatch: resolution.source == DepthSource::Mismatch,
+        load_addr,
+        load_width: extent.0,
+        load_height: extent.1,
+        samples,
+        // The transfer answers of the format the load
+        // adopted, where the stated device answers them.
+        transfer_ok: {
+            let index = match format {
+                DepthFormat::D32S8 => 0,
+                DepthFormat::D24S8 => 1,
+                DepthFormat::D32 => 2,
+                DepthFormat::D16 => 3,
+            };
+            device.depth_formats[index]
+                .features
+                .map(|features| features.transfer_src && features.transfer_dst)
+        },
+        msaa_transfer_ok: {
+            let index = match format {
+                DepthFormat::D32S8 => 0,
+                DepthFormat::D24S8 => 1,
+                DepthFormat::D32 => 2,
+                DepthFormat::D16 => 3,
+            };
+            let facts = device.depth_formats[index];
+            match (
+                facts
+                    .features
+                    .map(|features| features.transfer_src && features.transfer_dst),
+                facts.transfer_counts,
+            ) {
+                (Some(true), Some(counts)) => Some(counts & (1 << samples) != 0),
+                (Some(false), _) => Some(false),
+                _ => None,
+            }
+        },
+    })
+}
+
 fn extract_depth_handoff(
     scene: &RenderScene,
     context: &ExtractionContext,
@@ -1146,7 +2027,10 @@ fn extract_depth_handoff(
         || scene.stencil_addr != 0
         || scene.depth_load_addr != 0
         || scene.zls_control & 0x6 != 0;
-    let Some(handoff) = context.depth_handoff else {
+    let derived = context
+        .depth_handoff
+        .or_else(|| derive_depth_handoff(scene, context, device, depth_choice, samples));
+    let Some(handoff) = derived else {
         if named {
             out.undecided_at(site::DEPTH_LOAD, IneligibleReason::DepthLoad);
             if scene.depth_load_addr != 0 || scene.zls_control & 0x2 != 0 {
@@ -1384,6 +2268,49 @@ fn store_window_word(
     )
 }
 
+
+/// One draw linked under the options the proven planner
+/// spells for its scene, memoised: extraction's link
+/// site and the resource pricing read the same module.
+fn link_draw(
+    scene: &RenderScene,
+    context: &ExtractionContext,
+    depth_only: bool,
+    samples: u32,
+    gxp: &GxpRecompile,
+) -> Result<std::sync::Arc<vitars_shader::LinkedProgram>, vitars_shader::LinkError> {
+    let device = context.device();
+    let target = scene.target.as_ref();
+    let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
+    let alpha_single = target.is_some_and(|target| alpha_single_candidate(target.format));
+    let guest_attrs: Vec<(u32, u8, u8)> = gxp
+        .attributes
+        .iter()
+        .map(|attr| (u32::from(attr.reg_index), attr.gxm_format, attr.components))
+        .collect();
+    let colour_masked_off = if gxp.fragment_program_enabled {
+        colour_write_mask(gxp.blend_state[0], true) == 0
+    } else {
+        true
+    };
+    vitars_shader::link_programs_memo_arc(
+        &gxp.vprog,
+        &gxp.fprog,
+        vitars_shader::LinkOptions {
+            dual_source: device.dual_source_blend == Some(true) && !raw64 && dual_asked(gxp),
+            raw_units: 0,
+            raw64_output: raw64 && !depth_only,
+            dest_multisampled: samples > 1 && vitars_shader::fragment_reads_dest_color(&gxp.fprog),
+            guest_attrs,
+            colour_output_masked_off: colour_masked_off,
+            alpha_to_red: alpha_single && !depth_only,
+            zero_bias_units: zero_bias_units(gxp),
+            patched_against: (!gxp.fprog_patched_vprog.is_empty())
+                .then(|| gxp.fprog_patched_vprog.clone()),
+        },
+    )
+}
+
 /// One effective draw's facts at its site ranks. Every
 /// family the draw proves is recorded; the verdict keeps
 /// the earliest site whole.
@@ -1440,35 +2367,8 @@ fn extract_draw(
 
     let target = scene.target.as_ref();
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
-    let alpha_single = target.is_some_and(|target| alpha_single_candidate(target.format));
-    let asked = dual_asked(gxp);
-    let dual_unknown = asked && device.dual_source_blend.is_none() && !raw64;
-    let guest_attrs: Vec<(u32, u8, u8)> = gxp
-        .attributes
-        .iter()
-        .map(|attr| (u32::from(attr.reg_index), attr.gxm_format, attr.components))
-        .collect();
-    let colour_masked_off = if gxp.fragment_program_enabled {
-        colour_write_mask(gxp.blend_state[0], true) == 0
-    } else {
-        true
-    };
-    let linked = vitars_shader::link_programs_memo_arc(
-        &gxp.vprog,
-        &gxp.fprog,
-        vitars_shader::LinkOptions {
-            dual_source: device.dual_source_blend == Some(true) && !raw64 && asked,
-            raw_units: 0,
-            raw64_output: raw64 && !depth_only,
-            dest_multisampled: samples > 1 && vitars_shader::fragment_reads_dest_color(&gxp.fprog),
-            guest_attrs,
-            colour_output_masked_off: colour_masked_off,
-            alpha_to_red: alpha_single && !depth_only,
-            zero_bias_units: zero_bias_units(gxp),
-            patched_against: (!gxp.fprog_patched_vprog.is_empty())
-                .then(|| gxp.fprog_patched_vprog.clone()),
-        },
-    );
+    let dual_unknown = dual_asked(gxp) && device.dual_source_blend.is_none() && !raw64;
+    let linked = link_draw(scene, context, depth_only, samples, gxp);
     match linked {
         Err(error) => {
             out.fact(
@@ -1709,43 +2609,7 @@ fn extract_linked(
             &gxp.frag_mem_windows,
         ),
     ] {
-        if spec.is_empty() {
-            continue;
-        }
-        if spec.len() != captured.len() {
-            out.fact(
-                base + 9,
-                IneligibleReason::MemoryWindow,
-                captured.len() as u64,
-                format!(
-                    "stage {stage} link declares {} window(s), capture carried {}",
-                    spec.len(),
-                    captured.len()
-                ),
-            );
-        } else {
-            // Overlap against retained surfaces and the
-            // block's packing stand behind planning; the
-            // storage spelling's descriptor limits decide
-            // here, as the proven window plan names them.
-            out.undecided_at(base + 20, IneligibleReason::MemoryWindow);
-            let storage = vitars_shader::module::mem_window_storage(spec);
-            if storage
-                && (device.max_per_stage_storage_buffers < 1 || device.max_set_storage_buffers < 1)
-            {
-                out.past_limit(
-                    context,
-                    base + 20,
-                    IneligibleReason::ResourceLimit,
-                    u64::from(device.max_per_stage_storage_buffers),
-                    format!(
-                        "stage {stage} storage window, device storage descriptors \
-                         per-stage {} set {}",
-                        device.max_per_stage_storage_buffers, device.max_set_storage_buffers
-                    ),
-                );
-            }
-        }
+        extract_windows(scene, context, samples, base, stage, spec, captured, gxp, out);
     }
     for attr in &linked.vertex_bindings.attributes {
         if attr.location >= device.max_vertex_input_attributes {
@@ -1912,6 +2776,459 @@ fn extract_linked(
     let _ = draw;
 }
 
+
+/// One stage's memory windows judged whole at their
+/// proven sites: the capture count against the link, a
+/// window over the scene's own colour or depth surface,
+/// a window over an earlier surface filling, drawing
+/// stale or refusing as the proven chain judges it, the
+/// storage descriptor limits, and the packed block
+/// against the binding range its kind allows. Where the
+/// caller did not state the earlier store whole, a
+/// window meeting nothing stated stands undecided
+/// beside the facts it proved.
+#[allow(clippy::too_many_arguments)]
+fn extract_windows(
+    scene: &RenderScene,
+    context: &ExtractionContext,
+    samples: u32,
+    base: u32,
+    stage: usize,
+    spec: &[vitars_shader::module::MemWindow],
+    captured: &[(u32, std::sync::Arc<[u8]>)],
+    gxp: &GxpRecompile,
+    out: &mut ExtractedFacts,
+) {
+    if spec.is_empty() {
+        return;
+    }
+    if spec.len() != captured.len() {
+        out.fact(
+            base + 9,
+            IneligibleReason::MemoryWindow,
+            captured.len() as u64,
+            format!(
+                "stage {stage} link declares {} window(s), capture carried {}",
+                spec.len(),
+                captured.len()
+            ),
+        );
+        return;
+    }
+    let device = context.device();
+    let extent = scene
+        .target
+        .as_ref()
+        .map(|target| (target.width, target.height))
+        .or_else(|| depth_only_extent(scene));
+    let own_colour = own_colour_key(scene);
+    let own_planes = own_plane_ranges(scene, extent, samples);
+    let set_aligned = captured.iter().all(|window| window.0 % 4 == 0);
+    let mut undecided = false;
+    for window in captured {
+        // A window over this scene's own colour or depth
+        // surface reads pixels the GPU holds, not the
+        // captured guest bytes; no fill can supply a pass
+        // still in flight, so it refuses whole.
+        let own = own_colour.is_some_and(|key| window_meets(window, key.addr, key.bytes()))
+            || own_planes
+                .iter()
+                .any(|&(addr, bytes)| window_meets(window, addr, bytes));
+        if own {
+            out.fact(
+                base + 20,
+                IneligibleReason::MemoryWindow,
+                u64::from(window.0),
+                format!(
+                    "stage {stage} window {:#x}+{} overlaps own target {:#x} depth {:#x} \
+                     stencil {:#x}",
+                    window.0,
+                    window.1.len(),
+                    own_colour.map_or(0, |key| key.addr),
+                    scene.depth_addr,
+                    scene.stencil_addr
+                ),
+            );
+            continue;
+        }
+        // Earlier surfaces: a depth plane refuses whole, a
+        // colour surface fills where every surface the
+        // window meets stands in the identity layout and
+        // a copy spells its tight rows whole, a standing
+        // raw64 surface fills from its readback, and any
+        // other meeting refuses rather than binding stale
+        // bytes. A superseded raw64 surface alone draws
+        // the captured bytes, as the proven chain does.
+        let depth_claims = context
+            .earlier_depth_ranges
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .filter(|&&(addr, bytes)| window_meets(window, addr, bytes))
+                    .count()
+            })
+            .unwrap_or(0);
+        let touching: Vec<&EarlierColourSurface> = context
+            .earlier_colour
+            .map(|earlier| {
+                earlier
+                    .iter()
+                    .filter(|surface| window_meets(window, surface.addr, surface.bytes()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let colour_claims = touching
+            .iter()
+            .filter(|surface| !raw64_color_format(surface.format))
+            .count();
+        let gpu_fill = if depth_claims == 0 && !touching.is_empty() && set_aligned {
+            let fillable: Option<Vec<FillSurface>> = touching
+                .iter()
+                .map(|surface| {
+                    (surface.standing && encode_identity(surface)).then_some(FillSurface {
+                        addr: surface.addr,
+                        width: surface.width,
+                        height: surface.height,
+                        stride_px: surface.stride_px,
+                        guest_bpp: if raw64_color_format(surface.format) {
+                            8
+                        } else {
+                            4
+                        },
+                    })
+                })
+                .collect();
+            fillable.and_then(|surfaces| {
+                judge_window_fill(window.0, window.1.len() as u64, &surfaces).ok()
+            })
+        } else {
+            None
+        };
+        if gpu_fill.is_some() {
+            // The fill lands at the window's packed
+            // placement; a destination no copy aligns
+            // refuses whole, as planning judges it.
+            let eight_byte = touching
+                .iter()
+                .any(|surface| raw64_color_format(surface.format));
+            if !fill_destination_aligns(spec, captured, window, eight_byte) {
+                out.fact(
+                    base + 20,
+                    IneligibleReason::MemoryWindow,
+                    u64::from(window.0),
+                    format!(
+                        "stage {stage} window {:#x}+{} fill destination does not align",
+                        window.0,
+                        window.1.len()
+                    ),
+                );
+            }
+            continue;
+        }
+        if depth_claims > 0 || colour_claims > 0 {
+            let class = if depth_claims > 0 { "depth" } else { "colour" };
+            out.fact(
+                base + 20,
+                IneligibleReason::MemoryWindow,
+                u64::from(window.0),
+                format!(
+                    "chain window {:#x}+{} overlaps earlier {class} surface \
+                     depth-claims {depth_claims} colour-claims {colour_claims}",
+                    window.0,
+                    window.1.len()
+                ),
+            );
+            continue;
+        }
+        if !context.store_complete
+            || context.earlier_colour.is_none()
+            || context.earlier_depth_ranges.is_none()
+        {
+            undecided = true;
+        }
+    }
+    // The packed block against its binding range: a
+    // fixed block at its declared bind bytes, a per-draw
+    // block at its reach spans, the fill alignment word
+    // a span could add standing between the two lengths
+    // where only it crosses the range.
+    let storage = vitars_shader::module::mem_window_storage(spec);
+    if storage
+        && (device.max_per_stage_storage_buffers < 1 || device.max_set_storage_buffers < 1)
+    {
+        out.past_limit(
+            context,
+            base + 20,
+            IneligibleReason::ResourceLimit,
+            u64::from(device.max_per_stage_storage_buffers),
+            format!(
+                "stage {stage} storage window, device storage descriptors \
+                 per-stage {} set {}",
+                device.max_per_stage_storage_buffers, device.max_set_storage_buffers
+            ),
+        );
+    }
+    let max_bytes = u64::from(if storage {
+        device.max_storage_buffer_range
+    } else {
+        device.max_uniform_buffer_range
+    });
+    let (len_min, len_max) = window_block_lengths(spec, captured, gxp, extent.unwrap_or((0, 0)));
+    let word = format!(
+        "stage {stage} {} window(s) declared {:?} bytes storage {storage} \
+         past {max_bytes}-byte binding range",
+        spec.len(),
+        spec.iter().map(|window| window.bytes).collect::<Vec<_>>()
+    );
+    if len_min > max_bytes {
+        out.past_limit(
+            context,
+            base + 20,
+            IneligibleReason::MemoryWindow,
+            len_min,
+            word,
+        );
+    } else if len_max > max_bytes {
+        undecided = true;
+    }
+    if undecided {
+        out.undecided_at(base + 20, IneligibleReason::MemoryWindow);
+    }
+}
+
+/// One window block's packed lengths: without and with
+/// the alignment word an eight-byte fill could add a
+/// span, as packing spells them. A fixed block stands
+/// at one length either way.
+fn window_block_lengths(
+    spec: &[vitars_shader::module::MemWindow],
+    captured: &[(u32, std::sync::Arc<[u8]>)],
+    gxp: &GxpRecompile,
+    extent: (u32, u32),
+) -> (u64, u64) {
+    if !vitars_shader::module::mem_window_per_draw(spec) {
+        let len = vitars_shader::module::mem_window_bind_bytes(spec);
+        return (len, len);
+    }
+    let addrs: Vec<u32> = captured.iter().map(|(addr, _)| *addr).collect();
+    let extents =
+        vitars_shader::reach::per_draw_extents(&gxp.fprog, spec, &gxp.frag_sa, &addrs, extent);
+    let (spans, _) = vitars_platform::gpu::per_draw_window_spans(&addrs, &extents);
+    let mut word = captured.len() as u64 * 4;
+    for &(start, end) in &spans {
+        word += (end - start).div_ceil(4).div_ceil(4) * 4;
+    }
+    (word * 4, (word + spans.len() as u64) * 4)
+}
+
+/// Whether a fill into one window lands aligned at its
+/// packed placement at the texel width the fill copies:
+/// a fixed block's placement stands as declared, and a
+/// per-draw span takes the alignment word packing adds
+/// for an eight-byte fill.
+fn fill_destination_aligns(
+    spec: &[vitars_shader::module::MemWindow],
+    captured: &[(u32, std::sync::Arc<[u8]>)],
+    window: &(u32, std::sync::Arc<[u8]>),
+    eight_byte_fill: bool,
+) -> bool {
+    if !eight_byte_fill || vitars_shader::module::mem_window_per_draw(spec) {
+        // A four-byte fill lands on the word grid every
+        // placement spells, and a per-draw span takes
+        // one padding word aligning an eight-byte fill
+        // wherever it starts.
+        return true;
+    }
+    let Some(at) = captured
+        .iter()
+        .position(|held| held.0 == window.0 && std::sync::Arc::ptr_eq(&held.1, &window.1))
+    else {
+        return true;
+    };
+    let place = vitars_shader::module::mem_window_placements(spec)[at];
+    (u64::from(place.first_word) * 4).is_multiple_of(8)
+}
+
+
+/// One guest chain's facts at their sites: each pass
+/// extracted against the surfaces the earlier passes
+/// wrote - colour standing for the seed and the window
+/// fill, depth plane ranges, the depth store a load
+/// resolves against - with its disposition judged from
+/// the chain whole and the store before the chain
+/// unstated, so a fact an earlier pass proves decides
+/// and an absence only the pre-chain store could prove
+/// stands undecided. The first refusing pass in guest
+/// order answers, past the chain-shape facts the
+/// composition itself spells: a refusing disposition, no
+/// drawn pass, and a trailing pass naming another
+/// surface or none.
+pub fn extract_chain(scenes: &[RenderScene], context: &ExtractionContext) -> ExtractedFacts {
+    let reads = colour_read_flags(scenes);
+    let dispositions: Vec<Option<PassDisposition>> = scenes
+        .iter()
+        .enumerate()
+        .map(|(at, scene)| {
+            chain_pass_disposition(scene, context.retain_depth_sample, reads[at], context.zls_on)
+        })
+        .collect();
+    let mut earlier_colour: Vec<EarlierColourSurface> = Vec::new();
+    let mut chain_colour: Vec<EarlierColourSurface> = Vec::new();
+    let mut earlier_depth_ranges: Vec<(u32, u64)> = Vec::new();
+    let mut retained_depth: Vec<RetainedDepthSurface> = Vec::new();
+    let mut chain = ExtractedFacts::default();
+    let mut refusing: Option<ExtractedFacts> = None;
+    for (at, scene) in scenes.iter().enumerate() {
+        let pass_context = ExtractionContext {
+            earlier_colour: Some(&earlier_colour),
+            chain_colour: Some(&chain_colour),
+            earlier_depth_ranges: Some(&earlier_depth_ranges),
+            retained_depth: Some(&retained_depth),
+            disposition: dispositions[at],
+            store_complete: false,
+            ..*context
+        };
+        let extracted = extract(scene, &pass_context);
+        chain.undecided = chain.undecided.union(extracted.undecided);
+        if refusing.is_none() && extracted.reason().is_some() {
+            refusing = Some(extracted);
+        }
+        // The surfaces this pass leaves standing for the
+        // later passes, where it records at all: a drawn
+        // or clear pass writes its colour surface and
+        // names its depth planes, a skipped pass writes
+        // nothing, and a refusing pass ends the chain
+        // either way.
+        let records = dispositions[at].is_none_or(|disposition| disposition.records());
+        if records {
+            if let Some(key) = own_colour_key(scene) {
+                let surface = EarlierColourSurface {
+                    addr: key.addr,
+                    width: key.width,
+                    height: key.height,
+                    stride_px: key.stride_px,
+                    format: key.format,
+                    gamma: key.gamma,
+                    standing: true,
+                };
+                earlier_colour.push(surface);
+                chain_colour.push(surface);
+            }
+            let extent = scene
+                .target
+                .as_ref()
+                .map(|target| (target.width, target.height))
+                .or_else(|| depth_only_extent(scene));
+            let samples = match scene.target.as_ref() {
+                Some(target) if !target.msaa_downscale => match target.multisample {
+                    1 => 2,
+                    2 => 4,
+                    _ => 1,
+                },
+                _ => 1,
+            };
+            earlier_depth_ranges.extend(own_plane_ranges(scene, extent, samples));
+            if scene.depth_addr != 0
+                && let Some((width, height)) = extent
+            {
+                let format_word = match choose_depth_format(
+                    scene,
+                    context,
+                    &context.device(),
+                    extent,
+                    samples,
+                ) {
+                    DepthChoice::Chosen(index) => [130, 129, 126, 124][index],
+                    _ => 0,
+                };
+                retained_depth.push(RetainedDepthSurface {
+                    addr: scene.depth_addr,
+                    width,
+                    height,
+                    format_word,
+                    samples,
+                    stencil_addr: scene.stencil_addr,
+                    pending: true,
+                });
+            }
+        }
+    }
+    // The composition's own shape facts, at the chain
+    // site past every pass: no drawn pass where every
+    // disposition stands decided, and the trailing pass
+    // naming another surface or none where the last
+    // drawn pass stands decided.
+    let mut composition = ExtractedFacts::default();
+    if dispositions
+        .iter()
+        .all(|disposition| disposition.is_some())
+        && !dispositions.contains(&Some(PassDisposition::Draw))
+    {
+        composition.fact(
+            site::CHAIN_SHAPE + 1,
+            IneligibleReason::ChainShape,
+            scenes.len() as u64,
+            "chain holds no drawn pass".to_string(),
+        );
+    }
+    let final_drawn = dispositions.iter().zip(scenes).rposition(|(pass, scene)| {
+        pass.is_some_and(|pass| pass.records())
+            && scene
+                .target
+                .as_ref()
+                .is_some_and(|target| target.data_addr != 0)
+    });
+    if let Some(final_at) = final_drawn {
+        let presented = scenes[final_at].target.as_ref();
+        for (offset, scene) in scenes[final_at + 1..].iter().enumerate() {
+            let unnamed = scene
+                .target
+                .as_ref()
+                .is_none_or(|target| target.data_addr == 0);
+            if unnamed
+                && scene.draws.iter().any(draw_effective)
+                && !(depth_only_extent(scene).is_some()
+                    && dispositions[final_at + 1 + offset]
+                        .is_some_and(|pass| pass.records()))
+            {
+                composition.fact(
+                    site::CHAIN_SHAPE + 1,
+                    IneligibleReason::ChainShape,
+                    (final_at + 1 + offset) as u64,
+                    "trailing unnamed pass draws into no named surface".to_string(),
+                );
+                break;
+            }
+            if trailing_names_other(scene, presented) {
+                composition.fact(
+                    site::CHAIN_SHAPE + 1,
+                    IneligibleReason::ChainShape,
+                    (final_at + 1 + offset) as u64,
+                    "trailing pass names another surface than the presented pass".to_string(),
+                );
+                break;
+            }
+        }
+    }
+    chain.undecided = chain.undecided.union(composition.undecided);
+    if refusing.is_none() && composition.reason().is_some() {
+        refusing = Some(composition);
+    }
+    if let Some(first) = refusing {
+        chain.facts = first.facts;
+        chain.verdict = first.verdict;
+        chain.detail_words = first.detail_words;
+        // A family the chain proves is decided, whatever
+        // another pass left open about it.
+        for reason in IneligibleReason::ALL {
+            if chain.facts.fact(reason).is_some() {
+                chain.undecided = chain.undecided.without(reason);
+            }
+        }
+    }
+    chain
+}
+
 /// One bound texture's facts at its proven sites: the
 /// shape gate, the retained claim, the address modes,
 /// then the format gate the dedup hit stands in front
@@ -2009,20 +3326,56 @@ fn extract_bound_texture(
             && u64::from(addr) < u64::from(tex.data_addr).saturating_add(span)
     };
     if tex.guest_bytes_unwritten {
-        match context.retained_colour {
-            Some(ranges) if ranges.iter().any(|&(addr, bytes)| overlaps(addr, bytes)) => {
-                out.fact(
-                    base + 22,
-                    IneligibleReason::Texture,
-                    u64::from(tex.data_addr),
-                    format!(
-                        "unwritten retained claim addr {:#x} {}x{}",
-                        tex.data_addr, tex.width, tex.height
-                    ),
-                );
-            }
-            Some(_) => {}
-            None => out.undecided_at(base + 22, IneligibleReason::Texture),
+        // The claim reads the stated ranges, or the
+        // earlier surfaces whole where those stand
+        // stated instead: standing and superseded alike
+        // claim a descriptor no standing surface answers.
+        // A standing surface at the descriptor's own
+        // address and extent answers it exact; any other
+        // standing surface it meets stands in the
+        // reconstruction judgement, undecided here; a
+        // claim only superseded ranges answer refuses
+        // whole.
+        let answered = context.earlier_colour.is_some_and(|earlier| {
+            earlier.iter().any(|surface| {
+                surface.standing
+                    && surface.addr == tex.data_addr
+                    && surface.width == tex.width
+                    && surface.height == tex.height
+            })
+        });
+        let reconstructs = context.earlier_colour.is_some_and(|earlier| {
+            earlier.iter().any(|surface| {
+                surface.standing && overlaps(surface.addr, surface.bytes())
+            })
+        });
+        let claimed = !answered
+            && !reconstructs
+            && (context
+                .retained_colour
+                .is_some_and(|ranges| ranges.iter().any(|&(addr, bytes)| overlaps(addr, bytes)))
+                || context.earlier_colour.is_some_and(|earlier| {
+                    earlier
+                        .iter()
+                        .any(|surface| overlaps(surface.addr, surface.bytes()))
+                }));
+        if reconstructs && !answered {
+            out.undecided_at(base + 22, IneligibleReason::Texture);
+        }
+        if claimed {
+            out.fact(
+                base + 22,
+                IneligibleReason::Texture,
+                u64::from(tex.data_addr),
+                format!(
+                    "unwritten retained claim addr {:#x} {}x{}",
+                    tex.data_addr, tex.width, tex.height
+                ),
+            );
+        } else if context.retained_colour.is_none()
+            && !(context.store_complete && context.earlier_colour.is_some())
+        {
+            out.undecided_at(base + 22, IneligibleReason::Texture);
         }
     }
     if let Some(target) = scene.target.as_ref() {

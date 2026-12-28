@@ -3704,6 +3704,56 @@ no file deleted. Speed gain zero on a phone until
 it runs there, download no. Swap gate: 0 pass, 8
 partial, 2 blocked.
 
+Extraction now decides the entry the caller states
+whole past the device: the retained store, the chain
+composition and the staging pricing. Probing the
+proven planner first pinned the sites: a window over
+its own colour or depth surface, over an earlier
+depth plane, over an earlier colour surface filling
+where the identity layout and a texel-grid copy spell
+it whole and refusing where they do not, a superseded
+raw64 surface drawing the captured bytes, and the
+packed block against its binding range at the fixed
+or reach length; the chain disposition, the overlay
+seed and the trailing pass; the depth hand-off
+resolved against the retained store pending before
+committed; and the arena and staging budgets priced
+at upper bounds whole - window blocks at their
+declared or reach lengths, bound textures' decoded
+chains beside the target. The extraction entry now
+declares earlier and chain colour surfaces, earlier
+depth ranges, the retained depth store and the pass
+disposition as plain values, and the guest states its
+own store, cache occupancy, knobs and disposition at
+planning while the shadow judge extracts a chain
+whole against the surfaces its earlier passes wrote,
+the pre-chain store unstated and named. The
+disposition, colour-read and trailing judgements
+moved into facts whole, one spelling for the chain
+submit and extraction alike. The verdict matrix
+measures 120 shapes, 120 agree, 0 undecided, 0
+precedence and 0 eligibility differences, eligible
+windows in either stage and a textured draw among
+them, and the detail word stands inside the captured
+proven log line whole for the own-target window,
+store window and primitive shapes. What remains
+named: the pre-chain store a shadow chain cannot
+state, a bound texture naming its own target past
+the self-window scan and the reconstruction judgement
+past an exact standing answer, the full plane-writer
+detail past a chain window refusal's class and claim
+counts, and the detail word past the captured shapes
+with its diagnostic lines. Full vitars-gpu suite 895
+passed, 87 ignored; Clippy vitars-gpu --all-targets
+clean with -D warnings, workspace Clippy blocked
+locally by the Dynarmic pin and Boost setup.
+Organisation: no new file, the store answers standing
+in facts beside the device answers they complete and
+read from the recorder's surfaces beside their other
+judgements; no file deleted. Speed gain zero on a
+phone until it runs there, download no. Swap gate:
+0 pass, 8 partial, 2 blocked.
+
 The refounded renderer is now the Android default where
 direct Vulkan presentation is on, at Ali's order to wire
 it for a phone test and improve gradually from there.

@@ -13,7 +13,8 @@ use vitars_platform::knobs::MsaaMode;
 use super::*;
 use crate::vulkan::oracle_fixtures::{
     colour_fragment, dest_fragment, dest_kill_fragment, draw, dual_dest_fragment,
-    mem_vertex_program, sampler_fragment, sampler_vertex_program_coords, scene, textured_draw,
+    mem_fragment_program, mem_vertex_program, sampler_fragment, sampler_vertex_program_coords,
+    scene, textured_draw,
 };
 
 fn single() -> ExtractionContext<'static> {
@@ -528,6 +529,229 @@ fn a_stated_depth_handoff_decides_its_arms() {
 }
 
 #[test]
+fn a_window_over_its_own_target_is_the_fact_whole() {
+    // The descriptor alone prices the own colour range:
+    // a captured window meeting it refuses under the
+    // memory-window family with the proven detail word,
+    // never undecided behind planning.
+    let mut d = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = d.gxp.as_mut().expect("gxp");
+        gxp.vprog = mem_vertex_program().into();
+        gxp.mem_windows = vec![(0x1000, vec![0u8; 64].into())];
+    }
+    let extracted = extract(&scene(vec![d]), &single());
+    assert_eq!(extracted.reason(), Some(IneligibleReason::MemoryWindow));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::MemoryWindow),
+        Some("stage 0 window 0x1000+64 overlaps own target 0x1000 depth 0x0 stencil 0x0")
+    );
+    assert!(!extracted.undecided.contains(IneligibleReason::MemoryWindow));
+}
+
+
+fn window_scene(vertex: bool, addr: u32) -> vitars_platform::gpu::RenderScene {
+    let mut d = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = d.gxp.as_mut().expect("gxp");
+        if vertex {
+            gxp.vprog = mem_vertex_program().into();
+            gxp.mem_windows = vec![(addr, vec![0u8; 64].into())];
+        } else {
+            gxp.fprog = mem_fragment_program().into();
+            gxp.frag_mem_windows = vec![(addr, vec![0u8; 64].into())];
+        }
+    }
+    scene(vec![d])
+}
+
+#[test]
+fn eligible_windows_decide_whole_at_a_stated_entry() {
+    // A window meeting no own or earlier surface, packed
+    // inside its binding range, proves no fact and
+    // leaves no family undecided - the resource bound
+    // priced at its block length whole beside it.
+    let context = stated_entry(serving_device());
+    for vertex in [true, false] {
+        let extracted = extract(&window_scene(vertex, 0x8000), &context);
+        assert_eq!(extracted.facts, SceneFacts::default(), "vertex {vertex}");
+        assert_eq!(families(&extracted), [], "vertex {vertex}");
+    }
+    // Unstated, the earlier store stands undecided.
+    let extracted = extract(&window_scene(false, 0x8000), &single());
+    assert!(extracted.undecided.contains(IneligibleReason::MemoryWindow));
+}
+
+#[test]
+fn earlier_surfaces_judge_a_window_whole() {
+    let base = stated_entry(serving_device());
+    let surface = |format: u32, gamma: bool, standing: bool| EarlierColourSurface {
+        addr: 0x8000,
+        width: 4,
+        height: 4,
+        stride_px: 4,
+        format,
+        gamma,
+        standing,
+    };
+    // An identity-packed standing surface fills whole.
+    let earlier = [surface(0, false, true)];
+    let context = ExtractionContext {
+        earlier_colour: Some(&earlier),
+        ..base
+    };
+    let extracted = extract(&window_scene(false, 0x8000), &context);
+    assert_eq!(extracted.facts.memory_window, None);
+    assert!(!extracted.undecided.contains(IneligibleReason::MemoryWindow));
+    // A float surface no identity fill spells refuses
+    // by name rather than binding stale bytes.
+    let earlier = [surface(0x2100_0000, false, true)];
+    let context = ExtractionContext {
+        earlier_colour: Some(&earlier),
+        ..base
+    };
+    let extracted = extract(&window_scene(false, 0x8000), &context);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::MemoryWindow));
+    assert!(
+        extracted
+            .detail_word(IneligibleReason::MemoryWindow)
+            .is_some_and(|word| word.contains("overlaps earlier colour surface")),
+        "{:?}",
+        extracted.detail_words
+    );
+    // An earlier depth plane refuses whole.
+    let ranges = [(0x8000, 64)];
+    let context = ExtractionContext {
+        earlier_depth_ranges: Some(&ranges),
+        ..base
+    };
+    let extracted = extract(&window_scene(false, 0x8000), &context);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::MemoryWindow));
+    assert!(
+        extracted
+            .detail_word(IneligibleReason::MemoryWindow)
+            .is_some_and(|word| word.contains("overlaps earlier depth surface")),
+        "{:?}",
+        extracted.detail_words
+    );
+    // A superseded raw64 surface alone draws the captured
+    // bytes, decided absent as the proven chain does.
+    let earlier = [surface(0x0100_0000, false, false)];
+    let context = ExtractionContext {
+        earlier_colour: Some(&earlier),
+        ..base
+    };
+    let extracted = extract(&window_scene(false, 0x8000), &context);
+    assert_eq!(extracted.facts.memory_window, None);
+    assert!(!extracted.undecided.contains(IneligibleReason::MemoryWindow));
+}
+
+#[test]
+fn packing_past_the_binding_range_refuses_by_name() {
+    // A stated uniform range short of the block refuses
+    // with the proven word; unstated, past the floor it
+    // stands undecided, never a guessed refusal.
+    let mut device = serving_device();
+    device.max_uniform_buffer_range = 16;
+    let extracted = extract(&window_scene(true, 0x8000), &stated_entry(device));
+    assert_eq!(extracted.reason(), Some(IneligibleReason::MemoryWindow));
+    assert!(
+        extracted
+            .detail_word(IneligibleReason::MemoryWindow)
+            .is_some_and(|word| word.contains("past 16-byte binding range")),
+        "{:?}",
+        extracted.detail_words
+    );
+}
+
+#[test]
+fn the_depth_hand_off_derives_from_the_stated_store() {
+    // A load naming a retained surface exact is served;
+    // the same load against a surface at another count
+    // refuses under the target count family.
+    let mut load = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    load.depth_addr = 0x4000;
+    load.zls_control = 0x2;
+    let held = |samples: u32| RetainedDepthSurface {
+        addr: 0x4000,
+        width: 8,
+        height: 4,
+        format_word: 130,
+        samples,
+        stencil_addr: 0,
+        pending: false,
+    };
+    let base = stated_entry(serving_device());
+    let retained = [held(1)];
+    let context = ExtractionContext {
+        retained_depth: Some(&retained),
+        ..base
+    };
+    let extracted = extract(&load, &context);
+    assert_eq!(extracted.facts.depth_load, None);
+    assert!(!extracted.undecided.contains(IneligibleReason::DepthLoad));
+    assert!(!extracted.undecided.contains(IneligibleReason::TargetMsaa));
+    let retained = [held(4)];
+    let context = ExtractionContext {
+        retained_depth: Some(&retained),
+        ..base
+    };
+    let extracted = extract(&load, &context);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::TargetMsaa));
+    // Unstated, the hand-off stands undecided.
+    let extracted = extract(&load, &single());
+    assert!(extracted.undecided.contains(IneligibleReason::DepthLoad));
+}
+
+#[test]
+fn chain_disposition_and_seed_decide_at_the_entry() {
+    let base = ExtractionContext {
+        single_scene: false,
+        ..stated_entry(serving_device())
+    };
+    let clean = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    // A refusing disposition is the chain-shape fact
+    // whole, word exact; a stated draw decides absent;
+    // unstated stands undecided.
+    let context = ExtractionContext {
+        disposition: Some(PassDisposition::Refuse("depth store would be lost")),
+        ..base
+    };
+    let extracted = extract(&clean, &context);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::ChainShape));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::ChainShape),
+        Some("depth store would be lost")
+    );
+    let context = ExtractionContext {
+        disposition: Some(PassDisposition::Draw),
+        ..base
+    };
+    let extracted = extract(&clean, &context);
+    assert_eq!(extracted.facts.chain_shape, None);
+    assert!(!extracted.undecided.contains(IneligibleReason::ChainShape));
+    let extracted = extract(&clean, &base);
+    assert!(extracted.undecided.contains(IneligibleReason::ChainShape));
+    // A chain of two clean passes extracts whole: the
+    // second pass's window over the first surface fills,
+    // and no family the chain spells stands undecided
+    // past the pre-chain store it cannot state.
+    let writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut reader = window_scene(false, 0x1000);
+    reader.target.as_mut().expect("target").data_addr = 0x2000;
+    let chained = extract_chain(
+        &[writer, reader],
+        &ExtractionContext {
+            retain_depth_sample: Some(false),
+            zls_on: Some(true),
+            ..base
+        },
+    );
+    assert_eq!(chained.reason(), None, "{:?}", chained.detail_words);
+    assert_eq!(chained.facts.memory_window, None);
+}
+
+#[test]
 fn multi_draw_verdicts_follow_guest_order() {
     let mut viewport = draw([1.0, 0.0, 0.0, 1.0]);
     viewport.gxp.as_mut().expect("gxp").viewport = [20000.0, 20000.0, 20000.0, -20000.0, 0.5, 0.5];
@@ -611,8 +835,14 @@ fn stated_entry(device: ExtractionDevice) -> ExtractionContext<'static> {
     ExtractionContext {
         single_scene: true,
         device: Some(device),
-        depth_handoff: Some(DepthHandoffFacts::default()),
+        depth_handoff: None,
         retained_colour: Some(&[]),
+        earlier_colour: Some(&[]),
+        chain_colour: Some(&[]),
+        earlier_depth_ranges: Some(&[]),
+        retained_depth: Some(&[]),
+        disposition: None,
+        store_complete: true,
         colour_loads: Some(false),
         self_window_possible: Some(false),
         retain_depth_sample: Some(false),

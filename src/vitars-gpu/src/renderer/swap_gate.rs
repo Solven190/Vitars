@@ -48,7 +48,7 @@
 use vitars_platform::gpu::RenderScene;
 
 use super::dual_run::{Agreement, DualRunReport};
-use super::facts::{ExtractedFacts, ExtractionContext, extract};
+use super::facts::{ExtractionContext, extract_chain};
 use crate::vulkan::refusal::{IneligibleReason, diagnostic_knob_set};
 
 /// How one swap gate stands. `Partial` is spelled-shape
@@ -83,15 +83,17 @@ pub const SWAP_GATES: &[SwapGate] = &[
     SwapGate {
         name: "verdict dual-run on spelled shapes",
         status: GateStatus::Partial,
-        evidence: "117 shapes: 117 agree, 0 undecided by extraction, 0 \
+        evidence: "120 shapes: 120 agree, 0 undecided by extraction, 0 \
                    precedence differences, 0 eligibility differences, \
                    refusal counts identical family by family; the \
                    entry states the proven device whole - limits, \
                    colour, depth and upload format features, sample \
                    counts and image answers, a fresh renderer's \
                    cache occupancy and retained stores, and the \
-                   single-scene start - so the eligible shapes decide \
-                   beside the refusing ones, and extraction links \
+                   single-scene start - so the eligible shapes, \
+                   windows in either stage and a textured draw \
+                   among them, decide beside the refusing ones, \
+                   and extraction links \
                    each draw and judges the earliest refusing site \
                    in proven order, eight multi-draw pairs naming \
                    the first refusing draw, 16 of 21 refusal families \
@@ -107,12 +109,17 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    first on both, extraction's stated knob, and chains \
                    against the proven chain, drawn counterparts \
                    pixel-exact on lavapipe",
-        owed: "the five families have no single-scene shape, and extraction \
-               still leaves memory-window overlap and packing, chain \
-               composition, a depth hand-off's retained store and \
-               texture staging pricing where the caller does not \
-               state its entry whole, and the detail word against \
-               the proven log and its diagnostic lines uncompared",
+        owed: "the five families have no single-scene shape; extraction \
+               decides window overlap and packing, chain composition, \
+               the depth hand-off store and texture staging pricing \
+               where the entry stands stated whole - the guest states \
+               its retained store, occupancy, knobs and disposition, \
+               the shadow chain its earlier passes - and still leaves \
+               the pre-chain store, a bound texture naming its own \
+               target past the self-window scan, the full plane-writer \
+               detail past class and claim counts, and the detail \
+               word past the captured log-line shapes and its \
+               diagnostic lines uncompared",
     },
     SwapGate {
         name: "pixel dual-run on spelled shapes",
@@ -711,9 +718,10 @@ impl ShadowJudge {
     /// where it refused whole. The extraction context
     /// states the run's own settings, read where the
     /// proven renderer reads them: the MSAA mode and the
-    /// diagnostic-knob set. A chain is never a single
-    /// scene entry, so chain shape stays undecided, and
-    /// the depth format's stencil plane is the device's
+    /// diagnostic-knob set. The chain extracts whole
+    /// against the surfaces its earlier passes wrote,
+    /// with the store before the chain unstated, and the
+    /// depth format's stencil plane is the device's
     /// choice, unstated here.
     pub fn observe_chain(
         &mut self,
@@ -741,28 +749,14 @@ impl ShadowJudge {
             retain_colour: None,
             guest_mip_levels: None,
             generated_mips: None,
+            earlier_colour: None,
+            chain_colour: None,
+            earlier_depth_ranges: None,
+            retained_depth: None,
+            disposition: None,
+            store_complete: false,
         };
-        let mut chain = ExtractedFacts::default();
-        let mut refusing: Option<ExtractedFacts> = None;
-        for scene in scenes {
-            let extracted = extract(scene, &context);
-            chain.undecided = chain.undecided.union(extracted.undecided);
-            if refusing.is_none() && extracted.reason().is_some() {
-                refusing = Some(extracted);
-            }
-        }
-        if let Some(first) = refusing {
-            chain.facts = first.facts;
-            chain.verdict = first.verdict;
-            chain.detail_words = first.detail_words;
-            // A family the chain proves is decided, whatever
-            // another scene left open about it.
-            for reason in IneligibleReason::ALL {
-                if chain.facts.fact(reason).is_some() {
-                    chain.undecided = chain.undecided.without(reason);
-                }
-            }
-        }
+        let chain = extract_chain(scenes, &context);
         self.chains += 1;
         self.scenes += scenes.len() as u64;
         let shape = format!("guest chain scenes={}", scenes.len());
