@@ -572,15 +572,12 @@ fn chain_shape_judges_composition_whole() {
     );
 
     // An overlapping target the exact identity does not
-    // name - offset into the retained surface, smaller
-    // at its address, or wider in stride - starts from
-    // the overlay seed on the proven chain where it
-    // spells one and refuses ChainShape where it does
-    // not. This chain spells no overlay seed yet, so
-    // a blended composition over such a target refuses
-    // whole under ChainShape rather than blending over
-    // the clear and painting the wrong bytes; the seed
-    // itself stands in the honesty list.
+    // name - offset into the retained surface or
+    // smaller at its address - starts from the overlay
+    // seed on both chains and blends over the retained
+    // picture pixel-exact; wider in stride, the seed
+    // covers short and both refuse ChainShape whole.
+    // The seed shapes stand whole in the seed tests.
     let offset = at_addr(scene(vec![blended([0.0, 1.0, 0.0, 0.5])]), 0x1010);
     let mut smaller = at_addr(scene(vec![blended([0.0, 1.0, 0.0, 0.5])]), 0x1000);
     {
@@ -588,40 +585,32 @@ fn chain_shape_judges_composition_whole() {
         target.width = 4;
         target.stride_px = 4;
     }
+    for (what, second) in [("offset compose", offset), ("smaller compose", smaller)] {
+        let chain = vec![red.clone(), second];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        assert_same_chain(&mut guest, &mut renderer, &device, &chain, clear, what);
+    }
     let mut wider = at_addr(scene(vec![blended([0.0, 1.0, 0.0, 0.5])]), 0x1000);
     wider.target.as_mut().expect("target").stride_px = 16;
-    for (what, second, proven_draws) in [
-        ("offset compose", offset, true),
-        ("smaller compose", smaller, true),
-        ("wider stride compose", wider, false),
-    ] {
-        let chain = vec![red.clone(), second];
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = proven_chain(&mut renderer, &device, &chain, clear);
-        assert_eq!(
-            matches!(proven, GxmChainOutcome::Drawn(_)),
-            proven_draws,
-            "{what} proven outcome {proven:?}"
-        );
-        if !proven_draws {
-            assert_eq!(
-                proven,
-                GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
-                "{what} proven family"
-            );
-        }
-        let mut guest = GuestRecorder::open().expect("guest opens");
-        assert!(
-            matches!(
-                refused_family(&mut guest, &chain, clear),
-                GuestError::Refused {
-                    reason: IneligibleReason::ChainShape,
-                    ..
-                }
-            ),
-            "{what} refounded refuses ChainShape named"
-        );
-    }
+    let chain = vec![red, wider];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    assert_eq!(
+        proven_chain(&mut renderer, &device, &chain, clear),
+        GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+        "wider stride proven family"
+    );
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    assert!(
+        matches!(
+            refused_family(&mut guest, &chain, clear),
+            GuestError::Refused {
+                reason: IneligibleReason::ChainShape,
+                ..
+            }
+        ),
+        "wider stride refounded refuses ChainShape named"
+    );
 }
 
 #[test]

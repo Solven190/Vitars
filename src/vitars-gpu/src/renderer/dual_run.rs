@@ -74,9 +74,10 @@ pub const REMAINING: &[&str] = &[
      the sample-count gate and extraction's stated knob, and chains), \
      extraction still leaves depth load, clip fixup and chain shape \
      undecided from a descriptor alone, a repeated clip assignment \
-     refuses here where the proven fixup wraps the first, and a blended \
-     composition over an overlapping retained target refuses ChainShape \
-     where the proven chain seeds the overlay",
+     refuses here where the proven fixup wraps the first, a \
+     texel-unaligned overlapping composition refuses ChainShape where \
+     the proven chain seeds it byte-shifted, and an empty pass at an \
+     inexact address refuses whole where the proven chain draws it",
     "precedence pairs no single descriptor spells together (a draw without \
      a shader pair against per-draw families, depth-only against target \
      families, one vertex program against two of its spellings) and the \

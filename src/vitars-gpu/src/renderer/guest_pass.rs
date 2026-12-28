@@ -354,6 +354,23 @@ pub struct GuestScenePlan {
     pub raw: bool,
     pub load_colour: bool,
     pub retain_colour: bool,
+    /// The overlay seed a chain pass composing over an
+    /// overlapping retained target its exact identity
+    /// does not name starts from: crops of the earlier
+    /// surfaces' rectangles, in record order, copied
+    /// into the retained picture before the pass loads
+    /// it, so a blended or destination-reading pass
+    /// composes over what guest memory holds and a
+    /// replacing pass leaves the seed standing where
+    /// its geometry does not paint. Empty where the
+    /// exact load or the clear spells the start whole.
+    pub seed_crops: Vec<GuestTextureCrop>,
+    /// The seed stands over a transparent-zero base:
+    /// the crops alone do not cover the stored extent
+    /// and the overlay's zero grace - pitch padding or
+    /// the row past a surface's end - answers the rest
+    /// as zero, never as the clear or stale contents.
+    pub seed_zero: bool,
     /// Destination reads stand in place: the colour
     /// attachment is its own input attachment in the
     /// general layout, with the self-dependency and
@@ -466,6 +483,31 @@ pub fn judge_guest_plan(
         || plan.colour_key.height > max_image_dimension_2d
         || (plan.raw && plan.samples == 1)
         || (plan.load_colour && !plan.retain_colour)
+        || ((!plan.seed_crops.is_empty() || plan.seed_zero)
+            && (!plan.load_colour || !plan.retain_colour || plan.draws.is_empty()))
+        || (plan.seed_zero && plan.seed_crops.is_empty())
+        || plan.seed_crops.len() > MAX_TEXTURE_CROPS
+        || plan.seed_crops.iter().any(|crop| {
+            crop.key == plan.colour_key
+                || crop.width == 0
+                || crop.height == 0
+                || crop
+                    .src_x
+                    .checked_add(crop.width)
+                    .is_none_or(|end| end > crop.key.width)
+                || crop
+                    .src_y
+                    .checked_add(crop.height)
+                    .is_none_or(|end| end > crop.key.height)
+                || crop
+                    .dst_x
+                    .checked_add(crop.width)
+                    .is_none_or(|end| end > plan.colour_key.width)
+                || crop
+                    .dst_y
+                    .checked_add(crop.height)
+                    .is_none_or(|end| end > plan.colour_key.height)
+        })
         || (plan.dest_input
             && (plan.samples != 1
                 || plan.raw

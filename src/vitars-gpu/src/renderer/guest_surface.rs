@@ -79,6 +79,13 @@ pub(super) struct RetainedColour {
     /// mixed byte space orders it against the planes
     /// around it; sampling never moves it.
     written: u64,
+    /// The chain that wrote it last: only a surface an
+    /// earlier pass in the same chain wrote seeds a
+    /// later overlapping pass, as the proven chain's
+    /// live slots spell it; a surface an earlier chain
+    /// left standing answers an exact load or a sample,
+    /// never the seed.
+    written_chain: u64,
 }
 
 struct RetainedDepth {
@@ -219,20 +226,22 @@ impl Recorder {
         )
     }
 
-    /// Whether any retained colour surface overlaps a
-    /// guest range, exact identity aside: a chain pass
-    /// composing over such a range starts from the
-    /// overlay seed, which this chain does not spell
-    /// yet, so planning refuses it by name instead of
-    /// clearing over the retained picture.
-    pub(crate) fn guest_colour_overlaps(&self, addr: u32, bytes: u64) -> bool {
-        addr != 0
-            && bytes != 0
-            && self
-                .guest_surfaces
-                .colour
-                .iter()
-                .any(|surface| surface.key.overlaps_range(addr, bytes))
+    /// The colour surfaces earlier passes in the chain
+    /// recording now wrote, in record order: the
+    /// standing overlay a later overlapping pass seeds
+    /// from, judged in `retained`. A surface an earlier
+    /// chain left standing is no seed writer, however
+    /// it overlaps.
+    pub(crate) fn guest_chain_colour_keys(&self) -> Vec<ColourKey> {
+        if self.guest_surfaces.chain == 0 {
+            return Vec::new();
+        }
+        self.guest_surfaces
+            .colour
+            .iter()
+            .filter(|surface| surface.written_chain == self.guest_surfaces.chain)
+            .map(|surface| surface.key)
+            .collect()
     }
 
     /// The retained depth keys standing at one address
@@ -690,13 +699,14 @@ impl Recorder {
         let (width, height) = plan.stored_extent();
         // A later scene may read this picture in place
         // as its own input attachment, so the image
-        // carries that usage (and the transfer-destination
-        // use the gate's format query names beside it)
-        // exactly where the device offers the whole set;
-        // where it does not, the gate denies the in-place
-        // read and the image keeps its old uses.
+        // carries that usage exactly where the device
+        // offers it; where it does not, the gate denies
+        // the in-place read. The transfer destination
+        // stands whole either way: an overlapping chain
+        // pass seeds its picture by copying the overlay
+        // crops into it.
         let input_usage = if self.dest_input_format_offered() {
-            vk::ImageUsageFlags::INPUT_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST
+            vk::ImageUsageFlags::INPUT_ATTACHMENT
         } else {
             vk::ImageUsageFlags::empty()
         };
@@ -708,6 +718,7 @@ impl Recorder {
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
                 | input_usage,
             vk::ImageAspectFlags::COLOR,
         )?;
@@ -717,6 +728,7 @@ impl Recorder {
             layout: vk::ImageLayout::UNDEFINED,
             last_used: self.guest_surfaces.sequence,
             written: 0,
+            written_chain: 0,
         });
         Ok(Some(self.guest_surfaces.colour.len() - 1))
     }
@@ -1212,6 +1224,24 @@ impl Recorder {
                 }
             }
         }
+        // A seed source stands in the shader-read layout
+        // recording restored it to, used at this
+        // sequence, as a sampled source does; this
+        // scene's own colour commit below restates the
+        // layout where a crop named it, which planning
+        // filters whole, so the two never name one
+        // surface.
+        for crop in &plan.seed_crops {
+            if let Some(surface) = self
+                .guest_surfaces
+                .colour
+                .iter_mut()
+                .find(|surface| surface.key == crop.key)
+            {
+                surface.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                surface.last_used = sequence;
+            }
+        }
         if plan.retain_colour
             && let Some(at) = self
                 .guest_surfaces
@@ -1223,6 +1253,7 @@ impl Recorder {
             surface.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
             surface.last_used = sequence;
             surface.written = sequence;
+            surface.written_chain = self.guest_surfaces.chain;
             self.guest_surfaces.colour.push(surface);
         }
         if let Some(depth) = plan.depth {
@@ -1413,6 +1444,7 @@ impl Recorder {
                     .chain(&draw.vertex_textures)
                     .flat_map(|texture| texture.retained_keys())
             })
+            .chain(plan.seed_crops.iter().map(|crop| crop.key))
             .collect();
         if !sampled.is_empty() {
             let at: Vec<usize> = self

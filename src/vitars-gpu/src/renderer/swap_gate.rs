@@ -100,9 +100,10 @@ pub const SWAP_GATES: &[SwapGate] = &[
                sampler units, linked attribute locations and device \
                limits undecided on guest descriptors, a repeated clip \
                assignment refuses here where the proven fixup wraps \
-               the first, and a blended composition over an \
-               overlapping retained target refuses ChainShape where \
-               the proven chain seeds the overlay",
+               the first, a texel-unaligned overlapping composition \
+               refuses ChainShape where the proven chain seeds it \
+               byte-shifted, and an empty pass at an inexact address \
+               refuses whole where the proven chain draws it",
     },
     SwapGate {
         name: "pixel dual-run on spelled shapes",
@@ -268,13 +269,31 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    against the proven chain, a differing \
                    pitch, another texel width, a \
                    multisampled target or a rectangle \
-                   crossing the edge refusing whole named",
-        owed: "the rest of the guest shape, the overlay seed a \
-               blended composition over an overlapping retained \
-               target starts from, and the seed standing where a \
-               replacing pass leaves it; the Android frame loop \
-               wires the shape that stands behind the knob alone, \
-               holding a deferrable chain across the guest frame",
+                   crossing the edge refusing whole named; \
+                   an overlapping chain pass its exact \
+                   identity does not name seeds the overlay \
+                   of the surfaces earlier passes in its \
+                   chain wrote into the retained picture in \
+                   record order, over the zero base where \
+                   the grace answers the rest, blended, \
+                   destination-reading and replacing alike, \
+                   multisampled and raw-grid compositions \
+                   contracting the seeded picture per \
+                   sample, pixel-exact against the proven \
+                   chain, a required seed covering short \
+                   refusing ChainShape whole on both",
+        owed: "the rest of the guest shape: a texel-unaligned \
+               overlapping composition refusing ChainShape where \
+               the proven chain seeds it byte-shifted, an empty \
+               pass at an inexact address refusing whole where \
+               the proven chain draws it, a wider-stride target \
+               the overlay covers refusing unnamed where the \
+               proven chain seeds it, and a raw grid blending \
+               over transparent texels landing at half alpha \
+               where the proven chain lands opaque; the Android \
+               frame loop wires the shape that stands behind the \
+               knob alone, holding a deferrable chain across the \
+               guest frame",
     },
     SwapGate {
         name: "present",

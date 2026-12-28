@@ -2864,6 +2864,183 @@ impl Recorder {
             // window over one transitions from it, not from
             // the layout recording began in.
             let mut shader_read: Vec<vk::Image> = Vec::new();
+            // The overlay seed first whole, before any
+            // texture or window reads the picture as the
+            // pass found it: the earlier surfaces' crops
+            // copy into the retained picture in record
+            // order, over the transparent-zero base where
+            // the grace answers the rest, and the pass
+            // then loads the seeded picture - in place
+            // single-sample, through the sample seed
+            // where multisampled or raw. Sources and the
+            // picture stand shader-read after it, the
+            // layout the exact-source, window and
+            // attachment transitions below read from.
+            if !plan.seed_crops.is_empty() {
+                let picture = attachments.picture_image;
+                let (_, _, picture_layout) = self
+                    .guest_sample_source(plan.colour_key)
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                let mut sources: Vec<(vk::Image, vk::ImageLayout)> = Vec::new();
+                for crop in &plan.seed_crops {
+                    let (image, _, layout) = self
+                        .guest_sample_source(crop.key)
+                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                    if !sources.iter().any(|&(held, _)| held == image) {
+                        sources.push((image, layout));
+                    }
+                }
+                unsafe {
+                    let mut transitions: Vec<vk::ImageMemoryBarrier> = sources
+                        .iter()
+                        .map(|&(image, layout)| {
+                            colour_barrier(image, layout, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                                .src_access_mask(
+                                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                                )
+                                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        })
+                        .collect();
+                    transitions.push(
+                        colour_barrier(
+                            picture,
+                            picture_layout,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        )
+                        .src_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+                    );
+                    self.device.cmd_pipeline_barrier(
+                        self.prerender,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &transitions,
+                    );
+                    let layers = vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    if plan.seed_zero {
+                        self.device.cmd_clear_color_image(
+                            self.prerender,
+                            picture,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &vk::ClearColorValue { float32: [0.0; 4] },
+                            &[colour_range()],
+                        );
+                    }
+                    // Overlapping destinations keep plan
+                    // order at a barrier between them, so
+                    // the latest surface wins only where
+                    // it covers, as the window copies
+                    // order theirs. The zero base stands
+                    // written whole under them.
+                    let mut written: Vec<(u32, u32, u32, u32)> = if plan.seed_zero {
+                        vec![(0, 0, plan.colour_key.width, plan.colour_key.height)]
+                    } else {
+                        Vec::new()
+                    };
+                    for crop in &plan.seed_crops {
+                        let (source, _, _) = self
+                            .guest_sample_source(crop.key)
+                            .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                        let rect = (
+                            crop.dst_x,
+                            crop.dst_y,
+                            crop.dst_x + crop.width,
+                            crop.dst_y + crop.height,
+                        );
+                        if written.iter().any(|&(x0, y0, x1, y1)| {
+                            rect.0 < x1 && x0 < rect.2 && rect.1 < y1 && y0 < rect.3
+                        }) {
+                            self.device.cmd_pipeline_barrier(
+                                self.prerender,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &[colour_barrier(
+                                    picture,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                )
+                                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
+                            );
+                            written.clear();
+                        }
+                        written.push(rect);
+                        self.device.cmd_copy_image(
+                            self.prerender,
+                            source,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            picture,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[vk::ImageCopy::default()
+                                .src_subresource(layers)
+                                .src_offset(vk::Offset3D {
+                                    x: crop.src_x as i32,
+                                    y: crop.src_y as i32,
+                                    z: 0,
+                                })
+                                .dst_subresource(layers)
+                                .dst_offset(vk::Offset3D {
+                                    x: crop.dst_x as i32,
+                                    y: crop.dst_y as i32,
+                                    z: 0,
+                                })
+                                .extent(vk::Extent3D {
+                                    width: crop.width,
+                                    height: crop.height,
+                                    depth: 1,
+                                })],
+                        );
+                    }
+                    let mut restores: Vec<vk::ImageMemoryBarrier> = sources
+                        .iter()
+                        .map(|&(image, _)| {
+                            colour_barrier(
+                                image,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            )
+                            .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        })
+                        .collect();
+                    restores.push(
+                        colour_barrier(
+                            picture,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        )
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                    );
+                    self.device.cmd_pipeline_barrier(
+                        self.prerender,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::VERTEX_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &restores,
+                    );
+                }
+                shader_read.extend(sources.iter().map(|&(image, _)| image));
+                shader_read.push(picture);
+                self.scene.note_prerender_op()?;
+            }
             {
                 let mut sources: Vec<(vk::Image, vk::ImageLayout)> = Vec::new();
                 for draw in &plan.draws {
@@ -2878,7 +3055,9 @@ impl Recorder {
                             let (image, _, layout) = self
                                 .guest_sample_source(key)
                                 .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
-                            if !sources.iter().any(|&(held, _)| held == image) {
+                            if !shader_read.contains(&image)
+                                && !sources.iter().any(|&(held, _)| held == image)
+                            {
                                 sources.push((image, layout));
                             }
                         }
@@ -3267,6 +3446,15 @@ impl Recorder {
                 if let (Some(seed), Some((source, layout))) =
                     (&attachments.seed, attachments.seed_source)
                 {
+                    // Where the overlay seed copied into
+                    // the picture, it stands shader-read
+                    // already, whatever layout recording
+                    // began in.
+                    let layout = if plan.seed_crops.is_empty() {
+                        layout
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    };
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
                         vk::PipelineStageFlags::ALL_COMMANDS,

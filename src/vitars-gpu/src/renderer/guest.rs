@@ -96,10 +96,12 @@
 //! each committing its retained surfaces at record, and
 //! submits once behind one fence, strict as the proven
 //! chain: exact
-//! empty passes skip, inexact ones, a drawn pass
-//! naming no address and a blended composition over
-//! an overlapping retained target its exact identity
-//! does not name refuse as `ChainShape`, an
+//! empty passes skip, inexact ones and a drawn pass
+//! naming no address refuse as `ChainShape`, an
+//! overlapping composition seeds the overlay of the
+//! surfaces earlier passes in its chain wrote, a
+//! required seed covering short refusing the same
+//! family whole, an
 //! intermediate image clears transparent black and the
 //! final drawn pass to the chain clear, and a refused
 //! chain hands nothing back, aborts its recorded
@@ -148,8 +150,9 @@ use super::recorder::{
 use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, PlaneWriter, SampleDescriptor,
     Seam, SelfDecision, SelfWindowSource, TargetFacts, classify_self_window,
-    descriptor_tight_intersects_range, intervals_intersect, mixed_overlay_plan, overlay_covers,
-    overlay_shape, plane_intersects, rect_covers_window, resolve_depth, self_window_may_convert,
+    SeedNeed, descriptor_tight_intersects_range, intervals_intersect, mixed_overlay_plan,
+    overlay_covers, overlay_shape, plane_intersects, rect_covers_window, resolve_depth, seed_need,
+    self_window_may_convert,
     self_window_rect, self_window_wins, tight_intervals,
 };
 use super::shader::{
@@ -629,6 +632,126 @@ fn painted_region_small(scenes: &[RenderScene], data_addr: u32, cap_texels: u32)
         (hi - lo).max(0.0) as u64
     };
     small(span(xo, xs), span(yo, ys))
+}
+
+/// The overlay crops over `keys` in record order for
+/// one descriptor spelling - a sampled window, or the
+/// seed a composing pass starts from: where every
+/// surface whose tight rows touch the descriptor's
+/// spells the meeting row segments in the guest byte
+/// space, at whatever pitch the descriptor walks it,
+/// four-byte texels both sides at texel-aligned
+/// addresses. A surface meeting only pitch padding
+/// claims no texel and stands aside; one touching
+/// tight rows any other way, or past the crop cap,
+/// makes the overlay unspellable whole, never
+/// half-copied.
+fn overlay_crops(
+    keys: &[ColourKey],
+    addr: u32,
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+) -> Option<Vec<GuestTextureCrop>> {
+    let rows: Vec<(u128, u128, u32)> = (0..height)
+        .map(|y| {
+            let start = u128::from(addr) + u128::from(y) * u128::from(row_bytes);
+            (start, start + u128::from(width) * 4, y)
+        })
+        .collect();
+    let (lo, hi) = (
+        rows.first().map_or(0, |row| row.0),
+        rows.last().map_or(0, |row| row.1),
+    );
+    let mut judged: Option<Vec<GuestTextureCrop>> = Some(Vec::new());
+    for key in keys {
+        let mut budget = MAX_INTERVALS;
+        let Some(tight) = tight_intervals(key, None, lo, hi, &mut budget) else {
+            judged = None;
+            break;
+        };
+        if !intervals_intersect(&tight, &rows) {
+            continue;
+        }
+        let spellable = key.format == 0
+            && !key.gamma
+            && key.width > 0
+            && key.height > 0
+            && key.stride_px >= key.width
+            && addr.is_multiple_of(4)
+            && key.addr.is_multiple_of(4)
+            && row_bytes.is_multiple_of(4)
+            && row_bytes >= width * 4;
+        if !spellable {
+            judged = None;
+            break;
+        }
+        // Each descriptor row is a byte interval
+        // in the guest space; where it meets this
+        // surface's tight rows, the meeting
+        // segment is one crop. A differing pitch
+        // walks diagonally through the surface
+        // and a row crossing its edge splits at
+        // the edge, exactly as the guest bytes
+        // lie. Consecutive rows meeting at the
+        // same offset merge into one taller crop,
+        // so the same-pitch window stays one copy.
+        let stride = i128::from(key.stride_px) * 4;
+        let tight = i128::from(key.width) * 4;
+        let crops = judged.as_mut().expect("judging");
+        let before = crops.len();
+        for &(row_start, row_end, y) in &rows {
+            let rel_start = row_start as i128 - i128::from(key.addr);
+            let rel_end = row_end as i128 - i128::from(key.addr);
+            let first = ((rel_start - tight).div_euclid(stride) + 1).max(0);
+            let last = (rel_end - 1)
+                .div_euclid(stride)
+                .min(i128::from(key.height) - 1);
+            for sy in first..=last {
+                let seg_start = rel_start.max(sy * stride);
+                let seg_end = rel_end.min(sy * stride + tight);
+                if seg_end <= seg_start {
+                    continue;
+                }
+                let crop = GuestTextureCrop {
+                    key: *key,
+                    src_x: ((seg_start - sy * stride) / 4) as u32,
+                    src_y: sy as u32,
+                    dst_x: ((seg_start - rel_start) / 4) as u32,
+                    dst_y: y,
+                    width: ((seg_end - seg_start) / 4) as u32,
+                    height: 1,
+                };
+                match crops.last_mut() {
+                    Some(last)
+                        if last.key == crop.key
+                            && last.src_x == crop.src_x
+                            && last.dst_x == crop.dst_x
+                            && last.width == crop.width
+                            && last.src_y + last.height == crop.src_y
+                            && last.dst_y + last.height == crop.dst_y =>
+                    {
+                        last.height += 1;
+                    }
+                    _ => crops.push(crop),
+                }
+                if crops.len() > MAX_TEXTURE_CROPS {
+                    break;
+                }
+            }
+            if crops.len() > MAX_TEXTURE_CROPS {
+                break;
+            }
+        }
+        if crops.len() == before || crops.len() > MAX_TEXTURE_CROPS {
+            // Tight rows touch but no segment
+            // spells them, or the overlay stands
+            // past its crop cap: unspellable whole.
+            judged = None;
+            break;
+        }
+    }
+    judged
 }
 
 /// The guest recorder: the device-owning recorder beside
@@ -1915,50 +2038,83 @@ impl GuestRecorder {
             // raster extent whatever the stored pitch.
             colour_key.stride_px = colour_key.width;
         }
-        let load_colour = retain_colour
+        let mut load_colour = retain_colour
             && self
                 .recorder
                 .guest_colour_loads(colour_key, crate::gpu_state::rtt_clear_every_frame());
-        // A chain pass composing over a retained surface
-        // its exact identity does not name starts from
-        // the overlay seed on the proven chain. No seed
-        // stands here yet, so a composition whose blend
-        // or destination read takes the seeded picture
-        // as an operand refuses whole under ChainShape
-        // rather than blending over the clear and
-        // painting bytes neither renderer spells. A
-        // replacing pass reads no destination colour;
-        // where its geometry leaves the seed standing
-        // is the seed slice's own residual, named in
-        // the gate.
-        let seed_reads_destination = in_chain
-            && retain_colour
-            && !load_colour
-            && scene.draws.iter().any(|draw| {
-                draw.gxp.as_ref().is_some_and(|gxp| {
-                    gxp.fragment_program_enabled
-                        && ((gxp.blend_state[0] & 0xe != 0 && gxp.blend_state[1] != 0)
-                            || (gxp.blend_state[0] & 0x1 != 0 && gxp.blend_state[2] != 0)
-                            || self.reads_dest(&gxp.fprog))
-                })
-            });
-        if seed_reads_destination
-            && self.recorder.guest_colour_overlaps(
-                target.data_addr,
-                colour_key.bytes().max(
-                    u64::from(target.stride_px)
-                        .saturating_mul(u64::from(target.height))
-                        .saturating_mul(4),
-                ),
-            )
-        {
-            return Err(GuestError::Refused {
-                reason: IneligibleReason::ChainShape,
-                detail: format!(
-                    "required overlay seed unavailable target {:#x} {}x{} stride {}",
-                    target.data_addr, target.width, target.height, target.stride_px
-                ),
-            });
+        // A chain pass composing over a surface an
+        // earlier pass in its chain wrote into its tight
+        // rows, past the exact image, starts from the
+        // overlay seed: the earlier surfaces' crops copy
+        // into the retained picture in record order, over
+        // the zero base where the overlay's grace answers
+        // the rest, and the pass loads that picture whole
+        // - blended, destination-reading or replacing
+        // alike, as the proven chain seeds it. A required
+        // seed no spelling serves exact - the overlay
+        // covering short, a texel-unaligned address, the
+        // crop cap - refuses whole under ChainShape
+        // rather than blending over the clear and painting
+        // bytes neither renderer spells. A surface an
+        // earlier chain left standing is no seed writer:
+        // the pass loads its exact identity or clears, as
+        // the proven chain answers a retained overlap.
+        let mut seed_crops: Vec<GuestTextureCrop> = Vec::new();
+        let mut seed_zero = false;
+        if in_chain && retain_colour {
+            let earlier = self.recorder.guest_chain_colour_keys();
+            if seed_need(colour_key, &earlier) == SeedNeed::Required {
+                let descriptor = SampleDescriptor {
+                    addr: target.data_addr,
+                    width: colour_key.width,
+                    height: colour_key.height,
+                    faces: 1,
+                    compressed: false,
+                    planar_yuv: false,
+                    raw_identity: true,
+                    supported: true,
+                    row_bytes: colour_key.pitch_px().saturating_mul(4),
+                    base_format: 0x0c,
+                    selector: 0,
+                    seam_bytes: 4,
+                    seam: Seam::Byte,
+                    gamma: false,
+                    mips: false,
+                    float_chain: false,
+                    guest_unwritten: false,
+                };
+                let spelled = overlay_shape(&descriptor, &earlier)
+                    .is_some_and(|shape| overlay_covers(&shape, &earlier, &[]))
+                    .then(|| {
+                        overlay_crops(
+                            &earlier,
+                            target.data_addr,
+                            colour_key.width,
+                            colour_key.height,
+                            descriptor.row_bytes,
+                        )
+                    })
+                    .flatten();
+                let Some(crops) = spelled else {
+                    return Err(GuestError::Refused {
+                        reason: IneligibleReason::ChainShape,
+                        detail: format!(
+                            "required overlay seed unavailable target {:#x} {}x{} stride {}",
+                            target.data_addr, target.width, target.height, target.stride_px
+                        ),
+                    });
+                };
+                seed_zero = !crops_cover(colour_key.width, colour_key.height, &crops);
+                // The exact surface's own crop stands
+                // identity in the picture it names, which
+                // already holds it whole; the neighbours
+                // over it copy in record order.
+                seed_crops = crops
+                    .into_iter()
+                    .filter(|crop| crop.key != colour_key)
+                    .collect();
+                load_colour = true;
+            }
         }
         if retain_colour && target.stride_px != colour_key.width {
             return Err(unsupported("target rows are not tight at the stored width"));
@@ -2264,6 +2420,8 @@ impl GuestRecorder {
             raw,
             load_colour,
             retain_colour,
+            seed_crops,
+            seed_zero,
             dest_input,
             depth: (!depthless).then_some(GuestDepthPlan {
                 format: depth_format,
@@ -2710,105 +2868,7 @@ impl GuestRecorder {
             // writes.
             Some(Vec::new())
         } else {
-            let rows: Vec<(u128, u128, u32)> = (0..tex.height)
-                .map(|y| {
-                    let start =
-                        u128::from(tex.data_addr) + u128::from(y) * u128::from(tex.row_bytes);
-                    (start, start + u128::from(tex.width) * 4, y)
-                })
-                .collect();
-            let (lo, hi) = (
-                rows.first().map_or(0, |row| row.0),
-                rows.last().map_or(0, |row| row.1),
-            );
-            let mut judged: Option<Vec<GuestTextureCrop>> = Some(Vec::new());
-            for key in &meeting {
-                let mut budget = MAX_INTERVALS;
-                let Some(tight) = tight_intervals(key, None, lo, hi, &mut budget) else {
-                    judged = None;
-                    break;
-                };
-                if !intervals_intersect(&tight, &rows) {
-                    continue;
-                }
-                let spellable = key.format == 0
-                    && !key.gamma
-                    && key.width > 0
-                    && key.height > 0
-                    && key.stride_px >= key.width
-                    && tex.data_addr.is_multiple_of(4)
-                    && key.addr.is_multiple_of(4)
-                    && tex.row_bytes.is_multiple_of(4)
-                    && tex.row_bytes >= tex.width * 4;
-                if !spellable {
-                    judged = None;
-                    break;
-                }
-                // Each descriptor row is a byte interval
-                // in the guest space; where it meets this
-                // surface's tight rows, the meeting
-                // segment is one crop. A differing pitch
-                // walks diagonally through the surface
-                // and a row crossing its edge splits at
-                // the edge, exactly as the guest bytes
-                // lie. Consecutive rows meeting at the
-                // same offset merge into one taller crop,
-                // so the same-pitch window stays one copy.
-                let stride = i128::from(key.stride_px) * 4;
-                let tight = i128::from(key.width) * 4;
-                let crops = judged.as_mut().expect("judging");
-                let before = crops.len();
-                for &(row_start, row_end, y) in &rows {
-                    let rel_start = row_start as i128 - i128::from(key.addr);
-                    let rel_end = row_end as i128 - i128::from(key.addr);
-                    let first = ((rel_start - tight).div_euclid(stride) + 1).max(0);
-                    let last =
-                        (rel_end - 1).div_euclid(stride).min(i128::from(key.height) - 1);
-                    for sy in first..=last {
-                        let seg_start = rel_start.max(sy * stride);
-                        let seg_end = rel_end.min(sy * stride + tight);
-                        if seg_end <= seg_start {
-                            continue;
-                        }
-                        let crop = GuestTextureCrop {
-                            key: *key,
-                            src_x: ((seg_start - sy * stride) / 4) as u32,
-                            src_y: sy as u32,
-                            dst_x: ((seg_start - rel_start) / 4) as u32,
-                            dst_y: y,
-                            width: ((seg_end - seg_start) / 4) as u32,
-                            height: 1,
-                        };
-                        match crops.last_mut() {
-                            Some(last)
-                                if last.key == crop.key
-                                    && last.src_x == crop.src_x
-                                    && last.dst_x == crop.dst_x
-                                    && last.width == crop.width
-                                    && last.src_y + last.height == crop.src_y
-                                    && last.dst_y + last.height == crop.dst_y =>
-                            {
-                                last.height += 1;
-                            }
-                            _ => crops.push(crop),
-                        }
-                        if crops.len() > MAX_TEXTURE_CROPS {
-                            break;
-                        }
-                    }
-                    if crops.len() > MAX_TEXTURE_CROPS {
-                        break;
-                    }
-                }
-                if crops.len() == before || crops.len() > MAX_TEXTURE_CROPS {
-                    // Tight rows touch but no segment
-                    // spells them, or the overlay stands
-                    // past its crop cap: unspellable whole.
-                    judged = None;
-                    break;
-                }
-            }
-            judged
+            overlay_crops(&meeting, tex.data_addr, tex.width, tex.height, tex.row_bytes)
         };
         // The zero grace, judged by the retained
         // overlay judgement whole over every standing
@@ -3739,6 +3799,9 @@ mod depth_tests;
 #[cfg(test)]
 #[path = "guest_verdict_test.rs"]
 mod verdict_tests;
+#[cfg(test)]
+#[path = "guest_seed_test.rs"]
+mod seed_tests;
 
 #[cfg(test)]
 #[path = "guest_test.rs"]

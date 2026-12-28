@@ -281,6 +281,73 @@ pub fn colour_start(key: ColourKey, held: &[HeldColour], clear_every_frame: bool
     }
 }
 
+/// What a chain pass's start owes the surfaces earlier
+/// passes in its chain wrote: nothing, where no such
+/// surface wrote into its tight rows past the exact
+/// image, or the overlay seed where one did. A writer
+/// the latest exact surface already composed over is
+/// held by that image; a neighbour overlapping in pitch
+/// padding alone wrote nothing the pass reads. The
+/// same-extent reformat the proven judgement exempts
+/// cannot stand here: format and gamma name the key,
+/// and a target spelling either refuses before this
+/// judgement reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedNeed {
+    None,
+    Required,
+}
+
+/// Judge a chain pass's seed need over the surfaces
+/// earlier passes in its chain wrote, in record order.
+/// Only a tight-row write counts, priced at the
+/// target's stored extent and guest pitch.
+pub fn seed_need(key: ColourKey, earlier: &[ColourKey]) -> SeedNeed {
+    let latest_exact = earlier.iter().rposition(|held| *held == key);
+    // Tight rows sit inside priced ranges, so a priced
+    // miss is a tight miss without walking rows: the
+    // steady pass pays the cheap test, and the row walk
+    // stands only where a candidate writer stands.
+    let candidates: Vec<&ColourKey> = earlier
+        .iter()
+        .enumerate()
+        .filter(|(at, held)| {
+            **held != key
+                && !latest_exact.is_some_and(|exact| *at < exact)
+                && held.overlaps_range(key.addr, key.bytes())
+        })
+        .map(|(_, held)| held)
+        .collect();
+    if candidates.is_empty() || key.width == 0 || key.height == 0 {
+        return SeedNeed::None;
+    }
+    if key.height as usize > MAX_INTERVALS {
+        return SeedNeed::Required;
+    }
+    let pitch = u128::from(key.pitch_px()) * 4;
+    let tight = u128::from(key.width) * 4;
+    let rows: Vec<(u128, u128, u32)> = (0..key.height)
+        .map(|y| {
+            let start = u128::from(key.addr) + u128::from(y) * pitch;
+            (start, start + tight, y)
+        })
+        .collect();
+    let (lo, hi) = (
+        rows.first().map_or(0, |row| row.0),
+        rows.last().map_or(0, |row| row.1),
+    );
+    for held in candidates {
+        let mut budget = MAX_INTERVALS;
+        let Some(intervals) = tight_intervals(held, None, lo, hi, &mut budget) else {
+            return SeedNeed::Required;
+        };
+        if intervals_intersect(&intervals, &rows) {
+            return SeedNeed::Required;
+        }
+    }
+    SeedNeed::None
+}
+
 /// Every held surface overlapping a sample's guest
 /// range, in record order: the address may have been
 /// reformatted since an earlier frame drew the wider

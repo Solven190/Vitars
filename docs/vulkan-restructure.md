@@ -2808,3 +2808,61 @@ setup. Organisation: one new test file,
 it spells the families through, no file deleted.
 Speed gain zero on a phone until it runs there,
 download no. Swap gate: 0 pass, 8 partial, 2 blocked.
+
+The overlay seed now stands where the verdict slice
+named it. A chain pass composing over a surface an
+earlier pass in its chain wrote into its tight rows,
+past the exact image - offset into the retained
+surface, smaller at its address, the exact surface
+under a later smaller writer, two adjacent surfaces
+under one taller target - starts from the earlier
+surfaces' overlay: their crops, the sampled window's
+own rectangle judgement extracted whole and shared,
+copy into the retained picture in record order over
+the transparent-zero base where the grace answers
+the rest, and the pass loads that picture, blended,
+destination-reading and replacing alike, the seed
+standing where a replacing pass's geometry does not
+paint. Multisampled and raw-grid compositions
+contract the seeded picture per sample through the
+seed auxiliary pass that already stood, and a smaller
+pass over a raw grid writer seeds from its stored
+texels as guest bytes lie. Only a surface this chain
+wrote seeds: a retained overlap from an earlier chain
+blends over the clear, as the proven chain answers
+it, the exact load and the sample answering instead.
+A required seed covering short - wider in stride,
+half past the surface, before it, a raw grid the
+overlay covers short - refuses whole under ChainShape
+on both chains, blended and replacing alike, where
+the replacing wider stride refused unnamed before.
+Probing the proven chain first pinned the shapes it
+seeds and refuses, and the divergences that remain
+named: a texel-unaligned offset seeds byte-shifted
+there and refuses ChainShape here, where the crops
+spell texel-aligned rectangles alone; an empty pass
+at an inexact address draws there and refuses whole
+here; a wider-stride target the overlay covers
+refuses unnamed here where it seeds there; a raw
+grid blending over transparent texels lands at half
+alpha here where the proven chain lands opaque, a
+divergence the exact raw load already carried; and
+an overlay past the crop cap refuses where the
+proven CPU seed spells it. Pixel-exact on lavapipe
+against the proven chain for the offset, smaller,
+exact-after-writer, two-surface, destination-reader,
+transparent-alpha, multisampled, raw-writer and
+raw-covered compositions, the replacing strip and
+clipped shapes with the seed standing, and the
+cross-chain clear blend, where this chain refused
+ChainShape or painted the clear before this slice.
+Full vitars-gpu suite 857 passed, 87 ignored; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic pin
+and Boost setup. Organisation: one new test file,
+`guest_seed_test.rs`, beside the guest chain tests
+it spells the seed through, no file deleted, the
+overlay crop judgement extracted from the sampled
+window into one shared spelling. Speed gain zero on
+a phone until it runs there, download no. Swap gate:
+0 pass, 8 partial, 2 blocked.
