@@ -35,7 +35,9 @@ use super::super::retained::{ColourKey, DepthKey};
 use super::super::state::{
     DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
 };
-use super::super::texture::{RetainedSpelling, SamplerState, retained_spelling};
+use super::super::texture::{
+    DepthSpelling, RetainedSpelling, SamplerState, depth_spelling, retained_spelling,
+};
 use super::super::vertex::{FetchFormat, FetchKind};
 use super::guest_surface::{GuestImage, ImageShape};
 use super::{PlanRefusal, Recorder, RecorderError};
@@ -63,6 +65,23 @@ pub struct GuestTextureCrop {
     pub height: u32,
 }
 
+/// One exact retained depth or stencil plane a texture
+/// samples: the retained surface by its key and whether
+/// it stands only for this chain's sample, the plane
+/// spelling the descriptor declares, whether the
+/// descriptor names the stored sample grid (expanding
+/// per sample) rather than the raster extent, and the
+/// converted image's format word - float whole for a
+/// depth lane, the byte format for a stencil byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestDepthSample {
+    pub key: DepthKey,
+    pub sample_only: bool,
+    pub spelling: DepthSpelling,
+    pub expand: bool,
+    pub format_word: u32,
+}
+
 /// One bound texture as the texture plan judged it: the
 /// texels to upload whole and the sampler spelling, or
 /// the retained colour surface standing exact at the
@@ -79,7 +98,11 @@ pub struct GuestTextureCrop {
 /// reads those reconstructed bytes converted: its
 /// packed lanes decode per texel before any draw
 /// samples the image, where the four-byte siblings
-/// route their lanes through the view alone.
+/// route their lanes through the view alone. A
+/// descriptor naming a retained depth or stencil
+/// plane exact converts that plane into its own
+/// image the same way, float whole for a depth lane
+/// and the byte for a stencil byte.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestTexturePlan {
     pub width: u32,
@@ -93,6 +116,10 @@ pub struct GuestTexturePlan {
     /// upload, whose texels already stand decoded
     /// through the descriptor whole.
     pub retained: Option<RetainedSpelling>,
+    /// The retained plane this texture converts exact,
+    /// where it samples one; no captured texels, source
+    /// or crops stand beside it.
+    pub depth: Option<GuestDepthSample>,
 }
 
 impl GuestTexturePlan {
@@ -244,6 +271,11 @@ pub struct GuestDepthPlan {
     pub store: Option<DepthKey>,
     pub load_served: bool,
     pub stencil_addr: u32,
+    /// The store stands only for a later pass's sample
+    /// in this chain: the guest never stored it, so it
+    /// ends with the chain and no load or later chain
+    /// may name it.
+    pub sample_store: bool,
 }
 
 /// One guest scene as judged whole: raster extent, clear,
@@ -384,6 +416,7 @@ pub fn judge_guest_plan(
         if depth.load.is_some_and(|key| !key_spells(key))
             || depth.store.is_some_and(|key| !key_spells(key))
             || (depth.load_served && depth.load.is_none())
+            || (depth.sample_store && depth.store.is_none())
             || (plan.draws.is_empty() && (depth.load.is_some() || depth.store.is_some()))
         {
             return Err(PlanRefusal::GuestShape);
@@ -492,7 +525,7 @@ pub fn judge_guest_plan(
             let wanted = u64::from(texture.width)
                 .checked_mul(u64::from(texture.height))
                 .and_then(|count| count.checked_mul(4));
-            let retained = texture.source.is_some() || !texture.crops.is_empty();
+            let retained = texture.source.is_some() || !texture.crops.is_empty() || texture.depth.is_some();
             if texture.width == 0
                 || texture.height == 0
                 || (!retained && wanted != Some(texture.texels.len() as u64))
@@ -507,6 +540,41 @@ pub fn judge_guest_plan(
                         || wanted != Some(texture.texels.len() as u64)
                         || texture.texels.iter().any(|&byte| byte != 0)))
                 || (texture.source.is_some() && !texture.crops.is_empty())
+                // A plane sample stands alone: no source,
+                // crops or colour spelling beside it, its
+                // spelling normalised as the texture
+                // judgement spells it, its extent the
+                // surface's raster extent or stored grid,
+                // and its converted format one the
+                // conversion writes whole.
+                || texture.depth.is_some_and(|depth| {
+                    texture.source.is_some()
+                        || !texture.crops.is_empty()
+                        || texture.retained.is_some()
+                        || !texture.texels.is_empty()
+                        || depth.key.addr == 0
+                        || !matches!(depth.key.samples, 1 | 2 | 4)
+                        || depth_spelling(
+                            depth.spelling.base_format,
+                            depth.spelling.selector << 12,
+                        ) != Some(depth.spelling)
+                        || {
+                            let (scale_x, scale_y) = grid_scale(depth.key.samples);
+                            let (want_width, want_height) = if depth.expand {
+                                (
+                                    depth.key.width.checked_mul(scale_x),
+                                    depth.key.height.checked_mul(scale_y),
+                                )
+                            } else {
+                                (Some(depth.key.width), Some(depth.key.height))
+                            };
+                            want_width != Some(texture.width)
+                                || want_height != Some(texture.height)
+                                || (depth.expand && depth.key.samples == 1)
+                        }
+                        || !matches!(depth.format_word, 37 | 97 | 109)
+                        || (depth.spelling.stencil_plane && depth.format_word != 37)
+                })
                 || texture.crops.len() > MAX_TEXTURE_CROPS
                 // The retained spelling stands normalised
                 // as the texture judgement spells it: a

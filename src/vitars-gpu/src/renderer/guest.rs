@@ -53,10 +53,13 @@
 //! descriptor in another base format at the surface's
 //! own texel width routing its four byte lanes whole
 //! or decoding its packed lanes per texel over that
-//! reconstruction, and one meeting a retained surface
-//! inexactly, at another texel width, a retained depth
-//! plane or the scene's own target refusing whole
-//! named. The
+//! reconstruction, a descriptor naming a retained
+//! depth or stencil plane exact - stored, or retained
+//! for the sample alone where a later pass samples it
+//! - converting that plane whole, and one meeting a
+//! retained surface inexactly, at another texel
+//! width, a retained depth plane any other way or the
+//! scene's own target refusing whole named. The
 //! colour picture is retained at its stored extent and
 //! a later scene composes onto it; a raw grid seeds and
 //! expands per sample; depth FORCE_LOAD and FORCE_STORE
@@ -128,9 +131,9 @@ use super::msaa::{
     seed_refuses,
 };
 use super::recorder::{
-    GuestAttributePlan, GuestDepthPlan, GuestDrawPlan, GuestScenePlan, GuestTextureCrop,
-    GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_TEXTURE_CROPS, Recorder,
-    RecorderError, crops_cover,
+    GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestScenePlan,
+    GuestTextureCrop, GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_TEXTURE_CROPS,
+    Recorder, RecorderError, crops_cover,
 };
 use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, SampleDescriptor, Seam,
@@ -143,13 +146,13 @@ use super::shader::{
 use super::state::{
     ColourKind, DepthFormat, DepthIntentFacts, DestBlend, DestFactor, DestTerm, DestVerdict,
     DrawStencil, GuestState, SceneState, StencilNeed, choose_depth_format, colour_write_mask,
-    depth_clear, depth_intent, draw_needs_depth, dual_source_asked, judge_destination, judge_state,
-    stencil_needed,
+    depth_clear, depth_intent, depth_sample_store_stands, draw_needs_depth, dual_source_asked,
+    judge_destination, judge_state, stencil_needed,
 };
 use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
-    Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing, TextureLimits, judge_descriptor,
-    judge_sampler, retained_spelling,
+    Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing, TextureLimits, depth_spelling,
+    judge_descriptor, judge_sampler, retained_spelling,
 };
 use super::transform::{GuestGeometry, Orientation, SceneTransform, judge as judge_transform};
 use super::uniforms::{SaStage, UniformLimits, UniformRing, judge_sa, sa_range};
@@ -357,6 +360,68 @@ fn scene_skips_exact(scene: &RenderScene, drawn_addrs: &[u32]) -> bool {
         None => true,
         Some(target) => target.data_addr == 0 || drawn_addrs.contains(&target.data_addr),
     }
+}
+
+/// Which chain passes a later pass samples the depth
+/// or stencil plane of exact, so the writer retains
+/// its surface for the chain even where the guest
+/// never stores it. Judged whole before any pass
+/// records, in one reverse pass over the later
+/// bindings' exact plane descriptors at the writer's
+/// raster extent or a stored grid over it. A mixed
+/// descriptor crossing into the plane retains nothing
+/// here: that reconstruction is a later slice, and
+/// its refusal stands named.
+fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
+    let mut later: std::collections::HashSet<(u32, u32, u32, bool)> =
+        std::collections::HashSet::new();
+    let mut flags = vec![false; scenes.len()];
+    for (index, scene) in scenes.iter().enumerate().rev() {
+        if scene.depth_addr != 0
+            && !scene.draws.is_empty()
+            && let Some(target) = scene.target.as_ref()
+        {
+            let colour_addr = target.data_addr;
+            let extents = [
+                (target.width, target.height),
+                (target.width.saturating_mul(2), target.height),
+                (
+                    target.width.saturating_mul(2),
+                    target.height.saturating_mul(2),
+                ),
+            ];
+            let plane = |addr: u32, stencil_plane: bool| {
+                addr != 0
+                    && addr != colour_addr
+                    && extents
+                        .iter()
+                        .any(|&(width, height)| later.contains(&(addr, width, height, stencil_plane)))
+            };
+            flags[index] = plane(scene.depth_addr, false) || plane(scene.stencil_addr, true);
+        }
+        for bound in scene
+            .draws
+            .iter()
+            .filter_map(|draw| draw.gxp.as_ref())
+            .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
+        {
+            let tex = &bound.tex;
+            if tex.faces == 1
+                && tex.levels == 1
+                && !tex.gamma
+                && tex.compressed.is_none()
+                && tex.raw.is_none()
+                && tex.planar_yuv.is_none()
+                && let Some(spelling) = depth_spelling(tex.base_format, tex.swizzle)
+                && spelling
+                    .tight_row_bytes(tex.width)
+                    .is_some_and(|tight| tex.row_bytes >= tight)
+            {
+                later.insert((tex.data_addr, tex.width, tex.height, spelling.stencil_plane));
+            }
+        }
+    }
+    flags
 }
 
 /// Whether the last draw into one target painted a
@@ -913,6 +978,10 @@ impl GuestRecorder {
             crate::gpu_state::zls_on(),
             self.msaa_setting(),
         );
+        // Which writers a later pass samples the plane
+        // of exact, judged whole before recording so
+        // each retains its surface for the chain.
+        let retain_depth = retain_depth_flags(scenes);
         let record_bytes: u64 = scenes
             .iter()
             .zip(&drawn)
@@ -1043,7 +1112,7 @@ impl GuestRecorder {
             }
             let depth_writeback = depth_plans.plans[at];
             let planned = self
-                .plan_scene(scene, scene_clear, true, depth_writeback)
+                .plan_scene(scene, scene_clear, true, depth_writeback, retain_depth[at])
                 .and_then(|plan| {
                     for _ in &plan.draws {
                         self.frames.note_allocation(slot);
@@ -1258,6 +1327,9 @@ impl GuestRecorder {
     ) -> Result<Vec<GuestChainTarget>, GuestError> {
         let flight = pending.flight.take().expect("standing flight finishes");
         let outcome = self.recorder.finish_guest(flight);
+        // Surfaces kept only for a sample in this chain
+        // end with it, its fence drained.
+        self.recorder.discard_sampled_depth();
         self.pending_chain = false;
         if let (Some(slot), Some(fence)) = (pending.slot, pending.fence_generation) {
             assert!(self.frames.complete(fence), "fence completes its slot");
@@ -1370,7 +1442,7 @@ impl GuestRecorder {
         // before either, so nothing it sampled dies or
         // changes under it.
         self.wait_presented()?;
-        let plan = match self.plan_scene(scene, clear, in_chain, None) {
+        let plan = match self.plan_scene(scene, clear, in_chain, None, false) {
             Ok(plan) => plan,
             Err(why) => {
                 // Placements a refused plan made rewind with
@@ -1556,6 +1628,7 @@ impl GuestRecorder {
         clear: [f32; 4],
         in_chain: bool,
         depth_writeback: Option<DepthWriteback>,
+        retain_depth_sample: bool,
     ) -> Result<GuestScenePlan, GuestError> {
         let msaa_mode = vitars_platform::knobs::msaa_mode();
         let extracted = extract(
@@ -1720,7 +1793,7 @@ impl GuestRecorder {
         let stencil = stencil_needed(
             &StencilNeed {
                 stencil_named: scene.stencil_addr != 0,
-                retain_depth_sample: false,
+                retain_depth_sample,
                 zls_on,
                 depth_named: scene.depth_addr != 0,
                 has_draws: !scene.draws.is_empty(),
@@ -1830,12 +1903,25 @@ impl GuestRecorder {
                 .collect(),
             None => Vec::new(),
         };
-        let resolution = resolve_depth(
-            depth_key(intent.load),
-            depth_key(intent.store),
-            &[],
-            &committed,
-        );
+        // A surface retained only for a later sample
+        // stands beside the guest store where the chain
+        // judgement names it and no FORCE_STORE already
+        // retains the plane whole.
+        let sample_store = depth_sample_store_stands(
+            retain_depth_sample,
+            intent.store.is_some(),
+            scene.depth_addr != 0,
+        ) && !scene.draws.is_empty();
+        let store_key = depth_key(intent.store).or_else(|| {
+            sample_store.then_some(DepthKey {
+                addr: scene.depth_addr,
+                width: target.width,
+                height: target.height,
+                format_word: depth_format.word() as i32,
+                samples,
+            })
+        });
+        let resolution = resolve_depth(depth_key(intent.load), store_key, &[], &committed);
         if resolution.source == DepthSource::Mismatch {
             return Err(GuestError::Refused {
                 reason: IneligibleReason::TargetMsaa,
@@ -1846,7 +1932,7 @@ impl GuestRecorder {
             });
         }
         let load_served = matches!(resolution.source, DepthSource::Committed(_));
-        let copy_arm = (load_served && !resolution.adopt)
+        let copy_arm = (load_served && (!resolution.adopt || sample_store))
             || (resolution.store.is_some() && resolution.load.is_some() && !resolution.adopt);
         if copy_arm && !self.recorder.depth_transfer_offered(depth_format, samples) {
             return Err(GuestError::Refused {
@@ -1966,6 +2052,7 @@ impl GuestRecorder {
                 store: resolution.store,
                 load_served,
                 stencil_addr: scene.stencil_addr,
+                sample_store,
             }),
             depth_writeback,
             draws,
@@ -1979,11 +2066,22 @@ impl GuestRecorder {
     fn plan_texture(
         &mut self,
         bound: &vitars_platform::gpu::GxpTex,
-        own: ColourKey,
+        ranges: WindowRanges,
         in_chain: bool,
     ) -> Result<GuestTexturePlan, GuestError> {
+        let own = ranges.own;
         let tex = &bound.tex;
-        if tex.texel != TexelSeam::Rgba8 || tex.gamma || tex.levels != 1 || tex.faces != 1 {
+        // The byte seam whole, and the half seam only
+        // where a float descriptor names a retained
+        // depth plane exact below: an ordinary half-seam
+        // texture is a later slice and refuses named.
+        let float_plane = tex.texel == TexelSeam::Rgba16Float
+            && matches!(tex.base_format, 0x12 | 0x13);
+        if (tex.texel != TexelSeam::Rgba8 && !float_plane)
+            || tex.gamma
+            || tex.levels != 1
+            || tex.faces != 1
+        {
             return Err(unsupported("texture is not single-level RGBA8"));
         }
         let descriptor = Descriptor {
@@ -2021,6 +2119,105 @@ impl GuestRecorder {
         if shape.levels != 1 || tex.rgba.len() != shape.expected_bytes {
             return Err(unsupported("texture texels do not match its shape"));
         }
+        // A descriptor naming a retained depth or
+        // stencil plane exact - plane address, raster
+        // extent or stored sample grid, pitch at or past
+        // the tight row - converts that plane whole in
+        // the prerender half, float for a depth lane and
+        // the byte for a stencil byte, the stale captured
+        // texels never painting. A surface this chain
+        // wrote answers whatever guest memory holds; one
+        // only an earlier chain stored needs the
+        // unwritten witness, and without it the captured
+        // bytes stand as a recycled allocation's own.
+        // Writing colour over the plane sampled, or
+        // naming the scene's other plane, refuses whole
+        // named: which surface the binding means stops
+        // being provable there. A window into a plane,
+        // an extent it does not stand at, or a selector
+        // no plane spelling routes meets the plane
+        // refusal below whole, as the proven chain
+        // refuses it.
+        let mut recycled_plane = false;
+        if in_chain
+            && tex.width > 0
+            && tex.height > 0
+            && tex.compressed.is_none()
+            && tex.raw.is_none()
+            && tex.planar_yuv.is_none()
+            && let Some(spelling) = depth_spelling(tex.base_format, tex.swizzle)
+            && spelling
+                .tight_row_bytes(tex.width)
+                .is_some_and(|tight| tex.row_bytes >= tight)
+            && let Some((key, sample_only, written, sampleable, has_stencil)) = self
+                .recorder
+                .guest_depth_sample(tex.data_addr, tex.width, tex.height, spelling.stencil_plane)
+        {
+            if written || tex.guest_bytes_unwritten {
+                let texture_bytes =
+                    u64::from(tex.row_bytes).saturating_mul(u64::from(tex.height));
+                let other_plane = ranges.depth[usize::from(!spelling.stencil_plane)].0;
+                let colour_overlaps = u64::from(tex.data_addr)
+                    < u64::from(ranges.colour.0).saturating_add(ranges.colour.1)
+                    && u64::from(ranges.colour.0)
+                        < u64::from(tex.data_addr).saturating_add(texture_bytes);
+                if colour_overlaps || (other_plane != 0 && tex.data_addr == other_plane) {
+                    return Err(unsupported("texture samples a retained depth plane"));
+                }
+                if !sampleable {
+                    return Err(GuestError::Refused {
+                        reason: IneligibleReason::DepthLoad,
+                        detail: format!(
+                            "depth sample at {:#x} cannot sample per-sample at {} samples",
+                            tex.data_addr, key.samples
+                        ),
+                    });
+                }
+                if spelling.needs_stencil() && !has_stencil {
+                    return Err(GuestError::Refused {
+                        reason: IneligibleReason::StencilState,
+                        detail: format!(
+                            "depth sample at {:#x} names a stencil plane the surface does not carry",
+                            tex.data_addr
+                        ),
+                    });
+                }
+                let linear = tex.min_filter_linear || tex.mag_filter_linear;
+                let Some((format_word, linear_supported)) = self
+                    .recorder
+                    .depth_convert_format(spelling.stencil_plane, linear)
+                else {
+                    return Err(GuestError::Refused {
+                        reason: IneligibleReason::Texture,
+                        detail: format!(
+                            "depth convert format none at {:#x} linear {linear}",
+                            tex.data_addr
+                        ),
+                    });
+                };
+                return Ok(GuestTexturePlan {
+                    width: tex.width,
+                    height: tex.height,
+                    texels: Vec::new(),
+                    sampler: judge_sampler(&descriptor, shape.levels, linear_supported, 1),
+                    source: None,
+                    crops: Vec::new(),
+                    retained: None,
+                    depth: Some(GuestDepthSample {
+                        key,
+                        sample_only,
+                        spelling,
+                        expand: key.samples > 1
+                            && (tex.width != key.width || tex.height != key.height),
+                        format_word,
+                    }),
+                });
+            }
+            recycled_plane = true;
+        }
+        if float_plane {
+            return Err(unsupported("texture is not single-level RGBA8"));
+        }
         // In a chain, a texture naming an earlier
         // retained colour surface exact - address, extent,
         // tight pitch, four byte lanes - samples that
@@ -2032,12 +2229,12 @@ impl GuestRecorder {
         // guest bytes; either way the stale captured bytes
         // behind it never paint. One meeting a retained
         // surface any other way, or a retained depth
-        // plane, or this scene's own target, reads pixels
-        // no upload spells and refuses whole named rather
-        // than guessing: another texel width over a
-        // retained surface, plane conversion, mixed and
-        // self-window servings are
-        // later slices; a differing pitch whose rows
+        // plane any way but exact, or this scene's own
+        // target, reads pixels no upload spells and
+        // refuses whole named rather than guessing:
+        // another texel width over a retained surface,
+        // mixed and self-window servings are later
+        // slices; a differing pitch whose rows
         // stand whole inside the surfaces copies its
         // row segments out of them, and a descriptor
         // anchored within the alias slack past a surface's
@@ -2301,6 +2498,7 @@ impl GuestRecorder {
         // a serving still owed, so the grace refuses
         // there named rather than standing zero wrong.
         if in_chain
+            && !recycled_plane
             && (zero_base || (source.is_none() && crops.is_empty()))
             && self
                 .recorder
@@ -2334,6 +2532,7 @@ impl GuestRecorder {
             source,
             crops,
             retained: if retained { spelling } else { None },
+            depth: None,
         })
     }
 
@@ -2349,7 +2548,7 @@ impl GuestRecorder {
         &mut self,
         declared: &[vitars_shader::wgsl::TexBinding],
         bound: &[vitars_platform::gpu::GxpTex],
-        own: ColourKey,
+        ranges: WindowRanges,
         in_chain: bool,
     ) -> Result<Vec<GuestTexturePlan>, GuestError> {
         let mut plans = Vec::with_capacity(declared.len());
@@ -2361,7 +2560,7 @@ impl GuestRecorder {
             else {
                 return Err(unsupported("declared sampler has no bound texture"));
             };
-            plans.push(self.plan_texture(texture, own, in_chain)?);
+            plans.push(self.plan_texture(texture, ranges, in_chain)?);
         }
         Ok(plans)
     }
@@ -2836,13 +3035,13 @@ impl GuestRecorder {
         let fragment_textures = self.plan_samplers(
             &linked.fragment_bindings.samplers,
             &gxp.textures,
-            ranges.own,
+            ranges,
             in_chain,
         )?;
         let vertex_textures = self.plan_samplers(
             &linked.vertex_bindings.samplers,
             &gxp.vertex_textures,
-            ranges.own,
+            ranges,
             in_chain,
         )?;
 

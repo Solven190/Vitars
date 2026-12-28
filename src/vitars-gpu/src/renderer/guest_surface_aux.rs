@@ -21,7 +21,7 @@ use super::super::msaa::{
     resolve_wgsl, sample_flag_word,
 };
 use super::super::state::ColourKind;
-use super::super::texture::retained_convert_wgsl;
+use super::super::texture::{DepthSpelling, depth_convert_wgsl, retained_convert_wgsl};
 use super::{Recorder, RecorderError};
 
 /// Which auxiliary pass one spelling stands. A
@@ -34,6 +34,16 @@ pub(super) enum AuxKind {
     Expand,
     Resolve,
     Convert { base_format: u32, selector: u32 },
+    /// A retained plane converted exact: its spelling,
+    /// the source sample count and stored-grid
+    /// expansion, and the converted format word the
+    /// pass attaches.
+    DepthConvert {
+        spelling: DepthSpelling,
+        samples: u32,
+        expand: bool,
+        format_word: u32,
+    },
 }
 
 /// One cached auxiliary render pass: a single colour
@@ -130,13 +140,30 @@ impl Recorder {
                 base_format,
                 selector,
             } => retained_convert_wgsl(base_format, selector),
+            AuxKind::DepthConvert {
+                spelling,
+                samples: source_samples,
+                expand,
+                ..
+            } => depth_convert_wgsl(spelling, source_samples, expand),
         };
         let spelling = match kind {
             AuxKind::Seed => contract_spelling(samples, raw),
-            AuxKind::Expand | AuxKind::Resolve | AuxKind::Convert { .. } => expand_spelling(),
+            AuxKind::Expand
+            | AuxKind::Resolve
+            | AuxKind::Convert { .. }
+            | AuxKind::DepthConvert { .. } => expand_spelling(),
+        };
+        let bindings: &[u32] = match kind {
+            AuxKind::DepthConvert { spelling, .. }
+                if spelling.needs_depth() && spelling.needs_stencil() =>
+            {
+                &[0, 1]
+            }
+            _ => &[0],
         };
         let (set_layout, layout, pipeline) =
-            self.build_aux_pipeline(&wgsl, spelling, pass, 0)?;
+            self.build_aux_pipeline(&wgsl, spelling, pass, bindings)?;
         self.guest_surfaces.aux_pipelines.push(AuxPipeline {
             kind,
             samples,
@@ -149,18 +176,19 @@ impl Recorder {
     }
 
     /// Build one auxiliary fullscreen pipeline whole:
-    /// one sampled image at `binding` in the fragment
+    /// sampled images at `bindings` in the fragment
     /// stage, no vertex input, dynamic viewport and
     /// scissor, the multisample spelling judged by the
     /// caller. Shared by the colour seed and expansion
-    /// and the depth plane expansion, whose shaders
-    /// declare their plane at its own binding.
+    /// and the depth plane expansion and conversion,
+    /// whose shaders declare their planes at their own
+    /// bindings.
     pub(super) fn build_aux_pipeline(
         &self,
         wgsl: &str,
         spelling: MultisampleSpelling,
         pass: vk::RenderPass,
-        binding: u32,
+        bindings: &[u32],
     ) -> Result<
         (
             vk::DescriptorSetLayout,
@@ -169,15 +197,19 @@ impl Recorder {
         ),
         RecorderError,
     > {
+        let layout_bindings: Vec<vk::DescriptorSetLayoutBinding> = bindings
+            .iter()
+            .map(|binding| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(*binding)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            })
+            .collect();
         let set_layout = unsafe {
             self.device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(binding)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                ]),
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&layout_bindings),
                 None,
             )
         }?;
@@ -303,7 +335,10 @@ impl Recorder {
     ) -> Result<AuxDraw, RecorderError> {
         let pass_samples = match kind {
             AuxKind::Seed => samples,
-            AuxKind::Expand | AuxKind::Resolve | AuxKind::Convert { .. } => 1,
+            AuxKind::Expand
+            | AuxKind::Resolve
+            | AuxKind::Convert { .. }
+            | AuxKind::DepthConvert { .. } => 1,
         };
         let pass = self.aux_pass(kind, pass_samples)?;
         let at = self.aux_pipeline(kind, samples, raw, pass)?;
@@ -330,6 +365,73 @@ impl Recorder {
                     .image_info(&image_info)],
                 &[],
             );
+        }
+        let framebuffer = unsafe {
+            self.device.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(pass)
+                    .attachments(&[dest_view])
+                    .width(width)
+                    .height(height)
+                    .layers(1),
+                None,
+            )
+        }?;
+        Ok(AuxDraw {
+            pass,
+            framebuffer,
+            pipeline,
+            layout,
+            set,
+            width,
+            height,
+        })
+    }
+
+    /// Prepare one retained-plane conversion: the
+    /// cached pass at the converted format and pipeline
+    /// for its spelling, a framebuffer over the
+    /// destination view, and a descriptor set naming
+    /// the plane's aspect views at their bindings.
+    pub(super) fn prepare_depth_convert(
+        &mut self,
+        pool: vk::DescriptorPool,
+        kind: AuxKind,
+        sources: &[(u32, vk::ImageView)],
+        dest_view: vk::ImageView,
+        width: u32,
+        height: u32,
+    ) -> Result<AuxDraw, RecorderError> {
+        let AuxKind::DepthConvert { format_word, .. } = kind else {
+            return Err(RecorderError::Refused(super::PlanRefusal::GuestShape));
+        };
+        let pass = self.depth_aux_pass(format_word)?;
+        let at = self.aux_pipeline(kind, 1, false, pass)?;
+        let (set_layout, layout, pipeline) = {
+            let held = &self.guest_surfaces.aux_pipelines[at];
+            (held.set_layout, held.layout, held.pipeline)
+        };
+        let set = unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&[set_layout]),
+            )
+        }?[0];
+        for &(binding, view) in sources {
+            let image_info = [vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+            unsafe {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&image_info)],
+                    &[],
+                );
+            }
         }
         let framebuffer = unsafe {
             self.device.create_framebuffer(

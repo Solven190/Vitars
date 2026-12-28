@@ -2564,3 +2564,56 @@ judgement and conversion shader staying in
 the auxiliary spellings beside seed and expansion.
 Swap gate: 0 pass, 8 partial, 2 blocked. Speed gain
 zero on a phone until it runs there, download no.
+
+A retained depth plane sampled as a texture landed
+next, behind the same knob. A descriptor naming a
+retained depth or stencil plane exact - plane
+address, the raster extent or the stored sample
+grid, pitch at or past the tight row - converts
+that plane whole in the prerender half: F32 and
+F32M through the half seam, X8U24 with its stencil
+byte over the 24-bit depth at either routing, and
+U16 over the depth plane, the lane whole in float
+so linear filtering interpolates what the guest
+named, and U8 over a separate stencil plane into
+the byte format. A writer a later pass samples the
+plane of retains its surface for the chain even
+where the guest never stores it, standing beside
+any committed surface at its key and ending with
+the chain; a surface this chain wrote answers
+whatever guest memory holds, one only an earlier
+chain stored needs the unwritten witness, and
+without it the captured bytes stand as a recycled
+allocation's own. Multisampled planes sample
+sample zero at the raster extent and expand per
+sample at the stored grid, split load and store
+addresses each answer at their own plane, and a
+reader loading, testing and storing the plane it
+samples converts the snapshot the pass found. A
+window into a plane, an extent it does not stand
+at, a selector no plane spelling routes, a colour
+descriptor over a plane, writing colour over the
+plane sampled and naming the scene's other plane
+still refuse whole named, as do mixed plane
+injection, self-window servings, the verdict
+families and another texel width. Pixel-exact on
+lavapipe against the proven chain for every plane
+spelling at its selectors, stored and retained
+for the sample alone, wide pitch, both
+multisample extents, both split addresses, the
+reader's own plane, linear filtering at the step
+midpoint, the committed witness standing and
+falling, and the named refusals, where the
+refounded chain refused the plane whole before
+this slice while the proven chain drew. Full
+vitars-gpu suite 845 passed, 87 ignored; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic
+pin and Boost setup. Organisation: no file added
+or deleted, the spelling and conversion shader in
+`texture.rs`, the conversion in the auxiliary
+spellings beside seed and expansion, the sampled
+surface's life in the retained store it stands in.
+Swap gate: 0 pass, 8 partial, 2 blocked. Speed
+gain zero on a phone until it runs there,
+download no.

@@ -221,12 +221,23 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    transparent zero there over its copied \
                    rows, pixel-exact against the proven \
                    chain, two rows past refusing inexact \
-                   whole",
-        owed: "the rest of the guest shape, and the overlay \
-               beyond the channel selector and the plain \
-               window overlay - another base format and \
-               a retained depth plane - mixed and \
-               self-window sampled servings; the \
+                   whole, another base format at the \
+                   surface's texel width routing or \
+                   decoding its packed lanes over that \
+                   reconstruction, and a retained depth \
+                   or stencil plane sampled exact - stored \
+                   or retained for the sample alone, \
+                   multisampled at the raster extent or \
+                   stored grid, split load and store \
+                   addresses, the reader's own plane, \
+                   linear filtering the converted lane \
+                   whole - converting in the prerender \
+                   half, pixel-exact against the proven \
+                   chain, a window into a plane or an \
+                   extent it does not stand at refusing \
+                   whole named",
+        owed: "the rest of the guest shape, and the mixed \
+               and self-window sampled servings; the \
                Android frame loop wires the shape that stands \
                behind the knob alone, holding a deferrable \
                chain across the guest frame",

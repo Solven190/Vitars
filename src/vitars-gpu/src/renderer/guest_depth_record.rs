@@ -111,7 +111,59 @@ impl Recorder {
         }
     }
 
-    fn depth_aux_pass(&mut self, format_word: u32) -> Result<vk::RenderPass, RecorderError> {
+    /// The converted image's format for one plane
+    /// sample, and whether it filters linearly: the
+    /// first candidate the device attaches and samples,
+    /// filtering where the binding asks - float whole
+    /// for a depth lane, 32-bit where it filters or the
+    /// binding points and half where linear needs it,
+    /// the byte format for a stencil byte. Where no
+    /// candidate filters, the first attachable sampled
+    /// candidate serves and the sampler downgrades to
+    /// nearest rather than refusing the chain. `None`
+    /// only where no candidate attaches and samples.
+    pub(crate) fn depth_convert_format(
+        &self,
+        stencil_plane: bool,
+        linear: bool,
+    ) -> Option<(u32, bool)> {
+        let candidates: &[vk::Format] = if stencil_plane {
+            &[vk::Format::R8G8B8A8_UNORM]
+        } else {
+            &[
+                vk::Format::R32G32B32A32_SFLOAT,
+                vk::Format::R16G16B16A16_SFLOAT,
+            ]
+        };
+        let features = |format: vk::Format| {
+            unsafe {
+                self.instance
+                    .get_physical_device_format_properties(self.physical, format)
+            }
+            .optimal_tiling_features
+        };
+        let usable = |format: &vk::Format, linear: bool| {
+            let features = features(*format);
+            features.contains(
+                vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                    | vk::FormatFeatureFlags::SAMPLED_IMAGE,
+            ) && (!linear
+                || features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR))
+        };
+        candidates
+            .iter()
+            .find(|format| usable(format, linear))
+            .or_else(|| candidates.iter().find(|format| usable(format, false)))
+            .map(|format| {
+                (
+                    format.as_raw() as u32,
+                    features(*format)
+                        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+                )
+            })
+    }
+
+    pub(super) fn depth_aux_pass(&mut self, format_word: u32) -> Result<vk::RenderPass, RecorderError> {
         if let Some(held) = self
             .guest_surfaces
             .depth_aux_passes
@@ -165,7 +217,7 @@ impl Recorder {
             &wgsl,
             expand_spelling(),
             pass,
-            if depth { 0 } else { 1 },
+            if depth { &[0] } else { &[1] },
         )?;
         self.guest_surfaces
             .depth_aux_pipelines

@@ -83,6 +83,14 @@ struct RetainedDepth {
     image: GuestImage,
     layout: vk::ImageLayout,
     last_used: u64,
+    /// Retained only for a later pass's sample in the
+    /// chain that wrote it: no load names it, and it
+    /// ends with that chain.
+    sample_only: bool,
+    /// The chain that wrote it last, so a sample in
+    /// that chain needs no unwritten witness where a
+    /// surface only an earlier chain stored does.
+    written_chain: u64,
     /// Created with sampled usage, so a multisample
     /// depth expansion may read it per sample; an image
     /// without it holds that expansion back whole.
@@ -102,6 +110,8 @@ pub(super) struct GuestSurfaceStore {
     pub(super) depth_aux_passes: Vec<DepthAuxPass>,
     pub(super) depth_aux_pipelines: Vec<DepthAuxPipeline>,
     sequence: u64,
+    /// The chain recording now, counted at its open.
+    chain: u64,
     /// Images a deferred chain's commit retired while
     /// its submission may still name them: out of the
     /// store at once, destroyed only at the finish
@@ -205,6 +215,7 @@ impl Recorder {
         self.guest_surfaces
             .depth
             .iter()
+            .filter(|surface| !surface.sample_only)
             .map(|surface| surface.key)
             .filter(|key| key.addr == addr && key.width == width && key.height == height)
             .collect()
@@ -254,6 +265,93 @@ impl Recorder {
         self.held_depth()
             .iter()
             .any(|held| held.overlaps_range(addr, bytes))
+    }
+
+    /// The retained depth surface one exact plane
+    /// descriptor names, newest first: plane address
+    /// and the raster extent or the stored sample grid
+    /// whole. Answers its key, whether it stands only
+    /// for this chain's sample, whether this chain
+    /// wrote it, and whether its image samples per
+    /// sample and carries a stencil aspect.
+    pub(crate) fn guest_depth_sample(
+        &self,
+        addr: u32,
+        width: u32,
+        height: u32,
+        stencil_plane: bool,
+    ) -> Option<(DepthKey, bool, bool, bool, bool)> {
+        if addr == 0 {
+            return None;
+        }
+        self.guest_surfaces.depth.iter().rev().find_map(|surface| {
+            let plane_addr = if stencil_plane {
+                surface.stencil_addr
+            } else {
+                surface.key.addr
+            };
+            let (scale_x, scale_y) = super::super::msaa::grid_scale(surface.key.samples);
+            let raster = surface.key.width == width && surface.key.height == height;
+            let stored = surface.key.width.checked_mul(scale_x) == Some(width)
+                && surface.key.height.checked_mul(scale_y) == Some(height);
+            (plane_addr == addr && (raster || stored)).then_some((
+                surface.key,
+                surface.sample_only,
+                surface.written_chain == self.guest_surfaces.chain
+                    && self.guest_surfaces.chain != 0,
+                surface.sampleable,
+                super::super::state::DepthFormat::from_word(surface.key.format_word as u32)
+                    .is_some_and(|format| format.has_stencil()),
+            ))
+        })
+    }
+
+    /// The retained depth image one plane sample
+    /// converts, with the layout it stands in, by the
+    /// identity planning named. `None` where it no
+    /// longer stands, which recording refuses rather
+    /// than guessing.
+    pub(super) fn guest_depth_image(
+        &self,
+        key: DepthKey,
+        sample_only: bool,
+    ) -> Option<(vk::Image, vk::ImageLayout)> {
+        self.guest_surfaces
+            .depth
+            .iter()
+            .rev()
+            .find(|surface| surface.key == key && surface.sample_only == sample_only)
+            .or_else(|| {
+                self.guest_surfaces
+                    .depth
+                    .iter()
+                    .rev()
+                    .find(|surface| surface.key == key)
+            })
+            .map(|surface| (surface.image.image, surface.layout))
+    }
+
+    /// Open one chain's retained bookkeeping: surfaces
+    /// kept only for a sample in an earlier chain end
+    /// here, as the guest never stored them.
+    pub(crate) fn begin_guest_chain_surfaces(&mut self) {
+        self.guest_surfaces.chain += 1;
+        self.discard_sampled_depth();
+    }
+
+    /// Retire every surface retained only for a sample:
+    /// its chain finished, so nothing may load or
+    /// sample it as its own again.
+    pub(crate) fn discard_sampled_depth(&mut self) {
+        let at: Vec<usize> = self
+            .guest_surfaces
+            .depth
+            .iter()
+            .enumerate()
+            .filter(|(_, surface)| surface.sample_only)
+            .map(|(at, _)| at)
+            .collect();
+        self.retire_depth(&at);
     }
 
     /// The retained colour image one window fill copies
@@ -511,12 +609,15 @@ impl Recorder {
         let Some(key) = depth.store else {
             return Ok(None);
         };
-        if let Some(at) = self
-            .guest_surfaces
-            .depth
-            .iter()
-            .position(|surface| surface.key == key)
-        {
+        // A store for a sample alone reuses only a
+        // surface kept the same way, never the committed
+        // surface at its key, whose contents a later
+        // chain may still name; a guest store adopts
+        // the newest surface at its key whole, a sampled
+        // one included, and commit promotes it.
+        if let Some(at) = self.guest_surfaces.depth.iter().rposition(|surface| {
+            surface.key == key && (!depth.sample_store || surface.sample_only)
+        }) {
             self.guest_surfaces.depth[at].stencil_addr = depth.stencil_addr;
             return Ok(Some(at));
         }
@@ -539,6 +640,8 @@ impl Recorder {
             layout: vk::ImageLayout::UNDEFINED,
             last_used: self.guest_surfaces.sequence,
             sampleable: !sampled.is_empty(),
+            sample_only: depth.sample_store,
+            written_chain: self.guest_surfaces.chain,
         });
         Ok(Some(self.guest_surfaces.depth.len() - 1))
     }
@@ -627,7 +730,9 @@ impl Recorder {
             // or only a store stands, a transient image
             // seeded by copy where a load stands apart.
             let adopt = plan.depth.is_some_and(|depth| {
-                depth.store.is_some() && (depth.load.is_none() || depth.load == depth.store)
+                depth.store.is_some()
+                    && !depth.sample_store
+                    && (depth.load.is_none() || depth.load == depth.store)
             });
             let (depth_image, depth_view, depth_layout, depth_sampleable) = match plan.depth {
                 None => (None, None, vk::ImageLayout::UNDEFINED, false),
@@ -670,7 +775,8 @@ impl Recorder {
                         .guest_surfaces
                         .depth
                         .iter()
-                        .find(|surface| surface.key == key)
+                        .rev()
+                        .find(|surface| surface.key == key && !surface.sample_only)
                         .expect("served load retained");
                     Some((surface.image.image, surface.layout))
                 }
@@ -940,6 +1046,33 @@ impl Recorder {
                 }
             }
         }
+        // A sampled plane stands in the read-only layout
+        // its conversion left it in, used at this
+        // sequence; this scene's own depth commit below
+        // restates the layout where it also loaded or
+        // stored the surface.
+        for draw in &plan.draws {
+            for texture in draw
+                .fragment_textures
+                .iter()
+                .chain(&draw.vertex_textures)
+            {
+                if let Some(sample) = texture.depth
+                    && let Some(surface) = self
+                        .guest_surfaces
+                        .depth
+                        .iter_mut()
+                        .rev()
+                        .find(|surface| {
+                            surface.key == sample.key
+                                && surface.sample_only == sample.sample_only
+                        })
+                {
+                    surface.layout = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                    surface.last_used = sequence;
+                }
+            }
+        }
         if plan.retain_colour
             && let Some(at) = self
                 .guest_surfaces
@@ -959,7 +1092,8 @@ impl Recorder {
                     .guest_surfaces
                     .depth
                     .iter_mut()
-                    .find(|surface| surface.key == load)
+                    .rev()
+                    .find(|surface| surface.key == load && !surface.sample_only)
             {
                 surface.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
                 surface.last_used = sequence;
@@ -969,10 +1103,17 @@ impl Recorder {
                     .guest_surfaces
                     .depth
                     .iter()
-                    .position(|surface| surface.key == store)
+                    .rposition(|surface| surface.key == store)
             {
                 let mut surface = self.guest_surfaces.depth.remove(at);
-                surface.layout = if depth.load == depth.store || depth.load.is_none() {
+                // A guest store promotes a surface kept
+                // for a sample alone; a sampled store
+                // keeps its own ending with the chain.
+                surface.sample_only = depth.sample_store;
+                surface.written_chain = self.guest_surfaces.chain;
+                surface.layout = if !depth.sample_store
+                    && (depth.load == depth.store || depth.load.is_none())
+                {
                     vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                 } else {
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL
@@ -994,9 +1135,29 @@ impl Recorder {
         }
         if let Some(depth) = plan.depth
             && let Some(store) = depth.store
+            && !depth.sample_store
         {
             let held = self.held_depth();
-            let at = depth_store_retires(&held, store, depth.stencil_addr);
+            let mut at = depth_store_retires(&held, store, depth.stencil_addr);
+            // A shadowed surface at the store's own key
+            // - the committed surface a sampled store
+            // stood beside, promoted whole above - no
+            // longer answers anything.
+            let newest = self
+                .guest_surfaces
+                .depth
+                .iter()
+                .rposition(|surface| surface.key == store);
+            at.extend(
+                self.guest_surfaces
+                    .depth
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, surface)| {
+                        surface.key == store && Some(*index) != newest
+                    })
+                    .map(|(index, _)| index),
+            );
             self.retire_depth(&at);
             let held = self.held_colour();
             let keep = plan.retain_colour.then_some(plan.colour_key.addr);
@@ -1043,7 +1204,8 @@ impl Recorder {
             .iter()
             .enumerate()
             .filter(|(_, surface)| {
-                Some(surface.key) != keep_depth
+                !surface.sample_only
+                    && Some(surface.key) != keep_depth
                     && sequence.saturating_sub(surface.last_used) > ttl
             })
             .map(|(at, _)| at)
@@ -1059,6 +1221,7 @@ impl Recorder {
                     self.guest_surfaces
                         .depth
                         .iter()
+                        .filter(|surface| !surface.sample_only)
                         .map(|surface| surface.key.retained_bytes() as u64),
                 )
                 .sum();
@@ -1078,7 +1241,7 @@ impl Recorder {
                 .depth
                 .iter()
                 .enumerate()
-                .filter(|(_, surface)| Some(surface.key) != keep_depth)
+                .filter(|(_, surface)| !surface.sample_only && Some(surface.key) != keep_depth)
                 .min_by_key(|(_, surface)| surface.last_used)
                 .map(|(at, surface)| (surface.last_used, at));
             match (oldest_colour, oldest_depth) {
@@ -1131,6 +1294,31 @@ impl Recorder {
                 .map(|(at, _)| at)
                 .collect();
             self.retire_colour(&at);
+        }
+        let sampled_depth: Vec<(DepthKey, bool)> = plan
+            .draws
+            .iter()
+            .flat_map(|draw| {
+                draw.fragment_textures
+                    .iter()
+                    .chain(&draw.vertex_textures)
+                    .filter_map(|texture| {
+                        texture.depth.map(|sample| (sample.key, sample.sample_only))
+                    })
+            })
+            .collect();
+        if !sampled_depth.is_empty() {
+            let at: Vec<usize> = self
+                .guest_surfaces
+                .depth
+                .iter()
+                .enumerate()
+                .filter(|(_, surface)| {
+                    sampled_depth.contains(&(surface.key, surface.sample_only))
+                })
+                .map(|(at, _)| at)
+                .collect();
+            self.retire_depth(&at);
         }
         if let Some(store) = plan.depth.and_then(|depth| depth.store) {
             let at: Vec<usize> = self

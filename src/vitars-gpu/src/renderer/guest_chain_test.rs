@@ -1640,3 +1640,276 @@ fn bench_guest_workload_against_proven() {
         guest.summary()
     );
 }
+
+#[test]
+fn a_retained_depth_plane_samples_as_a_texture() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // The writer marks its left half at depth 0.5 and
+    // stencil 255; the right half keeps the cleared
+    // depth 1.0 and stencil 0. With FORCE_STORE the
+    // surface stands retained for the chain and past
+    // it; without, the chain retains it for the sample
+    // alone and it ends with the chain, as the proven
+    // sampled store does.
+    let writer = |store: bool| {
+        let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
+        strip.region_clip = vitars_platform::gpu::RegionClip {
+            mode: vitars_platform::gpu::RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        strip.gxp.as_mut().expect("gxp").stencil =
+            [7 << 25, 0, 0, 2, 0xff, 0xff, 0xff, 7 << 25, 0, 0, 2, 0xff, 0xff, 0xff];
+        let mut writer = at_addr(scene(vec![strip]), 0x1000);
+        writer.depth_addr = 0x4000;
+        writer.stencil_addr = 0x5000;
+        writer.zls_control = 0x0006_6000 | if store { 0x4 } else { 0 };
+        writer
+    };
+    // One exact plane descriptor: the stale captured
+    // texels are yellow and must never paint where the
+    // retained plane answers.
+    let reader = |addr: u32, width: u32, height: u32, row: u32, base: u32, selector: u32| {
+        let mut sample = eligible(textured_draw(2, 0.0625, 0.9375));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = width;
+        tex.height = height;
+        tex.row_bytes = row;
+        tex.base_format = base;
+        tex.swizzle = selector << 12;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat((width * height) as usize));
+        at_addr(scene(vec![sample]), 0x8000)
+    };
+    let halves = |pixels: &[u8], left: [u8; 4], right: [u8; 4], what: &str| {
+        for (x, texel) in pixels.chunks_exact(4).take(8).enumerate() {
+            assert_eq!(texel, if x < 4 { left } else { right }, "{what} texel {x}");
+        }
+    };
+
+    // Every plane spelling the byte seam carries, at
+    // the selectors that route it differently, stored
+    // and retained-for-sample alike, pixel-exact
+    // against the proven chain.
+    for store in [true, false] {
+        for (base, selector, addr, row, left, right, what) in [
+            (0x15, 0, 0x4000, 32, [255, 128, 0, 255], [0, 255, 0, 255], "x8u24 sd"),
+            (0x15, 1, 0x4000, 32, [128, 255, 0, 255], [255, 0, 0, 255], "x8u24 ds"),
+            (0x09, 0, 0x4000, 16, [128, 0, 0, 255], [255, 0, 0, 255], "u16"),
+            (
+                0x09,
+                3,
+                0x4000,
+                16,
+                [128, 128, 128, 128],
+                [255, 255, 255, 255],
+                "u16 grey",
+            ),
+            (0x00, 0, 0x5000, 8, [255, 0, 0, 255], [0, 0, 0, 255], "u8 stencil"),
+            (
+                0x00,
+                5,
+                0x5000,
+                8,
+                [255, 255, 255, 255],
+                [0, 0, 0, 255],
+                "u8 stencil opaque",
+            ),
+            // A wider row pitch is the surface's own
+            // stride spelling; the texel grid is exact.
+            (0x15, 0, 0x4000, 64, [255, 128, 0, 255], [0, 255, 0, 255], "wide pitch"),
+        ] {
+            let chain = vec![writer(store), reader(addr, 8, 4, row, base, selector)];
+            let mut guest = GuestRecorder::open().expect("guest opens");
+            let mut renderer = GxmSceneRenderer::new(&device);
+            let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+            let ours = guest
+                .execute_chain(&chain, clear, 64)
+                .unwrap_or_else(|why| panic!("store {store} {what}: {why:?}"));
+            assert_same_targets(&ours, &proven, what);
+            halves(&ours[1].rgba, left, right, what);
+        }
+    }
+
+    // The float spellings name the depth plane through
+    // the half seam: the conversion writes the lane
+    // whole, routed by the one-lane selector.
+    for (base, selector, left, right, what) in [
+        (0x12, 0, [128, 0, 0, 255], [255, 0, 0, 255], "f32"),
+        (
+            0x13,
+            3,
+            [128, 128, 128, 128],
+            [255, 255, 255, 255],
+            "f32m grey",
+        ),
+    ] {
+        let mut sample = reader(0x4000, 8, 4, 32, base, selector);
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.draws[0].gxp.as_mut().expect("gxp").textures)
+                [0]
+                .tex;
+        tex.texel = vitars_platform::gpu::TexelSeam::Rgba16Float;
+        tex.rgba = Texels::ready([255, 255, 0, 255, 0, 0, 0, 0].repeat(32));
+        let chain = vec![writer(true), sample];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+        halves(&ours[1].rgba, left, right, what);
+    }
+
+    // A multisampled writer answers at the raster
+    // extent from sample zero and at the stored grid
+    // per sample, exact against the proven chain.
+    for (width, height, row, what) in [(8, 4, 32, "msaa raster"), (16, 8, 64, "msaa stored")] {
+        let mut msaa = writer(true);
+        {
+            let target = msaa.target.as_mut().expect("target");
+            target.multisample = 2;
+            target.msaa_downscale = true;
+        }
+        let chain = vec![msaa, reader(0x4000, width, height, row, 0x15, 0)];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+        halves(&ours[1].rgba, [255, 128, 0, 255], [0, 255, 0, 255], what);
+    }
+
+    // Split load and store: the store surface samples
+    // what the split pass left, and the load surface
+    // still stands at its own address behind it.
+    for (addr, right, what) in [
+        (0x6000, [0, 128, 0, 255], "split store"),
+        (0x4000, [0, 255, 0, 255], "split load"),
+    ] {
+        let mut split = at_addr(scene(vec![draw([0.0, 1.0, 0.0, 1.0])]), 0x2000);
+        split.depth_addr = 0x6000;
+        split.stencil_addr = 0x7000;
+        split.depth_load_addr = 0x4000;
+        split.zls_control = 0x0006_6000 | 0x6;
+        let chain = vec![writer(true), split, reader(addr, 8, 4, 32, 0x15, 0)];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+        halves(&ours[2].rgba, [255, 128, 0, 255], right, what);
+    }
+
+    // The reader loading and testing against the very
+    // plane it samples reads the snapshot the
+    // conversion took before the pass.
+    {
+        let mut own = reader(0x4000, 8, 4, 32, 0x15, 0);
+        own.depth_addr = 0x4000;
+        own.stencil_addr = 0x5000;
+        own.zls_control = 0x0006_6000 | 0x6;
+        let gxp = own.draws[0].gxp.as_mut().expect("gxp");
+        gxp.depth_write = true;
+        gxp.depth_func = 3 << 22;
+        let chain = vec![writer(true), own];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest.execute_chain(&chain, clear, 64).expect("own plane");
+        assert_same_targets(&ours, &proven, "own plane");
+        halves(&ours[1].rgba, [255, 128, 0, 255], [0, 255, 0, 255], "own plane");
+    }
+
+    // Linear filtering interpolates the converted lane
+    // whole at the step between the halves, as the
+    // proven float conversion does, never the byte
+    // quantisation of each side.
+    {
+        let mut sample = eligible(textured_draw(2, 0.5, 0.5));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x15;
+        tex.guest_bytes_unwritten = true;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(32));
+        let chain = vec![writer(true), at_addr(scene(vec![sample]), 0x8000)];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest.execute_chain(&chain, clear, 64).expect("linear");
+        assert_same_targets(&ours, &proven, "linear depth");
+        assert!(
+            ours[1].rgba.chunks_exact(4).all(|texel| texel != [255, 255, 0, 255]),
+            "linear reads the plane, never stale yellow"
+        );
+    }
+
+    // Past the chain: a stored surface answers the next
+    // chain where the guest bytes stand unwritten, and
+    // the captured bytes stand where they do not - a
+    // recycled allocation is never claimed. A surface
+    // retained for the sample alone ends with its
+    // chain the same way.
+    for (store, unwritten, left, right, what) in [
+        (true, true, [255, 128, 0, 255], [0, 255, 0, 255], "committed"),
+        (true, false, [255, 255, 0, 255], [255, 255, 0, 255], "recycled"),
+        (false, true, [255, 255, 0, 255], [255, 255, 0, 255], "sampled ends"),
+    ] {
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let first = vec![writer(store)];
+        let proven = drawn(proven_chain(&mut renderer, &device, &first, clear, 64));
+        let ours = guest.execute_chain(&first, clear, 64).expect("writer chain");
+        assert_same_targets(&ours, &proven, what);
+        let mut sample = reader(0x4000, 8, 4, 32, 0x15, 0);
+        std::sync::Arc::make_mut(&mut sample.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+            .tex
+            .guest_bytes_unwritten = unwritten;
+        let second = vec![sample];
+        let proven = drawn(proven_chain(&mut renderer, &device, &second, clear, 64));
+        let ours = guest
+            .execute_chain(&second, clear, 64)
+            .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+        halves(&ours[0].rgba, left, right, what);
+    }
+
+    // Shapes the proven chain refuses whole refuse
+    // here named: a selector no plane spelling routes,
+    // a colour descriptor over the plane, a window
+    // offset into it, a stencil descriptor naming the
+    // depth plane, and an extent the surface does not
+    // stand at.
+    for (addr, width, height, row, base, selector, what) in [
+        (0x4000, 8, 4, 32, 0x15, 2, "x8u24 selector 2"),
+        (0x4000, 8, 4, 32, 0x0c, 0, "colour over depth"),
+        (0x4010, 4, 4, 32, 0x15, 0, "window into depth"),
+        (0x4000, 8, 4, 8, 0x00, 0, "stencil at depth"),
+        (0x4000, 8, 2, 32, 0x15, 0, "extent mismatch"),
+    ] {
+        let chain = vec![writer(true), reader(addr, width, height, row, base, selector)];
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let refused = guest
+            .execute_chain(&chain, clear, 64)
+            .expect_err("an unspellable plane descriptor refuses whole");
+        assert!(
+            format!("{refused:?}").contains("texture samples a retained depth plane"),
+            "{what} refusal names the plane: {refused:?}"
+        );
+    }
+}

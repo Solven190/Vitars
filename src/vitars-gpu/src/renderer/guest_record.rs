@@ -210,6 +210,10 @@ struct GuestTextureObjects {
     /// it. `None` where the texture uploads, binds or
     /// routes whole.
     convert: Option<GuestTextureConvert>,
+    /// The retained-plane conversion standing over the
+    /// owned image, where the texture samples a plane
+    /// exact.
+    depth_convert: Option<GuestDepthConvert>,
     view: vk::ImageView,
     sampler: vk::Sampler,
 }
@@ -221,6 +225,19 @@ struct GuestTextureConvert {
     raw_image: vk::Image,
     raw_memory: vk::DeviceMemory,
     raw_view: vk::ImageView,
+    draw: AuxDraw,
+}
+
+/// One retained-plane conversion's per-scene objects:
+/// the retained image and aspect it reads, the aspect
+/// views this scene made over it, and the auxiliary
+/// draw converting it into the owned image. The views
+/// and framebuffer die after the fence; the retained
+/// image stands.
+struct GuestDepthConvert {
+    source: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    views: Vec<vk::ImageView>,
     draw: AuxDraw,
 }
 
@@ -630,6 +647,7 @@ impl Recorder {
         &mut self,
         width: u32,
         height: u32,
+        format: vk::Format,
         usage: vk::ImageUsageFlags,
         components: Option<vk::ComponentMapping>,
     ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), RecorderError> {
@@ -637,7 +655,7 @@ impl Recorder {
             self.device.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(super::FORMAT)
+                    .format(format)
                     .extent(vk::Extent3D {
                         width,
                         height,
@@ -662,7 +680,7 @@ impl Recorder {
                 let mut view_info = vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(super::FORMAT)
+                    .format(format)
                     .subresource_range(colour_range());
                 if let Some(components) = components {
                     view_info = view_info.components(components);
@@ -713,6 +731,123 @@ impl Recorder {
             Some(RetainedSpelling::Routed(selector)) => selector,
             _ => 0,
         };
+        // A retained plane converts exact into its own
+        // image in the prerender half: the aspect views
+        // this scene makes over the retained image, the
+        // auxiliary draw reading them, and no captured
+        // texels anywhere. A surface that no longer
+        // stands refuses rather than sampling a guessed
+        // plane, and every failure past the sampler
+        // destroys what stands.
+        if let Some(sample) = plan.depth {
+            let (source, _) = self
+                .guest_depth_image(sample.key, sample.sample_only)
+                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+            let source_format =
+                super::super::state::DepthFormat::from_word(sample.key.format_word as u32)
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+            let sampler = self.guest_sampler(plan.sampler)?;
+            let built = (|| -> Result<GuestTextureObjects, RecorderError> {
+                let (image, image_memory, view) = self.guest_texture_image(
+                    plan.width,
+                    plan.height,
+                    vk::Format::from_raw(sample.format_word as i32),
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    None,
+                )?;
+                let converted = (|| -> Result<GuestDepthConvert, RecorderError> {
+                    let mut views = Vec::new();
+                    let mut sources = Vec::new();
+                    let aspects = [
+                        (sample.spelling.needs_depth(), 0, vk::ImageAspectFlags::DEPTH),
+                        (
+                            sample.spelling.needs_stencil(),
+                            u32::from(sample.spelling.needs_depth()),
+                            vk::ImageAspectFlags::STENCIL,
+                        ),
+                    ];
+                    for (needed, binding, aspect) in aspects {
+                        if !needed {
+                            continue;
+                        }
+                        let aspect_view = unsafe {
+                            self.device.create_image_view(
+                                &vk::ImageViewCreateInfo::default()
+                                    .image(source)
+                                    .view_type(vk::ImageViewType::TYPE_2D)
+                                    .format(vk::Format::from_raw(sample.key.format_word))
+                                    .subresource_range(vk::ImageSubresourceRange {
+                                        aspect_mask: aspect,
+                                        base_mip_level: 0,
+                                        level_count: 1,
+                                        base_array_layer: 0,
+                                        layer_count: 1,
+                                    }),
+                                None,
+                            )
+                        };
+                        match aspect_view {
+                            Ok(aspect_view) => {
+                                views.push(aspect_view);
+                                sources.push((binding, aspect_view));
+                            }
+                            Err(why) => {
+                                for view in views {
+                                    unsafe { self.device.destroy_image_view(view, None) };
+                                }
+                                return Err(why.into());
+                            }
+                        }
+                    }
+                    let draw = match self.prepare_depth_convert(
+                        pool,
+                        AuxKind::DepthConvert {
+                            spelling: sample.spelling,
+                            samples: sample.key.samples,
+                            expand: sample.expand,
+                            format_word: sample.format_word,
+                        },
+                        &sources,
+                        view,
+                        plan.width,
+                        plan.height,
+                    ) {
+                        Ok(draw) => draw,
+                        Err(why) => {
+                            for view in views {
+                                unsafe { self.device.destroy_image_view(view, None) };
+                            }
+                            return Err(why);
+                        }
+                    };
+                    Ok(GuestDepthConvert {
+                        source,
+                        aspect: vk::ImageAspectFlags::from_raw(source_format.aspect_word()),
+                        views,
+                        draw,
+                    })
+                })();
+                match converted {
+                    Ok(depth_convert) => Ok(GuestTextureObjects {
+                        owned: Some((image, image_memory, view, None)),
+                        crops: Vec::new(),
+                        owned_view: None,
+                        convert: None,
+                        depth_convert: Some(depth_convert),
+                        view,
+                        sampler,
+                    }),
+                    Err(why) => {
+                        self.destroy_texture_image(image, image_memory, view);
+                        Err(why)
+                    }
+                }
+            })();
+            if built.is_err() {
+                unsafe { self.device.destroy_sampler(sampler, None) };
+            }
+            return built;
+        }
         // An exact retained source binds its own image:
         // no upload stands, and the captured texels are
         // stale. A source that no longer stands refuses
@@ -756,6 +891,7 @@ impl Recorder {
                 crops: Vec::new(),
                 owned_view,
                 convert: None,
+                depth_convert: None,
                 view,
                 sampler,
             });
@@ -811,6 +947,7 @@ impl Recorder {
             let (image, image_memory, view) = match self.guest_texture_image(
                 plan.width,
                 plan.height,
+                super::FORMAT,
                 owned_usage,
                 Self::routed_components(selector),
             ) {
@@ -827,6 +964,7 @@ impl Recorder {
                         let (raw_image, raw_memory, raw_view) = self.guest_texture_image(
                             plan.width,
                             plan.height,
+                            super::FORMAT,
                             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                             None,
                         )?;
@@ -871,6 +1009,7 @@ impl Recorder {
                 crops,
                 owned_view: None,
                 convert,
+                depth_convert: None,
                 view,
                 sampler,
             })
@@ -931,6 +1070,13 @@ impl Recorder {
                     .destroy_framebuffer(convert.draw.framebuffer, None);
                 self.destroy_texture_image(convert.raw_image, convert.raw_memory, convert.raw_view);
             }
+            if let Some(convert) = texture.depth_convert {
+                self.device
+                    .destroy_framebuffer(convert.draw.framebuffer, None);
+                for view in convert.views {
+                    self.device.destroy_image_view(view, None);
+                }
+            }
             if let Some((image, image_memory, view, staging)) = texture.owned {
                 self.destroy_texture_image(image, image_memory, view);
                 if let Some(staging) = staging {
@@ -956,6 +1102,7 @@ impl Recorder {
             return Err(RecorderError::ChainPending);
         }
         self.clear_guest_pipelines_over_cap();
+        self.begin_guest_chain_surfaces();
         self.guest_chain_open = true;
         Ok(GuestChainRecording { passes: Vec::new() })
     }
@@ -1162,8 +1309,28 @@ impl Recorder {
             .draws
             .iter()
             .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
-            .filter(|texture| matches!(texture.retained, Some(RetainedSpelling::Convert { .. })))
+            .filter(|texture| {
+                matches!(texture.retained, Some(RetainedSpelling::Convert { .. }))
+                    || texture.depth.is_some()
+            })
             .count() as u32;
+        // A plane conversion naming both aspects binds
+        // a second sampled image beside its set.
+        let conversion_images = plan
+            .draws
+            .iter()
+            .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
+            .map(|texture| match texture.depth {
+                Some(sample)
+                    if sample.spelling.needs_depth() && sample.spelling.needs_stencil() =>
+                {
+                    2
+                }
+                Some(_) => 1,
+                None if matches!(texture.retained, Some(RetainedSpelling::Convert { .. })) => 1,
+                None => 0,
+            })
+            .sum::<u32>();
         let mut pool_sizes = vec![
             vk::DescriptorPoolSize {
                 // Three SA and clip blocks, and a uniform
@@ -1177,7 +1344,7 @@ impl Recorder {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (draws * (pairs + 1) + conversions).max(1),
+                descriptor_count: (draws * (pairs + 1) + conversion_images).max(1),
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -2165,6 +2332,13 @@ impl Recorder {
                     self.scene.note_prerender_op()?;
                 }
             }
+            // Retained planes a conversion already read
+            // this pass, standing in the read-only layout
+            // it left them in: the depth hand-off below
+            // transitions from there, not from the layout
+            // recording began in, where this scene also
+            // loads or stores the sampled surface.
+            let mut converted_depth: Vec<vk::Image> = Vec::new();
             unsafe {
                 for (draw, object) in plan.draws.iter().zip(objects) {
                     for (texture_plan, texture) in draw
@@ -2176,6 +2350,62 @@ impl Recorder {
                         let Some((image, _, _, ref staging)) = texture.owned else {
                             continue;
                         };
+                        if let Some(convert) = &texture.depth_convert {
+                            // The plane converts whole before
+                            // any draw samples it, a snapshot
+                            // of the surface as the pass found
+                            // it where this scene also loads
+                            // and tests against it.
+                            let from = if converted_depth.contains(&convert.source) {
+                                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                            } else {
+                                let sample = texture_plan.depth.expect("plane sample judged");
+                                self.guest_depth_image(sample.key, sample.sample_only)
+                                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?
+                                    .1
+                            };
+                            self.device.cmd_pipeline_barrier(
+                                self.prerender,
+                                vk::PipelineStageFlags::ALL_COMMANDS,
+                                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &[barrier(
+                                    convert.source,
+                                    from,
+                                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                                    convert.aspect,
+                                )
+                                .src_access_mask(
+                                    vk::AccessFlags::MEMORY_READ
+                                        | vk::AccessFlags::MEMORY_WRITE,
+                                )
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                            );
+                            self.record_aux(self.prerender, &convert.draw);
+                            self.device.cmd_pipeline_barrier(
+                                self.prerender,
+                                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                                vk::PipelineStageFlags::VERTEX_SHADER
+                                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &[colour_barrier(
+                                    image,
+                                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                )
+                                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                            );
+                            if !converted_depth.contains(&convert.source) {
+                                converted_depth.push(convert.source);
+                            }
+                            self.scene.note_prerender_op()?;
+                            continue;
+                        }
                         // The reconstruction lands in the
                         // raw image where a packed spelling
                         // converts it, and in the owned
@@ -2528,6 +2758,11 @@ impl Recorder {
                 // the attachment, undefined where it clears.
                 if let (Some(_depth), Some(image)) = (&plan.depth, attachments.depth_image) {
                     if let Some((source, layout)) = attachments.depth_load_source {
+                        let layout = if converted_depth.contains(&source) {
+                            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        } else {
+                            layout
+                        };
                         self.device.cmd_pipeline_barrier(
                             self.prerender,
                             vk::PipelineStageFlags::ALL_COMMANDS,
@@ -2584,7 +2819,9 @@ impl Recorder {
                             )],
                         );
                     } else {
-                        let from = if plan.depth.is_some_and(|depth| depth.load_served) {
+                        let from = if converted_depth.contains(&image) {
+                            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        } else if plan.depth.is_some_and(|depth| depth.load_served) {
                             attachments.depth_layout
                         } else {
                             vk::ImageLayout::UNDEFINED
@@ -2830,7 +3067,11 @@ impl Recorder {
                             .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
                             barrier(
                                 store,
-                                attachments.depth_store_layout,
+                                if converted_depth.contains(&store) {
+                                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                } else {
+                                    attachments.depth_store_layout
+                                },
                                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                 depth_aspect,
                             )

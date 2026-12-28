@@ -276,6 +276,160 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32) -> String {
     )
 }
 
+/// How a descriptor names a retained depth or stencil
+/// plane exact: the plane it reads, its base format and
+/// the selector routing its lanes. The spellings are
+/// the ones a plane is sampled through: F32 and F32M
+/// (0x12/0x13, one float lane), X8U24 (0x15, a stencil
+/// byte over a 24-bit depth, its two routings alone),
+/// and U16 (0x09, a 16-bit lane) over the depth plane,
+/// and U8 (0x00) over a separate stencil plane. Any
+/// other descriptor over a plane is a reinterpretation
+/// no plane spelling serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DepthSpelling {
+    pub stencil_plane: bool,
+    pub base_format: u32,
+    pub selector: u32,
+}
+
+impl DepthSpelling {
+    /// Whether the conversion reads the depth aspect.
+    pub fn needs_depth(self) -> bool {
+        !self.stencil_plane
+    }
+
+    /// Whether the conversion reads the stencil aspect:
+    /// a separate stencil plane, or the packed X8U24
+    /// word whose stencil byte rides over its depth.
+    pub fn needs_stencil(self) -> bool {
+        self.stencil_plane || self.base_format == 0x15
+    }
+
+    /// Guest bytes one tight descriptor row names: the
+    /// pitch floor an exact plane descriptor stands at
+    /// or past, a wider pitch being the surface's own
+    /// stride spelling whose padding the converted
+    /// image replaces.
+    pub fn tight_row_bytes(self, width: u32) -> Option<u32> {
+        width.checked_mul(match self.base_format {
+            0x00 => 1,
+            0x09 => 2,
+            _ => 4,
+        })
+    }
+}
+
+/// The plane spelling one descriptor declares, or
+/// `None` where it names no plane exact. The selector
+/// stands in the descriptor's selector bits, as the
+/// capture carries it.
+pub fn depth_spelling(base_format: u32, swizzle: u32) -> Option<DepthSpelling> {
+    let selector = (swizzle >> 12) & 0x7;
+    let stencil_plane = match base_format {
+        0x12 | 0x13 | 0x09 => false,
+        0x15 if selector <= 1 => false,
+        0x00 => true,
+        _ => return None,
+    };
+    Some(DepthSpelling {
+        stencil_plane,
+        base_format,
+        selector,
+    })
+}
+
+/// The conversion shader for one plane spelling: a
+/// fullscreen triangle loading each texel of the
+/// retained surface's depth and stencil aspects and
+/// writing the guest texel the descriptor declares,
+/// whole in float so linear filtering interpolates
+/// the lane the guest named. The stored depth is
+/// already the guest's window depth, so no re-encoding
+/// stands between the attachment and the sample; the
+/// packed spellings quantise to the bits their texel
+/// holds, X8U24 to 24 and U16 to 16. A multisampled
+/// source loads per sample: the stored grid's own
+/// sample where the descriptor names it, sample zero
+/// at the raster extent otherwise.
+pub fn depth_convert_wgsl(spelling: DepthSpelling, samples: u32, expand: bool) -> String {
+    let swizzle1 = |lane: &str| match spelling.selector {
+        0 => format!("vec4<f32>({lane}, 0.0, 0.0, 1.0)"),
+        1 => format!("vec4<f32>({lane}, 0.0, 0.0, 0.0)"),
+        2 => format!("vec4<f32>({lane}, 1.0, 1.0, 1.0)"),
+        3 => format!("vec4<f32>({lane}, {lane}, {lane}, {lane})"),
+        4 => format!("vec4<f32>({lane}, {lane}, {lane}, 0.0)"),
+        5 => format!("vec4<f32>({lane}, {lane}, {lane}, 1.0)"),
+        6 => format!("vec4<f32>(0.0, 0.0, 0.0, {lane})"),
+        _ => format!("vec4<f32>(1.0, 1.0, 1.0, {lane})"),
+    };
+    let routing = match (spelling.stencil_plane, spelling.base_format) {
+        (true, _) => swizzle1("s"),
+        // F32M's sign bit is a flag over the magnitude;
+        // a stored depth is never negative, so the lane
+        // is the value either way.
+        (false, 0x12 | 0x13) => swizzle1("d"),
+        (false, 0x09) => swizzle1("d16"),
+        (false, _) if spelling.selector == 1 => "vec4<f32>(d24, s, 0.0, 1.0)".to_string(),
+        (false, _) => "vec4<f32>(s, d24, 0.0, 1.0)".to_string(),
+    };
+    let (scale_x, scale_y) = super::msaa::grid_scale(samples);
+    let mut wgsl = String::new();
+    if spelling.needs_depth() {
+        wgsl.push_str(if samples > 1 {
+            "@group(0) @binding(0) var depth_tex: texture_depth_multisampled_2d;\n"
+        } else {
+            "@group(0) @binding(0) var depth_tex: texture_depth_2d;\n"
+        });
+    }
+    if spelling.needs_stencil() {
+        let binding = u32::from(spelling.needs_depth());
+        wgsl.push_str(&format!(
+            "@group(0) @binding({binding}) var stencil_tex: {};\n",
+            if samples > 1 {
+                "texture_multisampled_2d<u32>"
+            } else {
+                "texture_2d<u32>"
+            }
+        ));
+    }
+    wgsl.push_str(
+        "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {\n\
+         \x20   let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
+         \x20   return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);\n\
+         }\n\
+         @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {\n",
+    );
+    if expand && samples > 1 {
+        wgsl.push_str(&format!(
+            "\x20   let grid = vec2<u32>(pos.xy);\n\
+             \x20   let at = vec2<i32>(grid / vec2<u32>({scale_x}u, {scale_y}u));\n\
+             \x20   let sample = (grid.y % {scale_y}u) * {scale_x}u + (grid.x % {scale_x}u);\n"
+        ));
+    } else {
+        wgsl.push_str(
+            "\x20   let at = vec2<i32>(pos.xy);\n\
+             \x20   let sample = 0u;\n",
+        );
+    }
+    if spelling.needs_depth() {
+        wgsl.push_str("\x20   let d = textureLoad(depth_tex, at, sample);\n");
+        if spelling.base_format == 0x15 {
+            wgsl.push_str(
+                "\x20   let d24 = round(clamp(d, 0.0, 1.0) * 16777215.0) / 16777215.0;\n",
+            );
+        }
+        if spelling.base_format == 0x09 {
+            wgsl.push_str("\x20   let d16 = round(clamp(d, 0.0, 1.0) * 65535.0) / 65535.0;\n");
+        }
+    }
+    if spelling.needs_stencil() {
+        wgsl.push_str("\x20   let s = f32(textureLoad(stencil_tex, at, sample).r) / 255.0;\n");
+    }
+    wgsl.push_str(&format!("\x20   return {routing};\n}}\n"));
+    wgsl
+}
+
 /// One guest address mode as the sampler spells it.
 /// Full-border clamp reads the border colour outside the
 /// texture; ignore-border clamp is clamp-to-edge by name;
