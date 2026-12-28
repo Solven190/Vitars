@@ -633,7 +633,7 @@ impl RefoundedGfx {
         if self.refusal_logged.insert(shape.to_string()) {
             tracing::info!(
                 target: "vitars::gxm",
-                "refounded Vulkan renderer: {what}; \
+                "refounded Vulkan renderer: {what} ({shape}); \
                  software-rendering the whole frame"
             );
         }

@@ -290,6 +290,71 @@ fn chains_compose_sample_and_name_their_targets() {
 }
 
 #[test]
+fn chains_draw_the_fixed_function_classification_whole() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // A real title's draw as the scene builder hands it
+    // over: the fixed-function classification stands
+    // beside the guest shader pair, an MVP space where
+    // the parameter bank reaches sixteen floats, the
+    // albedo texture named, the exposure carried, and
+    // a strip primitive whose indices already stand
+    // expanded. The guest shaders do the transform and
+    // the shading, so none of that classification may
+    // refuse the chain whole.
+    let mut real = eligible(textured_draw(2, 0.25, 0.75));
+    real.space = vitars_platform::gpu::DrawSpace::Mvp([0.0; 16]);
+    real.texture = Some(
+        real.gxp.as_ref().expect("gxp").textures[0]
+            .tex
+            .clone(),
+    );
+    real.exposure = 2.5;
+    real.gxp.as_mut().expect("gxp").primitive = 0x0c00_0000;
+    let chain = vec![at_addr(scene(vec![real]), 0x1000)];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("classified draw records");
+    assert_same_targets(&ours, &proven, "classified draw");
+    assert_eq!(guest.chains_recorded(), 1);
+    assert_eq!(guest.chains_refused(), 0);
+
+    // A disabled fragment program writes no colour
+    // and still records, as the proven chain spells it.
+    let mut dark = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    dark.gxp.as_mut().expect("gxp").fragment_program_enabled = false;
+    let chain = vec![at_addr(scene(vec![dark]), 0x4000)];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("dark draw records");
+    assert_same_targets(&ours, &proven, "dark draw");
+    assert_eq!(guest.chains_recorded(), 2);
+    assert!(guest.summary().contains("unsupported_by=[]"));
+
+    // A gameplay scene carries hundreds of classified
+    // draws in one pass, not a handful.
+    let mut many = eligible(textured_draw(2, 0.25, 0.75));
+    many.space = vitars_platform::gpu::DrawSpace::Mvp([0.0; 16]);
+    many.texture = Some(many.gxp.as_ref().expect("gxp").textures[0].tex.clone());
+    many.exposure = 2.5;
+    many.gxp.as_mut().expect("gxp").primitive = 0x0c00_0000;
+    let chain = vec![at_addr(scene(vec![many; 200]), 0x8000)];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("many draws record");
+    assert_same_targets(&ours, &proven, "many draws");
+    assert_eq!(guest.chains_recorded(), 3);
+    assert_eq!(guest.chains_refused(), 0);
+}
+
+#[test]
 fn chains_skip_exact_empty_passes_and_refuse_inexact_ones() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };

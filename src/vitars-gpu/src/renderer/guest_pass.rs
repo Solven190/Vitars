@@ -670,8 +670,9 @@ impl GuestScenePlan {
 /// Most guest draws one scene records: the descriptor
 /// pool is sized from the draw count, and a scene past
 /// this refuses whole instead of growing it without
-/// bound.
-pub const MAX_GUEST_DRAWS: usize = 64;
+/// bound. A gameplay pass carries hundreds of draws,
+/// so the bound stands far past a real scene.
+pub const MAX_GUEST_DRAWS: usize = 4096;
 
 /// Most guest pipelines the cache holds before clearing
 /// whole between scenes.

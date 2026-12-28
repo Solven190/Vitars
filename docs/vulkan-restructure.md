@@ -3941,3 +3941,35 @@ alone; one batched phone test reads refused_by,
 dummy_binds and the host counters beside the
 sampled lines. Swap gate: 0 pass, 8 partial,
 2 blocked.
+
+The first phone run of the default refused every chain
+whole, 59 of 59 unsupported with no scene recorded, and
+the log could not name the condition: the refusal line
+deduplicated by shape and printed only the generic
+words. A real-shaped chain reproduced it locally at
+once. The builder hands a real title's draw over with
+its fixed-function classification beside the guest
+pair - MVP space where the parameter bank reaches
+sixteen floats, the albedo texture named, the exposure
+carried, a strip primitive - and planning refused any
+draw that was not a plain NDC guest-shader triangle
+list with the fragment program enabled, a shape only
+the synthetic fixtures ever spelled. The classification
+spells nothing on the guest path: the guest shaders
+transform and shade, bound textures ride the pair, a
+disabled fragment program writes no colour under the
+state judgement, and strips, fans, lines, points and
+edges stand expanded or by pipeline topology, an
+unknown primitive already refused by name in
+extraction. The same scene cap of 64 draws refused any
+gameplay pass of hundreds; the bound now stands at
+4096, the descriptor pool already sized from the draw
+count. Fail-before pinned by one classified draw
+refused as not a guest-shader NDC draw and by 200 such
+draws refused past the cap; after, both record
+pixel-exact against the proven chain on lavapipe, a
+disabled-fragment draw beside them. The refusal line
+now spells its shape and the summary counts
+unsupported refusals by name, so a phone log names the
+exact condition instead of a bucket. No cleanup, no
+old-engine or wgpu deletion, Dynarmic untouched.

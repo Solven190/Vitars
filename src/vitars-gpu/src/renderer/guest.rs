@@ -15,9 +15,11 @@
 //! always single-sample - or a depth-only pass at its
 //! stated depth extent with no colour attachment, and up
 //! to
-//! [`MAX_GUEST_DRAWS`] draws, each a guest-shader triangle
-//! list whose state the attachments spell whole: fragment
-//! program enabled, judged depth test, write and bias and
+//! [`MAX_GUEST_DRAWS`] draws, each a guest-shader draw
+//! whose state the attachments spell whole, the
+//! fixed-function classification beside the pair
+//! spelling nothing and every known primitive standing
+//! expanded or by topology: judged depth test, write and bias and
 //! stencil on either face over a depth-stencil attachment
 //! where any draw needs one or a retained hand-off stands
 //! (no attachment where neither does), judged blend and
@@ -1227,6 +1229,7 @@ pub struct GuestRecorder {
     /// instead of one total alone.
     refusals_by_reason: RefusalCounts,
     refusals_unsupported: u64,
+    refusals_unsupported_by: Vec<(&'static str, u64)>,
     refusals_recorder: u64,
     /// Chains submitted whole, the surface diagnostic's
     /// sampling count: every thirtieth under its knob
@@ -1298,6 +1301,7 @@ impl GuestRecorder {
             chains_refused: 0,
             refusals_by_reason: [0; IneligibleReason::ALL.len()],
             refusals_unsupported: 0,
+            refusals_unsupported_by: Vec::new(),
             refusals_recorder: 0,
             chains_submitted: 0,
             dummy_binds: 0,
@@ -1340,7 +1344,17 @@ impl GuestRecorder {
             GuestError::Refused { reason, .. } => {
                 record_refusal(&mut self.refusals_by_reason, *reason);
             }
-            GuestError::Unsupported(_) => self.refusals_unsupported += 1,
+            GuestError::Unsupported(what) => {
+                self.refusals_unsupported += 1;
+                match self
+                    .refusals_unsupported_by
+                    .iter_mut()
+                    .find(|(name, _)| name == what)
+                {
+                    Some((_, count)) => *count += 1,
+                    None => self.refusals_unsupported_by.push((what, 1)),
+                }
+            }
             GuestError::Recorder(_) | GuestError::NotSelected => {
                 self.refusals_recorder += 1;
             }
@@ -1390,7 +1404,7 @@ impl GuestRecorder {
         let (host_held, host_created, host_reused) = self.recorder.guest_host_pool_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
-             refused_by=[{}] refused_unsupported={} refused_recorder={} \
+             refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} \
              pending={} deferred={} finished_deferred={} deferred_readback={} \
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
              graveyard={} pool={} pool_created={} pool_reused={} \
@@ -1406,6 +1420,11 @@ impl GuestRecorder {
             self.chains_refused,
             refusal_counts(&self.refusals_by_reason),
             self.refusals_unsupported,
+            self.refusals_unsupported_by
+                .iter()
+                .map(|(name, count)| format!("{name}:{count}"))
+                .collect::<Vec<_>>()
+                .join(","),
             self.refusals_recorder,
             u8::from(self.pending_chain),
             self.chains_deferred,
@@ -4926,18 +4945,17 @@ impl GuestRecorder {
         let Some(gxp) = draw.gxp.as_ref() else {
             return Err(unsupported("draw has no guest shader pair"));
         };
-        if !matches!(draw.space, DrawSpace::Ndc) || draw.texture.is_some() {
-            return Err(unsupported("draw is not a guest-shader NDC draw"));
-        }
-        if draw.exposure != 1.0 {
-            return Err(unsupported("draw carries an exposure"));
-        }
-        if !gxp.fragment_program_enabled {
-            return Err(unsupported("fragment program is disabled"));
-        }
-        if gxp.primitive != 0 {
-            return Err(unsupported("primitive is not a triangle list"));
-        }
+        // The fixed-function classification beside the
+        // guest pair - MVP or pixel space, the albedo
+        // texture, the exposure - spells nothing here:
+        // the guest shaders transform and shade, the
+        // bound textures ride the pair, and a disabled
+        // fragment program writes no colour under the
+        // state judgement. A strip, fan, line, point or
+        // edge primitive stands expanded or spelled by
+        // the pipeline topology, an unknown encoding
+        // already refused by name in extraction. None
+        // of it may refuse a real title's chain whole.
         // Store windows refuse whole in the eligibility
         // judgement before planning, by name, as on the
         // proven path; nothing here binds a mirror.
