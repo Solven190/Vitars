@@ -46,8 +46,11 @@
 //! window over retained surfaces copying the overlay
 //! of their meeting row segments out of them in record
 //! order, at the surfaces' row pitch or a differing
-//! pitch whose rows stand whole inside them, and one
-//! meeting a retained surface inexactly, a retained
+//! pitch whose rows stand whole inside them, a
+//! slack-anchored descriptor's bytes in a surface's
+//! pitch padding or the one guest row past its end
+//! standing transparent zero under those copies, and
+//! one meeting a retained surface inexactly, a retained
 //! depth plane or the scene's own target refusing whole
 //! named. The
 //! colour picture is retained at its stored extent and
@@ -126,8 +129,9 @@ use super::recorder::{
     RecorderError, crops_cover,
 };
 use super::retained::{
-    ColourKey, DepthKey, DepthSource, MAX_INTERVALS, TargetFacts, intervals_intersect,
-    resolve_depth, tight_intervals,
+    ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, SampleDescriptor, Seam,
+    TargetFacts, intervals_intersect, overlay_covers, overlay_shape, resolve_depth,
+    tight_intervals,
 };
 use super::shader::{
     BindingShape, DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling, guest_bindings,
@@ -2030,7 +2034,13 @@ impl GuestRecorder {
         // self-window servings are
         // later slices; a differing pitch whose rows
         // stand whole inside the surfaces copies its
-        // row segments out of them. The guest span a
+        // row segments out of them, and a descriptor
+        // anchored within the alias slack past a surface's
+        // base reads transparent zero where its rows
+        // stand in a surface's pitch padding or the one
+        // guest row past its end, the proven overlay's
+        // zero grace, under whatever tight rows the
+        // copies paint over it. The guest span a
         // pitched window
         // names runs past its tight texels, so the meeting
         // judgement prices the span, not the tight count.
@@ -2188,23 +2198,100 @@ impl GuestRecorder {
             }
             judged
         };
+        // The zero grace, judged by the retained
+        // overlay judgement whole over every standing
+        // surface that could anchor or cover the
+        // descriptor - a grace row stands past its
+        // surface's span, so the meeting set alone never
+        // names it: anchored within the alias slack past
+        // a surface's base, pitch padding and the one
+        // guest row past a surface's end cover as zero.
+        // It answers only where the crops spell every
+        // tight row they meet, or no surface meets the
+        // descriptor at all; a tight neighbour nothing
+        // here spells, or the crop cap, still refuses
+        // inexact below, grace or none.
+        let grace = in_chain
+            && plain
+            && crops.as_ref().is_none_or(|crops| {
+                !crops_cover(tex.width, tex.height, crops)
+                    && !(exact.is_some() && crops.len() <= 1)
+            })
+            && (crops.is_some() || meeting.is_empty())
+            && {
+                // Anchoring first, the cheap superset:
+                // no surface base within the slack behind
+                // the descriptor, no grace, and an
+                // ordinary upload pays no overlay
+                // judgement for it.
+                let anchor_lo = tex.data_addr.saturating_sub(ANCHOR_SLACK).max(1);
+                let anchored = self
+                    .recorder
+                    .guest_colour_meeting(
+                        anchor_lo,
+                        u64::from(tex.data_addr) + 1 - u64::from(anchor_lo),
+                    )
+                    .iter()
+                    .any(|key| {
+                        key.addr <= tex.data_addr && tex.data_addr - key.addr <= ANCHOR_SLACK
+                    });
+                anchored && {
+                    let standing = self.recorder.guest_colour_meeting(
+                        1,
+                        u64::from(tex.data_addr).saturating_add(span).saturating_sub(1),
+                    );
+                    let overlay_descriptor = SampleDescriptor {
+                        addr: tex.data_addr,
+                        width: tex.width,
+                        height: tex.height,
+                        faces: tex.faces,
+                        compressed: tex.compressed.is_some(),
+                        planar_yuv: tex.planar_yuv.is_some(),
+                        raw_identity: tex.raw.is_none(),
+                        supported: plain,
+                        row_bytes: tex.row_bytes,
+                        base_format: tex.base_format,
+                        selector: tex.swizzle,
+                        seam_bytes: 4,
+                        seam: Seam::Byte,
+                        gamma: tex.gamma,
+                        mips: false,
+                        float_chain: false,
+                        guest_unwritten: tex.guest_bytes_unwritten,
+                    };
+                    overlay_shape(&overlay_descriptor, &standing)
+                        .is_some_and(|shape| overlay_covers(&shape, &standing, &[]))
+                }
+            };
         // An exact surface with no other tight neighbour
         // binds in place; an overlay covering the whole
         // descriptor copies out, the exact surface under
         // a later neighbour included, never binding the
-        // stale whole. Anything else meeting a surface
-        // refuses inexact rather than painting stale.
-        let (source, crops) = match (exact, crops) {
-            (Some(key), Some(crops)) if crops.len() <= 1 => (Some(key), Vec::new()),
-            (_, Some(crops)) if crops_cover(tex.width, tex.height, &crops) => (None, crops),
-            _ if meeting.is_empty() => (None, Vec::new()),
+        // stale whole. A partial overlay the grace
+        // completes copies over a transparent-zero base,
+        // and a descriptor the grace covers whole stands
+        // on that base alone. Anything else meeting a
+        // surface refuses inexact rather than painting
+        // stale.
+        let (source, crops, zero_base) = match (exact, crops) {
+            (Some(key), Some(crops)) if crops.len() <= 1 => (Some(key), Vec::new(), false),
+            (_, Some(crops)) if crops_cover(tex.width, tex.height, &crops) => {
+                (None, crops, false)
+            }
+            (_, Some(crops)) if grace => (None, crops, true),
+            _ if meeting.is_empty() => (None, Vec::new(), grace),
             _ => {
                 return Err(unsupported("texture meets a retained surface inexactly"));
             }
         };
-        let retained = source.is_some() || !crops.is_empty();
+        let retained = source.is_some() || !crops.is_empty() || zero_base;
+        // A zero base never paints over a retained depth
+        // plane's bytes: where a plane wrote last the
+        // mixed reconstruction injects its bytes instead,
+        // a serving still owed, so the grace refuses
+        // there named rather than standing zero wrong.
         if in_chain
-            && !retained
+            && (zero_base || (source.is_none() && crops.is_empty()))
             && self
                 .recorder
                 .guest_range_meets_retained_depth(tex.data_addr, span)
@@ -2214,7 +2301,14 @@ impl GuestRecorder {
         if !retained && tex.row_bytes != tex.width * 4 {
             return Err(unsupported("texture rows are not tight"));
         }
-        if !retained {
+        let texels = if zero_base {
+            vec![0; shape.expected_bytes]
+        } else if retained {
+            Vec::new()
+        } else {
+            tex.rgba.to_vec()
+        };
+        if !texels.is_empty() {
             self.staging
                 .place(shape.expected_bytes, 4)
                 .map_err(|refusal| GuestError::Refused {
@@ -2225,11 +2319,7 @@ impl GuestRecorder {
         Ok(GuestTexturePlan {
             width: tex.width,
             height: tex.height,
-            texels: if retained {
-                Vec::new()
-            } else {
-                tex.rgba.to_vec()
-            },
+            texels,
             sampler: judge_sampler(&descriptor, shape.levels, true, 1),
             source,
             crops,

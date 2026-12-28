@@ -503,7 +503,8 @@ fn inexact_and_own_target_samples_refuse_named() {
         .expect("writer");
 
     // A texture running past the retained surface's
-    // bytes, and one naming the scene's own target:
+    // bytes and the grace row past them, and one
+    // naming the scene's own target:
     // both read pixels no upload spells, and refuse
     // whole named where the mixed and self-window
     // servings still stand owed.
@@ -520,7 +521,7 @@ fn inexact_and_own_target_samples_refuse_named() {
         tex.rgba = Texels::ready(vec![0u8; (width * height * 4) as usize]);
         sample
     };
-    let inexact = vec![at_addr(scene(vec![sample_at(0x4000, 4, 9)]), 0x8000)];
+    let inexact = vec![at_addr(scene(vec![sample_at(0x4000, 4, 11)]), 0x8000)];
     assert!(matches!(
         guest.execute_chain(&inexact, clear, 64),
         Err(GuestError::Unsupported(
@@ -1280,6 +1281,77 @@ fn a_window_over_two_retained_surfaces_samples_the_overlay() {
     assert!(
         guest.execute_chain(&chain, clear, 64).is_err(),
         "a window past the overlay refuses whole"
+    );
+}
+
+#[test]
+fn a_descriptor_one_row_past_the_retained_surface_samples_zero() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // The writer paints 8x4 red and green at 0x4000.
+    // The reader names an 8x5 descriptor at the same
+    // base: four rows stand in the retained surface and
+    // the fifth stands one guest row past its end,
+    // where the proven overlay's zero grace answers
+    // transparent zero, never the stale blue captured
+    // bytes. A constant v names the descriptor row
+    // each reader samples whole: a covered row, then
+    // the grace row.
+    let reader = |height: u32, v: f32| {
+        let mut sample = eligible(textured_draw(2, 0.0625, 0.9375));
+        let gxp = sample.gxp.as_mut().expect("gxp");
+        let mut vertices = gxp.vertices.to_vec();
+        for (corner, v) in [v, v, v, v].into_iter().enumerate() {
+            let at = corner * 32 + 20;
+            vertices[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        gxp.vertices = vertices.into();
+        let tex = &mut std::sync::Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 8;
+        tex.height = height;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.swizzle = 0;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([0, 0, 255, 255].repeat((8 * height) as usize));
+        at_addr(scene(vec![sample]), 0x8000)
+    };
+    let writer = || at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000);
+
+    for (v, grace_row) in [(0.5f32, false), (0.9, true)] {
+        let chain = vec![writer(), reader(5, v)];
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .expect("one row past the surface draws under the zero grace");
+        assert_same_targets(&ours, &proven, "one row past the retained surface");
+        for (x, texel) in ours[1].rgba.chunks_exact(4).enumerate() {
+            let want: [u8; 4] = if grace_row {
+                [0, 0, 0, 0]
+            } else if x % 8 < 4 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 255, 0, 255]
+            };
+            assert_eq!(texel, want, "v {v} texel {x} stands exact");
+        }
+    }
+
+    // Two rows past the surface stand past the grace:
+    // the second names bytes no overlay covers, and
+    // the chain refuses whole named inexact.
+    let chain = vec![writer(), reader(6, 0.5)];
+    let refused = guest
+        .execute_chain(&chain, clear, 64)
+        .expect_err("two rows past the surface refuse whole");
+    assert!(
+        format!("{refused:?}").contains("texture meets a retained surface inexactly"),
+        "the refusal names the inexact meeting: {refused:?}"
     );
 }
 

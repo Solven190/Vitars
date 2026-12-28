@@ -2490,3 +2490,37 @@ judgement staying in `guest.rs` beside the exact and
 same-pitch servings it generalises. Swap gate: 0 pass,
 8 partial, 2 blocked. Speed gain zero on a phone until
 it runs there, download no.
+
+The proven overlay's zero grace landed next, behind
+the same knob. A plain descriptor anchored within the
+4096-byte alias slack past a retained surface's base
+now reads transparent zero where its tight rows stand
+in a surface's pitch padding or the one guest row
+past its end, judged whole by the retained overlay
+judgement over every standing surface that could
+anchor or cover it, since a grace row stands past its
+surface's span and the meeting set alone never names
+it. The plan carries a transparent-zero base under
+the partial crops, uploaded first at record with the
+crops copied over it in record order at the same
+overlapping-destination barrier, and a descriptor the
+grace covers whole stands on that base alone; a tight
+neighbour nothing here spells, the crop cap, another
+base format, a retained depth plane and the scene's
+own tight target still refuse whole named, and two
+rows past a surface refuse inexact as before.
+Pixel-exact on lavapipe against the proven chain for
+an 8x5 descriptor over an 8x4 retained surface, the
+covered row red and green and the grace row
+transparent zero, the stale blue never painting,
+where the refounded chain refused inexact before this
+slice while the proven chain drew; the older inexact
+shape now stands past the grace row it previously
+ran into. Full vitars-gpu suite 843 passed, 87
+ignored; Clippy vitars-gpu --all-targets clean with
+-D warnings, workspace Clippy blocked locally by the
+Dynarmic pin and Boost setup. Organisation: no file
+added or deleted, the judgement staying in `guest.rs`
+beside the exact and window servings it completes.
+Swap gate: 0 pass, 8 partial, 2 blocked. Speed gain
+zero on a phone until it runs there, download no.

@@ -69,9 +69,12 @@ pub struct GuestTextureCrop {
 /// texture's guest address, whose image binds in place
 /// and whose captured texels are stale and never upload.
 /// A texture naming a window over retained surfaces
-/// instead carries the crops reconstructing it whole,
-/// copied into its own image before any draw samples
-/// it, and no captured texels.
+/// instead carries the crops reconstructing it, copied
+/// into its own image before any draw samples it, and
+/// no captured texels; where the overlay's zero grace
+/// completes a partial window, or covers the descriptor
+/// whole, the texels stand as its transparent-zero base,
+/// uploaded first under the crops.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestTexturePlan {
     pub width: u32,
@@ -488,7 +491,16 @@ pub fn judge_guest_plan(
             if texture.width == 0
                 || texture.height == 0
                 || (!retained && wanted != Some(texture.texels.len() as u64))
-                || (retained && !texture.texels.is_empty())
+                // Beside crops the texels stand only as
+                // the whole transparent-zero base the
+                // grace spells, never captured bytes; an
+                // exact source binds in place and carries
+                // none.
+                || (retained
+                    && !texture.texels.is_empty()
+                    && (texture.source.is_some()
+                        || wanted != Some(texture.texels.len() as u64)
+                        || texture.texels.iter().any(|&byte| byte != 0)))
                 || (texture.source.is_some() && !texture.crops.is_empty())
                 || texture.crops.len() > MAX_TEXTURE_CROPS
                 || texture.swizzle > 3
@@ -501,8 +513,9 @@ pub fn judge_guest_plan(
                 })
                 // Every crop stands whole inside its
                 // source's tight extent and the texture,
-                // and together they cover the texture, so
-                // no texel samples unwritten bytes.
+                // and together they cover the texture, or
+                // the zero base under them does, so no
+                // texel samples unwritten bytes.
                 || texture.crops.iter().any(|crop| {
                     crop.key.format != 0
                         || crop.key.gamma
@@ -526,6 +539,7 @@ pub fn judge_guest_plan(
                             .is_none_or(|end| end > texture.height)
                 })
                 || (!texture.crops.is_empty()
+                    && texture.texels.is_empty()
                     && !crops_cover(texture.width, texture.height, &texture.crops))
             {
                 return Err(PlanRefusal::TexelCount);

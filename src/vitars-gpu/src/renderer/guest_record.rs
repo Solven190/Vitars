@@ -650,8 +650,9 @@ impl Recorder {
         }
         // A window texture owns its image the same way
         // and copies its overlay rectangles out of the
-        // retained sources at record; only an upload
-        // stages texels. Every crop source resolves
+        // retained sources at record; texels stage where
+        // they stand, an upload whole or the zero base
+        // under partial crops. Every crop source resolves
         // before anything is created, so a surface that
         // no longer stands refuses whole.
         let mut crops = Vec::with_capacity(plan.crops.len());
@@ -661,7 +662,7 @@ impl Recorder {
                 .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
             crops.push((image, *crop));
         }
-        let staging = if !crops.is_empty() {
+        let staging = if plan.texels.is_empty() {
             None
         } else {
             let staging = self.take_host_buffer(
@@ -2016,8 +2017,10 @@ impl Recorder {
                             // The window copies its overlay
                             // rectangles out of their retained
                             // sources whole, in record order,
-                            // before any draw samples it, and
-                            // each source returns to the
+                            // before any draw samples it, over
+                            // the transparent-zero base where
+                            // the grace spells one, and each
+                            // source returns to the
                             // shader-read layout commit records
                             // for it. Overlapping destinations
                             // keep plan order at a barrier
@@ -2077,7 +2080,32 @@ impl Recorder {
                                 base_array_layer: 0,
                                 layer_count: 1,
                             };
-                            let mut written: Vec<(u32, u32, u32, u32)> = Vec::new();
+                            // The zero base lands first,
+                            // whole; the crops overwrite it
+                            // where they stand, at the same
+                            // overlapping-destination barrier
+                            // that orders them among
+                            // themselves.
+                            if let Some(staging) = staging {
+                                self.device.cmd_copy_buffer_to_image(
+                                    self.prerender,
+                                    staging.buffer,
+                                    image,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    &[vk::BufferImageCopy::default()
+                                        .image_subresource(layers)
+                                        .image_extent(vk::Extent3D {
+                                            width: texture_plan.width,
+                                            height: texture_plan.height,
+                                            depth: 1,
+                                        })],
+                                );
+                            }
+                            let mut written: Vec<(u32, u32, u32, u32)> = if staging.is_some() {
+                                vec![(0, 0, texture_plan.width, texture_plan.height)]
+                            } else {
+                                Vec::new()
+                            };
                             for &(source, crop) in &texture.crops {
                                 let rect = (
                                     crop.dst_x,

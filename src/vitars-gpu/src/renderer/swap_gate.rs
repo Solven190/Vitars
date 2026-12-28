@@ -215,7 +215,13 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    whose rows stand whole inside a surface \
                    copying each row segment where it lies, \
                    a window past the overlay or crossing \
-                   the bottom edge refusing whole",
+                   the bottom edge refusing whole, and a \
+                   slack-anchored descriptor one guest row \
+                   past a retained surface sampling \
+                   transparent zero there over its copied \
+                   rows, pixel-exact against the proven \
+                   chain, two rows past refusing inexact \
+                   whole",
         owed: "the rest of the guest shape, and the overlay \
                beyond the channel selector and the plain \
                window overlay - another base format and \
