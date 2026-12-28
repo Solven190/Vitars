@@ -2866,3 +2866,67 @@ overlay crop judgement extracted from the sampled
 window into one shared spelling. Speed gain zero on
 a phone until it runs there, download no. Swap gate:
 0 pass, 8 partial, 2 blocked.
+
+Two named residuals from the seed slice now stand
+where it left them, the chain-shape judgement they
+share spelled whole. A wider-stride target the
+overlay covers seeds at its guest pitch: the picture
+stands tight at the stored width whatever pitch the
+key spells, the pitch - the stride, or the stored
+width where the stride names less than a row -
+pricing the guest byte space alone, so the seed
+descriptor's rows walk diagonally through the
+surfaces under it and the crops copy where the guest
+bytes lie, blended, replacing and multisampled
+alike, a narrower stride pricing its pitch at the
+width and a raw grid at the raster stride seeding
+under a later writer, its stored grid beside the
+proven resolved picture texel for texel. A raw grid
+wider than its stored extent refuses ChainShape on
+both chains, the grid's pitch standing at its stored
+width whole or not at all, and a wider final no
+writeback names presents its tight picture in place.
+An empty pass at an inexact address draws: a pass
+with no draws produces no pass whatever surface or
+depth bits it names, offset into a retained surface,
+another surface whole, before the drawn passes or
+between them, skipping exact as the proven chain
+skips it, where a trailing pass naming another
+surface whole than the presented pass - offset from
+it, wider in stride or smaller at its address -
+refuses whole under ChainShape on both chains, the
+same pass between drawn passes skipping. Probing the
+proven chain first pinned each shape it draws and
+refuses, and the divergences that remain named: a
+texel-unaligned offset still seeds byte-shifted
+there and refuses ChainShape here, where the crops
+spell texel-aligned rectangles alone; a pass whose
+draws all skip at an inexact address a later pass
+composes over draws its clear there and refuses
+whole here, where only the truly empty pass skips
+exact; a narrower-stride surface standing as a seed
+writer refuses here where the proven chain seeds
+over it, the crops spelling a source at its pitch
+whole; an overlay past the crop cap refuses where
+the proven CPU seed spells it; and a raw grid
+blending over transparent texels still lands at half
+alpha here where the proven chain lands opaque.
+Pixel-exact on lavapipe against the proven chain for
+the wider covered blended, replacing and
+multisampled compositions, the narrower covered
+composition, the wider surface alone, its exact load
+chain after chain and its final presenting in place,
+and the empty offset, other, storing, depth-extent
+and targetless passes between drawn passes, where
+this chain refused unnamed or whole before this
+slice, and refusal-exact for the trailing empty
+shapes and the raw grid wider than its stored
+extent. Full vitars-gpu suite 857 passed, 87
+ignored; Clippy vitars-gpu --all-targets clean with
+-D warnings, workspace Clippy blocked locally by the
+Dynarmic pin and Boost setup. Organisation: no file
+added or deleted, the pitch judgement standing where
+the tight-rows gate stood and the trailing judgement
+beside the skip judgement it completes. Speed gain
+zero on a phone until it runs there, download no.
+Swap gate: 0 pass, 8 partial, 2 blocked.

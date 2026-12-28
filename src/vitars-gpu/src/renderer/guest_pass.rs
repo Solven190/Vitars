@@ -476,12 +476,12 @@ pub fn judge_guest_plan(
     if (plan.retain_colour && plan.colour_key.addr == 0)
         || plan.colour_key.format != 0
         || plan.colour_key.gamma
-        || plan.colour_key.stride_px != plan.colour_key.width
         || stored.0 != Some(plan.colour_key.width)
         || stored.1 != Some(plan.colour_key.height)
         || plan.colour_key.width > max_image_dimension_2d
         || plan.colour_key.height > max_image_dimension_2d
         || (plan.raw && plan.samples == 1)
+        || (plan.raw && plan.colour_key.stride_px > plan.colour_key.width)
         || (plan.load_colour && !plan.retain_colour)
         || ((!plan.seed_crops.is_empty() || plan.seed_zero)
             && (!plan.load_colour || !plan.retain_colour || plan.draws.is_empty()))

@@ -7,9 +7,12 @@
 //! over the transparent-zero base where the grace
 //! answers the rest. Blended, destination-reading and
 //! replacing passes seed alike, as the proven chain
-//! seeds them; a required seed no spelling serves
-//! exact refuses whole under ChainShape, and a surface
-//! an earlier chain left standing is no seed writer.
+//! seeds them, at whatever guest pitch the target
+//! spells; a required seed no spelling serves exact
+//! refuses whole under ChainShape, a surface an
+//! earlier chain left standing is no seed writer, and
+//! an empty pass between drawn passes skips exact
+//! whatever surface it names.
 //! Compared byte for byte against the proven chain on
 //! lavapipe. Skips where no Vulkan device opens, unless
 //! `VITARS_REQUIRE_VULKAN` requires one.
@@ -255,6 +258,113 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
             ),
         ],
     ));
+    // A wider-stride target the overlay covers whole
+    // seeds at its guest pitch: its tight rows walk
+    // diagonally through the two surfaces under it, the
+    // picture standing tight at the raster extent,
+    // blended, replacing and multisampled alike; a
+    // stride under the width prices its pitch at the
+    // width whole, as the proven chain prices it.
+    let blue = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x1080);
+    shapes.push((
+        "wider stride covered blended",
+        vec![
+            red.clone(),
+            blue.clone(),
+            sized(at_addr(scene(vec![blended(green)]), 0x1000), 8, 4, 16),
+        ],
+    ));
+    shapes.push((
+        "wider stride covered replacing strip",
+        vec![
+            red.clone(),
+            blue.clone(),
+            sized(
+                at_addr(scene(strip([0.0, 1.0, 0.0, 1.0], true)), 0x1000),
+                8,
+                4,
+                16,
+            ),
+        ],
+    ));
+    let mut wider_msaa = sized(at_addr(scene(vec![blended(green)]), 0x1000), 8, 4, 16);
+    {
+        let target = wider_msaa.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    shapes.push((
+        "wider stride covered msaa blended",
+        vec![red.clone(), blue.clone(), wider_msaa],
+    ));
+    shapes.push((
+        "narrower stride covered blended",
+        vec![
+            red.clone(),
+            sized(at_addr(scene(vec![blended(green)]), 0x1000), 8, 4, 4),
+        ],
+    ));
+
+    // An empty pass produces no pass at all, whatever
+    // surface it names: offset into the retained
+    // surface, another surface whole, before the drawn
+    // passes or between them, and carrying depth bits
+    // no drawn pass would act on, it skips exact and
+    // the composition after it seeds as if it never
+    // stood.
+    let mut empty_storing = at_addr(scene(vec![]), 0x1010);
+    empty_storing.depth_addr = 0x9000;
+    empty_storing.zls_control = 0x4;
+    shapes.push((
+        "empty offset pass",
+        vec![
+            red.clone(),
+            at_addr(scene(vec![]), 0x1010),
+            at_addr(scene(vec![blended(green)]), 0x1000),
+        ],
+    ));
+    shapes.push((
+        "empty other before",
+        vec![at_addr(scene(vec![]), 0x3000), red.clone()],
+    ));
+    shapes.push((
+        "empty other middle",
+        vec![
+            red.clone(),
+            at_addr(scene(vec![]), 0x3000),
+            at_addr(scene(vec![blended(green)]), 0x1000),
+        ],
+    ));
+    shapes.push((
+        "empty storing middle",
+        vec![
+            red.clone(),
+            empty_storing,
+            at_addr(scene(vec![blended(green)]), 0x1000),
+        ],
+    ));
+    let mut empty_depth = at_addr(scene(vec![]), 0x1010);
+    empty_depth.depth_addr = 0x9000;
+    empty_depth.zls_control = 0x6;
+    empty_depth.depth_extent = Some((8, 4));
+    shapes.push((
+        "empty depth extent middle",
+        vec![
+            red.clone(),
+            empty_depth,
+            at_addr(scene(vec![blended(green)]), 0x1000),
+        ],
+    ));
+    let mut empty_targetless = scene(vec![]);
+    empty_targetless.target = None;
+    shapes.push((
+        "empty targetless middle",
+        vec![
+            red.clone(),
+            empty_targetless,
+            at_addr(scene(vec![blended(green)]), 0x1000),
+        ],
+    ));
 
     for (what, chain) in &shapes {
         let mut guest = GuestRecorder::open().expect("guest opens");
@@ -285,6 +395,122 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
         clear,
         "cross-chain offset blends over the clear",
     );
+
+    // A wider-stride surface standing alone retains at
+    // its guest pitch and the exact pass after it loads
+    // that picture whole, chain after chain.
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    assert_same_chain(
+        &mut guest,
+        &mut renderer,
+        &device,
+        &[sized(
+            at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000),
+            8,
+            4,
+            16,
+        )],
+        clear,
+        "wider stride alone",
+    );
+    assert_same_chain(
+        &mut guest,
+        &mut renderer,
+        &device,
+        &[sized(
+            at_addr(scene(vec![blended(green)]), 0x1000),
+            8,
+            4,
+            16,
+        )],
+        clear,
+        "wider stride exact load",
+    );
+
+    // A wider-stride final no writeback names presents
+    // its tight picture in place: no bytes stand behind
+    // it on either chain and the final image names the
+    // guest pitch whole.
+    let chain = [sized(
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000),
+        8,
+        4,
+        16,
+    )];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = match renderer
+        .draw_chain(&device, &chain, clear, 0)
+        .expect("proven chain")
+    {
+        GxmChainOutcome::Drawn(targets) => targets,
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("wider final: proven refused {}", reason.as_str())
+        }
+    };
+    assert!(
+        proven.last().expect("proven final").rgba.is_empty(),
+        "wider final proven bytes dropped"
+    );
+    let ours = guest
+        .execute_chain(&chain, clear, 0)
+        .expect("wider final refounded draws");
+    let ours = ours.last().expect("refounded final");
+    assert!(ours.rgba.is_empty(), "wider final bytes dropped");
+    assert_eq!(
+        ours.final_image.map(|image| image.stride_px),
+        Some(16),
+        "wider final image names its pitch"
+    );
+
+    // A raw grid at the raster stride under a later
+    // writer seeds whole: its pitch prices at the
+    // stored width, the seeded picture contracts per
+    // sample, and the stored grid stands beside the
+    // proven resolved picture texel for texel, each
+    // raster texel's samples alike.
+    let blue = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x1080);
+    let mut raw_raster = sized(at_addr(scene(vec![blended(green)]), 0x1000), 4, 4, 4);
+    {
+        let target = raw_raster.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+    }
+    let chain = vec![red.clone(), blue, raw_raster];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = match renderer
+        .draw_chain(&device, &chain, clear, 64)
+        .expect("proven chain")
+    {
+        GxmChainOutcome::Drawn(targets) => targets,
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("raw raster stride: proven refused {}", reason.as_str())
+        }
+    };
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("raw raster stride refounded draws");
+    let proven_rgba = &proven.last().expect("proven final").rgba;
+    let ours_rgba = &ours.last().expect("refounded final").rgba;
+    assert_eq!(proven_rgba.len(), 4 * 4 * 4, "raw resolved bytes");
+    assert_eq!(ours_rgba.len(), 8 * 8 * 4, "raw stored grid bytes");
+    for y in 0..4 {
+        for x in 0..4 {
+            let resolved = &proven_rgba[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4];
+            for sample_y in 0..2 {
+                for sample_x in 0..2 {
+                    let at = ((2 * y + sample_y) * 8 + 2 * x + sample_x) * 4;
+                    assert_eq!(
+                        &ours_rgba[at..at + 4],
+                        resolved,
+                        "raw raster stride texel {x},{y} sample {sample_x},{sample_y}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -329,8 +555,64 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
             at_addr(scene(vec![blended(green)]), 0x0ff0),
         ),
         ("raw covered short", raw),
+        // A trailing empty pass naming another surface
+        // whole than the presented pass - offset from
+        // it, wider in stride at its address, smaller at
+        // its address - leaves that surface's old
+        // contents on screen and refuses whole on both
+        // chains, where the same pass between drawn
+        // passes skips exact.
+        ("trailing empty offset", at_addr(scene(vec![]), 0x1010)),
+        (
+            "trailing empty wider stride",
+            sized(at_addr(scene(vec![]), 0x1000), 8, 4, 16),
+        ),
+        (
+            "trailing empty smaller",
+            sized(at_addr(scene(vec![]), 0x1000), 4, 4, 4),
+        ),
     ] {
         let chain = vec![red.clone(), second];
+        let mut renderer = GxmSceneRenderer::new(&device);
+        assert_eq!(
+            renderer
+                .draw_chain(&device, &chain, clear, 64)
+                .expect("proven chain"),
+            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+            "{what} proven family"
+        );
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        assert!(
+            matches!(
+                guest.execute_chain(&chain, clear, 64),
+                Err(GuestError::Refused {
+                    reason: IneligibleReason::ChainShape,
+                    ..
+                })
+            ),
+            "{what} refounded family"
+        );
+    }
+
+    // A raw grid wider than its stored extent, the
+    // overlay covering it whole, refuses ChainShape on
+    // both chains: the grid's pitch stands at its
+    // stored width whole or not at all, where a stride
+    // under it prices the pitch at the stored width
+    // and draws.
+    {
+        let what = "raw wider than stored";
+        let mut raw = sized(at_addr(scene(vec![blended(green)]), 0x1000), 4, 4, 16);
+        {
+            let target = raw.target.as_mut().expect("target");
+            target.multisample = 2;
+            target.msaa_downscale = false;
+        }
+        let chain = vec![
+            red.clone(),
+            at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x1080),
+            raw,
+        ];
         let mut renderer = GxmSceneRenderer::new(&device);
         assert_eq!(
             renderer
@@ -356,19 +638,24 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
     // texel-unaligned offset seeds byte-shifted on the
     // proven chain and refuses ChainShape here, where
     // the crops spell texel-aligned rectangles alone;
-    // an empty pass at an inexact address draws on the
-    // proven chain and refuses whole here. Neither
-    // paints bytes neither renderer spells.
+    // a pass whose draws all skip at an inexact address
+    // a later pass composes over draws its clear on the
+    // proven chain and refuses whole here, where only
+    // the truly empty pass skips exact. Neither paints
+    // bytes neither renderer spells.
+    let mut no_effective =
+        at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x1010);
+    no_effective.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
     for (what, chain) in [
         (
             "unaligned offset blended",
             vec![red.clone(), at_addr(scene(vec![blended(green)]), 0x1002)],
         ),
         (
-            "empty offset pass",
+            "no effective draw offset pass",
             vec![
                 red.clone(),
-                at_addr(scene(vec![]), 0x1010),
+                no_effective,
                 at_addr(scene(vec![blended(green)]), 0x1000),
             ],
         ),
@@ -395,4 +682,36 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
             "{what} refounded refuses ChainShape named"
         );
     }
+
+    // A raw grid at the raster stride over the
+    // exact-extent writer alone covers short at its
+    // stored height and refuses ChainShape on both
+    // chains; under a later writer both seed it whole
+    // above.
+    let mut raw_raster = sized(at_addr(scene(vec![blended(green)]), 0x1000), 4, 4, 4);
+    {
+        let target = raw_raster.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+    }
+    let chain = vec![red.clone(), raw_raster];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    assert_eq!(
+        renderer
+            .draw_chain(&device, &chain, clear, 64)
+            .expect("proven chain"),
+        GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+        "raw raster over exact writer proven family"
+    );
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    assert!(
+        matches!(
+            guest.execute_chain(&chain, clear, 64),
+            Err(GuestError::Refused {
+                reason: IneligibleReason::ChainShape,
+                ..
+            })
+        ),
+        "raw raster over exact writer refounded family"
+    );
 }

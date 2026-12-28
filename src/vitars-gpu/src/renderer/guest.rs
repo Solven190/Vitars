@@ -95,11 +95,14 @@
 //! by pass into their own command pairs under one slot,
 //! each committing its retained surfaces at record, and
 //! submits once behind one fence, strict as the proven
-//! chain: exact
-//! empty passes skip, inexact ones and a drawn pass
+//! chain: a pass
+//! with no draws skips exact whatever surface it
+//! names, a trailing pass naming another surface
+//! whole than the presented pass and a drawn pass
 //! naming no address refuse as `ChainShape`, an
 //! overlapping composition seeds the overlay of the
-//! surfaces earlier passes in its chain wrote, a
+//! surfaces earlier passes in its chain wrote at
+//! whatever guest pitch its target spells, a
 //! required seed covering short refusing the same
 //! family whole, an
 //! intermediate image clears transparent black and the
@@ -388,12 +391,20 @@ fn scene_draws(scene: &RenderScene) -> bool {
     })
 }
 
-/// Whether an empty chain pass skips exactly: no depth
-/// side effect stands for it - no FORCE_LOAD or
-/// FORCE_STORE hand-off, no depth-only extent - and it
-/// names no colour surface, or one a drawn pass writes,
-/// so skipping it changes no picture and no surface.
+/// Whether a pass with draws that all skip skips
+/// exactly: no depth side effect stands for it - no
+/// FORCE_LOAD or FORCE_STORE hand-off, no depth-only
+/// extent - and it names no colour surface, or one a
+/// drawn pass writes, so skipping it changes no
+/// picture and no surface. A pass with no draws at
+/// all produces no pass whatever surface or depth
+/// bits it names, as the proven chain skips it; only
+/// its trailing position is judged, in
+/// `submit_chain`.
 fn scene_skips_exact(scene: &RenderScene, drawn_addrs: &[u32]) -> bool {
+    if scene.draws.is_empty() {
+        return true;
+    }
     let depth_side_effect = scene.depth_extent.is_some()
         || (scene.depth_addr != 0 && scene.zls_control & 0x6 != 0);
     if depth_side_effect {
@@ -403,6 +414,38 @@ fn scene_skips_exact(scene: &RenderScene, drawn_addrs: &[u32]) -> bool {
         None => true,
         Some(target) => target.data_addr == 0 || drawn_addrs.contains(&target.data_addr),
     }
+}
+
+/// Whether a trailing pass names another colour
+/// surface whole than the presented pass: a named
+/// target differing in address, extent, stride,
+/// format, gamma or sample shape leaves that
+/// surface's old contents on screen where the drawn
+/// picture should present, so the chain refuses whole
+/// as the proven chain refuses it. No surface, or the
+/// presented surface whole, presents the drawn
+/// picture exact.
+fn trailing_names_other(
+    scene: &RenderScene,
+    presented: Option<&vitars_platform::gpu::RttTarget>,
+) -> bool {
+    let Some(target) = scene
+        .target
+        .as_ref()
+        .filter(|target| target.data_addr != 0)
+    else {
+        return false;
+    };
+    !presented.is_some_and(|presented| {
+        target.data_addr == presented.data_addr
+            && target.width == presented.width
+            && target.height == presented.height
+            && target.stride_px == presented.stride_px
+            && target.format == presented.format
+            && target.gamma == presented.gamma
+            && target.multisample == presented.multisample
+            && target.msaa_downscale == presented.msaa_downscale
+    })
 }
 
 /// The injectable plane writer one scene spells, where
@@ -1153,11 +1196,15 @@ impl GuestRecorder {
     /// whole or nothing is handed back and every surface
     /// the chain named invalidates, because another
     /// writer draws the frame instead. A pass with no
-    /// effective draw and no depth side effect skips
-    /// exactly where it names no surface or a surface a
-    /// drawn pass writes; any other empty pass, a drawn
-    /// pass naming no address, and a chain with no drawn
-    /// pass refuse whole as `ChainShape`. A target's
+    /// draws skips exactly whatever surface or depth
+    /// bits it names; a pass whose draws all skip and
+    /// no depth side effect stands skips exactly where
+    /// it names no surface or a surface a drawn pass
+    /// writes; a trailing pass naming another surface
+    /// whole than the presented pass, any other such
+    /// pass, a drawn pass naming no address, and a
+    /// chain with no drawn pass refuse whole as
+    /// `ChainShape`. A target's
     /// first pass loads the retained picture standing at
     /// it, clearing a new intermediate image transparent
     /// black and the final drawn pass to `clear`; a later
@@ -1220,7 +1267,8 @@ impl GuestRecorder {
         if final_drawn.is_none() {
             refusal = Some(shape_refusal("chain has no drawn pass"));
         }
-        for (scene, drawn) in scenes.iter().zip(&drawn) {
+        let presented = final_drawn.and_then(|at| scenes[at].target.as_ref());
+        for (at, (scene, drawn)) in scenes.iter().zip(&drawn).enumerate() {
             if refusal.is_some() {
                 break;
             }
@@ -1232,6 +1280,12 @@ impl GuestRecorder {
                 {
                     refusal = Some(shape_refusal("drawn pass names no colour address"));
                 }
+            } else if final_drawn.is_some_and(|final_at| at > final_at)
+                && trailing_names_other(scene, presented)
+            {
+                refusal = Some(shape_refusal(
+                    "trailing empty pass names another surface than the presented pass",
+                ));
             } else if !scene_skips_exact(scene, &drawn_addrs) {
                 refusal = Some(shape_refusal(
                     "empty pass names a surface no drawn pass writes, or a depth side effect",
@@ -1328,10 +1382,12 @@ impl GuestRecorder {
                 u64::from(target.width).saturating_mul(u64::from(target.height))
             });
             // A plain final presents its retained picture
-            // in place; a raw final presents its stored
-            // grid resolved on the GPU, so its stride
-            // names the grid width tight, as retention
-            // keys it. Any other final keeps its bytes.
+            // in place whatever guest pitch its key
+            // spells, the picture standing tight; a raw
+            // final presents its stored grid resolved on
+            // the GPU, so its stride names the grid width
+            // tight, as retention keys it. Any other final
+            // keeps its bytes.
             let grid = target.map(|target| {
                 TargetGrid {
                     width: target.width,
@@ -1359,7 +1415,9 @@ impl GuestRecorder {
                     target.data_addr != 0
                         && target.format == 0
                         && !target.gamma
-                        && grid.is_some_and(|grid| target.stride_px == grid.0)
+                        && grid.is_some_and(|grid| {
+                            !raw_grid || target.stride_px == grid.0
+                        })
                 });
             // A small final a writeback could name - the
             // target whole, or the region its last draw
@@ -2008,8 +2066,15 @@ impl GuestRecorder {
         // The retained colour identity at its stored
         // extent: the raw sample grid where the target
         // stores samples, the raster picture otherwise.
-        // Tight rows at the stored width are this shape;
-        // a wider guest pitch is a later slice.
+        // The picture stands tight at the stored width
+        // whatever guest pitch the key spells; the pitch
+        // - the stride, or the stored width where the
+        // stride names less than a row - prices the guest
+        // byte space alone: the seed descriptor's rows,
+        // invalidation, the window overlay, as the proven
+        // chain prices it. A raw grid's pitch stands at
+        // its stored width whole or refuses below, as
+        // the proven chain refuses it.
         let grid = TargetGrid {
             width: target.width,
             height: target.height,
@@ -2116,8 +2181,18 @@ impl GuestRecorder {
                 load_colour = true;
             }
         }
-        if retain_colour && target.stride_px != colour_key.width {
-            return Err(unsupported("target rows are not tight at the stored width"));
+        if retain_colour && raw && target.stride_px > colour_key.width {
+            return Err(if in_chain {
+                GuestError::Refused {
+                    reason: IneligibleReason::ChainShape,
+                    detail: format!(
+                        "raw grid stride {} over its stored width {}",
+                        target.stride_px, colour_key.width
+                    ),
+                }
+            } else {
+                unsupported("raw grid stride over its stored width")
+            });
         }
         if seed_refuses(raw, load_colour, || self.recorder.sample_rate_shading()) {
             return Err(GuestError::Refused {

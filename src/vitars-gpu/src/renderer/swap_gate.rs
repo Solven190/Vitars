@@ -102,8 +102,9 @@ pub const SWAP_GATES: &[SwapGate] = &[
                assignment refuses here where the proven fixup wraps \
                the first, a texel-unaligned overlapping composition \
                refuses ChainShape where the proven chain seeds it \
-               byte-shifted, and an empty pass at an inexact address \
-               refuses whole where the proven chain draws it",
+               byte-shifted, and a pass whose draws all skip at an \
+               inexact address refuses whole where the proven chain \
+               draws its clear",
     },
     SwapGate {
         name: "pixel dual-run on spelled shapes",
@@ -281,16 +282,26 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    contracting the seeded picture per \
                    sample, pixel-exact against the proven \
                    chain, a required seed covering short \
-                   refusing ChainShape whole on both",
+                   refusing ChainShape whole on both, a \
+                   wider-stride target the overlay covers \
+                   seeding at its guest pitch and an empty \
+                   pass at an inexact address skipping exact \
+                   between drawn passes, a trailing pass \
+                   naming another surface whole refusing \
+                   ChainShape on both, pixel-exact against \
+                   the proven chain",
         owed: "the rest of the guest shape: a texel-unaligned \
                overlapping composition refusing ChainShape where \
-               the proven chain seeds it byte-shifted, an empty \
-               pass at an inexact address refusing whole where \
-               the proven chain draws it, a wider-stride target \
-               the overlay covers refusing unnamed where the \
-               proven chain seeds it, and a raw grid blending \
-               over transparent texels landing at half alpha \
-               where the proven chain lands opaque; the Android \
+               the proven chain seeds it byte-shifted, a pass \
+               whose draws all skip at an inexact address \
+               refusing whole where the proven chain draws its \
+               clear, a narrower-stride surface standing as a \
+               seed writer refusing where the proven chain \
+               seeds over it, an overlay past the crop cap \
+               refusing where the proven CPU seed spells it, \
+               and a raw grid blending over transparent texels \
+               landing at half alpha where the proven chain \
+               lands opaque; the Android \
                frame loop wires the shape that stands behind the \
                knob alone, holding a deferrable chain across the \
                guest frame",

@@ -325,9 +325,10 @@ fn chains_skip_exact_empty_passes_and_refuse_inexact_ones() {
     }
 
     // Inexact skips refuse whole under the chain family
-    // on both renderers: an empty pass naming another
-    // surface, one carrying a depth store, a drawn pass
-    // naming no address, and a chain drawing nothing.
+    // on both renderers: a trailing empty pass naming
+    // another surface, a pass whose draws all skip
+    // carrying a depth store, a drawn pass naming no
+    // address, and a chain drawing nothing.
     let empty_other = at_addr(scene(vec![]), 0x3000);
     let mut storing_skip = no_effective.clone();
     storing_skip.depth_addr = 0x9000;
