@@ -31,7 +31,7 @@ use super::super::state::DepthFormat;
 use super::guest_pass::GuestScenePlan;
 use super::guest_surface::{GuestAttachments, GuestImage};
 use super::guest_surface_aux::AuxDraw;
-use super::{Recorder, RecorderError};
+use super::{HostBuffer, Recorder, RecorderError};
 
 /// One cached depth-expansion pass: a single colour
 /// attachment at the plane's exact format, written
@@ -62,8 +62,7 @@ pub(super) struct DepthAuxPipeline {
 pub(super) struct DepthReadback {
     plan: DepthWriteback,
     format: DepthFormat,
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
+    held: HostBuffer,
     total: u64,
     expand: Option<DepthExpand>,
     draws: Vec<(bool, vk::Image, AuxDraw)>,
@@ -266,13 +265,12 @@ impl Recorder {
             let total = (depth_bytes.div_ceil(4) * 4
                 + if writeback.write_stencil { texels } else { 0 })
             .max(16);
-            let (buffer, memory) =
-                self.host_buffer(total, vk::BufferUsageFlags::TRANSFER_DST)?;
+            let held =
+                self.take_host_buffer(total, vk::BufferUsageFlags::TRANSFER_DST)?;
             return Ok(Some(DepthReadback {
                 plan: writeback,
                 format: depth.format,
-                buffer,
-                memory,
+                held,
                 total,
                 expand: None,
                 draws: Vec::new(),
@@ -384,13 +382,12 @@ impl Recorder {
                 },
             ));
         }
-        let (buffer, memory) =
-            self.host_buffer(expand.total_bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let held =
+            self.take_host_buffer(expand.total_bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
         Ok(Some(DepthReadback {
             plan: writeback,
             format: depth.format,
-            buffer,
-            memory,
+            held,
             total: expand.total_bytes,
             expand: Some(expand),
             draws,
@@ -497,7 +494,7 @@ impl Recorder {
                         command,
                         image,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        readback.buffer,
+                        readback.held.buffer,
                         &regions,
                     );
                 }
@@ -545,7 +542,7 @@ impl Recorder {
                             command,
                             *dest,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            readback.buffer,
+                            readback.held.buffer,
                             &[region(vk::ImageAspectFlags::COLOR, plane.offset)],
                         );
                     }
@@ -577,14 +574,14 @@ impl Recorder {
         };
         let copied = unsafe {
             let mapped = self.device.map_memory(
-                readback.memory,
+                readback.held.memory,
                 0,
                 readback.total,
                 vk::MemoryMapFlags::empty(),
             )?;
             let bytes =
                 std::slice::from_raw_parts(mapped.cast::<u8>(), readback.total as usize).to_vec();
-            self.device.unmap_memory(readback.memory);
+            self.device.unmap_memory(readback.held.memory);
             bytes
         };
         let plan = readback.plan;
@@ -664,11 +661,8 @@ impl Recorder {
     }
 
     /// Destroy one readback's buffer after its fence.
-    pub(super) fn destroy_depth_readback(&self, readback: DepthReadback) {
-        unsafe {
-            self.device.destroy_buffer(readback.buffer, None);
-            self.device.free_memory(readback.memory, None);
-        }
+    pub(super) fn destroy_depth_readback(&mut self, readback: DepthReadback) {
+        self.release_host_buffer(readback.held);
     }
 
     /// Destroy the depth-expansion caches whole, at

@@ -3846,3 +3846,41 @@ standing in guest beside the totals they complete; no
 file deleted. Speed gain zero
 on a phone until it runs there. Swap gate: 0 pass, 8
 partial, 2 blocked.
+
+The host buffer pool now carries a whole many-draw
+chain. Probing the counters first pinned the bypass:
+the pool already existed by exact shape, but its cap
+stood at 64 buffers whole, so the heavy six-pass
+chain at 960x544 with 64 draws a pass - 1536 host
+buffers live at once, four a draw - reused 64 a chain
+and recreated 1472, 16256 created against 640 reused
+over eleven chains. The pool now buckets by exact
+size and usage under size-class caps: small uniform,
+window and geometry buffers to 2048 held and 8MiB,
+large staging and readback buffers to 16 held and
+32MiB apart so their bytes never starve the small
+class, 1024 a shape either way, retired only past
+the fence that named them and counted created against
+reused in the summary as before. The colour and depth
+readback buffers join the same pool where they stood
+created and destroyed a pass outside it. Fail-before
+pinned by a 64-draw chain run twice: 256 created,
+then 192 more created against 64 reused; after, the
+second chain creates none and reuses all 256, pixel
+for pixel. Speed old against new, lavapipe release,
+host only: the heavy shape over eleven chains creates
+1536 host buffers against 15360 reused where it
+created 16256 against 640, totals at parity whole
+against the proven chain with software raster
+bounding both and the record segment noisy between
+runs; the small six-pass shape stands unchanged in
+counts, 24 created against 4800 reused. Full
+vitars-gpu suite 897 passed, 88 ignored on lavapipe;
+Clippy vitars-gpu --all-targets clean with -D
+warnings, workspace Clippy blocked locally by the
+Dynarmic pin and Boost setup. Organisation: no new
+file, the buckets standing in the recorder beside the
+pool they replace; no file deleted. Speed gain on a
+phone unproven until it runs there, download no on
+this slice alone. Swap gate: 0 pass, 8 partial,
+2 blocked.

@@ -58,6 +58,8 @@
 //! `VITARS_RENDERER=proven` opts out to the old renderer
 //! and wgpu stays fallback.
 
+use std::collections::HashMap;
+
 use ash::vk;
 
 use super::device::{
@@ -508,6 +510,19 @@ pub(super) struct HostBuffer {
     pub usage: vk::BufferUsageFlags,
 }
 
+/// Pool caps, by size class: a many-draw chain holds
+/// thousands of small uniform, window and geometry
+/// buffers live at once, so the small class carries a
+/// whole chain of them; large staging and readback
+/// buffers stand few and heavy, capped apart so their
+/// bytes never starve the small class out of the pool.
+const HOST_POOL_SMALL_MAX_BYTES: u64 = 64 * 1024;
+const HOST_POOL_SMALL_BUFFERS: usize = 2048;
+const HOST_POOL_SMALL_BYTES: u64 = 8 * 1024 * 1024;
+const HOST_POOL_LARGE_BUFFERS: usize = 16;
+const HOST_POOL_LARGE_BYTES: u64 = 32 * 1024 * 1024;
+const HOST_POOL_PER_SHAPE: usize = 1024;
+
 /// The recorder: sole owner of the refounded renderer's
 /// Vulkan objects. See the module note for lifetimes.
 pub struct Recorder {
@@ -581,8 +596,13 @@ pub struct Recorder {
     /// of allocating a pair a pass a chain.
     guest_pair_pool: Vec<(vk::CommandBuffer, vk::CommandBuffer)>,
     /// Retired guest host buffers awaiting a scene of
-    /// the same exact shape, capped by count and bytes.
-    host_pool: Vec<HostBuffer>,
+    /// the same exact shape, bucketed by that shape and
+    /// capped by count and bytes per size class.
+    host_pool: HashMap<(u64, u32), Vec<HostBuffer>>,
+    host_pool_held: usize,
+    host_pool_small_bytes: u64,
+    host_pool_large_held: usize,
+    host_pool_large_bytes: u64,
     host_pool_created: u64,
     host_pool_reused: u64,
     scenes_executed: u64,
@@ -1086,7 +1106,11 @@ impl Recorder {
             guest_chain_open: false,
             guest_submissions: 0,
             guest_pair_pool: Vec::new(),
-            host_pool: Vec::new(),
+            host_pool: HashMap::new(),
+            host_pool_held: 0,
+            host_pool_small_bytes: 0,
+            host_pool_large_held: 0,
+            host_pool_large_bytes: 0,
             host_pool_created: 0,
             host_pool_reused: 0,
             scenes_executed: 0,
@@ -1381,13 +1405,27 @@ impl Recorder {
         size: u64,
         usage: vk::BufferUsageFlags,
     ) -> Result<HostBuffer, RecorderError> {
-        if let Some(at) = self
+        let pooled = self
             .host_pool
-            .iter()
-            .position(|held| held.size == size && held.usage == usage)
+            .get_mut(&(size, usage.as_raw()))
+            .and_then(Vec::pop);
+        if self
+            .host_pool
+            .get(&(size, usage.as_raw()))
+            .is_some_and(Vec::is_empty)
         {
+            self.host_pool.remove(&(size, usage.as_raw()));
+        }
+        if let Some(held) = pooled {
+            self.host_pool_held -= 1;
+            if size > HOST_POOL_SMALL_MAX_BYTES {
+                self.host_pool_large_held -= 1;
+                self.host_pool_large_bytes -= size;
+            } else {
+                self.host_pool_small_bytes -= size;
+            }
             self.host_pool_reused += 1;
-            return Ok(self.host_pool.swap_remove(at));
+            return Ok(held);
         }
         let (buffer, memory) = self.host_buffer(size, usage)?;
         self.host_pool_created += 1;
@@ -1404,9 +1442,41 @@ impl Recorder {
     /// Only past the fence that last named it: a pooled
     /// buffer's next scene overwrites it whole.
     pub(super) fn release_host_buffer(&mut self, held: HostBuffer) {
-        let bytes: u64 = self.host_pool.iter().map(|held| held.size).sum();
-        if self.host_pool.len() < 64 && bytes.saturating_add(held.size) <= 16 * 1024 * 1024 {
-            self.host_pool.push(held);
+        let large = held.size > HOST_POOL_SMALL_MAX_BYTES;
+        let (class_held, class_bytes, max_buffers, max_bytes) = if large {
+            (
+                self.host_pool_large_held,
+                self.host_pool_large_bytes,
+                HOST_POOL_LARGE_BUFFERS,
+                HOST_POOL_LARGE_BYTES,
+            )
+        } else {
+            (
+                self.host_pool_held - self.host_pool_large_held,
+                self.host_pool_small_bytes,
+                HOST_POOL_SMALL_BUFFERS,
+                HOST_POOL_SMALL_BYTES,
+            )
+        };
+        let shape_held = self
+            .host_pool
+            .get(&(held.size, held.usage.as_raw()))
+            .map_or(0, Vec::len);
+        if shape_held < HOST_POOL_PER_SHAPE
+            && class_held < max_buffers
+            && class_bytes.saturating_add(held.size) <= max_bytes
+        {
+            if large {
+                self.host_pool_large_held += 1;
+                self.host_pool_large_bytes += held.size;
+            } else {
+                self.host_pool_small_bytes += held.size;
+            }
+            self.host_pool_held += 1;
+            self.host_pool
+                .entry((held.size, held.usage.as_raw()))
+                .or_default()
+                .push(held);
         } else {
             unsafe {
                 self.device.destroy_buffer(held.buffer, None);
@@ -1419,7 +1489,7 @@ impl Recorder {
     /// the summary line.
     pub(super) fn guest_host_pool_summary(&self) -> (usize, u64, u64) {
         (
-            self.host_pool.len(),
+            self.host_pool_held,
             self.host_pool_created,
             self.host_pool_reused,
         )
@@ -2039,7 +2109,7 @@ impl Drop for Recorder {
             self.destroy_present_resolved();
             self.destroy_present_quad();
             self.destroy_guest_surfaces();
-            for held in self.host_pool.drain(..) {
+            for held in self.host_pool.drain().flat_map(|(_, held)| held) {
                 self.device.destroy_buffer(held.buffer, None);
                 self.device.free_memory(held.memory, None);
             }

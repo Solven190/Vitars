@@ -640,6 +640,16 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    segment 45-54ms of it and host buffers \
                    created 16256 against 640 reused over \
                    eleven chains naming the next host cost; \
+                   the pool cap behind that - 64 buffers \
+                   whole, however many a chain held live - \
+                   now buckets by exact shape under size- \
+                   class caps, small uniform, window and \
+                   geometry buffers apart from large staging \
+                   and readback, the same eleven chains \
+                   creating 1536 against 15360 reused and \
+                   the steady chain allocating none twice, \
+                   totals still at parity whole on lavapipe \
+                   raster; \
                    the small six-pass shape re-measured \
                    release stands refounded 1.29-1.92ms \
                    against proven 1.03-1.43ms a chain, \

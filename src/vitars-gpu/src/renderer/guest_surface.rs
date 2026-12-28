@@ -29,7 +29,7 @@ use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
 use super::guest_pass::GuestScenePlan;
 use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline, PatchPipeline};
 use super::super::facts::{EarlierColourSurface, ResourceState, RetainedDepthSurface};
-use super::{Recorder, RecorderError, colour_format};
+use super::{HostBuffer, Recorder, RecorderError, colour_format};
 
 /// The retained store as fact extraction reads it at
 /// its entry, stated whole from the surfaces standing
@@ -234,7 +234,7 @@ pub(super) struct GuestAttachments {
     /// the caller named its bytes; `None` where the
     /// picture stays in its retained image alone, so
     /// no buffer, copy or map stands behind it.
-    pub(super) readback: Option<(vk::Buffer, vk::DeviceMemory)>,
+    pub(super) readback: Option<HostBuffer>,
     /// The depth planes this scene owes guest memory,
     /// prepared whole where the device spells them
     /// exact; `None` where none was named or the device
@@ -1427,7 +1427,7 @@ impl Recorder {
             };
 
             let readback = if readback && picture.0.is_some() {
-                Some(self.host_buffer(
+                Some(self.take_host_buffer(
                     u64::from(picture.1) * u64::from(picture.2) * plan.colour_kind.bytes(),
                     vk::BufferUsageFlags::TRANSFER_DST,
                 )?)
@@ -1523,10 +1523,9 @@ impl Recorder {
             if let Some(pool) = attachments.pool {
                 self.device.destroy_descriptor_pool(pool, None);
             }
-            if let Some((readback, readback_memory)) = attachments.readback {
-                self.device.destroy_buffer(readback, None);
-                self.device.free_memory(readback_memory, None);
-            }
+        }
+        if let Some(readback) = attachments.readback {
+            self.release_host_buffer(readback);
         }
         for image in attachments.transient {
             self.recycle_guest_image(image);

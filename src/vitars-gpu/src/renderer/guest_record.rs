@@ -3257,7 +3257,7 @@ impl Recorder {
         plan: &GuestScenePlan,
         attachments: &GuestAttachments,
     ) -> Result<Vec<u8>, RecorderError> {
-        let Some((_, readback_memory)) = attachments.readback else {
+        let Some(readback) = &attachments.readback else {
             return Ok(Vec::new());
         };
         let size = (u64::from(attachments.picture_width)
@@ -3265,13 +3265,13 @@ impl Recorder {
             * plan.colour_kind.bytes()) as usize;
         let mut pixels = unsafe {
             let mapped = self.device.map_memory(
-                readback_memory,
+                readback.memory,
                 0,
                 size as u64,
                 vk::MemoryMapFlags::empty(),
             )?;
             let pixels = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
-            self.device.unmap_memory(readback_memory);
+            self.device.unmap_memory(readback.memory);
             pixels
         };
         if plan.alpha_fix {
@@ -5526,15 +5526,15 @@ impl Recorder {
                         .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
                     );
                 }
-                if let (Some(picture_image), Some((readback, _))) = (
+                if let (Some(picture_image), Some(readback)) = (
                     attachments.resolved_image.or(attachments.picture_image),
-                    attachments.readback,
+                    &attachments.readback,
                 ) {
                     self.device.cmd_copy_image_to_buffer(
                         self.render,
                         picture_image,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        readback,
+                        readback.buffer,
                         &[vk::BufferImageCopy::default()
                             .image_subresource(vk::ImageSubresourceLayers {
                                 aspect_mask: vk::ImageAspectFlags::COLOR,

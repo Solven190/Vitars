@@ -1846,6 +1846,54 @@ fn the_summary_names_refused_chains_by_reason_with_counts() {
     );
 }
 
+/// A steady chain allocates no host buffer twice: the
+/// second run of the same many-draw chain reuses every
+/// uniform, window and geometry buffer the first created,
+/// pixel for pixel, instead of recreating all but a
+/// pool-cap handful a chain.
+#[test]
+fn a_steady_chain_reuses_every_host_buffer_it_created() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let draws = (0..64)
+        .map(|_| eligible(draw([1.0, 0.0, 0.0, 1.0])))
+        .collect::<Vec<_>>();
+    let chain = vec![at_addr(scene(draws), 0x4000)];
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let first = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("first chain");
+    let after_first = guest.summary();
+    let second = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("second chain");
+    let after_second = guest.summary();
+    assert_eq!(first[0].rgba, second[0].rgba, "steady chain pixels");
+    let created_first = count(&after_first, "host_created=");
+    assert!(
+        created_first > 64,
+        "many-draw chain creates past the old pool cap: {after_first}"
+    );
+    assert_eq!(
+        count(&after_second, "host_created="),
+        created_first,
+        "second chain creates no host buffer: {after_second}"
+    );
+    assert_eq!(
+        count(&after_second, "host_reused=") - count(&after_first, "host_reused="),
+        created_first,
+        "second chain reuses every created buffer: {after_second}"
+    );
+}
+
 /// Heavy speed shape, run explicitly. Synthetic
 /// lavapipe workload at the Vita panel extent: the
 /// six-pass chain - solid, blended compose, retained
