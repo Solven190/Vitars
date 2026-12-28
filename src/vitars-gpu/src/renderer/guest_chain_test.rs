@@ -2225,6 +2225,120 @@ fn the_pipeline_cache_evicts_its_coldest_quarter_whole() {
     assert_eq!(pixels.as_slice(), &*proven[0].rgba, "single scene pixels");
 }
 
+/// Descriptor sets stand pooled whole: a steady
+/// chain creates no descriptor pool, allocates its
+/// draw sets in one call a pass and writes them in
+/// one update a pass, however many draws the pass
+/// carries, pixel-exact against the proven chain,
+/// where every pass created and destroyed its pool
+/// and every draw allocated and updated alone.
+#[test]
+fn descriptor_pools_and_draw_sets_stand_pooled_whole() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    let tex =
+        &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x4000;
+    tex.width = 8;
+    tex.height = 4;
+    tex.row_bytes = 32;
+    tex.base_format = 0x0c;
+    tex.guest_bytes_unwritten = true;
+    tex.rgba = Texels::ready(vec![0u8; 8 * 4 * 4]);
+    let chain = vec![
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+        at_addr(scene((0..32).map(|_| sample.clone()).collect()), 0x8000),
+    ];
+    guest.execute_chain(&chain, clear, 16).expect("first chain");
+    let targets = guest.execute_chain(&chain, clear, 16).expect("second chain");
+    let steady = guest.summary();
+    let targets_again = guest.execute_chain(&chain, clear, 16).expect("third chain");
+    let summary = guest.summary();
+    assert_eq!(targets[1].rgba, targets_again[1].rgba, "steady pixels");
+    assert_eq!(
+        count(&summary, "desc_pools_created="),
+        count(&steady, "desc_pools_created="),
+        "steady chain creates no descriptor pool: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_pools_reused=") - count(&steady, "desc_pools_reused="),
+        2,
+        "both pass pools stand reused: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_set_allocs=") - count(&steady, "desc_set_allocs="),
+        2,
+        "one draw-set allocation a pass, not a draw: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_set_updates=") - count(&steady, "desc_set_updates="),
+        2,
+        "one draw-set update a pass, not a draw: {summary}"
+    );
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    assert_same_targets(&targets_again, &proven, "pooled descriptor sets");
+}
+
+/// Descriptor-pool speed shape, run explicitly. Four
+/// passes of 64 textured draws each sampling one plain
+/// texture, through both renderers whole: pool
+/// creation, per-draw set allocation and per-draw
+/// updates against the pooled whole. Host software
+/// Vulkan only.
+#[test]
+#[ignore = "bench: run with --ignored"]
+fn bench_guest_descriptor_sets_against_proven() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let sample = eligible(textured_draw(2, 0.25, 0.75));
+    let chain = (0..4)
+        .map(|pass| {
+            at_addr(
+                scene((0..64).map(|_| sample.clone()).collect()),
+                0x4000 + pass * 0x4000,
+            )
+        })
+        .collect::<Vec<_>>();
+    let rounds = 20;
+    guest.execute_chain(&chain, clear, 16).expect("warmup");
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest.execute_chain(&chain, clear, 16).expect("bench guest");
+    }
+    let guest_elapsed = start.elapsed();
+    let mut renderer = GxmSceneRenderer::new(&device);
+    drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    }
+    let proven_elapsed = start.elapsed();
+    eprintln!(
+        "guest descriptor sets x{rounds} (lavapipe only, 4 passes, \
+         256 draws): refounded {:?} ({:?}/chain), proven {:?} \
+         ({:?}/chain); {}",
+        guest_elapsed,
+        guest_elapsed / rounds,
+        proven_elapsed,
+        proven_elapsed / rounds,
+        guest.summary()
+    );
+}
+
 /// Pipeline-cache speed shape, run explicitly. Two
 /// 300-variant working sets alternate past the soft
 /// cap: a whole clear rebuilds every pipeline a

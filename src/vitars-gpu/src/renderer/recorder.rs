@@ -632,6 +632,15 @@ pub struct Recorder {
     /// returned, reused by later chain passes instead
     /// of allocating a pair a pass a chain.
     guest_pair_pool: Vec<(vk::CommandBuffer, vk::CommandBuffer)>,
+    /// Descriptor pools finished passes returned reset,
+    /// held at their exact shape for a later pass
+    /// spelling it whole, with the pool and draw-set
+    /// call counts the summary names.
+    guest_desc_pools: Vec<guest_record::GuestDescriptorPool>,
+    guest_desc_pools_created: u64,
+    guest_desc_pools_reused: u64,
+    guest_desc_set_allocs: u64,
+    guest_desc_set_updates: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1162,6 +1171,11 @@ impl Recorder {
             guest_chain_open: false,
             guest_submissions: 0,
             guest_pair_pool: Vec::new(),
+            guest_desc_pools: Vec::new(),
+            guest_desc_pools_created: 0,
+            guest_desc_pools_reused: 0,
+            guest_desc_set_allocs: 0,
+            guest_desc_set_updates: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,
@@ -2165,6 +2179,9 @@ impl Drop for Recorder {
             self.destroy_present_resolved();
             self.destroy_present_quad();
             self.destroy_guest_surfaces();
+            for held in self.guest_desc_pools.drain(..) {
+                held.destroy(&self.device);
+            }
             for held in self.host_pool.drain().flat_map(|(_, held)| held) {
                 self.device.destroy_buffer(held.buffer, None);
                 self.device.free_memory(held.memory, None);

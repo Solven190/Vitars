@@ -610,6 +610,119 @@ struct GuestByteGroup {
     draw: PatchDraw,
 }
 
+/// One pass's descriptor pool whole, with the shape
+/// it was created at: a finished pass returns it reset
+/// to the recorder's held pools, and a later pass
+/// spelling the identical shape takes it again instead
+/// of creating and destroying a pool a pass a chain,
+/// as the proven pooled resources hold their sets.
+pub(super) struct GuestDescriptorPool {
+    pool: vk::DescriptorPool,
+    max_sets: u32,
+    sizes: Vec<(i32, u32)>,
+}
+
+impl GuestDescriptorPool {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        unsafe {
+            device.destroy_descriptor_pool(self.pool, None);
+        }
+    }
+}
+
+/// Descriptor pools held reset between passes, past
+/// which a returned pool destroys whole.
+const GUEST_DESCRIPTOR_POOL_CAP: usize = 16;
+
+/// One pass's draw descriptor writes gathered whole:
+/// the infos stand owned beside the write specs
+/// naming them by place, and one update call spells
+/// every draw's sets before recording, as the proven
+/// scene writes its sets in one call, where every
+/// draw updated its own sets alone.
+#[derive(Default)]
+struct GuestDescriptorWrites {
+    buffers: Vec<vk::DescriptorBufferInfo>,
+    images: Vec<vk::DescriptorImageInfo>,
+    specs: Vec<GuestDescriptorWrite>,
+}
+
+struct GuestDescriptorWrite {
+    set: vk::DescriptorSet,
+    binding: u32,
+    ty: vk::DescriptorType,
+    info: GuestDescriptorInfo,
+}
+
+enum GuestDescriptorInfo {
+    Buffer(usize),
+    Image(usize),
+}
+
+impl GuestDescriptorWrites {
+    fn buffer(
+        &mut self,
+        set: vk::DescriptorSet,
+        binding: u32,
+        ty: vk::DescriptorType,
+        info: vk::DescriptorBufferInfo,
+    ) {
+        self.specs.push(GuestDescriptorWrite {
+            set,
+            binding,
+            ty,
+            info: GuestDescriptorInfo::Buffer(self.buffers.len()),
+        });
+        self.buffers.push(info);
+    }
+
+    fn image(
+        &mut self,
+        set: vk::DescriptorSet,
+        binding: u32,
+        ty: vk::DescriptorType,
+        info: vk::DescriptorImageInfo,
+    ) {
+        self.specs.push(GuestDescriptorWrite {
+            set,
+            binding,
+            ty,
+            info: GuestDescriptorInfo::Image(self.images.len()),
+        });
+        self.images.push(info);
+    }
+
+    /// Spell every gathered write and update the sets
+    /// in one call; answers whether a call stood.
+    fn flush(&self, device: &ash::Device) -> bool {
+        if self.specs.is_empty() {
+            return false;
+        }
+        let writes: Vec<vk::WriteDescriptorSet> = self
+            .specs
+            .iter()
+            .map(|spec| {
+                let write = vk::WriteDescriptorSet::default()
+                    .dst_set(spec.set)
+                    .dst_binding(spec.binding)
+                    .descriptor_type(spec.ty);
+                match spec.info {
+                    GuestDescriptorInfo::Buffer(at) => {
+                        write.buffer_info(std::slice::from_ref(&self.buffers[at]))
+                    }
+                    GuestDescriptorInfo::Image(at) => {
+                        write.image_info(std::slice::from_ref(&self.images[at]))
+                    }
+                }
+            })
+            .collect();
+        unsafe {
+            device.update_descriptor_sets(&writes, &[]);
+        }
+        true
+    }
+}
+
 /// One guest submission standing whole and not yet
 /// finished: every pass it carried, with its plan,
 /// attachments and per-draw objects, stands until the
@@ -627,7 +740,7 @@ struct GuestPassFlight {
     attachments: GuestAttachments,
     objects: Vec<GuestObjects>,
     seed_patch: Option<GuestBytePatch>,
-    pool: vk::DescriptorPool,
+    pool: GuestDescriptorPool,
     /// This pass's own command pair where a chain
     /// recorded it beside its sibling passes; `None`
     /// where the recorder's standing pair recorded a
@@ -719,6 +832,75 @@ impl Recorder {
         }
         self.guest_pipelines = kept;
         self.guest_pipeline_evicted += evict as u64;
+    }
+
+    /// Descriptor pool and draw-set counts whole, for
+    /// the summary line: pools held, created and
+    /// reused, and the draw-set allocation and update
+    /// calls a pass stands at.
+    pub(crate) fn guest_descriptor_summary(&self) -> (usize, u64, u64, u64, u64) {
+        (
+            self.guest_desc_pools.len(),
+            self.guest_desc_pools_created,
+            self.guest_desc_pools_reused,
+            self.guest_desc_set_allocs,
+            self.guest_desc_set_updates,
+        )
+    }
+
+    /// The descriptor pool a pass of this exact shape
+    /// stands on: a held pool spelling it whole,
+    /// reset at its return, or a fresh one created at
+    /// that shape.
+    fn take_guest_descriptor_pool(
+        &mut self,
+        max_sets: u32,
+        pool_sizes: &[vk::DescriptorPoolSize],
+    ) -> Result<GuestDescriptorPool, RecorderError> {
+        let sizes: Vec<(i32, u32)> = pool_sizes
+            .iter()
+            .map(|size| (size.ty.as_raw(), size.descriptor_count))
+            .collect();
+        if let Some(at) = self
+            .guest_desc_pools
+            .iter()
+            .position(|held| held.max_sets == max_sets && held.sizes == sizes)
+        {
+            self.guest_desc_pools_reused += 1;
+            return Ok(self.guest_desc_pools.swap_remove(at));
+        }
+        let pool = unsafe {
+            self.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(max_sets)
+                    .pool_sizes(pool_sizes),
+                None,
+            )
+        }?;
+        self.guest_desc_pools_created += 1;
+        Ok(GuestDescriptorPool {
+            pool,
+            max_sets,
+            sizes,
+        })
+    }
+
+    /// Return a finished pass's pool reset to the held
+    /// pools, where it stands under the cap; past it,
+    /// or where the reset fails, the pool destroys
+    /// whole. The caller proved nothing submitted
+    /// still names its sets, as `destroy_guest_passes`
+    /// spells.
+    fn return_guest_descriptor_pool(&mut self, held: GuestDescriptorPool) {
+        let reset = unsafe {
+            self.device
+                .reset_descriptor_pool(held.pool, vk::DescriptorPoolResetFlags::empty())
+        };
+        if reset.is_ok() && self.guest_desc_pools.len() < GUEST_DESCRIPTOR_POOL_CAP {
+            self.guest_desc_pools.push(held);
+        } else {
+            held.destroy(&self.device);
+        }
     }
 
     /// Pipeline cache standing for the summary line:
@@ -3833,28 +4015,26 @@ impl Recorder {
                 descriptor_count: draws.max(1),
             });
         }
-        let pool = unsafe {
-            self.device.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets((draws * 4 + conversions).max(1))
-                    .pool_sizes(&pool_sizes),
-                None,
-            )
-        };
-        let pool = match pool {
+        // The pool stands held between passes at its
+        // exact shape: a steady chain takes the pools
+        // its finished passes returned reset instead of
+        // creating and destroying one a pass.
+        let pool = match self
+            .take_guest_descriptor_pool((draws * 4 + conversions).max(1), &pool_sizes)
+        {
             Ok(pool) => pool,
             Err(why) => {
                 servings.clear();
                 self.fail_guest_surfaces(&plan);
                 self.destroy_guest_attachments(attachments);
-                return Err(why.into());
+                return Err(why);
             }
         };
 
         let mut seed_patch: Option<GuestBytePatch> = None;
         let mut objects: Vec<GuestObjects> = Vec::new();
         let mut built = match self.build_byte_patch(
-            pool,
+            pool.pool,
             &plan.seed_bytes,
             plan.seed_word_width(),
             plan.colour_key.height,
@@ -3873,6 +4053,50 @@ impl Recorder {
             }
             Err(why) => Err(why),
         };
+        // Every draw's pipeline stands before its sets:
+        // the pass allocates all its draw sets in one
+        // call in draw order and gathers their writes
+        // whole for one update, as the proven scene
+        // allocates and writes its sets, where every
+        // draw allocated four sets and updated its own
+        // alone.
+        let mut pipelines: Vec<usize> = Vec::with_capacity(plan.draws.len());
+        let mut layouts: Vec<vk::DescriptorSetLayout> =
+            Vec::with_capacity(plan.draws.len() * 4);
+        if built.is_ok() {
+            for draw in &plan.draws {
+                match self.guest_pipeline(&plan, pass, draw) {
+                    Ok(pipeline) => {
+                        layouts.extend_from_slice(&self.guest_pipelines[pipeline].set_layouts);
+                        pipelines.push(pipeline);
+                    }
+                    Err(why) => {
+                        built = Err(why);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut draw_sets: Vec<[vk::DescriptorSet; 4]> = Vec::new();
+        if built.is_ok() && !layouts.is_empty() {
+            let allocated = unsafe {
+                self.device.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(pool.pool)
+                        .set_layouts(&layouts),
+                )
+            };
+            match allocated {
+                Ok(sets) => {
+                    self.guest_desc_set_allocs += 1;
+                    draw_sets = sets
+                        .chunks_exact(4)
+                        .map(|sets| [sets[0], sets[1], sets[2], sets[3]])
+                        .collect();
+                }
+                Err(why) => built = Err(why.into()),
+            }
+        }
         // One retained serving a chain: the same window,
         // conversion or plane plan named by many draws,
         // in this pass or a later one whose sources no
@@ -3881,17 +4105,29 @@ impl Recorder {
         // and every later draw binds that image, where
         // each draw, and then each pass, rebuilt the
         // whole serving before.
-        for draw in &plan.draws {
-            if built.is_err() {
-                break;
-            }
-            match self.guest_objects(pool, &plan, pass, &attachments, draw, servings) {
-                Ok(built_draw) => objects.push(built_draw),
-                Err(why) => {
-                    built = Err(why);
-                    break;
+        let mut writes = GuestDescriptorWrites::default();
+        if built.is_ok() {
+            for ((draw, pipeline), sets) in plan.draws.iter().zip(pipelines).zip(draw_sets) {
+                match self.guest_objects(
+                    pool.pool,
+                    &plan,
+                    &attachments,
+                    draw,
+                    servings,
+                    pipeline,
+                    sets,
+                    &mut writes,
+                ) {
+                    Ok(built_draw) => objects.push(built_draw),
+                    Err(why) => {
+                        built = Err(why);
+                        break;
+                    }
                 }
             }
+        }
+        if built.is_ok() && writes.flush(&self.device) {
+            self.guest_desc_set_updates += 1;
         }
         let outcome = built.and_then(|()| {
             // Recording names the standing pair whole;
@@ -3919,9 +4155,7 @@ impl Recorder {
             if let Some(seed_patch) = seed_patch {
                 self.destroy_byte_patch(seed_patch);
             }
-            unsafe {
-                self.device.destroy_descriptor_pool(pool, None);
-            }
+            self.return_guest_descriptor_pool(pool);
             self.destroy_guest_attachments(attachments);
             if buffers.is_none() {
                 self.reset_guest_pair();
@@ -4021,9 +4255,7 @@ impl Recorder {
             if let Some(seed_patch) = pass.seed_patch {
                 self.destroy_byte_patch(seed_patch);
             }
-            unsafe {
-                self.device.destroy_descriptor_pool(pass.pool, None);
-            }
+            self.return_guest_descriptor_pool(pass.pool);
             self.destroy_guest_attachments(pass.attachments);
             if let Some(pair) = pass.buffers {
                 self.free_guest_pair(pair);
@@ -4237,26 +4469,21 @@ impl Recorder {
         Ok(pixels)
     }
 
+    /// One draw's objects whole on the sets the pass
+    /// allocated for it, its descriptor writes gathered
+    /// into the pass's one update.
+    #[allow(clippy::too_many_arguments)]
     fn guest_objects(
         &mut self,
         pool: vk::DescriptorPool,
         plan: &GuestScenePlan,
-        pass: vk::RenderPass,
         attachments: &GuestAttachments,
         draw: &GuestDrawPlan,
         servings: &mut Vec<GuestServing>,
+        pipeline: usize,
+        sets: [vk::DescriptorSet; 4],
+        writes: &mut GuestDescriptorWrites,
     ) -> Result<GuestObjects, RecorderError> {
-        let pipeline = self.guest_pipeline(plan, pass, draw)?;
-        let set_layouts = self.guest_pipelines[pipeline].set_layouts;
-        let sets: [vk::DescriptorSet; 4] = unsafe {
-            self.device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(pool)
-                    .set_layouts(&set_layouts),
-            )
-        }?
-        .try_into()
-        .expect("four sets");
         let mut buffers = Vec::new();
         for (set, bytes) in [
             (sets[0], draw.vert_sa.as_slice()),
@@ -4269,21 +4496,12 @@ impl Recorder {
             let held =
                 self.take_host_buffer(bytes.len() as u64, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
             self.write_host(held.memory, bytes)?;
-            let info = [vk::DescriptorBufferInfo::default()
+            let info = vk::DescriptorBufferInfo::default()
                 .buffer(held.buffer)
                 .offset(0)
-                .range(bytes.len() as u64)];
+                .range(bytes.len() as u64);
             buffers.push(held);
-            unsafe {
-                self.device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                        .buffer_info(&info)],
-                    &[],
-                );
-            }
+            writes.buffer(set, 0, vk::DescriptorType::UNIFORM_BUFFER, info);
         }
         // The memory window beside each SA bank, at
         // binding 1, in the kind the window judgement
@@ -4314,20 +4532,11 @@ impl Recorder {
             self.write_host(held.memory, &block.bytes)?;
             buffers.push(held);
             window_buffers[stage] = Some(buffer);
-            let info = [vk::DescriptorBufferInfo::default()
+            let info = vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(0)
-                .range(block.bytes.len() as u64)];
-            unsafe {
-                self.device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(1)
-                        .descriptor_type(kind)
-                        .buffer_info(&info)],
-                    &[],
-                );
-            }
+                .range(block.bytes.len() as u64);
+            writes.buffer(set, 1, kind, info);
         }
         if draw.needs_dest {
             // The destination as the plan serves it: in
@@ -4353,19 +4562,10 @@ impl Recorder {
                     vk::DescriptorType::SAMPLED_IMAGE,
                 )
             };
-            let image_info = [vk::DescriptorImageInfo::default()
+            let image_info = vk::DescriptorImageInfo::default()
                 .image_view(view)
-                .image_layout(layout)];
-            unsafe {
-                self.device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(sets[3])
-                        .dst_binding(1)
-                        .descriptor_type(kind)
-                        .image_info(&image_info)],
-                    &[],
-                );
-            }
+                .image_layout(layout);
+            writes.image(sets[3], 1, kind, image_info);
         }
         // Geometry: packed vertices then indices in one host
         // buffer; the index offset is the vertex byte count,
@@ -4471,27 +4671,22 @@ impl Recorder {
                     return Err(why);
                 }
             };
-            let image_info = [vk::DescriptorImageInfo::default()
+            let image_info = vk::DescriptorImageInfo::default()
                 .image_view(objects.view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let sampler_info = [vk::DescriptorImageInfo::default().sampler(objects.sampler)];
-            unsafe {
-                self.device.update_descriptor_sets(
-                    &[
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(sets[2])
-                            .dst_binding(pair * 2)
-                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                            .image_info(&image_info),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(sets[2])
-                            .dst_binding(pair * 2 + 1)
-                            .descriptor_type(vk::DescriptorType::SAMPLER)
-                            .image_info(&sampler_info),
-                    ],
-                    &[],
-                );
-            }
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            let sampler_info = vk::DescriptorImageInfo::default().sampler(objects.sampler);
+            writes.image(
+                sets[2],
+                pair * 2,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                image_info,
+            );
+            writes.image(
+                sets[2],
+                pair * 2 + 1,
+                vk::DescriptorType::SAMPLER,
+                sampler_info,
+            );
             if let Some(key) = normalized {
                 self.guest_texture_servings += 1;
                 let serving = self.guest_serving(key, objects.view);

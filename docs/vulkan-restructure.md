@@ -4257,3 +4257,51 @@ Dynarmic pin and Boost setup. Organisation: no new
 file, no file deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate: 0 pass, 8 partial, 2 blocked.
+
+Descriptor pools and draw sets now stand pooled
+whole. Every pass created and destroyed its own
+descriptor pool, every draw allocated its four sets
+alone and updated them in its own calls, where the
+proven pooled resources hold their pool and sets
+across scenes and write a scene's sets in one call.
+A finished pass now returns its pool reset to the
+recorder's held pools at its exact shape - max sets
+and every pool size whole, capped at sixteen held,
+past which a returned pool destroys - and a later
+pass spelling that shape takes it again, the return
+standing only where the finish fence, the idle or
+the unsubmitted abort already proved nothing
+submitted names its sets. The pass stands every
+draw's pipeline first, allocates all its draw sets
+in one call in draw order, gathers every draw's
+descriptor writes whole beside their owned infos
+and updates them in one call before recording; the
+auxiliary conversion and patch sets keep their own
+allocation inside the same pool whole. The summary
+counts desc_pools_held, desc_pools_created,
+desc_pools_reused, desc_set_allocs and
+desc_set_updates. Fail-before: no count stood and a
+steady chain created two pools, allocated 33 draw
+sets and updated each draw alone. After: the steady
+chain creates no pool, reuses both pass pools, and
+stands at one allocation and one update a pass,
+pixels exact against the proven chain on lavapipe.
+Bench, lavapipe only: four passes of 64 textured
+draws sampling one plain texture stood 67.4 ms a
+chain before and 70.7-72.7 across runs after, the
+proven chain 4.7-4.9 across the same runs;
+descriptor calls are cheap on the host driver, so
+the count is the proof - per chain 256 allocations
+and about a thousand updates fell to four and four,
+and four pool creations and destructions to none
+steady - and the phone decides the felt gain. The
+remaining gap is per-draw planning and recording
+the proven dedup does not pay, not descriptor
+calls. Full vitars-gpu suite 910 passed, 92
+ignored, baseline 909 and 91; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and
+Boost setup. Organisation: no new file, no file
+deleted; the old tree and wgpu deletion stay gated
+on phone proof, Dynarmic untouched. Swap gate: 0
+pass, 8 partial, 2 blocked.
