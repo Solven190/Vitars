@@ -1425,6 +1425,10 @@ impl GuestRecorder {
             desc_pools_reused,
             desc_set_allocs,
             desc_set_updates,
+            desc_set_bundles_held,
+            desc_sets_retained,
+            desc_sets_reused,
+            desc_sets_allocated,
         ) = self.recorder.guest_descriptor_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
@@ -1439,7 +1443,8 @@ impl GuestRecorder {
              modules={} module_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
-             dual_hits={} dual_misses={} frames_held={} \
+             desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
+             desc_sets_allocated={} dual_hits={} dual_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -1497,6 +1502,10 @@ impl GuestRecorder {
             desc_pools_reused,
             desc_set_allocs,
             desc_set_updates,
+            desc_set_bundles_held,
+            desc_sets_retained,
+            desc_sets_reused,
+            desc_sets_allocated,
             dual_hits,
             dual_misses,
             self.frames.held(),

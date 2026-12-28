@@ -610,12 +610,13 @@ struct GuestByteGroup {
     draw: PatchDraw,
 }
 
-/// One pass's descriptor pool whole, with the shape
-/// it was created at: a finished pass returns it reset
-/// to the recorder's held pools, and a later pass
-/// spelling the identical shape takes it again instead
-/// of creating and destroying a pool a pass a chain,
-/// as the proven pooled resources hold their sets.
+/// One pass's auxiliary descriptor pool whole, with
+/// the shape it was created at: a finished pass
+/// returns it reset to the recorder's held pools, and
+/// a later pass spelling the identical shape takes it
+/// again instead of creating and destroying a pool a
+/// pass a chain. The draw sets stand apart in their
+/// retained bundle, never reset.
 pub(super) struct GuestDescriptorPool {
     pool: vk::DescriptorPool,
     max_sets: u32,
@@ -633,6 +634,40 @@ impl GuestDescriptorPool {
 /// Descriptor pools held reset between passes, past
 /// which a returned pool destroys whole.
 const GUEST_DESCRIPTOR_POOL_CAP: usize = 16;
+
+/// One pass's draw descriptor sets whole, in their
+/// own pool, held between passes at the exact layout
+/// sequence they were allocated for: a later pass
+/// spelling that sequence binds these again instead
+/// of allocating its sets whole, as the proven pooled
+/// resources hold their sets across scenes. Their
+/// contents rewrite whole in the pass's one update
+/// before recording, every binding the layouts spell,
+/// so nothing a previous pass named is read through
+/// them. A bundle stands with its pass until the
+/// finish fence, the idle or the unsubmitted abort
+/// proves nothing submitted names it, so passes
+/// recorded beside each other in one chain each take
+/// their own bundle and never rewrite a sibling's.
+pub(super) struct GuestDescriptorSets {
+    pool: vk::DescriptorPool,
+    layouts: Vec<vk::DescriptorSetLayout>,
+    sets: Vec<[vk::DescriptorSet; 4]>,
+}
+
+impl GuestDescriptorSets {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        unsafe {
+            device.destroy_descriptor_pool(self.pool, None);
+        }
+    }
+}
+
+/// Draw-set bundles held between passes, and the
+/// sets they hold whole, past which the oldest held
+/// bundle destroys at a return.
+const GUEST_DESCRIPTOR_SET_BUNDLE_CAP: usize = 16;
+const GUEST_DESCRIPTOR_SET_CAP: usize = 16384;
 
 /// One pass's draw descriptor writes gathered whole:
 /// the infos stand owned beside the write specs
@@ -741,6 +776,10 @@ struct GuestPassFlight {
     objects: Vec<GuestObjects>,
     seed_patch: Option<GuestBytePatch>,
     pool: GuestDescriptorPool,
+    /// This pass's draw sets whole, held for a later
+    /// pass of the same layout sequence once this
+    /// pass finishes; `None` where it drew nothing.
+    sets: Option<GuestDescriptorSets>,
     /// This pass's own command pair where a chain
     /// recorded it beside its sibling passes; `None`
     /// where the recorder's standing pair recorded a
@@ -836,15 +875,25 @@ impl Recorder {
 
     /// Descriptor pool and draw-set counts whole, for
     /// the summary line: pools held, created and
-    /// reused, and the draw-set allocation and update
-    /// calls a pass stands at.
-    pub(crate) fn guest_descriptor_summary(&self) -> (usize, u64, u64, u64, u64) {
+    /// reused, the draw-set allocation and update
+    /// calls, and the draw-set bundles and sets held,
+    /// reused and allocated whole.
+    pub(crate) fn guest_descriptor_summary(
+        &self,
+    ) -> (usize, u64, u64, u64, u64, usize, usize, u64, u64) {
         (
             self.guest_desc_pools.len(),
             self.guest_desc_pools_created,
             self.guest_desc_pools_reused,
             self.guest_desc_set_allocs,
             self.guest_desc_set_updates,
+            self.guest_desc_sets.len(),
+            self.guest_desc_sets
+                .iter()
+                .map(|held| held.layouts.len())
+                .sum(),
+            self.guest_desc_sets_reused,
+            self.guest_desc_sets_allocated,
         )
     }
 
@@ -900,6 +949,88 @@ impl Recorder {
             self.guest_desc_pools.push(held);
         } else {
             held.destroy(&self.device);
+        }
+    }
+
+    /// The draw sets a pass spelling `layouts` whole
+    /// stands on: a held bundle of that exact layout
+    /// sequence, its contents to rewrite in the pass's
+    /// one update, or a fresh bundle allocated in one
+    /// call from its own pool sized by `pool_sizes`.
+    /// A held bundle left the held list when its pass
+    /// took it and returns only at that pass's finish,
+    /// so no bundle is ever rewritten while submitted
+    /// work still names it.
+    fn take_guest_descriptor_sets(
+        &mut self,
+        layouts: Vec<vk::DescriptorSetLayout>,
+        pool_sizes: &[vk::DescriptorPoolSize],
+    ) -> Result<GuestDescriptorSets, RecorderError> {
+        if let Some(at) = self
+            .guest_desc_sets
+            .iter()
+            .rposition(|held| held.layouts == layouts)
+        {
+            self.guest_desc_sets_reused += layouts.len() as u64;
+            return Ok(self.guest_desc_sets.remove(at));
+        }
+        let pool = unsafe {
+            self.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(layouts.len() as u32)
+                    .pool_sizes(pool_sizes),
+                None,
+            )
+        }?;
+        self.guest_desc_pools_created += 1;
+        let allocated = unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&layouts),
+            )
+        };
+        let sets = match allocated {
+            Ok(sets) => sets,
+            Err(why) => {
+                unsafe {
+                    self.device.destroy_descriptor_pool(pool, None);
+                }
+                return Err(why.into());
+            }
+        };
+        self.guest_desc_set_allocs += 1;
+        self.guest_desc_sets_allocated += layouts.len() as u64;
+        Ok(GuestDescriptorSets {
+            pool,
+            layouts,
+            sets: sets
+                .chunks_exact(4)
+                .map(|sets| [sets[0], sets[1], sets[2], sets[3]])
+                .collect(),
+        })
+    }
+
+    /// Return a finished pass's draw sets to the held
+    /// bundles, newest last; past the bundle or set
+    /// cap the oldest held bundle destroys whole. The
+    /// caller proved nothing submitted still names
+    /// them, as `destroy_guest_passes` spells, and the
+    /// held bundles stand under the same proof from
+    /// their own returns, so eviction names no live
+    /// work either.
+    fn return_guest_descriptor_sets(&mut self, held: GuestDescriptorSets) {
+        self.guest_desc_sets.push(held);
+        while self.guest_desc_sets.len() > GUEST_DESCRIPTOR_SET_BUNDLE_CAP
+            || self
+                .guest_desc_sets
+                .iter()
+                .map(|held| held.layouts.len())
+                .sum::<usize>()
+                > GUEST_DESCRIPTOR_SET_CAP
+        {
+            let evicted = self.guest_desc_sets.remove(0);
+            evicted.destroy(&self.device);
         }
     }
 
@@ -3989,39 +4120,25 @@ impl Recorder {
             .map(|texture| (texture.injections.len() + texture.overlay_bytes.len()) as u32 * 2)
             .sum::<u32>()
             + seed_groups * 2;
-        let mut pool_sizes = vec![
-            vk::DescriptorPoolSize {
-                // Three SA and clip blocks, and a uniform
-                // window beside each SA bank, a draw.
-                ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: (draws * 5).max(1),
-            },
+        // The auxiliary sets alone stand in the pass
+        // pool: conversions and patches bind sampled
+        // images and storage buffers, and the pool
+        // stands held between passes at its exact shape,
+        // a steady chain taking the pools its finished
+        // passes returned reset instead of creating and
+        // destroying one a pass. The draw sets stand in
+        // their own retained bundle below, never reset.
+        let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: (draws * 2 + patch_buffers).max(1),
+                descriptor_count: patch_buffers.max(1),
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (draws * (pairs + 1) + conversion_images).max(1),
-            },
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: (draws * pairs).max(1),
+                descriptor_count: conversion_images.max(1),
             },
         ];
-        if plan.dest_input {
-            pool_sizes.push(vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::INPUT_ATTACHMENT,
-                descriptor_count: draws.max(1),
-            });
-        }
-        // The pool stands held between passes at its
-        // exact shape: a steady chain takes the pools
-        // its finished passes returned reset instead of
-        // creating and destroying one a pass.
-        let pool = match self
-            .take_guest_descriptor_pool((draws * 4 + conversions).max(1), &pool_sizes)
-        {
+        let pool = match self.take_guest_descriptor_pool(conversions.max(1), &pool_sizes) {
             Ok(pool) => pool,
             Err(why) => {
                 servings.clear();
@@ -4054,12 +4171,13 @@ impl Recorder {
             Err(why) => Err(why),
         };
         // Every draw's pipeline stands before its sets:
-        // the pass allocates all its draw sets in one
-        // call in draw order and gathers their writes
-        // whole for one update, as the proven scene
-        // allocates and writes its sets, where every
-        // draw allocated four sets and updated its own
-        // alone.
+        // the pass takes the retained bundle spelling
+        // its layout sequence whole, or allocates all
+        // its draw sets in one call in draw order, and
+        // gathers their writes whole for one update, as
+        // the proven scene holds and writes its sets,
+        // where every pass allocated its sets whole and
+        // its pool reset freed them at the finish.
         let mut pipelines: Vec<usize> = Vec::with_capacity(plan.draws.len());
         let mut layouts: Vec<vk::DescriptorSetLayout> =
             Vec::with_capacity(plan.draws.len() * 4);
@@ -4077,24 +4195,38 @@ impl Recorder {
                 }
             }
         }
-        let mut draw_sets: Vec<[vk::DescriptorSet; 4]> = Vec::new();
+        let mut draw_sets: Option<GuestDescriptorSets> = None;
         if built.is_ok() && !layouts.is_empty() {
-            let allocated = unsafe {
-                self.device.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(pool.pool)
-                        .set_layouts(&layouts),
-                )
-            };
-            match allocated {
-                Ok(sets) => {
-                    self.guest_desc_set_allocs += 1;
-                    draw_sets = sets
-                        .chunks_exact(4)
-                        .map(|sets| [sets[0], sets[1], sets[2], sets[3]])
-                        .collect();
-                }
-                Err(why) => built = Err(why.into()),
+            let mut draw_pool_sizes = vec![
+                vk::DescriptorPoolSize {
+                    // Three SA and clip blocks, and a
+                    // uniform window beside each SA
+                    // bank, a draw.
+                    ty: vk::DescriptorType::UNIFORM_BUFFER,
+                    descriptor_count: (draws * 5).max(1),
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: (draws * 2).max(1),
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::SAMPLED_IMAGE,
+                    descriptor_count: (draws * (pairs + 1)).max(1),
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::SAMPLER,
+                    descriptor_count: (draws * pairs).max(1),
+                },
+            ];
+            if plan.dest_input {
+                draw_pool_sizes.push(vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::INPUT_ATTACHMENT,
+                    descriptor_count: draws.max(1),
+                });
+            }
+            match self.take_guest_descriptor_sets(layouts, &draw_pool_sizes) {
+                Ok(held) => draw_sets = Some(held),
+                Err(why) => built = Err(why),
             }
         }
         // One retained serving a chain: the same window,
@@ -4107,7 +4239,11 @@ impl Recorder {
         // whole serving before.
         let mut writes = GuestDescriptorWrites::default();
         if built.is_ok() {
-            for ((draw, pipeline), sets) in plan.draws.iter().zip(pipelines).zip(draw_sets) {
+            let held_sets: &[[vk::DescriptorSet; 4]] = match &draw_sets {
+                Some(held) => &held.sets,
+                None => &[],
+            };
+            for ((draw, pipeline), &sets) in plan.draws.iter().zip(pipelines).zip(held_sets) {
                 match self.guest_objects(
                     pool.pool,
                     &plan,
@@ -4156,6 +4292,9 @@ impl Recorder {
                 self.destroy_byte_patch(seed_patch);
             }
             self.return_guest_descriptor_pool(pool);
+            if let Some(held) = draw_sets {
+                self.return_guest_descriptor_sets(held);
+            }
             self.destroy_guest_attachments(attachments);
             if buffers.is_none() {
                 self.reset_guest_pair();
@@ -4185,6 +4324,7 @@ impl Recorder {
             objects,
             seed_patch,
             pool,
+            sets: draw_sets,
             buffers,
             committed: commit_at_record,
         })
@@ -4244,11 +4384,12 @@ impl Recorder {
     }
 
     /// Destroy recorded or finished passes whole: their
-    /// objects, descriptor pools, attachments and own
-    /// command pairs. The caller proved nothing
-    /// submitted still names them: the finish fence
-    /// completed, the device idled, or they never
-    /// submitted.
+    /// objects, attachments and own command pairs, the
+    /// auxiliary pool returning reset and the draw sets
+    /// returning whole to the held bundles. The caller
+    /// proved nothing submitted still names them: the
+    /// finish fence completed, the device idled, or
+    /// they never submitted.
     fn destroy_guest_passes(&mut self, passes: Vec<GuestPassFlight>) {
         for pass in passes {
             self.destroy_guest_objects(pass.objects);
@@ -4256,6 +4397,9 @@ impl Recorder {
                 self.destroy_byte_patch(seed_patch);
             }
             self.return_guest_descriptor_pool(pass.pool);
+            if let Some(held) = pass.sets {
+                self.return_guest_descriptor_sets(held);
+            }
             self.destroy_guest_attachments(pass.attachments);
             if let Some(pair) = pass.buffers {
                 self.free_guest_pair(pair);

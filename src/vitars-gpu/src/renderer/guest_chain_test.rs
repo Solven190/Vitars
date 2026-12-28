@@ -2226,12 +2226,15 @@ fn the_pipeline_cache_evicts_its_coldest_quarter_whole() {
 }
 
 /// Descriptor sets stand pooled whole: a steady
-/// chain creates no descriptor pool, allocates its
-/// draw sets in one call a pass and writes them in
-/// one update a pass, however many draws the pass
+/// chain creates no descriptor pool, allocates no
+/// draw set and writes its retained sets in one
+/// update a pass, however many draws the pass
 /// carries, pixel-exact against the proven chain,
-/// where every pass created and destroyed its pool
-/// and every draw allocated and updated alone.
+/// where every pass allocated its sets whole and
+/// its pool reset freed them at the finish. A pass
+/// spelling a new layout sequence allocates its own
+/// bundle beside the held ones, and the steady
+/// chain still reuses its own after it.
 #[test]
 fn descriptor_pools_and_draw_sets_stand_pooled_whole() {
     let _knob = knob_read_lock();
@@ -2278,13 +2281,101 @@ fn descriptor_pools_and_draw_sets_stand_pooled_whole() {
     );
     assert_eq!(
         count(&summary, "desc_set_allocs=") - count(&steady, "desc_set_allocs="),
+        0,
+        "steady chain allocates no draw sets: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_sets_allocated=") - count(&steady, "desc_sets_allocated="),
+        0,
+        "steady chain allocates no set whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_sets_reused=") - count(&steady, "desc_sets_reused="),
+        132,
+        "both passes reuse their retained sets whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_set_bundles_held="),
         2,
-        "one draw-set allocation a pass, not a draw: {summary}"
+        "one bundle a pass shape stands held: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_sets_retained="),
+        132,
+        "every draw set stands retained: {summary}"
     );
     assert_eq!(
         count(&summary, "desc_set_updates=") - count(&steady, "desc_set_updates="),
         2,
         "one draw-set update a pass, not a draw: {summary}"
+    );
+    // A new layout sequence allocates its own bundle
+    // beside the held ones; the steady chain after it
+    // still reuses its own sets whole.
+    let other = vec![at_addr(
+        scene((0..16).map(|_| sample.clone()).collect()),
+        0xc000,
+    )];
+    guest.execute_chain(&other, clear, 16).expect("other shape");
+    let other_summary = guest.summary();
+    assert_eq!(
+        count(&other_summary, "desc_sets_allocated=") - count(&summary, "desc_sets_allocated="),
+        64,
+        "the new shape allocates its sets whole: {other_summary}"
+    );
+    assert_eq!(
+        count(&other_summary, "desc_set_bundles_held="),
+        3,
+        "the new bundle stands beside the held ones: {other_summary}"
+    );
+    guest.execute_chain(&chain, clear, 16).expect("steady again");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "desc_sets_allocated=") - count(&other_summary, "desc_sets_allocated="),
+        0,
+        "steady chain still allocates no set: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_sets_reused=") - count(&other_summary, "desc_sets_reused="),
+        132,
+        "steady chain still reuses its sets whole: {summary}"
+    );
+    // Past sixteen held bundles the oldest destroys:
+    // fourteen more shapes stand seventeen whole, the
+    // other shape's bundle evicts, and its next pass
+    // allocates those sets again beside the steady
+    // chain's reused sets whole.
+    for draws in 2..=15usize {
+        let shape = vec![at_addr(
+            scene((0..draws).map(|_| sample.clone()).collect()),
+            0xc000,
+        )];
+        guest.execute_chain(&shape, clear, 16).expect("more shapes");
+    }
+    let full = guest.summary();
+    assert_eq!(
+        count(&full, "desc_set_bundles_held="),
+        16,
+        "held bundles stand at the cap: {full}"
+    );
+    let targets_again = guest.execute_chain(&chain, clear, 16).expect("surviving shapes");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "desc_sets_allocated=") - count(&full, "desc_sets_allocated="),
+        0,
+        "the surviving bundles allocate nothing: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_sets_reused=") - count(&full, "desc_sets_reused="),
+        132,
+        "the surviving bundles still reuse whole: {summary}"
+    );
+    guest.execute_chain(&other, clear, 16).expect("evicted shape");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "desc_sets_allocated=") - count(&full, "desc_sets_allocated="),
+        64,
+        "the evicted bundle allocates again whole: {summary}"
     );
     let mut renderer = GxmSceneRenderer::new(&device);
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
@@ -2293,10 +2384,9 @@ fn descriptor_pools_and_draw_sets_stand_pooled_whole() {
 
 /// Descriptor-pool speed shape, run explicitly. Four
 /// passes of 64 textured draws each sampling one plain
-/// texture, through both renderers whole: pool
-/// creation, per-draw set allocation and per-draw
-/// updates against the pooled whole. Host software
-/// Vulkan only.
+/// texture, through both renderers whole: retained
+/// draw-set bundles reused across chains against the
+/// proven pooled sets. Host software Vulkan only.
 #[test]
 #[ignore = "bench: run with --ignored"]
 fn bench_guest_descriptor_sets_against_proven() {

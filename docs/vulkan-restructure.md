@@ -4349,3 +4349,62 @@ and Boost setup. Organisation: no new
 file, no file deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate: 0 pass, 8 partial, 2 blocked.
+
+Draw descriptor sets now stand retained whole
+between passes. The pooled pass still allocated
+its four sets a draw in one call and its pool
+reset freed them at the finish, so the steady
+four passes of 64 textured draws allocated 1024
+sets a chain, four calls whole, at one layout
+shape repeated, the allocation 143.0 ms of the
+21-chain profile above, where the proven pooled
+resources hold their sets across scenes and
+rewrite them whole before every bind. A pass's
+draw sets now stand in their own bundle at the
+exact layout sequence they were allocated for: a
+later pass spelling that sequence takes the held
+bundle and rewrites every binding the layouts
+spell in its one update before recording, and a
+new sequence allocates its bundle in one call
+from its own pool. The bundle stands with its
+pass until the finish fence, the idle or the
+unsubmitted abort proves nothing submitted names
+it, so passes recorded beside each other in one
+chain each take their own bundle and never
+rewrite a sibling's, and a deferred flight's
+bundles cannot return before its finish. Held
+bundles cap at sixteen and 16384 sets whole, the
+oldest destroying at a return past either cap.
+The auxiliary conversion and patch sets keep the
+pass pool, now sized for them alone and still
+returned reset at its exact shape. The summary
+counts desc_set_bundles_held, desc_sets_retained,
+desc_sets_reused and desc_sets_allocated beside
+the pool and call counts, desc_pools_created
+counting bundle pools whole. Fail-before: the
+steady chain allocated 132 sets in the pooled
+test and 1024 a chain in the bench. After: the
+steady chain allocates none and reuses its 132
+sets whole, a new shape allocates beside the
+held bundles, past sixteen bundles the oldest
+evicts and allocates again on return, and the
+bench's 21 chains stand at four allocation calls
+whole, 1024 sets allocated in the warmup and
+20480 reused after it, updates unchanged at one
+a pass, pixels exact against the proven chain on
+lavapipe. Bench, lavapipe only, the host under
+shared load from parallel work: the four passes
+stood 165.8-228.7 ms a chain before, the proven
+chain 15.0-39.1 across the same runs, and
+27.6-100.7 after, the proven chain 4.3-29.1
+across those runs, so the count is the proof and
+the phone decides the felt gain; the finish wait
+and the module words' source hash stand next in
+the ledger. Full vitars-gpu suite 911 passed, 93
+ignored, baseline 911 and 93; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and
+Boost setup. Organisation: no new file, no file
+deleted; the old tree and wgpu deletion stay
+gated on phone proof, Dynarmic untouched. Swap
+gate: 0 pass, 8 partial, 2 blocked.

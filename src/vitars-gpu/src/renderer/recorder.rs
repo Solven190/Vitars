@@ -641,6 +641,13 @@ pub struct Recorder {
     guest_desc_pools_reused: u64,
     guest_desc_set_allocs: u64,
     guest_desc_set_updates: u64,
+    /// Draw-set bundles finished passes returned whole,
+    /// held at their exact layout sequence for a later
+    /// pass spelling it, with the sets reused and
+    /// allocated whole the summary names.
+    guest_desc_sets: Vec<guest_record::GuestDescriptorSets>,
+    guest_desc_sets_reused: u64,
+    guest_desc_sets_allocated: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1176,6 +1183,9 @@ impl Recorder {
             guest_desc_pools_reused: 0,
             guest_desc_set_allocs: 0,
             guest_desc_set_updates: 0,
+            guest_desc_sets: Vec::new(),
+            guest_desc_sets_reused: 0,
+            guest_desc_sets_allocated: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,
@@ -2180,6 +2190,9 @@ impl Drop for Recorder {
             self.destroy_present_quad();
             self.destroy_guest_surfaces();
             for held in self.guest_desc_pools.drain(..) {
+                held.destroy(&self.device);
+            }
+            for held in self.guest_desc_sets.drain(..) {
                 held.destroy(&self.device);
             }
             for held in self.host_pool.drain().flat_map(|(_, held)| held) {
