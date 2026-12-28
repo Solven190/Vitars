@@ -1,12 +1,14 @@
 //! The refounded Vulkan backend in the Android frame
-//! loop, behind `VITARS_RENDERER=refounded` alone.
+//! loop, the default where Vulkan presentation is on.
 //!
-//! The proven direct-Vulkan renderer stays the default
-//! and wgpu stays the fallback tier: this backend owns
-//! the window only where the exact knob value selects
-//! it and the Vulkan presentation setting is on, and a
-//! failure to open it, or a device failure presenting
-//! through it, rebuilds wgpu on the same window. A
+//! `VITARS_RENDERER=proven` is the explicit opt-out to
+//! the old direct-Vulkan renderer and wgpu stays the
+//! fallback tier: this backend owns the window where
+//! the Vulkan presentation setting is on and no opt-out
+//! is set. Failure to open it falls through to the
+//! proven Vulkan attempt and then wgpu; a device
+//! failure presenting through it rebuilds wgpu on the
+//! same window. A
 //! fresh guest frame draws whole on the refounded
 //! recorder or not at all: an eligible chain's final
 //! image presents in place from its retained GPU
@@ -54,9 +56,8 @@ use crate::gfx::{
 };
 
 /// Whether the refounded backend may attempt the
-/// window: the Vulkan presentation setting on and the
-/// exact knob value selecting it. Anything else keeps
-/// the proven default or wgpu, never this backend.
+/// window: the Vulkan presentation setting on and no
+/// explicit proven opt-out. Vulkan off keeps wgpu.
 pub(crate) fn refounded_selected(knob_on: bool, value: Option<&str>) -> bool {
     knob_on
         && vitars_gpu::renderer::select_renderer(value)
@@ -164,8 +165,8 @@ impl RefoundedGfx {
             vitars_platform::gpu::set_block_family(vitars_platform::gpu::BlockFamily::None);
             tracing::info!(
                 target: "vitars::gxm",
-                "refounded Vulkan renderer owns the window behind \
-                 VITARS_RENDERER=refounded; eligible GXM frames draw on it \
+                "refounded Vulkan renderer owns the window as the \
+                 Android default; eligible GXM frames draw on it \
                  and present their final image in place, a deferrable \
                  chain holding across the next guest frame, other frames \
                  present through its swapchain quad"
@@ -790,10 +791,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_exact_knob_with_vulkan_on_selects_the_refounded_backend() {
+    fn vulkan_on_selects_the_refounded_default_unless_opted_out() {
         assert!(refounded_selected(true, Some("refounded")));
         assert!(!refounded_selected(false, Some("refounded")));
-        assert!(!refounded_selected(true, None));
+        assert!(refounded_selected(true, None));
+        assert!(!refounded_selected(false, None));
         assert!(!refounded_selected(true, Some("")));
         assert!(!refounded_selected(true, Some("Refounded")));
         assert!(!refounded_selected(true, Some("proven")));

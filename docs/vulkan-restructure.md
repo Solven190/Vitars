@@ -3703,3 +3703,21 @@ recorder's opening beside its other device answers;
 no file deleted. Speed gain zero on a phone until
 it runs there, download no. Swap gate: 0 pass, 8
 partial, 2 blocked.
+
+The refounded renderer is now the Android default where
+direct Vulkan presentation is on, at Ali's order to wire
+it for a phone test and improve gradually from there.
+Absence of `VITARS_RENDERER` and the exact `refounded`
+value select it; the exact `proven` value and any typo
+opt out to the old direct-Vulkan renderer. If the
+refounded backend cannot open, the frame loop falls
+through to the proven Vulkan attempt and then wgpu on
+the same window; a present failure still rebuilds wgpu,
+and a refused guest chain keeps the whole-frame software
+picture through the refounded swapchain. The shadow
+judge remains diagnostic-only under the exact
+`refounded` value beside a proven fallback, so the
+default run constructs none. This wiring deletes
+nothing: the old Vulkan tree and wgpu stay until the
+phone proves the new default, refusals are counted
+there, and the batch-deletion push route exists.

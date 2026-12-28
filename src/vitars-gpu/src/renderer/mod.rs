@@ -7,13 +7,15 @@
 //! is the organisation and performance reference only; no
 //! code or assets come from it.
 //!
-//! Activation is explicit and narrow. The proven renderer
-//! remains the Android default, wgpu remains the fallback,
-//! and this renderer runs only behind
-//! `VITARS_RENDERER=refounded`. The old Vulkan tree and
-//! wgpu are deleted only after the swap gates in
-//! `docs/vulkan-restructure.md` pass and the phone proves
-//! the new path; until then their presence is a named gate,
+//! Activation is the Android default where direct Vulkan
+//! presentation is on. `VITARS_RENDERER=proven` is the
+//! explicit opt-out to the old direct-Vulkan renderer;
+//! wgpu remains the fallback where a Vulkan backend cannot
+//! open or present, and a refused guest chain keeps the
+//! whole-frame software picture through the refounded
+//! swapchain. The old Vulkan tree and wgpu are deleted
+//! only after the phone proves the new path and refusals
+//! are zero; until then their presence is a named gate,
 //! not hidden progress.
 //!
 //! The module list below is grouped the same way, so the
@@ -56,22 +58,23 @@ pub mod surface_cache;
 pub mod surface_index;
 pub mod texture_cache;
 
-/// Which renderer a run selects. The proven direct-Vulkan
-/// renderer is the Android default until the swap gate; the
-/// refounded one is opt-in for dual-run comparison and is
-/// never selected silently.
+/// Which renderer a run selects. The refounded renderer
+/// is the Android default; the proven direct-Vulkan
+/// renderer is the explicit opt-out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RendererChoice {
     Proven,
     Refounded,
 }
 
-/// Judge a `VITARS_RENDERER` value. Only the exact opt-in
-/// selects the refounded renderer; anything else, including
-/// absence and typos, keeps the proven default.
+/// Judge a `VITARS_RENDERER` value. Absence and the exact
+/// `refounded` value select the refounded default; the
+/// exact `proven` opt-out and any typo keep the proven
+/// renderer, so a misspelled diagnostic value cannot
+/// silently change the backend under test.
 pub fn select_renderer(value: Option<&str>) -> RendererChoice {
     match value {
-        Some("refounded") => RendererChoice::Refounded,
+        None | Some("refounded") => RendererChoice::Refounded,
         _ => RendererChoice::Proven,
     }
 }
@@ -81,11 +84,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_exact_opt_in_selects_the_refounded_renderer() {
-        assert_eq!(select_renderer(None), RendererChoice::Proven);
+    fn absence_and_the_exact_value_select_the_refounded_default() {
+        assert_eq!(select_renderer(None), RendererChoice::Refounded);
         assert_eq!(select_renderer(Some("")), RendererChoice::Proven);
         assert_eq!(select_renderer(Some("new")), RendererChoice::Proven);
         assert_eq!(select_renderer(Some("Refounded")), RendererChoice::Proven);
+        assert_eq!(select_renderer(Some("proven")), RendererChoice::Proven);
         assert_eq!(
             select_renderer(Some("refounded")),
             RendererChoice::Refounded

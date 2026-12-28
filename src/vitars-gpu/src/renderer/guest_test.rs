@@ -48,8 +48,8 @@ fn eligible(mut draw: GxmDraw) -> GxmDraw {
 }
 
 #[test]
-fn the_knob_alone_opens_the_guest_recorder() {
-    for value in [None, Some(""), Some("proven"), Some("Refounded")] {
+fn the_default_or_knob_opens_the_guest_recorder() {
+    for value in [Some(""), Some("proven"), Some("Refounded")] {
         assert!(matches!(
             GuestRecorder::open_selected(value),
             Err(GuestError::NotSelected)

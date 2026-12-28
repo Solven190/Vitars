@@ -35,10 +35,10 @@ fn plan(clear: [f32; 4], draws: Vec<PlanDraw>) -> RecordPlan {
 }
 
 #[test]
-fn the_knob_alone_opens_the_recorder() {
-    // Absence and every non-exact value keep the proven
-    // default and open no device at all.
-    for value in [None, Some(""), Some("proven"), Some("Refounded")] {
+fn the_default_or_knob_opens_the_recorder() {
+    // The proven opt-out and every typo keep the old
+    // renderer and open no refounded device at all.
+    for value in [Some(""), Some("proven"), Some("Refounded")] {
         assert!(matches!(
             Recorder::open_selected(value),
             Err(RecorderError::NotSelected)

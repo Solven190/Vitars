@@ -49,7 +49,6 @@ use vitars_platform::gpu::RenderScene;
 
 use super::dual_run::{Agreement, DualRunReport};
 use super::facts::{ExtractedFacts, ExtractionContext, extract};
-use super::{RendererChoice, select_renderer};
 use crate::vulkan::refusal::{IneligibleReason, diagnostic_knob_set};
 
 /// How one swap gate stands. `Partial` is spelled-shape
@@ -696,12 +695,14 @@ pub struct ShadowJudge {
 
 impl ShadowJudge {
     /// The shadow for a `VITARS_RENDERER` value: only the
-    /// exact opt-in constructs one, so the default run
-    /// pays nothing and judges nothing.
+    /// exact diagnostic value constructs one. Absence now
+    /// selects the refounded backend itself, so the default
+    /// run pays nothing and judges nothing beside a proven
+    /// fallback.
     pub fn from_knob(value: Option<&str>) -> Option<Self> {
-        match select_renderer(value) {
-            RendererChoice::Refounded => Some(Self::default()),
-            RendererChoice::Proven => None,
+        match value {
+            Some("refounded") => Some(Self::default()),
+            _ => None,
         }
     }
 

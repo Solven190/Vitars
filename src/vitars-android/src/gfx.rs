@@ -1,12 +1,12 @@
 //! Android surface: the `ANativeWindow` plus the shared GXM renderer.
 //!
-//! Backends own the window one at a time, never both at once. Behind
-//! `VITARS_RENDERER=refounded` alone the refounded Vulkan renderer
-//! (`refounded_gfx`) attempts it first, holding a
-//! deferrable chain across the guest's next frame,
-//! wgpu its fallback on open or present failure. Otherwise the
-//! fallback is
-//! wgpu, mirroring the desktop window path: one surface, one device, the
+//! Backends own the window one at a time, never both at once. The
+//! refounded Vulkan renderer (`refounded_gfx`) is the default where
+//! direct Vulkan presentation is on, holding a deferrable chain
+//! across the guest's next frame; `VITARS_RENDERER=proven` opts out
+//! to the old direct-Vulkan renderer, and wgpu is the fallback on
+//! present failure. With Vulkan presentation off the
+//! fallback is wgpu, mirroring the desktop window path: one surface, one device, the
 //! guest frame rendered once into the scaler stage at the guest's display
 //! size, then scaled onto the surface. By default the direct Vulkan
 //! presentation takes the window instead, before any wgpu
@@ -688,8 +688,8 @@ pub(crate) enum Gfx {
     // Only constructed where a window can be handed to Vulkan.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     Vulkan(Box<VulkanGfx>),
-    /// The refounded renderer, only behind
-    /// `VITARS_RENDERER=refounded`; a deferrable chain
+    /// The refounded renderer, the Android default; a
+    /// deferrable chain
     /// holds across the guest frame, never pipelined
     /// onto the present worker, wgpu its fallback.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -719,12 +719,10 @@ impl Gfx {
         let (width, height) = (width.max(1), height.max(1));
         let knob_on = vitars_platform::knobs::flag_or("VITARS_VULKAN_PRESENT", true);
         // The refounded renderer attempts the window
-        // first and only behind its exact knob: success
-        // owns it synchronously, failure logs and wgpu
-        // builds on the same window, never the proven
-        // renderer silently instead. Without the knob
-        // nothing here runs and the proven default below
-        // is untouched.
+        // first by default: success owns it synchronously;
+        // failure logs and falls through to the proven
+        // direct-Vulkan attempt below, then wgpu. The
+        // exact proven opt-out skips this attempt.
         if crate::refounded_gfx::refounded_selected(
             knob_on,
             vitars_platform::knobs::var("VITARS_RENDERER").ok().as_deref(),
@@ -740,10 +738,9 @@ impl Gfx {
                     tracing::warn!(
                         target: "vitars::gxm",
                         "refounded Vulkan renderer could not open ({why}); \
-                         falling back to wgpu on the same window"
+                         falling back to the proven Vulkan renderer, \
+                         then wgpu, on the same window"
                     );
-                    return WgpuGfx::from_window(window, width, height, renderer)
-                        .map(|gfx| Gfx::Wgpu(Box::new(gfx)));
                 }
             }
         }
@@ -1524,7 +1521,7 @@ pub(crate) struct VulkanGfx {
     panel_has_picture: bool,
     retained_no_picture_logged: bool,
     /// The refounded renderer's shadow judge, only where
-    /// `VITARS_RENDERER=refounded` asks for it: it extracts
+    /// the exact diagnostic value asks for it: it extracts
     /// and tallies every submitted guest chain beside the
     /// proven outcome and draws nothing, so the default
     /// run constructs none and pays nothing.
