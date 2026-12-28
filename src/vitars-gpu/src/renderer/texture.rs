@@ -713,6 +713,47 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool) -> String {
     wgsl
 }
 
+/// The patch shader painting one retained colour
+/// surface's guest bytes over a seed picture's tight
+/// rows in the scratch: one thread a byte segment -
+/// destination byte, source byte in the surface's
+/// tight rows, length, and the source tight row's
+/// bytes - walking the segment byte for byte, so a
+/// texel-unaligned composition seeds byte-shifted
+/// exactly as guest memory lies and an overlay past
+/// the crop cap spells whole as segments instead of
+/// rectangles. The surface reads through its plain
+/// view, each lane's byte recovered whole from the
+/// normalised value, and writes under atomics, so
+/// bytes of one word written by neighbouring threads
+/// land whole beside each other. The scratch stands
+/// at binding 0, the segment entries at 1 and the
+/// surface at 2.
+pub fn colour_patch_wgsl() -> &'static str {
+    "@group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
+     @group(0) @binding(1) var<storage, read> entries: array<vec4<u32>>;\n\
+     @group(0) @binding(2) var colour_tex: texture_2d<f32>;\n\
+     @compute @workgroup_size(64) fn cs(\
+         @builtin(global_invocation_id) id: vec3<u32>) {\
+         if (id.x >= arrayLength(&entries)) { return; }\
+         let entry = entries[id.x];\
+         for (var at = 0u; at < entry.z; at += 1u) {\
+             let src = entry.y + at;\
+             let texel = textureLoad(colour_tex, \
+                 vec2<i32>(i32((src % entry.w) >> 2u), i32(src / entry.w)), 0);\
+             let word = u32(texel.x * 255.0 + 0.5) \
+                 | (u32(texel.y * 255.0 + 0.5) << 8u) \
+                 | (u32(texel.z * 255.0 + 0.5) << 16u) \
+                 | (u32(texel.w * 255.0 + 0.5) << 24u);\
+             let dst = entry.x + at;\
+             let byte = (word >> ((src & 3u) * 8u)) & 0xffu;\
+             let shift = (dst & 3u) * 8u;\
+             atomicAnd(&scratch[dst >> 2u], ~(0xffu << shift));\
+             atomicOr(&scratch[dst >> 2u], byte << shift);\
+         }\
+     }\n"
+}
+
 /// The staging ring's cap: past it a scene refuses whole
 /// by name instead of growing the host allocation without
 /// bound, the geometry ring's budget spelled for textures.

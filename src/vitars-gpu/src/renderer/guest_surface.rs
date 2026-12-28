@@ -1298,12 +1298,17 @@ impl Recorder {
         // layout where a crop named it, which planning
         // filters whole, so the two never name one
         // surface.
-        for crop in &plan.seed_crops {
+        for key in plan
+            .seed_crops
+            .iter()
+            .map(|crop| crop.key)
+            .chain(plan.seed_bytes.iter().map(|group| group.key))
+        {
             if let Some(surface) = self
                 .guest_surfaces
                 .colour
                 .iter_mut()
-                .find(|surface| surface.key == crop.key)
+                .find(|surface| surface.key == key)
             {
                 surface.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
                 surface.last_used = sequence;
@@ -1512,6 +1517,7 @@ impl Recorder {
                     .flat_map(|texture| texture.retained_keys())
             })
             .chain(plan.seed_crops.iter().map(|crop| crop.key))
+            .chain(plan.seed_bytes.iter().map(|group| group.key))
             .collect();
         if !sampled.is_empty() {
             let at: Vec<usize> = self

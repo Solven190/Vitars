@@ -69,6 +69,30 @@ pub struct GuestTextureCrop {
     pub height: u32,
 }
 
+/// One retained colour surface's guest bytes painted
+/// over a seed picture's tight rows where texel crops
+/// cannot spell the overlay whole - a texel-unaligned
+/// composition, a segment splitting a word, or more
+/// rectangles than the crop cap carries: the surface
+/// by its key and the byte segments it paints, each
+/// destination byte in the picture's tight rows,
+/// source byte in the surface's tight rows and
+/// length, in guest order. Groups stand in the
+/// surfaces' record order, so a later group
+/// overwrites an earlier one where they overlap, as
+/// the later pass overwrote the guest bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestSeedBytes {
+    pub key: ColourKey,
+    pub segments: Vec<(usize, usize, usize)>,
+}
+
+/// The most byte segments one seed spells: past it
+/// the scene refuses whole rather than enumerating
+/// first, the interval budget the overlay judgement
+/// already walks under.
+pub const MAX_SEED_SEGMENTS: usize = 1 << 20;
+
 /// One exact retained depth or stencil plane a texture
 /// samples: the retained surface by its key and whether
 /// it stands only for this chain's sample, the plane
@@ -428,6 +452,15 @@ pub struct GuestScenePlan {
     /// its geometry does not paint. Empty where the
     /// exact load or the clear spells the start whole.
     pub seed_crops: Vec<GuestTextureCrop>,
+    /// The overlay seed spelled in guest bytes where
+    /// crops cannot spell it whole, painted over the
+    /// retained picture's tight rows through the
+    /// scratch in record order before the pass loads
+    /// it, over the same zero base the crops take.
+    /// Empty where the crops, the exact load or the
+    /// clear spell the start whole; never beside
+    /// `seed_crops`.
+    pub seed_bytes: Vec<GuestSeedBytes>,
     /// The seed stands over a transparent-zero base:
     /// the crops alone do not cover the stored extent
     /// and the overlay's zero grace - pitch padding or
@@ -553,10 +586,36 @@ pub fn judge_guest_plan(
         || (plan.raw && plan.samples == 1)
         || (plan.raw && plan.colour_key.stride_px > plan.colour_key.width)
         || (plan.load_colour && !plan.retain_colour)
-        || ((!plan.seed_crops.is_empty() || plan.seed_zero)
+        || ((!plan.seed_crops.is_empty() || !plan.seed_bytes.is_empty() || plan.seed_zero)
             && (!plan.load_colour || !plan.retain_colour || plan.draws.is_empty()))
-        || (plan.seed_zero && plan.seed_crops.is_empty())
+        || (plan.seed_zero && plan.seed_crops.is_empty() && plan.seed_bytes.is_empty())
+        || (!plan.seed_crops.is_empty() && !plan.seed_bytes.is_empty())
         || plan.seed_crops.len() > MAX_TEXTURE_CROPS
+        || plan
+            .seed_bytes
+            .iter()
+            .map(|group| group.segments.len())
+            .sum::<usize>()
+            > MAX_SEED_SEGMENTS
+        || plan.seed_bytes.iter().any(|group| {
+            group.key == plan.colour_key
+                || group.key.format != 0
+                || group.key.gamma
+                || group.key.width == 0
+                || group.key.height == 0
+                || group.segments.is_empty()
+                || group.segments.iter().any(|&(dst, src, len)| {
+                    len == 0
+                        || dst.checked_add(len).is_none_or(|end| {
+                            end > plan.colour_key.width as usize
+                                * plan.colour_key.height as usize
+                                * 4
+                        })
+                        || src.checked_add(len).is_none_or(|end| {
+                            end > group.key.width as usize * group.key.height as usize * 4
+                        })
+                })
+        })
         || plan.seed_crops.iter().any(|crop| {
             crop.key == plan.colour_key
                 || crop.width == 0

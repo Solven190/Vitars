@@ -83,8 +83,20 @@ fn assert_same_chain(
     clear: [f32; 4],
     what: &str,
 ) {
+    assert_same_chain_cap(guest, renderer, device, chain, clear, 64, what);
+}
+
+fn assert_same_chain_cap(
+    guest: &mut GuestRecorder,
+    renderer: &mut GxmSceneRenderer,
+    device: &Device,
+    chain: &[RenderScene],
+    clear: [f32; 4],
+    cap: u32,
+    what: &str,
+) {
     let proven = match renderer
-        .draw_chain(device, chain, clear, 64)
+        .draw_chain(device, chain, clear, cap)
         .expect("proven chain")
     {
         GxmChainOutcome::Drawn(targets) => targets,
@@ -93,7 +105,7 @@ fn assert_same_chain(
         }
     };
     let ours = guest
-        .execute_chain(chain, clear, 64)
+        .execute_chain(chain, clear, cap)
         .unwrap_or_else(|why| panic!("{what}: refounded chain refused {why:?}"));
     assert_eq!(ours.len(), proven.len(), "{what} target count");
     for (ours, proven) in ours.iter().zip(&proven) {
@@ -304,6 +316,127 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
             sized(at_addr(scene(vec![blended(green)]), 0x1000), 8, 4, 4),
         ],
     ));
+    // A texel-unaligned composition seeds byte-shifted
+    // exactly as guest memory lies, at every byte
+    // offset, blended and replacing alike; the
+    // two-tone writer proves the shift carries across
+    // texels, and a destination reader reads the
+    // shifted picture as its operand.
+    for (what, addr) in [
+        ("unaligned one blended", 0x1001),
+        ("unaligned two blended", 0x1002),
+        ("unaligned three blended", 0x1003),
+    ] {
+        shapes.push((
+            what,
+            vec![red.clone(), at_addr(scene(vec![blended(green)]), addr)],
+        ));
+    }
+    shapes.push((
+        "unaligned replacing strip",
+        vec![
+            red.clone(),
+            at_addr(scene(strip([0.0, 1.0, 0.0, 1.0], true)), 0x1002),
+        ],
+    ));
+    shapes.push((
+        "two-tone unaligned strip",
+        vec![
+            at_addr(
+                scene(
+                    [
+                        strip([1.0, 0.0, 0.0, 1.0], true),
+                        strip([0.0, 0.0, 1.0, 1.0], false),
+                    ]
+                    .concat(),
+                ),
+                0x1000,
+            ),
+            at_addr(scene(strip([0.0, 1.0, 0.0, 1.0], true)), 0x1002),
+        ],
+    ));
+    let mut unaligned_reader = eligible(draw([0.0, 1.0, 0.0, 0.0]));
+    unaligned_reader.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    shapes.push((
+        "destination reader unaligned",
+        vec![red.clone(), at_addr(scene(vec![unaligned_reader]), 0x1002)],
+    ));
+    // The byte seed over the zero grace: the wider
+    // writer's pitch padding answers zero where the
+    // unaligned rows cross it, never the clear.
+    shapes.push((
+        "unaligned over grace padding",
+        vec![
+            sized(red.clone(), 8, 4, 16),
+            at_addr(scene(vec![blended(green)]), 0x1002),
+        ],
+    ));
+    // A narrower-stride writer seeds over at its
+    // stored-width pitch, blended and replacing alike.
+    shapes.push((
+        "narrower stride writer blended",
+        vec![
+            sized(red.clone(), 8, 8, 4),
+            at_addr(scene(vec![blended(green)]), 0x1000),
+        ],
+    ));
+    shapes.push((
+        "narrower stride writer replacing strip",
+        vec![
+            sized(red.clone(), 8, 8, 4),
+            at_addr(scene(strip([0.0, 1.0, 0.0, 1.0], true)), 0x1000),
+        ],
+    ));
+    // The exact surface under a smaller writer, then
+    // an unaligned composition over both: the byte
+    // groups paint in record order, the writer's blue
+    // standing over the red where it painted.
+    shapes.push((
+        "unaligned after smaller writer blended",
+        vec![
+            red.clone(),
+            sized(
+                at_addr(scene(strip([0.0, 0.0, 1.0, 1.0], true)), 0x1000),
+                4,
+                4,
+                4,
+            ),
+            at_addr(scene(vec![blended(green)]), 0x1002),
+        ],
+    ));
+    // A multisampled unaligned composition seeds the
+    // picture in bytes and contracts it into every
+    // sample.
+    let mut unaligned_msaa = at_addr(scene(vec![blended(green)]), 0x1002);
+    {
+        let target = unaligned_msaa.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    shapes.push(("unaligned msaa blended", vec![red.clone(), unaligned_msaa]));
+    // A raw grid unaligned over two writers seeds its
+    // stored grid in bytes, contracts per sample and
+    // expands back under the strip after it.
+    let mut unaligned_raw = sized(at_addr(scene(vec![blended(green)]), 0x1002), 4, 4, 8);
+    {
+        let target = unaligned_raw.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+    }
+    shapes.push((
+        "unaligned raw covered blended",
+        vec![
+            red.clone(),
+            at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x1080),
+            unaligned_raw,
+            sized(
+                at_addr(scene(strip([0.0, 0.0, 1.0, 1.0], false)), 0x1000),
+                8,
+                8,
+                8,
+            ),
+        ],
+    ));
 
     // An empty pass produces no pass at all, whatever
     // surface it names: offset into the retained
@@ -371,6 +504,32 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
         let mut renderer = GxmSceneRenderer::new(&device);
         assert_same_chain(&mut guest, &mut renderer, &device, chain, clear, what);
     }
+
+    // An overlay past the crop cap seeds whole as byte
+    // segments: the diagonal pitch walks each row a
+    // texel further through the surface under it, some
+    // eighty rectangles where the cap carries 64, the
+    // last row standing in the grace past its end.
+    let mut diagonal_writer = sized(red.clone(), 40, 40, 40);
+    let mut diagonal_over = sized(at_addr(scene(vec![blended(green)]), 0x1000), 40, 40, 41);
+    for shape in [&mut diagonal_writer, &mut diagonal_over] {
+        for draw in &mut shape.draws {
+            draw.viewport = [20.0, 20.0, 20.0, -20.0, 0.5, 0.5];
+            draw.gxp.as_mut().expect("gxp").viewport = draw.viewport;
+        }
+    }
+    let chain = vec![diagonal_writer, diagonal_over];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    assert_same_chain_cap(
+        &mut guest,
+        &mut renderer,
+        &device,
+        &chain,
+        clear,
+        4096,
+        "diagonal past crop cap blended",
+    );
 
     // A surface an earlier chain left standing is no
     // seed writer: the next chain's offset composition
@@ -634,41 +793,38 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
         );
     }
 
-    // Named divergences, pinned by shape: a
-    // texel-unaligned offset seeds byte-shifted on the
-    // proven chain and refuses ChainShape here, where
-    // the crops spell texel-aligned rectangles alone;
-    // a pass whose draws all skip at an inexact address
-    // a later pass composes over draws its clear on the
-    // proven chain and refuses whole here, where only
-    // the truly empty pass skips exact. Neither paints
-    // bytes neither renderer spells.
-    let mut no_effective =
-        at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x1010);
-    no_effective.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
+    // The byte seed's own boundary, refused whole on
+    // both chains: an unaligned writer no seed spells
+    // over, an unaligned composition standing past
+    // the grace, and a narrower-stride composition
+    // whose rows run past the surface under it.
     for (what, chain) in [
         (
-            "unaligned offset blended",
-            vec![red.clone(), at_addr(scene(vec![blended(green)]), 0x1002)],
+            "unaligned writer",
+            vec![
+                at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1002),
+                at_addr(scene(vec![blended(green)]), 0x1000),
+            ],
         ),
         (
-            "no effective draw offset pass",
+            "unaligned past grace",
+            vec![red.clone(), at_addr(scene(vec![blended(green)]), 0x1072)],
+        ),
+        (
+            "narrower stride composing tall",
             vec![
                 red.clone(),
-                no_effective,
-                at_addr(scene(vec![blended(green)]), 0x1000),
+                sized(at_addr(scene(vec![blended(green)]), 0x1000), 8, 8, 4),
             ],
         ),
     ] {
         let mut renderer = GxmSceneRenderer::new(&device);
-        assert!(
-            matches!(
-                renderer
-                    .draw_chain(&device, &chain, clear, 64)
-                    .expect("proven chain"),
-                GxmChainOutcome::Drawn(_)
-            ),
-            "{what} proven draws"
+        assert_eq!(
+            renderer
+                .draw_chain(&device, &chain, clear, 64)
+                .expect("proven chain"),
+            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+            "{what} proven family"
         );
         let mut guest = GuestRecorder::open().expect("guest opens");
         assert!(
@@ -679,9 +835,44 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
                     ..
                 })
             ),
-            "{what} refounded refuses ChainShape named"
+            "{what} refounded family"
         );
     }
+
+    // The named divergence, pinned by shape: a pass
+    // whose draws all skip at an inexact address a
+    // later pass composes over draws its clear on the
+    // proven chain and refuses whole here, where only
+    // the truly empty pass skips exact. It paints no
+    // bytes neither renderer spells.
+    let mut no_effective = at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x1010);
+    no_effective.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
+    let chain = vec![
+        red.clone(),
+        no_effective,
+        at_addr(scene(vec![blended(green)]), 0x1000),
+    ];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    assert!(
+        matches!(
+            renderer
+                .draw_chain(&device, &chain, clear, 64)
+                .expect("proven chain"),
+            GxmChainOutcome::Drawn(_)
+        ),
+        "no effective draw offset pass proven draws"
+    );
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    assert!(
+        matches!(
+            guest.execute_chain(&chain, clear, 64),
+            Err(GuestError::Refused {
+                reason: IneligibleReason::ChainShape,
+                ..
+            })
+        ),
+        "no effective draw offset pass refounded refuses ChainShape named"
+    );
 
     // A raw grid at the raster stride over the
     // exact-extent writer alone covers short at its

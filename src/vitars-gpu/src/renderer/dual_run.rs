@@ -66,8 +66,8 @@ pub const REMAINING: &[&str] = &[
     "guest shapes outside the recorded shape: a \
      differing-pitch or multisampled own target, another texel width \
      over a self window, a cube self window, a narrow descriptor \
-     row or crop segment splitting a word, an overlay past the \
-     crop cap, and a cube claim standing past its first face's \
+     row or crop segment splitting a word, a sampled overlay \
+     past the crop cap, and a cube claim standing past its first face's \
      priced span refuse whole named instead of dual-running",
     "the DepthLoad, ClipFixup, StencilState, DiagnosticKnob and ChainShape \
      families as single-scene verdict shapes: each spells at its own \
@@ -75,9 +75,8 @@ pub const REMAINING: &[&str] = &[
      the sample-count gate and extraction's stated knob, and chains), \
      extraction still leaves depth load, clip fixup and chain shape \
      undecided from a descriptor alone, a repeated clip assignment \
-     refuses here where the proven fixup wraps the first, a \
-     texel-unaligned overlapping composition refuses ChainShape where \
-     the proven chain seeds it byte-shifted, and a pass whose draws \
+     refuses here where the proven fixup wraps the first, and a \
+     pass whose draws \
      all skip at an inexact address refuses whole where the proven \
      chain draws its clear",
     "precedence pairs no single descriptor spells together (a draw without \

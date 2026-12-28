@@ -3198,3 +3198,61 @@ judgement and the chain below the decode in the
 recorder beside the copies it completes. Speed
 gain zero on a phone until it runs there, download
 no. Swap gate: 0 pass, 8 partial, 2 blocked.
+
+The overlay seed now stands whole in guest bytes
+where texel crops cannot spell it. Probing the
+proven chain first pinned the semantics: a
+texel-unaligned composition seeds byte-shifted
+exactly as guest memory lies, the shift carrying
+across texels, at every byte offset, blended,
+replacing and destination-reading alike; a
+narrower-stride writer seeds over at its
+stored-width pitch, the pitch the chain prices its
+range at whole; and a diagonal overlay past the
+crop cap seeds whole where the proven CPU seed
+spells it, its last row standing in the grace past
+the surface's end. The crops keep the shapes they
+spell, and where they cannot - an unaligned
+address, a segment splitting a word, more
+rectangles than the cap - the same overlay paints
+as byte segments through the scratch the plane
+patch already crosses: the picture's tight rows
+copy out over the transparent-zero base where the
+grace answers the rest, each earlier surface paints
+its meeting segments in record order under a
+compute patch reading its plain view byte for byte,
+and the rows copy back before the pass loads the
+seeded picture, multisampled and raw grids
+contracting it per sample as the crop seed stands.
+A narrower-stride surface prices its pitch at its
+stored width in the crop judgement too, so it seeds
+and samples like any tight writer. Pixel-exact on
+lavapipe against the proven chain for unaligned
+compositions at every byte offset, the two-tone
+carry across texels, the destination reader, the
+grace padding, a smaller writer under the
+composition, multisampled and raw unaligned
+targets, the narrower-stride writer blended and
+replacing, and the diagonal overlay past the crop
+cap, and refusal-exact for an unaligned writer, an
+unaligned composition past the grace and a
+narrower-stride composition running past the
+surface under it, where this chain refused every
+one named before this slice. The divergences that
+remain named: a pass whose draws all skip at an
+inexact address, a narrow descriptor row or crop
+segment splitting a word, a sampled overlay past
+the crop cap, a cube claim standing past its first
+face's priced span, and a raw grid blending over
+transparent texels landing at half alpha where the
+proven chain lands opaque. Full vitars-gpu suite
+869 passed, 87 ignored; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and
+Boost setup. Organisation: no new file, the byte
+seed standing in the seed judgement and recording
+beside the crops it completes and its patch beside
+the plane patch it shares the scratch with; no
+file deleted. Speed gain zero on a phone until it
+runs there, download no. Swap gate: 0 pass, 8
+partial, 2 blocked.

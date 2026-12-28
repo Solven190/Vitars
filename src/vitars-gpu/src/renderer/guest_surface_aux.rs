@@ -8,7 +8,10 @@
 //! reconstructed texture's packed lanes as its
 //! descriptor declares, and the compute patch that
 //! injects a plane's guest bytes over a mixed
-//! descriptor's reconstructed rows. Split from
+//! descriptor's reconstructed rows and paints a
+//! retained colour surface's guest bytes over a seed
+//! picture's tight rows where texel crops cannot
+//! spell the overlay whole. Split from
 //! `guest_surface` by responsibility: this file owns
 //! the auxiliary pass and pipeline spellings, cached by
 //! kind and sample count; `guest_surface` owns the
@@ -25,7 +28,8 @@ use super::super::msaa::{
 };
 use super::super::state::ColourKind;
 use super::super::texture::{
-    DepthSpelling, convert_is_wide, depth_convert_wgsl, plane_patch_wgsl, retained_convert_wgsl,
+    DepthSpelling, colour_patch_wgsl, convert_is_wide, depth_convert_wgsl, plane_patch_wgsl,
+    retained_convert_wgsl,
 };
 use super::{Recorder, RecorderError};
 
@@ -85,19 +89,28 @@ pub(super) struct AuxDraw {
     pub(super) height: u32,
 }
 
-/// One cached plane-patch compute pipeline, by the
-/// guest format and plane it encodes.
+/// Which guest bytes one patch paints into the
+/// scratch: a retained plane's, encoded as its guest
+/// format and plane spell them, or a retained colour
+/// surface's tight-row bytes whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PatchKind {
+    Plane { guest_format: u32, stencil: bool },
+    Colour,
+}
+
+/// One cached patch compute pipeline, by its kind.
 pub(super) struct PatchPipeline {
-    guest_format: u32,
-    stencil: bool,
+    kind: PatchKind,
     pub(super) set_layout: vk::DescriptorSetLayout,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
 }
 
-/// One plane patch prepared for a scene: its pipeline
-/// and descriptor set, and the byte entries it writes,
-/// one thread a byte.
+/// One patch prepared for a scene: its pipeline
+/// and descriptor set, and the entries it writes -
+/// a thread a byte for a plane, a thread a segment
+/// for colour.
 pub(super) struct PatchDraw {
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
@@ -545,32 +558,36 @@ impl Recorder {
         }
     }
 
-    /// Prepare one plane patch: the cached compute
-    /// pipeline for its guest format and plane, and a
-    /// descriptor set naming the scratch and entry
-    /// buffers beside the plane's aspect views at their
-    /// bindings, allocated from the scene's pool.
+    /// Prepare one patch: the cached compute pipeline
+    /// for its kind, and a descriptor set naming the
+    /// scratch and entry buffers beside the source
+    /// views at their bindings, allocated from the
+    /// scene's pool. A plane source stands in the
+    /// depth-stencil read-only layout, a colour source
+    /// shader-read, as recording leaves each.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_patch(
         &mut self,
         pool: vk::DescriptorPool,
-        guest_format: u32,
-        stencil: bool,
+        kind: PatchKind,
         scratch: vk::Buffer,
         scratch_bytes: u64,
         entries: vk::Buffer,
         entry_count: u32,
         sources: &[(u32, vk::ImageView)],
     ) -> Result<PatchDraw, RecorderError> {
-        let at = match self.guest_surfaces.patch_pipelines.iter().position(|held| {
-            held.guest_format == guest_format && held.stencil == stencil
-        }) {
+        let at = match self
+            .guest_surfaces
+            .patch_pipelines
+            .iter()
+            .position(|held| held.kind == kind)
+        {
             Some(at) => at,
             None => {
                 if self.guest_surfaces.patch_pipelines.len() >= 32 {
                     return Err(RecorderError::Refused(super::PlanRefusal::GuestShape));
                 }
-                let built = self.build_patch_pipeline(guest_format, stencil)?;
+                let built = self.build_patch_pipeline(kind)?;
                 self.guest_surfaces.patch_pipelines.push(built);
                 self.guest_surfaces.patch_pipelines.len() - 1
             }
@@ -605,10 +622,14 @@ impl Recorder {
                 );
             }
         }
+        let source_layout = match kind {
+            PatchKind::Plane { .. } => vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            PatchKind::Colour => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        };
         for &(binding, view) in sources {
             let image_info = [vk::DescriptorImageInfo::default()
                 .image_view(view)
-                .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+                .image_layout(source_layout)];
             unsafe {
                 self.device.update_descriptor_sets(
                     &[vk::WriteDescriptorSet::default()
@@ -628,11 +649,14 @@ impl Recorder {
         })
     }
 
-    fn build_patch_pipeline(
-        &self,
-        guest_format: u32,
-        stencil: bool,
-    ) -> Result<PatchPipeline, RecorderError> {
+    fn build_patch_pipeline(&self, kind: PatchKind) -> Result<PatchPipeline, RecorderError> {
+        let (guest_format, stencil) = match kind {
+            PatchKind::Plane {
+                guest_format,
+                stencil,
+            } => (guest_format, stencil),
+            PatchKind::Colour => (0, false),
+        };
         let mut bindings = vec![
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -682,16 +706,14 @@ impl Recorder {
             }
         };
         let built = (|| -> Result<vk::Pipeline, RecorderError> {
-            let words = super::spirv(
-                &plane_patch_wgsl(guest_format, stencil),
-                naga::ShaderStage::Compute,
-                "cs",
-            )?;
+            let wgsl = match kind {
+                PatchKind::Plane { .. } => plane_patch_wgsl(guest_format, stencil),
+                PatchKind::Colour => colour_patch_wgsl().to_string(),
+            };
+            let words = super::spirv(&wgsl, naga::ShaderStage::Compute, "cs")?;
             let module = unsafe {
-                self.device.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&words),
-                    None,
-                )
+                self.device
+                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
             }?;
             let created = unsafe {
                 self.device.create_compute_pipelines(
@@ -731,16 +753,15 @@ impl Recorder {
             }
         };
         Ok(PatchPipeline {
-            guest_format,
-            stencil,
+            kind,
             set_layout,
             layout,
             pipeline,
         })
     }
 
-    /// Record one plane patch into the open command
-    /// buffer: a thread a byte entry.
+    /// Record one patch into the open command buffer:
+    /// a thread an entry.
     pub(super) fn record_patch(&self, command: vk::CommandBuffer, draw: &PatchDraw) {
         unsafe {
             self.device

@@ -1903,8 +1903,8 @@ mod present_swapchain;
 
 pub use guest_pass::{
     GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestScenePlan,
-    GuestPlaneInjection, GuestTextureCrop, GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS,
-    MAX_TEXTURE_CROPS, crops_cover,
+    GuestPlaneInjection, GuestSeedBytes, GuestTextureCrop, GuestTexturePlan, GuestWindowFill,
+    MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS, crops_cover,
     judge_guest_plan,
 };
 pub use guest_record::{GuestChainRecording, GuestFlight};

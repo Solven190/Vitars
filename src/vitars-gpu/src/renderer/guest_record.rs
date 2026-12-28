@@ -74,7 +74,7 @@ use super::guest_pass::{
     vertex_format,
 };
 use super::guest_surface::GuestAttachments;
-use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw};
+use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw, PatchKind};
 use super::{
     PlanRefusal, Recorder, RecorderError, colour_range, vk_upload_format,
 };
@@ -277,6 +277,25 @@ struct GuestPatchGroup {
     draw: PatchDraw,
 }
 
+/// One byte seed whole: the scratch buffer the
+/// picture's tight rows cross through, and one group
+/// a surface painting its guest bytes over them in
+/// record order. All die after the fence with the
+/// pass; the retained surface images stand.
+struct GuestSeedPatch {
+    scratch: super::HostBuffer,
+    groups: Vec<GuestSeedGroup>,
+}
+
+/// One seed group's objects: the retained image it
+/// reads, its segment entries, and the compute draw
+/// painting them into the scratch.
+struct GuestSeedGroup {
+    key: super::super::retained::ColourKey,
+    entries: super::HostBuffer,
+    draw: PatchDraw,
+}
+
 /// One guest submission standing whole and not yet
 /// finished: every pass it carried, with its plan,
 /// attachments and per-draw objects, stands until the
@@ -293,6 +312,7 @@ struct GuestPassFlight {
     plan: GuestScenePlan,
     attachments: GuestAttachments,
     objects: Vec<GuestObjects>,
+    seed_patch: Option<GuestSeedPatch>,
     pool: vk::DescriptorPool,
     /// This pass's own command pair where a chain
     /// recorded it beside its sibling passes; `None`
@@ -1284,8 +1304,10 @@ impl Recorder {
                     }
                     let draw = match self.prepare_patch(
                         pool,
-                        injection.guest_format,
-                        injection.stencil,
+                        PatchKind::Plane {
+                            guest_format: injection.guest_format,
+                            stencil: injection.stencil,
+                        },
                         scratch.buffer,
                         scratch_bytes,
                         entries.buffer,
@@ -1346,6 +1368,302 @@ impl Recorder {
             self.destroy_patch_group(group);
         }
         self.release_host_buffer(patch.scratch);
+    }
+
+    /// Build one byte seed whole: the scratch the
+    /// picture's tight rows cross through and a group
+    /// a surface, each resolving its retained image
+    /// before anything stands, so a surface that no
+    /// longer stands refuses whole. Every failure
+    /// destroys what stands.
+    fn build_guest_seed_patch(
+        &mut self,
+        pool: vk::DescriptorPool,
+        plan: &GuestScenePlan,
+    ) -> Result<Option<GuestSeedPatch>, RecorderError> {
+        if plan.seed_bytes.is_empty() {
+            return Ok(None);
+        }
+        let scratch_bytes =
+            u64::from(plan.colour_key.width) * u64::from(plan.colour_key.height) * 4;
+        let scratch = self.take_host_buffer(
+            scratch_bytes,
+            vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        let built = (|| -> Result<Vec<GuestSeedGroup>, RecorderError> {
+            let mut groups = Vec::with_capacity(plan.seed_bytes.len());
+            for group in &plan.seed_bytes {
+                let built_group = (|| -> Result<GuestSeedGroup, RecorderError> {
+                    let (_, view, _) = self
+                        .guest_sample_source(group.key)
+                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                    // The segment entries whole:
+                    // destination byte, source byte,
+                    // length, and the source tight row's
+                    // bytes the walk strides by.
+                    let mut bytes = Vec::with_capacity(group.segments.len() * 16);
+                    for &(dst, src, len) in &group.segments {
+                        for word in [dst as u32, src as u32, len as u32, group.key.width * 4] {
+                            bytes.extend_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                    let entry_count = (bytes.len() / 16) as u32;
+                    let entries = self.take_host_buffer(
+                        bytes.len() as u64,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )?;
+                    if let Err(why) = self.write_host(entries.memory, &bytes) {
+                        self.release_host_buffer(entries);
+                        return Err(why);
+                    }
+                    let draw = match self.prepare_patch(
+                        pool,
+                        PatchKind::Colour,
+                        scratch.buffer,
+                        scratch_bytes,
+                        entries.buffer,
+                        entry_count,
+                        &[(2, view)],
+                    ) {
+                        Ok(draw) => draw,
+                        Err(why) => {
+                            self.release_host_buffer(entries);
+                            return Err(why);
+                        }
+                    };
+                    Ok(GuestSeedGroup {
+                        key: group.key,
+                        entries,
+                        draw,
+                    })
+                })();
+                match built_group {
+                    Ok(group) => groups.push(group),
+                    Err(why) => {
+                        for group in groups {
+                            self.release_host_buffer(group.entries);
+                        }
+                        return Err(why);
+                    }
+                }
+            }
+            Ok(groups)
+        })();
+        match built {
+            Ok(groups) => Ok(Some(GuestSeedPatch { scratch, groups })),
+            Err(why) => {
+                self.release_host_buffer(scratch);
+                Err(why)
+            }
+        }
+    }
+
+    fn destroy_guest_seed_patch(&mut self, patch: GuestSeedPatch) {
+        for group in patch.groups {
+            self.release_host_buffer(group.entries);
+        }
+        self.release_host_buffer(patch.scratch);
+    }
+
+    /// Record one byte seed in the prerender half: the
+    /// picture's tight rows cross into the scratch
+    /// whole - over the transparent-zero base where
+    /// the grace answers the rest, the exact surface's
+    /// own picture standing under its neighbours
+    /// otherwise - each group paints its surface's
+    /// guest bytes over them in record order, and the
+    /// rows cross back into the picture, shader-read
+    /// where the crop seed leaves it. Every source
+    /// stands shader-read after it, the layout commit
+    /// records. Answers the source images, so the
+    /// caller names them shader-read beside the
+    /// picture.
+    fn record_guest_seed_patch(
+        &self,
+        plan: &GuestScenePlan,
+        picture: vk::Image,
+        patch: &GuestSeedPatch,
+    ) -> Result<Vec<vk::Image>, RecorderError> {
+        let (_, _, picture_layout) = self
+            .guest_sample_source(plan.colour_key)
+            .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+        let mut sources: Vec<(vk::Image, vk::ImageLayout)> = Vec::new();
+        for group in &patch.groups {
+            let (image, _, layout) = self
+                .guest_sample_source(group.key)
+                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+            if !sources.iter().any(|&(held, _)| held == image) {
+                sources.push((image, layout));
+            }
+        }
+        let barrier = |image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(from)
+                .new_layout(to)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(colour_range())
+        };
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let extent = vk::Extent3D {
+            width: plan.colour_key.width,
+            height: plan.colour_key.height,
+            depth: 1,
+        };
+        unsafe {
+            let mut transitions: Vec<vk::ImageMemoryBarrier> = sources
+                .iter()
+                .map(|&(image, layout)| {
+                    barrier(image, layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                })
+                .collect();
+            transitions.push(
+                barrier(
+                    picture,
+                    picture_layout,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                )
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+            );
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &transitions,
+            );
+            if plan.seed_zero {
+                self.device.cmd_clear_color_image(
+                    self.prerender,
+                    picture,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue { float32: [0.0; 4] },
+                    &[colour_range()],
+                );
+            }
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier(
+                    picture,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                )
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
+            );
+            self.device.cmd_copy_image_to_buffer(
+                self.prerender,
+                picture,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                patch.scratch.buffer,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(layers)
+                    .image_extent(extent)],
+            );
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)],
+                &[],
+                &[],
+            );
+            for group in &patch.groups {
+                self.record_patch(self.prerender, &group.draw);
+                // Groups paint in record order, so a
+                // later surface overwrites an earlier
+                // one where they overlap whole.
+                self.device.cmd_pipeline_barrier(
+                    self.prerender,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                        )],
+                    &[],
+                    &[],
+                );
+            }
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
+                &[],
+                &[],
+            );
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier(
+                    picture,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                )
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
+            );
+            self.device.cmd_copy_buffer_to_image(
+                self.prerender,
+                patch.scratch.buffer,
+                picture,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(layers)
+                    .image_extent(extent)],
+            );
+            self.device.cmd_pipeline_barrier(
+                self.prerender,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::VERTEX_SHADER
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier(
+                    picture,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                )
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+            );
+        }
+        Ok(sources.iter().map(|&(image, _)| image).collect())
     }
 
     /// Record one mixed descriptor's plane patch in the
@@ -2071,10 +2389,12 @@ impl Recorder {
             .map(|draw| draw.fragment_textures.len() + draw.vertex_textures.len())
             .max()
             .unwrap_or(0) as u32;
-        // One auxiliary set a packed-format conversion
-        // or a plane patch group, beside the draws' own
-        // sets whole.
-        let conversions = plan
+        // One auxiliary set a packed-format conversion,
+        // a plane patch group or a byte seed group,
+        // beside the draws' own sets whole.
+        let seed_groups = plan.seed_bytes.len() as u32;
+        let conversions = seed_groups
+            + plan
             .draws
             .iter()
             .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
@@ -2111,22 +2431,23 @@ impl Recorder {
                     .iter()
                     .map(|injection| {
                         u32::from(!injection.stencil)
-                            + u32::from(
-                                injection.stencil || injection.guest_format == 0x0126_6000,
-                            )
+                            + u32::from(injection.stencil || injection.guest_format == 0x0126_6000)
                     })
                     .sum();
                 converted + patched
             })
-            .sum::<u32>();
+            .sum::<u32>()
+            + seed_groups;
         // A patch group binds its scratch and entry
-        // buffers beside the draws' own storage.
+        // buffers beside the draws' own storage; a byte
+        // seed group binds the same pair.
         let patch_buffers = plan
             .draws
             .iter()
             .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
             .map(|texture| texture.injections.len() as u32 * 2)
-            .sum::<u32>();
+            .sum::<u32>()
+            + seed_groups * 2;
         let mut pool_sizes = vec![
             vk::DescriptorPoolSize {
                 // Three SA and clip blocks, and a uniform
@@ -2170,9 +2491,19 @@ impl Recorder {
             }
         };
 
+        let mut seed_patch: Option<GuestSeedPatch> = None;
         let mut objects: Vec<GuestObjects> = Vec::new();
-        let mut built = Ok(());
+        let mut built = match self.build_guest_seed_patch(pool, &plan) {
+            Ok(built_seed) => {
+                seed_patch = built_seed;
+                Ok(())
+            }
+            Err(why) => Err(why),
+        };
         for draw in &plan.draws {
+            if built.is_err() {
+                break;
+            }
             match self.guest_objects(pool, &plan, pass, &attachments, draw) {
                 Ok(built_draw) => objects.push(built_draw),
                 Err(why) => {
@@ -2192,7 +2523,7 @@ impl Recorder {
                 self.prerender = pair.0;
                 self.render = pair.1;
             }
-            let recorded = self.record_guest(&plan, &attachments, &objects);
+            let recorded = self.record_guest(&plan, &attachments, &objects, seed_patch.as_ref());
             self.prerender = standing.0;
             self.render = standing.1;
             recorded
@@ -2203,6 +2534,9 @@ impl Recorder {
             }
             self.fail_guest_surfaces(&plan);
             self.destroy_guest_objects(objects);
+            if let Some(seed_patch) = seed_patch {
+                self.destroy_guest_seed_patch(seed_patch);
+            }
             unsafe {
                 self.device.destroy_descriptor_pool(pool, None);
             }
@@ -2226,6 +2560,7 @@ impl Recorder {
             plan,
             attachments,
             objects,
+            seed_patch,
             pool,
             buffers,
             committed: commit_at_record,
@@ -2293,6 +2628,9 @@ impl Recorder {
     fn destroy_guest_passes(&mut self, passes: Vec<GuestPassFlight>) {
         for pass in passes {
             self.destroy_guest_objects(pass.objects);
+            if let Some(seed_patch) = pass.seed_patch {
+                self.destroy_guest_seed_patch(seed_patch);
+            }
             unsafe {
                 self.device.destroy_descriptor_pool(pass.pool, None);
             }
@@ -3116,6 +3454,7 @@ impl Recorder {
         plan: &GuestScenePlan,
         attachments: &GuestAttachments,
         objects: &[GuestObjects],
+        seed_patch: Option<&GuestSeedPatch>,
     ) -> Result<(), RecorderError> {
         let (width, height) = (plan.width, plan.height);
         let barrier = |image: vk::Image,
@@ -3212,14 +3551,24 @@ impl Recorder {
             // texture or window reads the picture as the
             // pass found it: the earlier surfaces' crops
             // copy into the retained picture in record
-            // order, over the transparent-zero base where
-            // the grace answers the rest, and the pass
-            // then loads the seeded picture - in place
-            // single-sample, through the sample seed
-            // where multisampled or raw. Sources and the
-            // picture stand shader-read after it, the
-            // layout the exact-source, window and
-            // attachment transitions below read from.
+            // order, or their guest bytes paint over its
+            // tight rows through the scratch where crops
+            // cannot spell the overlay whole, over the
+            // transparent-zero base where the grace
+            // answers the rest, and the pass then loads
+            // the seeded picture - in place single-sample,
+            // through the sample seed where multisampled
+            // or raw. Sources and the picture stand
+            // shader-read after it, the layout the
+            // exact-source, window and attachment
+            // transitions below read from.
+            if let Some(seed_patch) = seed_patch {
+                let picture = attachments.picture_image;
+                let sources = self.record_guest_seed_patch(plan, picture, seed_patch)?;
+                shader_read.extend(sources);
+                shader_read.push(picture);
+                self.scene.note_prerender_op()?;
+            }
             if !plan.seed_crops.is_empty() {
                 let picture = attachments.picture_image;
                 let (_, _, picture_layout) = self
@@ -3948,7 +4297,7 @@ impl Recorder {
                     // the picture, it stands shader-read
                     // already, whatever layout recording
                     // began in.
-                    let layout = if plan.seed_crops.is_empty() {
+                    let layout = if plan.seed_crops.is_empty() && plan.seed_bytes.is_empty() {
                         layout
                     } else {
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL

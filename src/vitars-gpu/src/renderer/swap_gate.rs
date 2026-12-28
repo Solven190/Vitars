@@ -100,9 +100,7 @@ pub const SWAP_GATES: &[SwapGate] = &[
                sampler units, linked attribute locations and device \
                limits undecided on guest descriptors, a repeated clip \
                assignment refuses here where the proven fixup wraps \
-               the first, a texel-unaligned overlapping composition \
-               refuses ChainShape where the proven chain seeds it \
-               byte-shifted, and a pass whose draws all skip at an \
+               the first, and a pass whose draws all skip at an \
                inexact address refuses whole where the proven chain \
                draws its clear",
     },
@@ -348,19 +346,25 @@ pub const SWAP_GATES: &[SwapGate] = &[
                    retained colour decoding into the \
                    float image with its chain generating \
                    whether the guest authored levels or \
-                   not, pixel-exact and refusal-exact \
-                   against the proven chain",
-        owed: "the rest of the guest shape: a texel-unaligned \
-               overlapping composition refusing ChainShape where \
-               the proven chain seeds it byte-shifted, a pass \
+                   not, and the overlay seed in guest \
+                   bytes whole where crops cannot spell \
+                   it: a texel-unaligned composition \
+                   byte-shifted at every byte offset, \
+                   blended, replacing, destination-reading, \
+                   multisampled and raw, over the zero \
+                   grace and over a smaller writer, a \
+                   narrower-stride writer at its \
+                   stored-width pitch, and a diagonal \
+                   overlay past the crop cap as byte \
+                   segments, pixel-exact and \
+                   refusal-exact against the proven \
+                   chain",
+        owed: "the rest of the guest shape: a pass \
                whose draws all skip at an inexact address \
                refusing whole where the proven chain draws its \
-               clear, a narrower-stride surface standing as a \
-               seed writer refusing where the proven chain \
-               seeds over it, an overlay past the crop cap \
-               refusing where the proven CPU seed spells it, \
-               a narrow descriptor \
-               row or crop segment splitting a word, a cube \
+               clear, a narrow descriptor \
+               row or crop segment splitting a word, a sampled \
+               overlay past the crop cap, a cube \
                claim past its first face's priced span, and a raw grid \
                blending over transparent texels \
                landing at half alpha where the proven chain \
