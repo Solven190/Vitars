@@ -276,6 +276,15 @@ pub enum GuestError {
     Recorder(RecorderError),
 }
 
+impl GuestError {
+    /// Whether the presentation surface stands lost,
+    /// so the window must release rather than hand
+    /// over to another backend in place.
+    pub fn is_surface_lost(&self) -> bool {
+        matches!(self, GuestError::Recorder(RecorderError::SurfaceLost))
+    }
+}
+
 impl From<RecorderError> for GuestError {
     fn from(why: RecorderError) -> Self {
         GuestError::Recorder(why)
@@ -1254,6 +1263,11 @@ pub struct GuestRecorder {
     depth_writebacks: u64,
     depth_writeback_held: u64,
     finish_wait_total: std::time::Duration,
+    /// CPU time planning and recording submitted
+    /// chains whole, beside the fence wait: the split
+    /// a phone log needs between recording cost and
+    /// GPU execution cost.
+    chain_record_total: std::time::Duration,
 }
 
 impl GuestRecorder {
@@ -1314,6 +1328,7 @@ impl GuestRecorder {
             depth_writebacks: 0,
             depth_writeback_held: 0,
             finish_wait_total: std::time::Duration::ZERO,
+            chain_record_total: std::time::Duration::ZERO,
         }
     }
 
@@ -1437,8 +1452,10 @@ impl GuestRecorder {
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
              graveyard={} pool={} pool_created={} pool_reused={} \
              host_pool={} host_created={} host_reused={} dummy_binds={} finish_wait_ms={:.1} \
+             record_ms={:.1} gpu_ms={:.1} barriers={} \
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
+             tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
              tex_staged={} \
              modules={} module_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
@@ -1479,6 +1496,9 @@ impl GuestRecorder {
             host_reused,
             self.dummy_binds,
             self.finish_wait_total.as_secs_f64() * 1000.0,
+            self.chain_record_total.as_secs_f64() * 1000.0,
+            self.recorder.guest_gpu_ms_total(),
+            self.recorder.guest_barriers(),
             tex_hits,
             tex_misses,
             tex_uploads,
@@ -1489,6 +1509,9 @@ impl GuestRecorder {
             samplers,
             tex_servings,
             tex_serving_dedup,
+            self.recorder.guest_serving_summary().0,
+            self.recorder.guest_serving_summary().1,
+            self.recorder.guest_serving_summary().2,
             tex_staged,
             self.modules.len(),
             self.modules.hits(),
@@ -2239,6 +2262,7 @@ impl GuestRecorder {
                 return Err(why);
             }
         };
+        self.chain_record_total += submitted.elapsed();
         let fence = self.frames.submit(slot).expect("recording slot submits");
         let metas: Vec<ChainSceneMeta> = scenes.iter().map(Self::scene_meta).collect();
         match defer_refusal {

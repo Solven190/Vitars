@@ -665,11 +665,22 @@ fn attempt_vulkan(
     }
 }
 
-/// Backend sets the wgpu build tries, in order: Vulkan alone,
-/// then every backend. See `WgpuGfx::build` for why the order
-/// is load-bearing on an Android window.
+/// Backend sets the wgpu build tries, in order: Vulkan
+/// alone, then GL alone on Android, never every backend
+/// in one instance: an all-backends retry connects the
+/// window through EGL first and the Vulkan surface
+/// created next panics on the window being in use. See
+/// `WgpuGfx::build` for why the order is load-bearing
+/// on an Android window.
 fn wgpu_backend_attempts() -> [wgpu::Backends; 2] {
-    [wgpu::Backends::VULKAN, wgpu::Backends::all()]
+    #[cfg(target_os = "android")]
+    {
+        [wgpu::Backends::VULKAN, wgpu::Backends::GL]
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        [wgpu::Backends::VULKAN, wgpu::Backends::all()]
+    }
 }
 
 fn backend_choice(knob_on: bool, vulkan_opened: Option<bool>) -> BackendChoice {
@@ -861,7 +872,10 @@ impl Gfx {
             // A failed Vulkan present falls back to wgpu in place; the
             // backend itself is never reported lost to the bridge.
             Gfx::Vulkan(_) => false,
-            Gfx::Refounded(_) => false,
+            // A lost surface releases whole; the bridge
+            // rebuilds on the next surface instead of a
+            // wgpu surface on the dead window in place.
+            Gfx::Refounded(gfx) => gfx.surface_lost(),
         }
     }
 
@@ -1203,6 +1217,28 @@ impl Gfx {
         let Gfx::Refounded(gfx) = self else {
             unreachable!("fall_back_refounded is only called on the refounded backend");
         };
+        if gfx.surface_lost() {
+            // The window may still stand connected after
+            // a surface loss, and wgpu panics creating a
+            // surface on it: finish the held chain,
+            // release whole, and let the bridge rebuild
+            // on the next surface.
+            tracing::warn!(
+                target: "vitars::gxm",
+                "refounded Vulkan surface lost ({why}); releasing the window for rebuild"
+            );
+            if let Err(why) = gfx.finish_before_fallback(read_guest, write_guest) {
+                tracing::warn!(
+                    target: "vitars::gxm",
+                    "held refounded chain finish failed at surface loss ({why})"
+                );
+            }
+            gfx.pending_error = Some(format!(
+                "refounded Vulkan surface lost ({why}); window released for rebuild"
+            ));
+            gfx.release();
+            return false;
+        }
         tracing::warn!(
             target: "vitars::gxm",
             "refounded Vulkan present failed ({why}); falling back to wgpu on the same window"
@@ -4326,9 +4362,13 @@ mod tests {
     fn wgpu_build_tries_vulkan_alone_before_every_backend() {
         // An all-backends instance lets GLES connect the
         // window through EGL first, and the Vulkan surface
-        // created next panics on the window being in use.
+        // created next panics on the window being in use:
+        // on Android the retry stands GL alone.
         let attempts = wgpu_backend_attempts();
         assert_eq!(attempts[0], wgpu::Backends::VULKAN);
+        #[cfg(target_os = "android")]
+        assert_eq!(attempts[1], wgpu::Backends::GL);
+        #[cfg(not(target_os = "android"))]
         assert_eq!(attempts[1], wgpu::Backends::all());
     }
 

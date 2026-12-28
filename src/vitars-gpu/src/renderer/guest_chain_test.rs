@@ -2066,6 +2066,7 @@ fn a_retained_serving_copies_once_for_every_draw_in_a_pass() {
         16,
     ));
     assert_eq!(targets[1].rgba, &*proven[1].rgba, "serving pixels");
+
 }
 
 /// One retained serving a chain: the same window plan
@@ -2139,8 +2140,13 @@ fn a_retained_serving_stands_across_passes_until_its_source_is_written() {
         .execute_chain(&chain, clear, 64)
         .expect("written-source serving chain");
     let summary = guest.summary();
-    assert_eq!(count(&summary, "tex_servings="), 3, "{summary}");
-    assert_eq!(count(&summary, "tex_serving_dedup="), 9, "{summary}");
+    // The first sampling pass binds the serving pooled
+    // from the chain before; the writer then retires
+    // it and the last pass rebuilds one, so two
+    // servings built whole across both chains.
+    assert_eq!(count(&summary, "tex_servings="), 2, "{summary}");
+    assert_eq!(count(&summary, "tex_serving_dedup="), 10, "{summary}");
+    assert_eq!(count(&summary, "tex_serving_hits="), 2, "{summary}");
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
     assert_same_targets(&targets, &proven, "written-source serving");
     assert!(
@@ -2328,7 +2334,7 @@ fn descriptor_pools_and_draw_sets_stand_pooled_whole() {
         3,
         "the new bundle stands beside the held ones: {other_summary}"
     );
-    guest.execute_chain(&chain, clear, 16).expect("steady again");
+    let _targets_again = guest.execute_chain(&chain, clear, 16).expect("steady again");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "desc_sets_allocated=") - count(&other_summary, "desc_sets_allocated="),

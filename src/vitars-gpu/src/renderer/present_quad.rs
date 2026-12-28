@@ -723,6 +723,7 @@ impl Recorder {
         // through the retained quad and its target.
         unsafe {
             if upload {
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     command,
                     vk::PipelineStageFlags::HOST,
@@ -756,6 +757,7 @@ impl Recorder {
                             depth: 1,
                         })],
                 );
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     command,
                     vk::PipelineStageFlags::TRANSFER,

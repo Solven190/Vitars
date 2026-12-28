@@ -429,9 +429,11 @@ impl Recorder {
                     .subresource_range(colour_range())
             };
             unsafe {
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     command,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::FRAGMENT_SHADER,
                     vk::DependencyFlags::empty(),
                     &[],
@@ -440,12 +442,16 @@ impl Recorder {
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     )
-                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .src_access_mask(
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                            | vk::AccessFlags::TRANSFER_READ,
+                    )
                     .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                 );
             }
             self.record_aux(command, &resolve.draw);
             unsafe {
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     command,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
@@ -472,6 +478,7 @@ impl Recorder {
             }
             self.record_present_quad(command, pass, framebuffer, extent, format, plan, false)?;
             unsafe {
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     command,
                     vk::PipelineStageFlags::FRAGMENT_SHADER,
@@ -495,6 +502,7 @@ impl Recorder {
         // chain waits the present fence before it may
         // overwrite or retire it.
         unsafe {
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 command,
                 vk::PipelineStageFlags::TRANSFER,
@@ -512,6 +520,7 @@ impl Recorder {
         }
         self.record_present_quad(command, pass, framebuffer, extent, format, plan, false)?;
         unsafe {
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 command,
                 vk::PipelineStageFlags::FRAGMENT_SHADER,

@@ -143,6 +143,10 @@ pub enum RecorderError {
     Scene(super::scene::SceneRefusal),
     /// A Vulkan call failed, named by its result.
     Vulkan(vk::Result),
+    /// The presentation surface is lost: the native
+    /// window may still stand connected, so no backend
+    /// may rebuild a surface on it in place.
+    SurfaceLost,
     /// A shape shader did not translate.
     Shader(String),
     /// Present judgement refused whole; nothing was
@@ -158,7 +162,13 @@ pub enum RecorderError {
 
 impl From<vk::Result> for RecorderError {
     fn from(result: vk::Result) -> Self {
-        RecorderError::Vulkan(result)
+        match result {
+            vk::Result::ERROR_SURFACE_LOST_KHR
+            | vk::Result::ERROR_NATIVE_WINDOW_IN_USE_KHR => {
+                RecorderError::SurfaceLost
+            }
+            _ => RecorderError::Vulkan(result),
+        }
     }
 }
 
@@ -603,6 +613,25 @@ pub struct Recorder {
     guest_texture_servings: u64,
     guest_texture_serving_dedup: u64,
     guest_texture_staged: u64,
+    /// Retained servings kept across chains whole:
+    /// the pool a chain seeds from and a finished
+    /// chain returns its owned servings to, with the
+    /// cross-chain hit and eviction counts.
+    guest_serving_pool: Vec<guest_record::GuestServing>,
+    guest_serving_graveyard: Vec<guest_record::GuestServing>,
+    guest_serving_hits: u64,
+    guest_serving_evicted: u64,
+    /// Pipeline barriers recorded on the guest path,
+    /// counted at each site whole.
+    guest_barriers: std::cell::Cell<u64>,
+    /// GPU timestamp state: the query pool and its
+    /// two stamp buffers where the queue supports
+    /// timestamps, the period in nanoseconds, and the
+    /// accumulated chain GPU time in milliseconds.
+    guest_timestamp_pool: vk::QueryPool,
+    guest_timestamp_buffers: Option<(vk::CommandBuffer, vk::CommandBuffer)>,
+    guest_timestamp_period_ns: f32,
+    guest_gpu_ms_total: f64,
     /// Samplers kept by their exact state, with the
     /// clock of their last use for the cap's eviction.
     guest_samplers: Vec<(super::texture::SamplerState, vk::Sampler, u64)>,
@@ -1168,6 +1197,15 @@ impl Recorder {
             guest_texture_servings: 0,
             guest_texture_serving_dedup: 0,
             guest_texture_staged: 0,
+            guest_serving_pool: Vec::new(),
+            guest_serving_graveyard: Vec::new(),
+            guest_serving_hits: 0,
+            guest_serving_evicted: 0,
+            guest_barriers: std::cell::Cell::new(0),
+            guest_timestamp_pool: vk::QueryPool::null(),
+            guest_timestamp_buffers: None,
+            guest_timestamp_period_ns: 0.0,
+            guest_gpu_ms_total: 0.0,
             guest_samplers: Vec::new(),
             present: None,
             present_quad: None,
@@ -1938,6 +1976,7 @@ impl Recorder {
                     else {
                         continue;
                     };
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
                         vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -1970,6 +2009,7 @@ impl Recorder {
                                 depth: 1,
                             })],
                     );
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
                         vk::PipelineStageFlags::TRANSFER,
@@ -1987,6 +2027,7 @@ impl Recorder {
                     );
                     self.scene.note_prerender_op()?;
                 }
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     self.prerender,
                     vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -2094,6 +2135,7 @@ impl Recorder {
             }
             self.scene.end_pass()?;
             unsafe {
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     self.render,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -2214,6 +2256,16 @@ impl Drop for Recorder {
                 self.device.destroy_image_view(entry.view, None);
                 self.device.destroy_image(entry.image, None);
                 self.device.free_memory(entry.memory, None);
+            }
+            for entry in self
+                .guest_serving_pool
+                .drain(..)
+                .chain(self.guest_serving_graveyard.drain(..))
+            {
+                entry.destroy_owned(&self.device);
+            }
+            if self.guest_timestamp_pool != vk::QueryPool::null() {
+                self.device.destroy_query_pool(self.guest_timestamp_pool, None);
             }
             for (_, sampler, _) in self.guest_samplers.drain(..) {
                 self.device.destroy_sampler(sampler, None);

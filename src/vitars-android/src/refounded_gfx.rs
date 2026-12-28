@@ -131,6 +131,11 @@ pub(crate) struct RefoundedGfx {
     /// A resize failure waiting for the next present to
     /// fall back on.
     pub(crate) broken: Option<String>,
+    /// The presentation surface stands lost: the
+    /// window releases whole and the bridge rebuilds
+    /// on the next surface, never a wgpu surface on
+    /// this window in place.
+    surface_lost: bool,
     frames: u64,
 }
 
@@ -194,6 +199,7 @@ impl RefoundedGfx {
                 refusal_logged: HashSet::new(),
                 pending_error: None,
                 broken: None,
+                surface_lost: false,
                 frames: 0,
             })
         }
@@ -206,6 +212,16 @@ impl RefoundedGfx {
 
     pub(crate) fn window(&self) -> *mut c_void {
         self.window
+    }
+
+    pub(crate) fn surface_lost(&self) -> bool {
+        self.surface_lost
+    }
+
+    fn note_surface_lost(&mut self, why: &GuestError) {
+        if why.is_surface_lost() {
+            self.surface_lost = true;
+        }
     }
 
     pub(crate) fn adapter_name(&self) -> &str {
@@ -232,6 +248,9 @@ impl RefoundedGfx {
         if let Some(recorder) = self.recorder.as_mut()
             && let Err(why) = recorder.resize_present(width, height)
         {
+            if why.is_surface_lost() {
+                self.surface_lost = true;
+            }
             self.broken = Some(format!("refounded Vulkan resize failed: {why:?}"));
         }
         true
@@ -508,7 +527,10 @@ impl RefoundedGfx {
                 self.last_picture = Some(render_gxm_frame(scenes, display));
                 Ok(())
             }
-            Err(why) => Err(format!("refounded GXM chain draw failed: {why:?}")),
+            Err(why) => {
+                self.note_surface_lost(&why);
+                Err(format!("refounded GXM chain draw failed: {why:?}"))
+            }
         }
     }
 
@@ -600,6 +622,7 @@ impl RefoundedGfx {
         let targets = match recorder.finish_chain(pending, true) {
             Ok(targets) => targets,
             Err(why) => {
+                self.note_surface_lost(&why);
                 self.last_image = None;
                 return Err(format!("held refounded chain finish failed: {why:?}"));
             }
@@ -669,11 +692,14 @@ impl RefoundedGfx {
                     let Some(recorder) = self.recorder.as_mut() else {
                         return Err("refounded renderer was released".to_string());
                     };
-                    recorder
-                        .resize_present(self.width, self.height)
-                        .map_err(|why| {
-                            format!("refounded swapchain recreate failed: {why:?}")
-                        })?;
+                    if let Err(why) = recorder.resize_present(self.width, self.height) {
+                        if why.is_surface_lost() {
+                            self.surface_lost = true;
+                        }
+                        return Err(format!(
+                            "refounded swapchain recreate failed: {why:?}"
+                        ));
+                    }
                 }
             }
         }
@@ -700,10 +726,15 @@ impl RefoundedGfx {
             return Err("refounded renderer was released".to_string());
         };
         if let Some(image) = self.last_image {
-            return recorder
-                .present_final(clear_colour(), image, scaling)
-                .map(|outcome| (outcome, true))
-                .map_err(|why| format!("refounded final image present failed: {why:?}"));
+            return match recorder.present_final(clear_colour(), image, scaling) {
+                Ok(outcome) => Ok((outcome, true)),
+                Err(why) => {
+                    if why.is_surface_lost() {
+                        self.surface_lost = true;
+                    }
+                    Err(format!("refounded final image present failed: {why:?}"))
+                }
+            };
         }
         if let Some(cpu) = self.last_picture.as_ref() {
             let (width, height) = (cpu.width.max(1), cpu.height.max(1));
@@ -712,22 +743,32 @@ impl RefoundedGfx {
                 .and_then(|pixels| pixels.checked_mul(4))
                 .is_some_and(|bytes| bytes == cpu.rgba.len());
             if whole {
-                return recorder
-                    .present_picture(
-                        clear_colour(),
-                        (width, height),
-                        &cpu.rgba,
-                        Some(self.picture_seq),
-                        scaling,
-                    )
-                    .map(|outcome| (outcome, true))
-                    .map_err(|why| format!("refounded CPU frame present failed: {why:?}"));
+                return match recorder.present_picture(
+                    clear_colour(),
+                    (width, height),
+                    &cpu.rgba,
+                    Some(self.picture_seq),
+                    scaling,
+                ) {
+                    Ok(outcome) => Ok((outcome, true)),
+                    Err(why) => {
+                        if why.is_surface_lost() {
+                            self.surface_lost = true;
+                        }
+                        Err(format!("refounded CPU frame present failed: {why:?}"))
+                    }
+                };
             }
         }
-        recorder
-            .present_clear(clear_colour())
-            .map(|outcome| (outcome, false))
-            .map_err(|why| format!("refounded clear present failed: {why:?}"))
+        match recorder.present_clear(clear_colour()) {
+            Ok(outcome) => Ok((outcome, false)),
+            Err(why) => {
+                if why.is_surface_lost() {
+                    self.surface_lost = true;
+                }
+                Err(format!("refounded clear present failed: {why:?}"))
+            }
+        }
     }
 }
 

@@ -421,6 +421,7 @@ impl Recorder {
                        dst_access: vk::AccessFlags,
                        image: vk::Image,
                        aspect: vk::ImageAspectFlags| unsafe {
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 command,
                 src_stage,

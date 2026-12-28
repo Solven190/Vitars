@@ -998,7 +998,8 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool) -> String {
 
 /// The patch shader painting one retained colour
 /// surface's guest bytes over a seed picture's tight
-/// rows in the scratch: one thread a byte segment -
+/// rows in the scratch: one thread a bounded
+/// chunk of a byte segment -
 /// destination byte, source byte in the surface's
 /// tight rows, length, and the source tight row's
 /// bytes - walking the segment byte for byte, so a
@@ -1012,6 +1013,67 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool) -> String {
 /// land whole beside each other. The scratch stands
 /// at binding 0, the segment entries at 1 and the
 /// surface at 2.
+/// Bytes one colour-patch thread walks: a whole
+/// surface's segment split into bounded entries, so
+/// the dispatch stands thousands of threads wide
+/// instead of one thread walking megabytes serially.
+pub const BYTE_PATCH_CHUNK: usize = 64;
+
+/// Split byte segments into bounded patch entries:
+/// destination byte, source byte, length at most
+/// `BYTE_PATCH_CHUNK`, and the source tight row's
+/// bytes, covering every segment byte exactly once
+/// in guest order.
+pub fn byte_patch_entries(
+    segments: &[(usize, usize, usize)],
+    src_row: u32,
+) -> Vec<[u32; 4]> {
+    let mut entries = Vec::new();
+    for &(dst, src, len) in segments {
+        let mut at = 0;
+        while at < len {
+            let take = BYTE_PATCH_CHUNK.min(len - at);
+            entries.push([
+                (dst + at) as u32,
+                (src + at) as u32,
+                take as u32,
+                src_row,
+            ]);
+            at += take;
+        }
+    }
+    entries
+}
+
+/// The ten-bit small-float word nearest each byte,
+/// judged once on the host: the shader table spells
+/// what a 1024-word search a lane a byte found.
+fn ten_bit_nearest_table() -> [u32; 256] {
+    let lane = |word: u32| -> f32 {
+        let exp = word >> 5;
+        let frac = word & 0x1f;
+        if exp == 0 {
+            frac as f32 * (-19.0f32).exp2()
+        } else {
+            f32::from_bits(((exp + 112) << 23) | (frac << 18))
+        }
+    };
+    let mut table = [0u32; 256];
+    for (byte, slot) in table.iter_mut().enumerate() {
+        let mut best_err = u32::MAX;
+        for word in 0..1024u32 {
+            let decoded =
+                (lane(word).clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u32;
+            let err = decoded.abs_diff(byte as u32);
+            if err < best_err {
+                best_err = err;
+                *slot = word;
+            }
+        }
+    }
+    table
+}
+
 pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
     let base = format & 0xf180_0000;
     let sel = (format >> 20) & 3;
@@ -1215,8 +1277,14 @@ pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
             )
         }
     };
+    let ten_table = ten_bit_nearest_table()
+        .iter()
+        .map(|word| format!("{word}u"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "@group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
+        "const TEN_BIT_NEAREST: array<u32, 256> = array<u32, 256>({ten_table});\n\
+         @group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
          @group(0) @binding(1) var<storage, read> entries: array<vec4<u32>>;\n\
          @group(0) @binding(2) var colour_tex: {texel_type};\n\
          fn quantise(c: u32, max: u32) -> u32 {{ return (c * max + 127u) / 255u; }}\n\
@@ -1287,22 +1355,7 @@ pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
          \x20   let m2 = ((l2 << (24u - exp)) + 127u) / 255u;\n\
          \x20   return (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;\n\
          }}\n\
-         fn ten_bit_nearest(c: u32) -> u32 {{\n\
-         \x20   var best = 0u;\n\
-         \x20   var best_err = 1000000u;\n\
-         \x20   for (var word = 0u; word < 1024u; word += 1u) {{\n\
-         \x20       let decoded = u32(floor(clamp(small_float_lane(word), 0.0, 1.0) * 255.0 + 0.5));\n\
-         \x20       let err = select(decoded - c, c - decoded, decoded >= c);\n\
-         \x20       if err < best_err {{ best_err = err; best = word; }}\n\
-         \x20   }}\n\
-         \x20   return best;\n\
-         }}\n\
-         fn small_float_lane(v: u32) -> f32 {{\n\
-         \x20   let exp = v >> 5u;\n\
-         \x20   let frac = v & 0x1fu;\n\
-         \x20   if exp == 0u {{ return f32(frac) * exp2(-19.0); }}\n\
-         \x20   return bitcast<f32>(((exp + 112u) << 23u) | (frac << 18u));\n\
-         }}\n\
+         fn ten_bit_nearest(c: u32) -> u32 {{ return TEN_BIT_NEAREST[c]; }}\n\
          @compute @workgroup_size(64) fn cs(\n\
          \x20   @builtin(global_invocation_id) id: vec3<u32>) {{\n\
          \x20   if (id.x >= arrayLength(&entries)) {{ return; }}\n\
@@ -2822,5 +2875,54 @@ mod tests {
         assert_eq!(ring.refused(), 1);
         ring.rewind();
         assert_eq!(ring.place(10, 4).expect("after rewind"), 0);
+    }
+
+    #[test]
+    fn byte_patch_entries_bound_every_thread_and_cover_whole() {
+        // One whole 720x408 surface segment, the logged
+        // shape: bounded entries, every byte once.
+        let entries = byte_patch_entries(&[(0, 0, 720 * 408 * 4)], 720 * 4);
+        assert!(entries.len() > 10_000, "dispatch stands wide");
+        assert!(entries.iter().all(|entry| entry[2] as usize <= BYTE_PATCH_CHUNK));
+        let covered: u32 = entries.iter().map(|entry| entry[2]).sum();
+        assert_eq!(covered, 720 * 408 * 4);
+        assert_eq!(entries[0], [0, 0, BYTE_PATCH_CHUNK as u32, 720 * 4]);
+        let last = entries.last().expect("entries");
+        assert_eq!(last[0] + last[2], 720 * 408 * 4);
+        // Unaligned segments keep their offsets whole.
+        let entries = byte_patch_entries(&[(3, 5, 130), (200, 7, 1)], 64);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0], [3, 5, 64, 64]);
+        assert_eq!(entries[2], [131, 133, 2, 64]);
+        assert_eq!(entries[3], [200, 7, 1, 64]);
+    }
+
+    #[test]
+    fn the_ten_bit_table_replaces_the_search_whole() {
+        let table = ten_bit_nearest_table();
+        assert_eq!(table[0], 0);
+        assert!(table.windows(2).all(|pair| pair[0] <= pair[1]));
+        // Every byte's word decodes nearest among all
+        // 1024, judged independently of the builder.
+        let lane = |word: u32| -> f32 {
+            let exp = word >> 5;
+            if exp == 0 {
+                (word & 0x1f) as f32 * (-19.0f32).exp2()
+            } else {
+                f32::from_bits(((exp + 112) << 23) | ((word & 0x1f) << 18))
+            }
+        };
+        for (byte, &word) in table.iter().enumerate() {
+            let decoded = (lane(word).clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u32;
+            let err = decoded.abs_diff(byte as u32);
+            for other in 0..1024u32 {
+                let other_decoded =
+                    (lane(other).clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u32;
+                assert!(err <= other_decoded.abs_diff(byte as u32));
+            }
+        }
+        let wgsl = colour_patch_wgsl(0x4100_0000, ColourKind::Unorm8);
+        assert!(wgsl.contains("TEN_BIT_NEAREST[c]"));
+        assert!(!wgsl.contains("word < 1024u"), "no per-byte search stands");
     }
 }

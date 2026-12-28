@@ -625,6 +625,7 @@ impl Recorder {
                     .reset_command_buffer(command, vk::CommandBufferResetFlags::empty())?;
                 self.device
                     .begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())?;
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     command,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -639,7 +640,7 @@ impl Recorder {
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(image)
                         .subresource_range(colour_range())
-                        .dst_access_mask(vk::AccessFlags::MEMORY_READ)],
+                        .dst_access_mask(vk::AccessFlags::empty())],
                 );
                 self.device.end_command_buffer(command)?;
                 self.device.reset_fences(&[fence])?;

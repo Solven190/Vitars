@@ -100,7 +100,9 @@ use super::super::retained::{ColourKey, DepthKey, guest_bytes_per_pixel};
 use super::super::shader::{
     BindingShape, DescriptorKind, Stage, TRIVIAL_FRAGMENT_WGSL, guest_bindings, translate,
 };
-use super::super::texture::{AddressMode, RetainedSpelling, UploadFormat, convert_is_wide};
+use super::super::texture::{
+    AddressMode, RetainedSpelling, UploadFormat, byte_patch_entries, convert_is_wide,
+};
 use super::super::vertex::FetchFormat;
 use super::guest_pass::{
     GuestAttributePlan, GuestDrawPlan, GuestResidentIdentity, GuestScenePlan, GuestSeedBytes,
@@ -111,6 +113,82 @@ use super::guest_pass::{
 use super::guest_surface::GuestAttachments;
 use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw, PatchKind};
 use super::{PlanRefusal, Recorder, RecorderError, colour_format, colour_range, vk_upload_format};
+
+/// The stages and accesses that use an image standing
+/// in one layout, whole: a barrier out of the layout
+/// waits exactly these, and a barrier into it orders
+/// exactly these after it, where the layout alone
+/// names the use. A layout no spelling here names -
+/// undefined and general above all, where the image
+/// may stand reused under any earlier use this
+/// submission recorded - answers every stage and
+/// access an image here can meet, still short of the
+/// host, indirect and vertex-input stages no image
+/// use rides.
+fn layout_sync(layout: vk::ImageLayout) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+    use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+    match layout {
+        Layout::SHADER_READ_ONLY_OPTIMAL => (
+            Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | Stage::COMPUTE_SHADER,
+            Access::SHADER_READ,
+        ),
+        Layout::COLOR_ATTACHMENT_OPTIMAL => (
+            Stage::COLOR_ATTACHMENT_OUTPUT | Stage::FRAGMENT_SHADER,
+            Access::COLOR_ATTACHMENT_READ
+                | Access::COLOR_ATTACHMENT_WRITE
+                | Access::INPUT_ATTACHMENT_READ,
+        ),
+        Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+            Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS | Stage::FRAGMENT_SHADER,
+            Access::DEPTH_STENCIL_ATTACHMENT_READ
+                | Access::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | Access::INPUT_ATTACHMENT_READ,
+        ),
+        Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
+            Stage::EARLY_FRAGMENT_TESTS
+                | Stage::LATE_FRAGMENT_TESTS
+                | Stage::VERTEX_SHADER
+                | Stage::FRAGMENT_SHADER
+                | Stage::COMPUTE_SHADER,
+            Access::DEPTH_STENCIL_ATTACHMENT_READ
+                | Access::SHADER_READ
+                | Access::INPUT_ATTACHMENT_READ,
+        ),
+        Layout::TRANSFER_SRC_OPTIMAL => (Stage::TRANSFER, Access::TRANSFER_READ),
+        Layout::TRANSFER_DST_OPTIMAL => (Stage::TRANSFER, Access::TRANSFER_WRITE),
+        _ => (
+            Stage::TRANSFER
+                | Stage::COMPUTE_SHADER
+                | Stage::VERTEX_SHADER
+                | Stage::FRAGMENT_SHADER
+                | Stage::COLOR_ATTACHMENT_OUTPUT
+                | Stage::EARLY_FRAGMENT_TESTS
+                | Stage::LATE_FRAGMENT_TESTS,
+            Access::TRANSFER_READ
+                | Access::TRANSFER_WRITE
+                | Access::SHADER_READ
+                | Access::SHADER_WRITE
+                | Access::COLOR_ATTACHMENT_READ
+                | Access::COLOR_ATTACHMENT_WRITE
+                | Access::DEPTH_STENCIL_ATTACHMENT_READ
+                | Access::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | Access::INPUT_ATTACHMENT_READ,
+        ),
+    }
+}
+
+/// The stages one barrier waits where it transitions
+/// several images at once: the union of every layout
+/// they stand in, whole.
+fn layouts_stages(
+    layouts: impl IntoIterator<Item = vk::ImageLayout>,
+) -> vk::PipelineStageFlags {
+    layouts
+        .into_iter()
+        .fold(vk::PipelineStageFlags::empty(), |stages, layout| {
+            stages | layout_sync(layout).0
+        })
+}
 
 /// Whether two texture plans spell one retained
 /// serving: every field whole, the unit and sampler
@@ -154,12 +232,40 @@ fn same_serving(held: &GuestTexturePlan, plan: &GuestTexturePlan) -> bool {
 /// sources where its copy or conversion read them, so
 /// the layout the store still names for them is the
 /// one that pass began in, not the one it leaves.
-struct GuestServing {
+pub(super) struct GuestServing {
     plan: GuestTexturePlan,
     view: vk::ImageView,
     colour: Vec<(ColourKey, Option<vk::Image>)>,
     depth: Vec<(DepthKey, bool, Option<vk::Image>)>,
     fresh: bool,
+    /// The owned image whole where this serving stands
+    /// in the cross-chain pool: transferred from the
+    /// texture objects at the finish fence, so a later
+    /// chain binds it with no copy, decode or patch.
+    /// `None` while a chain builds it (the pass objects
+    /// own it) and where the view binds a retained
+    /// source in place.
+    owned: Option<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    last_used: u64,
+}
+
+impl GuestServing {
+    /// Destroy the pooled owned image whole, where one
+    /// stands; the caller proved nothing submitted
+    /// names it.
+    pub(super) fn destroy_owned(self, device: &ash::Device) {
+        if let Some((image, memory, view)) = self.owned {
+            unsafe {
+                device.destroy_image_view(view, None);
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        Recorder::resident_bytes(&self.plan)
+    }
 }
 
 /// Whether two guest ranges meet whole: both named,
@@ -187,7 +293,10 @@ fn ranges_meet(one: (u32, u64), other: (u32, u64)) -> bool {
 /// after it, the caller pruning once before the pass
 /// builds, for the servings earlier passes left, and
 /// once after it commits, for its own.
-fn prune_servings(servings: &mut Vec<GuestServing>, plan: &GuestScenePlan) {
+fn prune_servings(
+    servings: &mut Vec<GuestServing>,
+    plan: &GuestScenePlan,
+) -> Vec<GuestServing> {
     let mut writes: Vec<(u32, u64)> = Vec::new();
     if !plan.depth_only {
         writes.push((plan.colour_key.addr, plan.colour_key.bytes()));
@@ -204,8 +313,10 @@ fn prune_servings(servings: &mut Vec<GuestServing>, plan: &GuestScenePlan) {
             }
         }
     }
-    servings.retain(|serving| {
-        !serving.colour.iter().any(|(key, _)| {
+    let mut removed = Vec::new();
+    let mut kept = Vec::with_capacity(servings.len());
+    for serving in servings.drain(..) {
+        let stands = !serving.colour.iter().any(|(key, _)| {
             writes
                 .iter()
                 .any(|&write| ranges_meet((key.addr, key.bytes()), write))
@@ -214,8 +325,15 @@ fn prune_servings(servings: &mut Vec<GuestServing>, plan: &GuestScenePlan) {
                 || writes
                     .iter()
                     .any(|&write| ranges_meet((key.addr, key.depth_guest_bytes()), write))
-        })
-    });
+        });
+        if stands {
+            kept.push(serving);
+        } else {
+            removed.push(serving);
+        }
+    }
+    *servings = kept;
+    removed
 }
 
 fn srgb_decode(value: f32) -> f32 {
@@ -790,6 +908,10 @@ struct GuestPassFlight {
 
 pub struct GuestFlight {
     passes: Vec<GuestPassFlight>,
+    /// The servings the submission built or bound,
+    /// carried to its finish: owned ones pool across
+    /// chains there, the rest die with their passes.
+    servings: Vec<GuestServing>,
 }
 
 /// One guest chain standing recorded pass by pass, not
@@ -1531,6 +1653,204 @@ impl Recorder {
         self.guest_texture_staged += bytes as u64;
     }
 
+    /// Retire every standing serving whole into the
+    /// graveyard: a failure path drops the chain's
+    /// servings, and pooled owned images among them
+    /// destroy only where the caller flushes after
+    /// the recorded work naming them dies.
+    fn retire_servings(&mut self, servings: &mut Vec<GuestServing>) {
+        self.guest_serving_graveyard.append(servings);
+    }
+
+    /// Destroy every graveyard serving's owned image:
+    /// the caller proved the fence drained or the
+    /// recorded passes naming them destroyed whole.
+    fn flush_serving_graveyard(&mut self) {
+        for serving in self.guest_serving_graveyard.drain(..) {
+            serving.destroy_owned(&self.device);
+        }
+    }
+
+    /// Pool a finished submission's servings whole:
+    /// owned images transfer from the pass texture
+    /// objects by view, servings binding a retained
+    /// source in place drop (their view is the
+    /// surface's), and the pool evicts least recently
+    /// used past its byte cap. The fence drained, so
+    /// evicted images destroy here whole.
+    fn pool_finished_servings(
+        &mut self,
+        mut servings: Vec<GuestServing>,
+        passes: &mut [GuestPassFlight],
+    ) {
+        for serving in &mut servings {
+            if serving.owned.is_none() {
+                for pass in passes.iter_mut() {
+                    for objects in &mut pass.objects {
+                        for texture in &mut objects.textures {
+                            if texture.view == serving.view
+                                && !texture.resident
+                                && let Some((image, memory, view, staging)) =
+                                    texture.owned.take()
+                            {
+                                if let Some(staging) = staging {
+                                    self.release_host_buffer(staging);
+                                }
+                                serving.owned = Some((image, memory, view));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for serving in servings {
+            if serving.owned.is_some() {
+                if let Some(at) = self
+                    .guest_serving_pool
+                    .iter()
+                    .position(|held| same_serving(&held.plan, &serving.plan))
+                {
+                    let old = self.guest_serving_pool.remove(at);
+                    old.destroy_owned(&self.device);
+                }
+                self.guest_serving_pool.push(serving);
+            }
+        }
+        const SERVING_POOL_CAP_BYTES: u64 = 128 * 1024 * 1024;
+        while self
+            .guest_serving_pool
+            .iter()
+            .map(GuestServing::bytes)
+            .sum::<u64>()
+            > SERVING_POOL_CAP_BYTES
+            && self.guest_serving_pool.len() > 1
+        {
+            let Some(at) = self
+                .guest_serving_pool
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, serving)| serving.last_used)
+                .map(|(at, _)| at)
+            else {
+                break;
+            };
+            let evicted = self.guest_serving_pool.remove(at);
+            evicted.destroy_owned(&self.device);
+            self.guest_serving_evicted += 1;
+        }
+    }
+
+    /// Cross-chain serving counts whole, for the
+    /// summary line: pool held, hits, evicted.
+    pub(crate) fn guest_serving_summary(&self) -> (usize, u64, u64) {
+        (
+            self.guest_serving_pool.len(),
+            self.guest_serving_hits,
+            self.guest_serving_evicted,
+        )
+    }
+
+    pub(crate) fn guest_barriers(&self) -> u64 {
+        self.guest_barriers.get()
+    }
+
+    pub(crate) fn guest_gpu_ms_total(&self) -> f64 {
+        self.guest_gpu_ms_total
+    }
+
+    /// The two timestamp stamp buffers bracketing one
+    /// guest submission, created once where the queue
+    /// supports timestamps: the start resets the pool
+    /// and stamps query 0 at the top of the pipe, the
+    /// end stamps query 1 at the bottom, so the finish
+    /// reads the chain's GPU time whole beside the
+    /// fence wait. `None` where unsupported, and the
+    /// summary's gpu_ms stands still there.
+    fn guest_timestamp_buffers(&mut self) -> Option<(vk::CommandBuffer, vk::CommandBuffer)> {
+        if let Some(buffers) = self.guest_timestamp_buffers {
+            return Some(buffers);
+        }
+        let properties = unsafe { self.instance.get_physical_device_properties(self.physical) };
+        let period = properties.limits.timestamp_period;
+        let supported = period > 0.0
+            && unsafe {
+                self.instance
+                    .get_physical_device_queue_family_properties(self.physical)
+            }
+            .iter()
+            .any(|family| {
+                family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                    && family.timestamp_valid_bits > 0
+            });
+        if !supported {
+            return None;
+        }
+        let pool = unsafe {
+            self.device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2),
+                None,
+            )
+        }
+        .ok()?;
+        let buffers = unsafe {
+            self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.prerender_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(2),
+            )
+        }
+        .ok()?;
+        let (start, end) = (buffers[0], buffers[1]);
+        let record = |buffer: vk::CommandBuffer, query: u32, stage: vk::PipelineStageFlags| {
+            unsafe {
+                self.device
+                    .begin_command_buffer(buffer, &vk::CommandBufferBeginInfo::default())?;
+                if query == 0 {
+                    self.device.cmd_reset_query_pool(buffer, pool, 0, 2);
+                }
+                self.device.cmd_write_timestamp(buffer, stage, pool, query);
+                self.device.end_command_buffer(buffer)
+            }
+        };
+        if record(start, 0, vk::PipelineStageFlags::TOP_OF_PIPE).is_err()
+            || record(end, 1, vk::PipelineStageFlags::BOTTOM_OF_PIPE).is_err()
+        {
+            unsafe { self.device.destroy_query_pool(pool, None) };
+            return None;
+        }
+        self.guest_timestamp_pool = pool;
+        self.guest_timestamp_period_ns = period;
+        self.guest_timestamp_buffers = Some((start, end));
+        Some((start, end))
+    }
+
+    /// Read the bracketing stamps after the fence
+    /// drained and accumulate the chain GPU time.
+    fn harvest_guest_timestamps(&mut self) {
+        if self.guest_timestamp_pool == vk::QueryPool::null()
+            || self.guest_timestamp_period_ns <= 0.0
+        {
+            return;
+        }
+        let mut stamps = [0u64; 2];
+        let read = unsafe {
+            self.device.get_query_pool_results(
+                self.guest_timestamp_pool,
+                0,
+                &mut stamps,
+                vk::QueryResultFlags::TYPE_64,
+            )
+        };
+        if read.is_ok() && stamps[1] >= stamps[0] {
+            self.guest_gpu_ms_total +=
+                (stamps[1] - stamps[0]) as f64 * f64::from(self.guest_timestamp_period_ns)
+                    / 1_000_000.0;
+        }
+    }
+
     /// The GPU bytes one resident image holds: every
     /// level at its halving extent, every layer, at the
     /// upload format's texel width.
@@ -1686,6 +2006,8 @@ impl Recorder {
             colour,
             depth,
             fresh: true,
+            owned: None,
+            last_used: 0,
         }
     }
 
@@ -1709,6 +2031,7 @@ impl Recorder {
                 .is_some_and(|(standing, _, layout)| {
                     Some(standing) == *image
                         && (serving.fresh
+                            || serving.owned.is_some()
                             || exact
                             || layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 })
@@ -1717,6 +2040,7 @@ impl Recorder {
                 .is_some_and(|(standing, layout)| {
                     Some(standing) == *image
                         && (serving.fresh
+                            || serving.owned.is_some()
                             || layout == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
                 })
         })
@@ -2664,15 +2988,20 @@ impl Recorder {
                     let (_, view, _) = self
                         .guest_plain_source(group.key)
                         .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
-                    // The segment entries whole:
+                    // The segment entries bounded:
                     // destination byte, source byte,
                     // length, and the source tight row's
-                    // bytes the walk strides by.
-                    let mut bytes = Vec::with_capacity(group.segments.len() * 16);
-                    for &(dst, src, len) in &group.segments {
-                        let src_row = group.key.width
-                            * guest_bytes_per_pixel(group.key.format).unwrap_or(4) as u32;
-                        for word in [dst as u32, src as u32, len as u32, src_row] {
+                    // bytes the walk strides by, a whole
+                    // surface's segment split so the
+                    // dispatch stands thousands of
+                    // threads wide, never one thread
+                    // walking megabytes serially.
+                    let src_row = group.key.width
+                        * guest_bytes_per_pixel(group.key.format).unwrap_or(4) as u32;
+                    let patch_entries = byte_patch_entries(&group.segments, src_row);
+                    let mut bytes = Vec::with_capacity(patch_entries.len() * 16);
+                    for entry in patch_entries {
+                        for word in entry {
                             bytes.extend_from_slice(&word.to_le_bytes());
                         }
                     }
@@ -2899,16 +3228,15 @@ impl Recorder {
                 .iter()
                 .map(|&(image, layout)| {
                     barrier(image, layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                        .src_access_mask(
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        )
+                        .src_access_mask(layout_sync(layout).1)
                         .dst_access_mask(vk::AccessFlags::SHADER_READ)
                 })
                 .collect();
             if !transitions.is_empty() {
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     self.prerender,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    layouts_stages(sources.iter().map(|&(_, layout)| layout)),
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
                     &[],
@@ -2923,6 +3251,7 @@ impl Recorder {
                 u64::from(word_width) * u64::from(height) * 4,
                 0,
             );
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::TRANSFER,
@@ -2936,6 +3265,7 @@ impl Recorder {
             );
             for group in &patch.groups {
                 self.record_patch(self.prerender, &group.draw);
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     self.prerender,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -2950,6 +3280,7 @@ impl Recorder {
                     &[],
                 );
             }
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -2963,9 +3294,10 @@ impl Recorder {
             );
             match &patch.decode {
                 Some(decode) => {
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -2975,7 +3307,6 @@ impl Recorder {
                             vk::ImageLayout::UNDEFINED,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         )
-                        .src_access_mask(vk::AccessFlags::MEMORY_READ)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
                     );
                     self.device.cmd_copy_buffer_to_image(
@@ -2991,9 +3322,10 @@ impl Recorder {
                                 depth: 1,
                             })],
                     );
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER | layout_sync(picture_layout).0,
                         vk::PipelineStageFlags::FRAGMENT_SHADER
                             | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                         vk::DependencyFlags::empty(),
@@ -3012,13 +3344,12 @@ impl Recorder {
                                 picture_layout,
                                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                             )
-                            .src_access_mask(
-                                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                            )
+                            .src_access_mask(layout_sync(picture_layout).1)
                             .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
                         ],
                     );
                     self.record_aux(self.prerender, &decode.draw);
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -3038,9 +3369,10 @@ impl Recorder {
                     );
                 }
                 None => {
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        layout_sync(picture_layout).0,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -3050,9 +3382,7 @@ impl Recorder {
                             picture_layout,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         )
-                        .src_access_mask(
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        )
+                        .src_access_mask(layout_sync(picture_layout).1)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
                     );
                     self.device.cmd_copy_buffer_to_image(
@@ -3069,6 +3399,7 @@ impl Recorder {
                                 depth: 1,
                             })],
                     );
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
                         vk::PipelineStageFlags::TRANSFER,
@@ -3156,9 +3487,7 @@ impl Recorder {
                 .iter()
                 .map(|&(image, layout)| {
                     barrier(image, layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                        .src_access_mask(
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        )
+                        .src_access_mask(layout_sync(layout).1)
                         .dst_access_mask(vk::AccessFlags::SHADER_READ)
                 })
                 .collect();
@@ -3168,12 +3497,18 @@ impl Recorder {
                     picture_layout,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 )
-                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .src_access_mask(layout_sync(picture_layout).1)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
             );
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                layouts_stages(
+                    sources
+                        .iter()
+                        .map(|&(_, layout)| layout)
+                        .chain([picture_layout]),
+                ),
                 vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -3189,6 +3524,7 @@ impl Recorder {
                     &[colour_range()],
                 );
             }
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::TRANSFER,
@@ -3213,6 +3549,7 @@ impl Recorder {
                     .image_subresource(layers)
                     .image_extent(extent)],
             );
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::TRANSFER,
@@ -3229,6 +3566,7 @@ impl Recorder {
                 // Groups paint in record order, so a
                 // later surface overwrites an earlier
                 // one where they overlap whole.
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     self.prerender,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -3243,6 +3581,7 @@ impl Recorder {
                     &[],
                 );
             }
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -3254,6 +3593,7 @@ impl Recorder {
                 &[],
                 &[],
             );
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::TRANSFER,
@@ -3278,6 +3618,7 @@ impl Recorder {
                     .image_subresource(layers)
                     .image_extent(extent)],
             );
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::TRANSFER,
@@ -3349,9 +3690,10 @@ impl Recorder {
             barrier(image, from, to, vk::ImageAspectFlags::COLOR)
         };
         unsafe {
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                layout_sync(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL).0,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -3361,7 +3703,7 @@ impl Recorder {
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 )
-                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
             );
             self.device.cmd_copy_image_to_buffer(
@@ -3373,6 +3715,7 @@ impl Recorder {
                     .image_subresource(layers)
                     .image_extent(extent)],
             );
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::TRANSFER,
@@ -3392,9 +3735,10 @@ impl Recorder {
                         .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?
                         .1
                 };
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     self.prerender,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    layout_sync(from).0,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
                     &[],
@@ -3405,13 +3749,14 @@ impl Recorder {
                         vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                         group.aspect,
                     )
-                    .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                    .src_access_mask(layout_sync(from).1)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                 );
                 if !converted_depth.contains(&group.source) {
                     converted_depth.push(group.source);
                 }
                 self.record_patch(self.prerender, &group.draw);
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     self.prerender,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -3426,6 +3771,7 @@ impl Recorder {
                     &[],
                 );
             }
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -3437,6 +3783,7 @@ impl Recorder {
                 &[],
                 &[],
             );
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::TRANSFER,
@@ -3461,6 +3808,7 @@ impl Recorder {
                     .image_subresource(layers)
                     .image_extent(extent)],
             );
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::TRANSFER,
@@ -3518,8 +3866,12 @@ impl Recorder {
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(image)
                 .subresource_range(range(level))
-                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .src_access_mask(if from == vk::ImageLayout::UNDEFINED {
+                    vk::AccessFlags::SHADER_READ
+                } else {
+                    layout_sync(from).1
+                })
+                .dst_access_mask(layout_sync(to).1)
         };
         unsafe {
             let mut transitions = vec![barrier(
@@ -3534,9 +3886,11 @@ impl Recorder {
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 ));
             }
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                layout_sync(level0_from).0
+                    | layout_sync(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL).0,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -3586,6 +3940,7 @@ impl Recorder {
                     vk::Filter::LINEAR,
                 );
                 let last = level + 1 == levels;
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     self.prerender,
                     vk::PipelineStageFlags::TRANSFER,
@@ -3649,8 +4004,14 @@ impl Recorder {
                     base_array_layer: 0,
                     layer_count: 1,
                 })
-                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .src_access_mask(if from == vk::ImageLayout::UNDEFINED {
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::TRANSFER_WRITE
+                } else {
+                    layout_sync(from).1
+                })
+                .dst_access_mask(layout_sync(to).1)
         };
         unsafe {
             let transitions: Vec<_> = copies
@@ -3663,9 +4024,14 @@ impl Recorder {
                     )
                 })
                 .collect();
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::VERTEX_SHADER
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -3707,6 +4073,7 @@ impl Recorder {
                     )
                 })
                 .collect();
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::TRANSFER,
@@ -3733,6 +4100,7 @@ impl Recorder {
     ) {
         self.record_aux(command, &convert.draw);
         unsafe {
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 command,
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -3812,7 +4180,7 @@ impl Recorder {
         self.guest_chain_open = true;
         Ok(GuestChainRecording {
             passes: Vec::new(),
-            servings: Vec::new(),
+            servings: std::mem::take(&mut self.guest_serving_pool),
         })
     }
 
@@ -3846,7 +4214,7 @@ impl Recorder {
                     // servings it built with them: no
                     // standing serving names their views
                     // past this failure.
-                    recording.servings.clear();
+                    self.retire_servings(&mut recording.servings);
                     self.destroy_guest_passes(vec![pass]);
                     Err(why.into())
                 }
@@ -3869,17 +4237,22 @@ impl Recorder {
         recording: GuestChainRecording,
     ) -> Result<GuestFlight, RecorderError> {
         self.guest_chain_open = false;
-        let passes = recording.passes;
+        let GuestChainRecording { passes, servings } = recording;
         if passes.is_empty() {
+            self.guest_serving_pool = servings;
             return Err(RecorderError::ChainPending);
         }
-        let buffers: Vec<vk::CommandBuffer> = passes
+        let mut buffers: Vec<vk::CommandBuffer> = passes
             .iter()
             .flat_map(|pass| {
                 let (prerender, render) = pass.buffers.expect("a chain pass owns its pair");
                 [prerender, render]
             })
             .collect();
+        if let Some((start, end)) = self.guest_timestamp_buffers() {
+            buffers.insert(0, start);
+            buffers.push(end);
+        }
         let submitted = unsafe {
             self.device.queue_submit(
                 self.queue,
@@ -3893,7 +4266,7 @@ impl Recorder {
                 self.scene.mark_chain_submitted(count)?;
                 self.guest_submissions += 1;
                 self.guest_flight = true;
-                Ok(GuestFlight { passes })
+                Ok(GuestFlight { passes, servings })
             }
             Err(why) => {
                 unsafe {
@@ -3905,6 +4278,8 @@ impl Recorder {
                     self.fail_guest_surfaces(&pass.plan);
                 }
                 self.destroy_guest_passes(passes);
+                self.guest_serving_graveyard.extend(servings);
+                self.flush_serving_graveyard();
                 self.drop_pending_textures();
                 self.flush_guest_graveyard();
                 let _ = self.scene.abandon_recorded(count);
@@ -3922,7 +4297,16 @@ impl Recorder {
     pub fn abort_guest_chain(&mut self, recording: GuestChainRecording) {
         self.guest_chain_open = false;
         let count = recording.passes.len() as u64;
-        self.destroy_guest_passes(recording.passes);
+        let GuestChainRecording { passes, servings } = recording;
+        self.destroy_guest_passes(passes);
+        // Pooled servings survive an abort whole: the
+        // recorded work naming them died unsubmitted,
+        // and their sources stand as they stood.
+        self.guest_serving_pool = servings
+            .into_iter()
+            .filter(|serving| serving.owned.is_some())
+            .collect();
+        self.flush_serving_graveyard();
         self.drop_pending_textures();
         self.flush_guest_graveyard();
         if count > 0 {
@@ -3969,19 +4353,29 @@ impl Recorder {
         // A single scene's servings stand for its draws
         // alone: no chain carries them to a later pass,
         // and its objects die at its own finish.
-        let mut servings: Vec<GuestServing> = Vec::new();
+        let mut servings: Vec<GuestServing> = std::mem::take(&mut self.guest_serving_pool);
         let pass = match self.build_guest_pass(plan, readback, None, defer_commit, &mut servings) {
             Ok(pass) => pass,
             Err(why) => {
+                self.guest_serving_pool = servings
+                    .into_iter()
+                    .filter(|serving| serving.owned.is_some())
+                    .collect();
+                self.flush_serving_graveyard();
                 self.drop_pending_textures();
                 self.flush_guest_graveyard();
                 return Err(why);
             }
         };
+        let mut buffers = vec![self.prerender, self.render];
+        if let Some((start, end)) = self.guest_timestamp_buffers() {
+            buffers.insert(0, start);
+            buffers.push(end);
+        }
         let submitted = unsafe {
             self.device.queue_submit(
                 self.queue,
-                &[vk::SubmitInfo::default().command_buffers(&[self.prerender, self.render])],
+                &[vk::SubmitInfo::default().command_buffers(&buffers)],
                 self.fence,
             )
         };
@@ -3990,7 +4384,10 @@ impl Recorder {
                 self.scene.mark_submitted()?;
                 self.guest_submissions += 1;
                 self.guest_flight = true;
-                Ok(GuestFlight { passes: vec![pass] })
+                Ok(GuestFlight {
+                    passes: vec![pass],
+                    servings,
+                })
             }
             Err(why) => {
                 unsafe {
@@ -3999,6 +4396,8 @@ impl Recorder {
                 }
                 self.fail_guest_surfaces(&pass.plan);
                 self.destroy_guest_passes(vec![pass]);
+                self.guest_serving_graveyard.extend(servings);
+                self.flush_serving_graveyard();
                 self.drop_pending_textures();
                 self.flush_guest_graveyard();
                 self.reset_guest_pair();
@@ -4033,17 +4432,17 @@ impl Recorder {
         servings: &mut Vec<GuestServing>,
     ) -> Result<GuestPassFlight, RecorderError> {
         if let Err(why) = judge_guest_plan(&plan, self.max_image_dimension_2d) {
-            servings.clear();
+            self.retire_servings(servings);
             return Err(RecorderError::Refused(why));
         }
-        prune_servings(servings, &plan);
+        self.guest_serving_graveyard.extend(prune_servings(servings, &plan));
         for serving in servings.iter_mut() {
             serving.fresh = false;
         }
         let attachments = match self.prepare_guest_attachments(&plan, readback) {
             Ok(attachments) => attachments,
             Err(why) => {
-                servings.clear();
+                self.retire_servings(servings);
                 return Err(why);
             }
         };
@@ -4141,7 +4540,7 @@ impl Recorder {
         let pool = match self.take_guest_descriptor_pool(conversions.max(1), &pool_sizes) {
             Ok(pool) => pool,
             Err(why) => {
-                servings.clear();
+                self.retire_servings(servings);
                 self.fail_guest_surfaces(&plan);
                 self.destroy_guest_attachments(attachments);
                 return Err(why);
@@ -4285,7 +4684,7 @@ impl Recorder {
             unsafe {
                 let _ = self.device.device_wait_idle();
             }
-            servings.clear();
+            self.retire_servings(servings);
             self.fail_guest_surfaces(&plan);
             self.destroy_guest_objects(objects);
             if let Some(seed_patch) = seed_patch {
@@ -4317,7 +4716,7 @@ impl Recorder {
         // serving whose source this pass wrote stands
         // for this pass alone and retires here, before
         // any later pass can bind it stale.
-        prune_servings(servings, &plan);
+        self.guest_serving_graveyard.extend(prune_servings(servings, &plan));
         Ok(GuestPassFlight {
             plan,
             attachments,
@@ -4430,7 +4829,10 @@ impl Recorder {
         ),
         RecorderError,
     > {
-        let passes = flight.passes;
+        let GuestFlight {
+            mut passes,
+            servings,
+        } = flight;
         let wait_started = std::time::Instant::now();
         let waited = unsafe { self.device.wait_for_fences(&[self.fence], true, u64::MAX) };
         let wait = wait_started.elapsed();
@@ -4484,6 +4886,13 @@ impl Recorder {
             }
         }
         self.flush_guest_graveyard();
+        self.harvest_guest_timestamps();
+        if outcome.is_ok() {
+            self.pool_finished_servings(servings, &mut passes);
+        } else {
+            self.guest_serving_graveyard.extend(servings);
+        }
+        self.flush_serving_graveyard();
         let scenes = passes.len() as u64;
         let draws: u64 = passes.iter().map(|pass| pass.plan.draws.len() as u64).sum();
         let standing = passes.iter().any(|pass| pass.buffers.is_none());
@@ -4757,14 +5166,21 @@ impl Recorder {
                     .iter()
                     .position(|held| same_serving(&held.plan, plan));
                 let hit = match held {
-                    Some(at) if self.serving_stands(&servings[at], plan) => Some(servings[at].view),
+                    Some(at) if self.serving_stands(&servings[at], plan) => {
+                        if servings[at].owned.is_some() {
+                            self.guest_serving_hits += 1;
+                        }
+                        self.guest_texture_clock += 1;
+                        servings[at].last_used = self.guest_texture_clock;
+                        Some(servings[at].view)
+                    }
                     Some(at) => {
                         // A source no longer stands as the
                         // serving read it: the serving
                         // retires and this draw rebuilds
                         // whole, refusing where the source
                         // itself no longer stands.
-                        servings.remove(at);
+                        self.guest_serving_graveyard.push(servings.remove(at));
                         None
                     }
                     None => None,
@@ -4918,10 +5334,12 @@ impl Recorder {
             layer_count: 1,
         };
         unsafe {
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.render,
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | layout_sync(copy_layout).0,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -4939,7 +5357,7 @@ impl Recorder {
                         copy_layout,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     )
-                    .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                    .src_access_mask(layout_sync(copy_layout).1)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
                 ],
             );
@@ -4958,6 +5376,7 @@ impl Recorder {
                         depth: 1,
                     })],
             );
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.render,
                 vk::PipelineStageFlags::TRANSFER,
@@ -5052,6 +5471,7 @@ impl Recorder {
                     .map_or(image, |convert| convert.raw_image);
                 let raw_width = texture_plan.raw_width();
                 unsafe {
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
@@ -5075,6 +5495,7 @@ impl Recorder {
                         u64::from(raw_width) * u64::from(texture_plan.height) * 4,
                         0,
                     );
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         vk::PipelineStageFlags::TRANSFER,
@@ -5090,6 +5511,7 @@ impl Recorder {
                     );
                     for group in &patch.groups {
                         self.record_patch(self.render, &group.draw);
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
                         self.device.cmd_pipeline_barrier(
                             self.render,
                             vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -5104,6 +5526,7 @@ impl Recorder {
                             &[],
                         );
                     }
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -5115,9 +5538,10 @@ impl Recorder {
                         &[],
                         &[],
                     );
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.render,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        layout_sync(vk::ImageLayout::UNDEFINED).0,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -5142,6 +5566,7 @@ impl Recorder {
                                 depth: 1,
                             })],
                     );
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         vk::PipelineStageFlags::TRANSFER,
@@ -5188,10 +5613,13 @@ impl Recorder {
                 .as_ref()
                 .map_or(image, |convert| convert.raw_image);
             unsafe {
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     self.render,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::VERTEX_SHADER
+                        | vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[],
@@ -5232,6 +5660,7 @@ impl Recorder {
                             depth: 1,
                         })],
                 );
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     self.render,
                     vk::PipelineStageFlags::TRANSFER,
@@ -5337,9 +5766,7 @@ impl Recorder {
                 .filter(|&&(_, layout)| layout != vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                 .map(|&(image, layout)| {
                     image_barrier(image, layout, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                        .src_access_mask(
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        )
+                        .src_access_mask(layout_sync(layout).1)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
                 })
                 .collect();
@@ -5353,9 +5780,14 @@ impl Recorder {
                     )
                 })
                 .collect();
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
-                vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::HOST
+                    | vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::VERTEX_SHADER
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | layouts_stages(sources.iter().map(|&(_, layout)| layout)),
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -5376,6 +5808,7 @@ impl Recorder {
                     .iter()
                     .any(|&(held, start, end)| held == span.0 && start < span.2 && span.1 < end)
                 {
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
                         vk::PipelineStageFlags::TRANSFER,
@@ -5439,17 +5872,16 @@ impl Recorder {
                 .map(|&(image, layout)| {
                     image_barrier(image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, layout)
                         .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                        .dst_access_mask(
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        )
+                        .dst_access_mask(layout_sync(layout).1)
                 })
                 .collect();
+            self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::VERTEX_SHADER
                     | vk::PipelineStageFlags::FRAGMENT_SHADER
-                    | vk::PipelineStageFlags::ALL_COMMANDS,
+                    | layouts_stages(sources.iter().map(|&(_, layout)| layout)),
                 vk::DependencyFlags::empty(),
                 &[],
                 &shader_reads,
@@ -5623,9 +6055,7 @@ impl Recorder {
                         .iter()
                         .map(|&(image, layout)| {
                             colour_barrier(image, layout, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                                .src_access_mask(
-                                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                                )
+                                .src_access_mask(layout_sync(layout).1)
                                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
                         })
                         .collect();
@@ -5635,14 +6065,18 @@ impl Recorder {
                             picture_layout,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         )
-                        .src_access_mask(
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        )
+                        .src_access_mask(layout_sync(picture_layout).1)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
                     );
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        layouts_stages(
+                            sources
+                                .iter()
+                                .map(|&(_, layout)| layout)
+                                .chain([picture_layout]),
+                        ),
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -5688,6 +6122,7 @@ impl Recorder {
                         if written.iter().any(|&(x0, y0, x1, y1)| {
                             rect.0 < x1 && x0 < rect.2 && rect.1 < y1 && y0 < rect.3
                         }) {
+                            self.guest_barriers.set(self.guest_barriers.get() + 1);
                             self.device.cmd_pipeline_barrier(
                                 self.prerender,
                                 vk::PipelineStageFlags::TRANSFER,
@@ -5753,6 +6188,7 @@ impl Recorder {
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                         .dst_access_mask(vk::AccessFlags::SHADER_READ),
                     );
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
                         vk::PipelineStageFlags::TRANSFER,
@@ -5797,15 +6233,14 @@ impl Recorder {
                                     layout,
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 )
-                                .src_access_mask(
-                                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                                )
+                                .src_access_mask(layout_sync(layout).1)
                                 .dst_access_mask(vk::AccessFlags::SHADER_READ)
                             })
                             .collect();
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
                         self.device.cmd_pipeline_barrier(
                             self.prerender,
-                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            layouts_stages(sources.iter().map(|&(_, layout)| layout)),
                             vk::PipelineStageFlags::VERTEX_SHADER
                                 | vk::PipelineStageFlags::FRAGMENT_SHADER,
                             vk::DependencyFlags::empty(),
@@ -5857,9 +6292,10 @@ impl Recorder {
                                     .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?
                                     .1
                             };
+                            self.guest_barriers.set(self.guest_barriers.get() + 1);
                             self.device.cmd_pipeline_barrier(
                                 self.prerender,
-                                vk::PipelineStageFlags::ALL_COMMANDS,
+                                layout_sync(from).0,
                                 vk::PipelineStageFlags::FRAGMENT_SHADER,
                                 vk::DependencyFlags::empty(),
                                 &[],
@@ -5870,12 +6306,11 @@ impl Recorder {
                                     vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                                     convert.aspect,
                                 )
-                                .src_access_mask(
-                                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                                )
+                                .src_access_mask(layout_sync(from).1)
                                 .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                             );
                             self.record_aux(self.prerender, &convert.draw);
+                            self.guest_barriers.set(self.guest_barriers.get() + 1);
                             self.device.cmd_pipeline_barrier(
                                 self.prerender,
                                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -5946,10 +6381,7 @@ impl Recorder {
                                         from,
                                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                                     )
-                                    .src_access_mask(
-                                        vk::AccessFlags::MEMORY_READ
-                                            | vk::AccessFlags::MEMORY_WRITE,
-                                    )
+                                    .src_access_mask(layout_sync(from).1)
                                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
                                 );
                             }
@@ -5961,9 +6393,10 @@ impl Recorder {
                                 )
                                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
                             );
+                            self.guest_barriers.set(self.guest_barriers.get() + 1);
                             self.device.cmd_pipeline_barrier(
                                 self.prerender,
-                                vk::PipelineStageFlags::ALL_COMMANDS,
+                                layout_sync(vk::ImageLayout::UNDEFINED).0,
                                 vk::PipelineStageFlags::TRANSFER,
                                 vk::DependencyFlags::empty(),
                                 &[],
@@ -6029,6 +6462,7 @@ impl Recorder {
                                 if written.iter().any(|&(x0, y0, x1, y1)| {
                                     rect.0 < x1 && x0 < rect.2 && rect.1 < y1 && y0 < rect.3
                                 }) {
+                                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                                     self.device.cmd_pipeline_barrier(
                                         self.prerender,
                                         vk::PipelineStageFlags::TRANSFER,
@@ -6096,6 +6530,7 @@ impl Recorder {
                                     shader_read.push(source);
                                 }
                             }
+                            self.guest_barriers.set(self.guest_barriers.get() + 1);
                             self.device.cmd_pipeline_barrier(
                                 self.prerender,
                                 vk::PipelineStageFlags::TRANSFER,
@@ -6199,6 +6634,7 @@ impl Recorder {
                                 .image(copy_image)
                                 .subresource_range(range)
                         };
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
                         self.device.cmd_pipeline_barrier(
                             self.prerender,
                             vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -6280,6 +6716,7 @@ impl Recorder {
                                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             );
                         } else {
+                            self.guest_barriers.set(self.guest_barriers.get() + 1);
                             self.device.cmd_pipeline_barrier(
                                 self.prerender,
                                 vk::PipelineStageFlags::TRANSFER,
@@ -6337,9 +6774,10 @@ impl Recorder {
                     } else {
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                     };
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        layout_sync(layout).0,
                         vk::PipelineStageFlags::FRAGMENT_SHADER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -6349,12 +6787,11 @@ impl Recorder {
                             layout,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         )
-                        .src_access_mask(
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        )
+                        .src_access_mask(layout_sync(layout).1)
                         .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                     );
                     self.record_aux(self.prerender, seed);
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -6390,9 +6827,10 @@ impl Recorder {
                     } else {
                         vk::ImageLayout::UNDEFINED
                     };
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        layout_sync(from).0,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -6402,9 +6840,7 @@ impl Recorder {
                             from,
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         )
-                        .src_access_mask(
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        )
+                        .src_access_mask(layout_sync(from).1)
                         .dst_access_mask(
                             vk::AccessFlags::COLOR_ATTACHMENT_READ
                                 | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
@@ -6412,9 +6848,10 @@ impl Recorder {
                     );
                 }
                 if let Some(resolve) = attachments.resolve_image {
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        layout_sync(vk::ImageLayout::UNDEFINED).0,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -6424,9 +6861,7 @@ impl Recorder {
                             vk::ImageLayout::UNDEFINED,
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         )
-                        .src_access_mask(
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        )
+                        .src_access_mask(layout_sync(vk::ImageLayout::UNDEFINED).1)
                         .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)],
                     );
                 }
@@ -6441,9 +6876,10 @@ impl Recorder {
                         } else {
                             layout
                         };
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
                         self.device.cmd_pipeline_barrier(
                             self.prerender,
-                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            layout_sync(vk::ImageLayout::UNDEFINED).0,
                             vk::PipelineStageFlags::TRANSFER,
                             vk::DependencyFlags::empty(),
                             &[],
@@ -6455,9 +6891,7 @@ impl Recorder {
                                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                                     depth_aspect,
                                 )
-                                .src_access_mask(
-                                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                                )
+                                .src_access_mask(layout_sync(layout).1)
                                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
                                 barrier(
                                     image,
@@ -6476,6 +6910,7 @@ impl Recorder {
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             &depth_regions(depth_aspect),
                         );
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
                         self.device.cmd_pipeline_barrier(
                             self.prerender,
                             vk::PipelineStageFlags::TRANSFER,
@@ -6504,9 +6939,10 @@ impl Recorder {
                         } else {
                             vk::ImageLayout::UNDEFINED
                         };
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
                         self.device.cmd_pipeline_barrier(
                             self.prerender,
-                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            layout_sync(from).0,
                             vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
                                 | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
                             vk::DependencyFlags::empty(),
@@ -6518,9 +6954,7 @@ impl Recorder {
                                 vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                                 depth_aspect,
                             )
-                            .src_access_mask(
-                                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                            )
+                            .src_access_mask(layout_sync(from).1)
                             .dst_access_mask(
                                 vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
@@ -6633,6 +7067,7 @@ impl Recorder {
                         .src_access_mask(judged_accesses(barrier.src_accesses))
                         .dst_access_mask(judged_accesses(barrier.dst_accesses));
                     unsafe {
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
                         self.device.cmd_pipeline_barrier(
                             self.render,
                             judged_stages(barrier.src_stages),
@@ -6729,6 +7164,7 @@ impl Recorder {
                 // The expansion: each stored grid texel
                 // loads its own sample whole.
                 if let Some(expand) = &attachments.expand {
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -6763,6 +7199,7 @@ impl Recorder {
                             .picture_image
                             .expect("resolved readback stands colour")
                     };
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -6791,10 +7228,17 @@ impl Recorder {
                 if let (Some(image), Some(store)) =
                     (attachments.depth_image, attachments.depth_store_image)
                 {
+                    let store_layout = if converted_depth.contains(&store) {
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    } else {
+                        attachments.depth_store_layout
+                    };
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                            | layout_sync(store_layout).0,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
                         &[],
@@ -6813,17 +7257,11 @@ impl Recorder {
                             .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
                             barrier(
                                 store,
-                                if converted_depth.contains(&store) {
-                                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                                } else {
-                                    attachments.depth_store_layout
-                                },
+                                store_layout,
                                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                 depth_aspect,
                             )
-                            .src_access_mask(
-                                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                            )
+                            .src_access_mask(layout_sync(store_layout).1)
                             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
                         ],
                     );
@@ -6847,6 +7285,7 @@ impl Recorder {
                     // resolve's destination and stands in the
                     // colour-attachment layout it wrote.
                     let resolved = attachments.resolve_readback.is_some() && plan.scale == 1;
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         if resolved {
@@ -6876,6 +7315,7 @@ impl Recorder {
                     );
                 }
                 if let Some(resolved_image) = attachments.resolved_image {
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.render,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
