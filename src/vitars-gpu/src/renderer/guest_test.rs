@@ -1235,3 +1235,81 @@ fn object_lists_stand_in_pooled_shells_across_passes() {
         "the later pass reuses the shells whole: {summary}"
     );
 }
+/// The per-pass lists stand without a fresh heap list
+/// a pass whole: the pipeline list takes a pooled
+/// shell reserving its exact count once and returning
+/// empty, the draw pool sizes spell on the stack, and
+/// the auxiliary pool shape compares in place against
+/// the held pools, spelling its stored list once only
+/// where a fresh pool stands under it, instead of
+/// three lists allocating and dying a pass. Pixels
+/// stand exact against the proven chain either way.
+#[test]
+fn pass_lists_stand_without_a_fresh_heap_list_a_pass() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let sample = eligible(textured_draw(2, 0.0, 1.0));
+    let shape = scene((0..64).map(|_| sample.clone()).collect());
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain");
+    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    let summary = guest.summary();
+    // The pipeline shell and the held auxiliary pool's
+    // stored shape: two allocations whole, the draw
+    // pool sizes standing on the stack beside them.
+    assert_eq!(
+        count(&summary, "pass_list_allocs="),
+        2,
+        "pass lists allocate twice for 64 draws: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "pass_list_reused="),
+        0,
+        "no standing shell or pool answers the first pass: {summary}"
+    );
+    // 64 pipeline places and the auxiliary pool's two
+    // stored sizes, each list reserved exact once.
+    let bytes = (64 * std::mem::size_of::<usize>() + 2 * std::mem::size_of::<(i32, u32)>()) as u64;
+    assert_eq!(
+        count(&summary, "pass_list_bytes="),
+        bytes,
+        "pass list bytes reserved exact whole: {summary}"
+    );
+
+    // The same shape in a later scene answers from
+    // the pooled shell and the held pool whole: no
+    // second allocation stands beside them.
+    let shape = at_addr(shape, 0x20_0000);
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain again");
+    assert_eq!(ours[0].rgba, proven, "textured pixels again");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "pass_list_allocs="),
+        2,
+        "the shell and held pool stand across scenes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "pass_list_bytes="),
+        bytes,
+        "no second pass list allocation bytes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "pass_list_reused="),
+        2,
+        "the later pass reuses the shell and compares in place: {summary}"
+    );
+}

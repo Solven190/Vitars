@@ -5417,3 +5417,42 @@ baseline 928 and 93; Clippy vitars-gpu
 file, none deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2 blocked.
+
+Per-pass lists stand without a fresh heap list a
+pass whole. A pass spelled three lists on the heap
+and dropped them at its end: the pipeline places
+reserved exact a pass, the draw pool sizes gathered
+in a list of four or five beside them, and the
+auxiliary pool shape collected into a list only to
+compare it against the held pools and drop it whole
+on the hit. The pipeline list now takes a pooled
+shell reserving its exact count once and returning
+empty where the objects copied their places, the
+shell naming places alone under the object list's
+caps, the draw pool sizes spell in a standing array
+on the stack, the destination reader's size last
+where it stands, as the reference shape spells its
+pool sizes in a standing array, and the auxiliary
+shape compares in place against each held pool's
+standing sizes, spelling its stored list once only
+where a fresh pool stands under it. A pass whose
+seed already failed reserves nothing, and a pass
+drawing nothing allocates nothing. A texture's
+inner crop, view and patch group lists stand beside
+this slice and stay owed their own, as do the patch
+entry bytes gathered beside them. The summary counts
+pass_list_allocs, pass_list_bytes and
+pass_list_reused. Fail-before: one scene of 64
+textured draws stood at 3 pass-list allocations and
+560 allocated capacity bytes, repeated whole in the
+next scene. After: 2 allocations and 528 bytes
+reserved exact, and the same shape in a later scene
+reuses the shell and compares the held pool in
+place with no second allocation, pixels exact
+against the proven chain on lavapipe throughout.
+Full vitars-gpu suite 930 passed, 93 ignored,
+baseline 929 and 93; Clippy vitars-gpu
+--all-targets clean with -D warnings. No new file,
+none deleted; the old tree and wgpu deletion stay
+gated on phone proof, Dynarmic untouched. Swap gate
+0 pass, 8 partial, 2 blocked.

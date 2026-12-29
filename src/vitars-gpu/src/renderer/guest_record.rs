@@ -908,8 +908,8 @@ fn reserve_priced<T>(
 /// capacity a held shell may stand at whole, past
 /// which a returned shell drops instead of standing:
 /// a draw's buffer and texture lists beside the
-/// pass's object list, as the held descriptor pools
-/// beside them cap whole.
+/// pass's object and pipeline lists, as the held
+/// descriptor pools beside them cap whole.
 const GUEST_OBJECT_SHELL_CAP: usize = 4096;
 const GUEST_OBJECT_SHELL_CAPACITY: usize = 8;
 const GUEST_OBJECTS_SHELL_CAP: usize = 8;
@@ -920,9 +920,10 @@ const GUEST_OBJECTS_SHELL_CAPACITY: usize = 2048;
 /// allocation, or a shell reserving that exact count
 /// once, priced as it stands, where every draw's
 /// buffer and texture lists and every pass's object
-/// list grew from empty and died with their draw or
-/// pass. The shell stands empty: it returned only
-/// where nothing submitted names its contents.
+/// and pipeline lists grew from empty and died with
+/// their draw or pass. The shell stands empty: it
+/// returned only where nothing submitted names its
+/// contents.
 fn take_shell<T>(
     pool: &mut Vec<Vec<T>>,
     needed: usize,
@@ -1318,26 +1319,57 @@ impl Recorder {
         )
     }
 
+    /// Per-pass list counts whole, for the summary
+    /// line: the pipeline list, the draw pool sizes
+    /// and the auxiliary pool shape's allocation
+    /// events, allocated capacity bytes and takes a
+    /// standing capacity or an in-place comparison
+    /// answered with no allocation beside it.
+    pub(crate) fn guest_pass_list_summary(&self) -> (u64, u64, u64) {
+        (
+            self.guest_pass_list_allocs,
+            self.guest_pass_list_bytes,
+            self.guest_pass_list_reused,
+        )
+    }
+
     /// The descriptor pool a pass of this exact shape
     /// stands on: a held pool spelling it whole,
+    /// compared in place against its standing sizes,
     /// reset at its return, or a fresh one created at
-    /// that shape.
+    /// that shape, spelling its stored list once only
+    /// where the fresh pool stands under it, as the
+    /// reference shape spells its pool sizes in a
+    /// standing array instead of gathering a list a
+    /// pass to drop whole on the hit.
     fn take_guest_descriptor_pool(
         &mut self,
         max_sets: u32,
         pool_sizes: &[vk::DescriptorPoolSize],
     ) -> Result<GuestDescriptorPool, RecorderError> {
+        if let Some(at) = self.guest_desc_pools.iter().position(|held| {
+            held.max_sets == max_sets
+                && held.sizes.len() == pool_sizes.len()
+                && held
+                    .sizes
+                    .iter()
+                    .zip(pool_sizes)
+                    .all(|(&(ty, count), size)| {
+                        ty == size.ty.as_raw() && count == size.descriptor_count
+                    })
+        }) {
+            self.guest_desc_pools_reused += 1;
+            self.guest_pass_list_reused += 1;
+            return Ok(self.guest_desc_pools.swap_remove(at));
+        }
         let sizes: Vec<(i32, u32)> = pool_sizes
             .iter()
             .map(|size| (size.ty.as_raw(), size.descriptor_count))
             .collect();
-        if let Some(at) = self
-            .guest_desc_pools
-            .iter()
-            .position(|held| held.max_sets == max_sets && held.sizes == sizes)
-        {
-            self.guest_desc_pools_reused += 1;
-            return Ok(self.guest_desc_pools.swap_remove(at));
+        if sizes.capacity() > 0 {
+            self.guest_pass_list_allocs += 1;
+            self.guest_pass_list_bytes +=
+                (sizes.capacity() * std::mem::size_of::<(i32, u32)>()) as u64;
         }
         let pool = unsafe {
             self.device.create_descriptor_pool(
@@ -4912,7 +4944,18 @@ impl Recorder {
         // the proven scene holds and writes its sets,
         // where every pass allocated its sets whole and
         // its pool reset freed them at the finish.
-        let mut pipelines: Vec<usize> = Vec::with_capacity(plan.draws.len());
+        // The pipeline list stands in a pooled shell
+        // reserving its exact count once and returning
+        // empty below, where it grew from a fresh
+        // allocation and died with the pass; a pass
+        // whose seed already failed reserves nothing.
+        let mut pipelines: Vec<usize> = take_shell(
+            &mut self.guest_pipeline_shells,
+            if built.is_ok() { plan.draws.len() } else { 0 },
+            &mut self.guest_pass_list_allocs,
+            &mut self.guest_pass_list_bytes,
+            &mut self.guest_pass_list_reused,
+        );
         if built.is_ok() {
             for draw in &plan.draws {
                 match self.guest_pipeline(&plan, pass, draw) {
@@ -4928,7 +4971,13 @@ impl Recorder {
         }
         let mut draw_sets: Option<GuestDescriptorSets> = None;
         if built.is_ok() && !pipelines.is_empty() {
-            let mut draw_pool_sizes = vec![
+            // The draw pool sizes spell on the stack
+            // whole, the destination reader's size
+            // standing last where it stands, as the
+            // reference shape spells its pool sizes in
+            // a standing array, where a heap list
+            // allocated and died a pass.
+            let draw_pool_sizes = [
                 vk::DescriptorPoolSize {
                     // Three SA and clip blocks, and a
                     // uniform window beside each SA
@@ -4948,14 +4997,13 @@ impl Recorder {
                     ty: vk::DescriptorType::SAMPLER,
                     descriptor_count: (draws * pairs).max(1),
                 },
-            ];
-            if plan.dest_input {
-                draw_pool_sizes.push(vk::DescriptorPoolSize {
+                vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::INPUT_ATTACHMENT,
                     descriptor_count: draws.max(1),
-                });
-            }
-            match self.take_guest_descriptor_sets(&pipelines, &draw_pool_sizes) {
+                },
+            ];
+            let draw_pool_sizes = &draw_pool_sizes[..if plan.dest_input { 5 } else { 4 }];
+            match self.take_guest_descriptor_sets(&pipelines, draw_pool_sizes) {
                 Ok(held) => draw_sets = Some(held),
                 Err(why) => built = Err(why),
             }
@@ -4998,7 +5046,7 @@ impl Recorder {
             for (((draw, pipeline), &sets), placement) in plan
                 .draws
                 .iter()
-                .zip(pipelines)
+                .zip(pipelines.iter().copied())
                 .zip(held_sets)
                 .zip(&placements)
             {
@@ -5026,6 +5074,17 @@ impl Recorder {
                 }
             }
         }
+        // The shell names pipeline places alone, the
+        // cache owning the pipelines and each object
+        // copying its place, so it returns empty here
+        // whole, under the object list's caps beside
+        // it, with nothing submitted naming it.
+        return_shell(
+            &mut self.guest_pipeline_shells,
+            pipelines,
+            GUEST_OBJECTS_SHELL_CAP,
+            GUEST_OBJECTS_SHELL_CAPACITY,
+        );
         if built.is_ok() && writes.flush(&self.device) {
             self.guest_desc_set_updates += 1;
         }

@@ -717,6 +717,18 @@ pub struct Recorder {
     guest_object_allocs: u64,
     guest_object_bytes: u64,
     guest_object_reused: u64,
+    /// Per-pass pipeline list shells finished passes
+    /// returned empty, held for a later pass of the
+    /// same shape, with the pass lists' allocation
+    /// events, allocated capacity bytes and takes a
+    /// standing capacity or an in-place comparison
+    /// answered with no allocation beside it: the
+    /// pipeline list, the draw pool sizes and the
+    /// auxiliary pool shape beside them.
+    guest_pipeline_shells: Vec<Vec<usize>>,
+    guest_pass_list_allocs: u64,
+    guest_pass_list_bytes: u64,
+    guest_pass_list_reused: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1284,6 +1296,10 @@ impl Recorder {
             guest_object_allocs: 0,
             guest_object_bytes: 0,
             guest_object_reused: 0,
+            guest_pipeline_shells: Vec::new(),
+            guest_pass_list_allocs: 0,
+            guest_pass_list_bytes: 0,
+            guest_pass_list_reused: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,
