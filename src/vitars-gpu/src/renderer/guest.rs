@@ -1583,6 +1583,14 @@ pub struct GuestRecorder {
     /// the sites asking about them.
     dest_answers: u64,
     dest_shared: u64,
+    /// Window-position answers the scale gate decoded
+    /// whole and the asks the memo answered beside them:
+    /// whether a fragment reads its window position or
+    /// takes an explicit derivative recompiles it whole,
+    /// so decodes grow with distinct fragment blobs the
+    /// gate meets, never with the draws over them.
+    window_answers: u64,
+    window_shared: u64,
     /// Whether the device fetches each attribute format
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
@@ -1712,6 +1720,8 @@ impl GuestRecorder {
             link_shared: 0,
             dest_answers: 0,
             dest_shared: 0,
+            window_answers: 0,
+            window_shared: 0,
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
@@ -1879,6 +1889,7 @@ impl GuestRecorder {
              tex_staged={} tex_serving_staged={} tex_serving_staged_dedup={} knob_reads={} \
              geometry_allocs={} geometry_bytes={} \
              link_judgements={} link_shared={} dest_answers={} dest_shared={} \
+             window_answers={} window_shared={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
@@ -1953,6 +1964,8 @@ impl GuestRecorder {
             self.link_shared,
             self.dest_answers,
             self.dest_shared,
+            self.window_answers,
+            self.window_shared,
             self.modules.len(),
             self.modules.hits(),
             self.modules.identity_hits(),
@@ -3112,6 +3125,21 @@ impl GuestRecorder {
         super::facts::dual_asked(gxp)
     }
 
+    /// Whether this draw's fragment reads the window
+    /// position or takes an explicit derivative, from
+    /// the shared memo whole: the scale gate asks it per
+    /// draw in its own order, and the count names each
+    /// decode beside every ask the memo answered.
+    fn window_reads(&mut self, gxp: &vitars_platform::gpu::GxpRecompile) -> bool {
+        let (reads, shared) = super::facts::reads_window_position(&gxp.fprog);
+        if shared {
+            self.window_shared += 1;
+        } else {
+            self.window_answers += 1;
+        }
+        reads
+    }
+
     fn msaa_setting(&self) -> Setting {
         match vitars_platform::knobs::msaa_mode() {
             MsaaMode::Native => Setting::Native,
@@ -3831,7 +3859,7 @@ impl GuestRecorder {
             && !rasterising.iter().zip(&answers).any(|(draw, answer)| {
                 draw.gxp.as_ref().is_some_and(|gxp| {
                     self.dest_reads(*answer, gxp)
-                        || vitars_shader::fragment_reads_window_position_or_derivative(&gxp.fprog)
+                        || self.window_reads(gxp)
                         || gxp
                             .textures
                             .iter()

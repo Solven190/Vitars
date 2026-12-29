@@ -10,8 +10,8 @@
 
 use super::*;
 use crate::vulkan::oracle_fixtures::{
-    draw, knob_read_lock, mem_fragment_program, mem_vertex_program, open_device, scene,
-    textured_draw, vertices_at,
+    draw, flip_knob, knob_read_lock, knob_write_lock, mem_fragment_program, mem_vertex_program,
+    open_device, scene, textured_draw, vertices_at,
 };
 use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
 use vitars_platform::gpu::{GxmDraw, RegionClip, SCE_GXM_VIEWPORT_DISABLED};
@@ -820,5 +820,68 @@ fn extraction_and_planning_share_one_destination_answer_a_draw() {
         count(&summary, "dest_shared="),
         129 + 130,
         "resource, facts and planning share whole: {summary}"
+    );
+}
+
+/// The internal-resolution gate shares one
+/// window-position answer across draws whole: whether a
+/// fragment reads its window position or takes an
+/// explicit derivative recompiles the fragment whole, so
+/// a scaled pass of many draws over one fragment blob
+/// decodes it once and answers every later draw from the
+/// memo, in the gate's own order beside the destination
+/// read. Pixels stand exact against the proven chain
+/// either way.
+#[test]
+fn scale_gate_shares_one_window_answer_across_draws() {
+    let _knob = knob_write_lock();
+    let Some(device) = open_device() else { return };
+    let _scale = flip_knob("VITARS_INTERNAL_RESOLUTION", "2", "1");
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let sample = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    let shape = scene((0..64).map(|_| sample.clone()).collect());
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 0.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 0.0, 1.0], 0)
+        .expect("scaled chain");
+    assert_eq!(ours[0].rgba, proven, "scaled pixels");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "window_answers="),
+        1,
+        "one window decode for 64 draws: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "window_shared="),
+        63,
+        "every later draw answers from the memo: {summary}"
+    );
+
+    // The same blob in a later scaled pass answers from
+    // the memo whole: no second decode stands beside it.
+    let shape = at_addr(shape, 0x20_0000);
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 0.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 0.0, 1.0], 0)
+        .expect("scaled chain again");
+    assert_eq!(ours[0].rgba, proven, "scaled pixels again");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "window_answers="),
+        1,
+        "the memo stands across passes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "window_shared="),
+        63 + 64,
+        "the later pass shares whole: {summary}"
     );
 }

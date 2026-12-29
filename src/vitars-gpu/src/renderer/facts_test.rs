@@ -1280,3 +1280,25 @@ fn a_repeated_draw_replays_its_facts_at_its_own_rank() {
     assert!(mixed.facts.sampler_state.is_some());
     assert_eq!(mixed.facts.blend_state, None);
 }
+#[test]
+fn window_answers_decode_once_per_fragment_blob() {
+    // A fresh allocation no earlier test memoised: the
+    // first ask decodes, every later ask over the same
+    // allocation answers from the memo whole, where the
+    // scale gate recompiled the fragment per draw. A
+    // plain colour fragment reads no window position.
+    let fprog: Arc<[u8]> = colour_fragment().into();
+    assert_eq!(reads_window_position(&fprog), (false, false));
+    assert_eq!(reads_window_position(&fprog), (false, true));
+    // A distinct allocation of the same bytes answers
+    // the same whole, decoded on its own identity.
+    let twin: Arc<[u8]> = colour_fragment().into();
+    assert_eq!(reads_window_position(&twin), (false, false));
+    assert_eq!(reads_window_position(&twin), (false, true));
+    // A blob that does not parse answers true whole -
+    // the gate keeps the native extent - and that answer
+    // memoises beside the false one, never softening.
+    let broken: Arc<[u8]> = vec![0u8; 64].into();
+    assert_eq!(reads_window_position(&broken), (true, false));
+    assert_eq!(reads_window_position(&broken), (true, true));
+}

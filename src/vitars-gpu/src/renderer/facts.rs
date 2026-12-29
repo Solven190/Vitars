@@ -2621,6 +2621,77 @@ pub(crate) fn dual_asked(gxp: &GxpRecompile) -> bool {
     gates_zero(gxp, gates.as_deref())
 }
 
+/// One fragment blob's window-position answer, decoded
+/// once: whether it reads the window position's x or y
+/// or takes an explicit derivative, as the
+/// internal-resolution gate asks it. The answer is a
+/// function of the blob and the emission epoch alone -
+/// it recompiles the fragment whole, so an arm flip can
+/// move whether that recompile stands - and the gate
+/// asks it per draw, so one memo by blob identity
+/// answers every draw over the blob instead of decoding
+/// it a draw. The memo holds the blob weakly, so a
+/// pointer answer stands only while that allocation
+/// lives, and clears whole at its cap rather than
+/// growing with every program a run meets.
+struct WindowAnswer {
+    blob: std::sync::Weak<[u8]>,
+    epoch: u64,
+    reads: bool,
+}
+
+const WINDOW_ANSWERS_CAP: usize = 256;
+
+static WINDOW_ANSWERS: std::sync::Mutex<Option<std::collections::HashMap<usize, WindowAnswer>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether this draw's fragment reads the window
+/// position or takes an explicit derivative, and
+/// whether the memo answered it whole beside a decode:
+/// the scale gate asks in its own order, after the
+/// destination read and before the self-window scan, so
+/// a draw the earlier arm already settles never asks
+/// and a true answer still stops the gate at that draw.
+pub(crate) fn reads_window_position(fprog: &std::sync::Arc<[u8]>) -> (bool, bool) {
+    let epoch = vitars_shader::emission_epoch();
+    let key = std::sync::Arc::as_ptr(fprog) as *const u8 as usize;
+    {
+        let held = WINDOW_ANSWERS
+            .lock()
+            .unwrap_or_else(|why| why.into_inner());
+        if let Some(entry) = held.as_ref().and_then(|held| held.get(&key)).filter(|entry| {
+            entry.epoch == epoch
+                && entry
+                    .blob
+                    .upgrade()
+                    .is_some_and(|blob| std::sync::Arc::ptr_eq(&blob, fprog))
+        }) {
+            return (entry.reads, true);
+        }
+    }
+    let reads = vitars_shader::fragment_reads_window_position_or_derivative(fprog);
+    // An arm flip under the decode mixes spellings: the
+    // answer stands for this draw alone, unmemoised.
+    if vitars_shader::emission_epoch() == epoch {
+        let mut held = WINDOW_ANSWERS
+            .lock()
+            .unwrap_or_else(|why| why.into_inner());
+        let held = held.get_or_insert_with(Default::default);
+        if held.len() >= WINDOW_ANSWERS_CAP {
+            held.clear();
+        }
+        held.insert(
+            key,
+            WindowAnswer {
+                blob: std::sync::Arc::downgrade(fprog),
+                epoch,
+                reads,
+            },
+        );
+    }
+    (reads, false)
+}
+
 /// The destination answer one draw stands under, stood
 /// whole where it first asks and answered whole beside
 /// it: the resource pricing asks a window draw first,

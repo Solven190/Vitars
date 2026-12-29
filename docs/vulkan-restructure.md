@@ -5196,3 +5196,34 @@ ignored, baseline 921 and 93; Clippy vitars-gpu
 none deleted; the old tree and wgpu deletion stay
 gated on phone proof, Dynarmic untouched. Swap gate
 0 pass, 8 partial, 2 blocked.
+
+The internal-resolution gate shares one window-position
+answer across draws whole. Whether a fragment reads its
+window position's x or y or takes an explicit
+derivative recompiles the fragment whole, and the gate
+asked it per draw, so a scaled pass of many draws over
+one fragment blob paid that decode a draw. One memo by
+blob identity now answers every draw over the blob,
+under the emission epoch the answer decoded under: an
+arm flip since the decode asks again beside it, and a
+flip under the decode leaves the answer unmemoised for
+that draw alone, so pixels and refusals stand exact
+either way. The gate asks in its own order still -
+after the destination read, before the self-window
+scan - so a draw the earlier arm settles never asks, a
+true answer still stops the gate at that draw and
+keeps the pass native, and a native pass pays nothing
+at all. The memo holds the blob weakly and clears
+whole at its cap, as the destination memo beside it
+does. The summary counts window_answers and
+window_shared. Fail-before: one scaled scene of 64
+draws over one fragment blob decoded it 64 times, no
+counter naming the asks. After: 1 answer and 63
+shared, and the same blob in a later scaled pass 64
+shared more with no second decode, pixels exact
+against the proven chain on lavapipe throughout. Full
+vitars-gpu suite 924 passed, 93 ignored, baseline 922
+and 93; Clippy vitars-gpu --all-targets clean with
+-D warnings. No new file, none deleted; the old tree
+and wgpu deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2 blocked.
