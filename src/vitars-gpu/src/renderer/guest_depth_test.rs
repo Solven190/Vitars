@@ -24,8 +24,22 @@ fn strip_scene(format: u32) -> RenderScene {
         mode: RegionClip::INSIDE,
         rect: [0, 0, 3, 3],
     };
-    strip.gxp.as_mut().expect("gxp").stencil =
-        [7 << 25, 0, 0, 2, 0xff, 0xff, 0xff, 7 << 25, 0, 0, 2, 0xff, 0xff, 0xff];
+    strip.gxp.as_mut().expect("gxp").stencil = [
+        7 << 25,
+        0,
+        0,
+        2,
+        0xff,
+        0xff,
+        0xff,
+        7 << 25,
+        0,
+        0,
+        2,
+        0xff,
+        0xff,
+        0xff,
+    ];
     let mut writer = scene(vec![strip]);
     writer.depth_addr = 0x4000;
     writer.stencil_addr = 0x5000;
@@ -283,6 +297,96 @@ fn a_final_depth_store_harvests_at_its_finish() {
     eprintln!("{summary}");
 }
 
+/// One summary counter whole, by its `name=` spelling.
+fn summary_count(summary: &str, name: &str) -> u64 {
+    summary
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("summary names {name}: {summary}"))
+        .parse()
+        .expect("counter number")
+}
+
+/// The auxiliary tail leaves every destination in the
+/// layout its next reader names, so no explicit barrier
+/// stands between an auxiliary pass and that reader,
+/// and a depth readback standing before the hand-off
+/// copy never returns to the attachment layout only
+/// for the hand-off to leave it again. Steady barrier
+/// counts a chain, pixels and planes exact against the
+/// proven chain either way.
+#[test]
+fn aux_tail_stands_no_barrier_before_its_reader() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+
+    // Raw multisample intermediate with its depth
+    // planes named: the expansion and both plane
+    // expansions stand in the tail, the grid resting
+    // in transfer-source behind its expansion whole.
+    let mut raw = strip_scene(0x0006_6000);
+    {
+        let target = raw.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+    }
+    let mut after = scene(vec![draw([0.0, 0.0, 1.0, 1.0])]);
+    after.target.as_mut().expect("target").data_addr = 0x9000;
+    let chain = vec![raw, after];
+    let proven = proven_chain(&mut renderer, &device, &chain, 65536);
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let ours = guest
+        .execute_chain(&chain, CLEAR, 65536)
+        .expect("raw chain");
+    assert_same_depth(&ours, &proven, "raw aux tail");
+    assert_eq!(
+        ours[0].rgba.as_slice(),
+        &*proven[0].rgba,
+        "raw aux tail pixels"
+    );
+    let before = summary_count(&guest.summary(), "barriers");
+    let ours = guest
+        .execute_chain(&chain, CLEAR, 65536)
+        .expect("raw chain steady");
+    assert_same_depth(&ours, &proven, "raw aux tail steady");
+    assert_eq!(
+        ours[0].rgba.as_slice(),
+        &*proven[0].rgba,
+        "raw aux tail steady pixels"
+    );
+    let raw_barriers = summary_count(&guest.summary(), "barriers") - before;
+    eprintln!("raw aux tail barriers a chain: {raw_barriers}");
+    assert_eq!(raw_barriers, 9, "raw aux tail barrier count");
+
+    // Split depth load and store, both planes named:
+    // the readback copies stand before the hand-off
+    // copy into the separate store.
+    let writer = strip_scene(0x0006_6000);
+    let mut split = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    split.target.as_mut().expect("target").data_addr = 0x2000;
+    split.depth_addr = 0x6000;
+    split.stencil_addr = 0x7000;
+    split.depth_load_addr = 0x4000;
+    split.zls_control = 0x0006_6000 | 0x6;
+    let chain = vec![writer, split];
+    let proven = proven_chain(&mut renderer, &device, &chain, 65536);
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let ours = guest
+        .execute_chain(&chain, CLEAR, 65536)
+        .expect("split chain");
+    assert_same_depth(&ours, &proven, "split aux tail");
+    let before = summary_count(&guest.summary(), "barriers");
+    let ours = guest
+        .execute_chain(&chain, CLEAR, 65536)
+        .expect("split chain steady");
+    assert_same_depth(&ours, &proven, "split aux tail steady");
+    let split_barriers = summary_count(&guest.summary(), "barriers") - before;
+    eprintln!("split aux tail barriers a chain: {split_barriers}");
+    assert_eq!(split_barriers, 11, "split aux tail barrier count");
+}
+
 /// Speed shape, run explicitly: one chain owing a
 /// depth writeback in its first pass and presenting a
 /// large final, through the refounded guest path held
@@ -306,11 +410,7 @@ fn bench_depth_chain_against_proven() {
         target.height = 8;
         target.stride_px = 16;
         final_pass.draws[0].viewport = [8.0, 8.0, 4.0, -4.0, 0.5, 0.5];
-        final_pass.draws[0]
-            .gxp
-            .as_mut()
-            .expect("gxp")
-            .viewport = [8.0, 8.0, 4.0, -4.0, 0.5, 0.5];
+        final_pass.draws[0].gxp.as_mut().expect("gxp").viewport = [8.0, 8.0, 4.0, -4.0, 0.5, 0.5];
     }
     let chain = vec![store, final_pass];
     let rounds = 200;

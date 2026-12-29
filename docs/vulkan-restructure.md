@@ -4930,11 +4930,46 @@ deduped bindings either way, one serving, the pooled
 reader staging once more and rebuilding none, changed
 levels staging and building their own serving whole,
 pixels exact against the proven chain on lavapipe
-throughout. Full vitars-gpu suite 917 passed, 93
-ignored, baseline 916 and 93; Clippy vitars-gpu
---all-targets clean with -D warnings, workspace
-Clippy blocked locally by the Dynarmic pin and Boost
-setup. Organisation: no new file, no file deleted;
+throughout. Reconciled onto the ledger stack; the named lavapipe tests
+pass in the reconciled tree and the full vitars-gpu suite
+and Clippy are verified at the integrated head. Organisation: no new file, no file deleted;
 the old tree and wgpu deletion stay gated on phone
 proof, Dynarmic untouched. Swap gate: 0 pass, 8
 partial, 2 blocked.
+
+The auxiliary tail no longer stands a barrier between
+an auxiliary pass and its reader. Every auxiliary pass
+- expansion, resolve, conversion, depth conversion and
+the depth plane expansion - wrote its destination in
+the colour-attachment layout and left an explicit
+barrier to move it to the layout the next reader
+names, shader-read for a sample or transfer-source
+for a copy, and the depth readback returned its
+attachment to the attachment layout only for the
+hand-off copy after it to leave that layout again.
+Each auxiliary pass now leaves its destination in its
+reader's layout whole, its external dependencies
+ordering the destination's earlier accesses before
+its writes and the reader after them: the grid
+shader-read where the resolve averages it and in its
+resting transfer-source layout where none stands, a
+resolved or scaled picture transfer-source, a
+converted image shader-read, a depth plane
+transfer-source for its copy. A depth readback
+standing before the hand-off copy leaves the
+attachment in the layout that copy reads, and a plane
+an earlier conversion this pass already read, and an
+overlay-seeded picture, read again with no barrier
+whole. The raw resolve stays a shader average whole:
+a hardware resolve beside the expansion would round
+where the device chooses, not where the proven
+spelling stores, so it cannot stand pixel-exact.
+Fail-before: a steady raw chain with both depth
+planes named stood 12 barriers, a split depth
+load-and-store chain 12. After: 9 and 11, pixels and
+planes exact against the proven chain on lavapipe
+either way. Reconciled onto the ledger stack; the named lavapipe tests
+pass in the reconciled tree and the full vitars-gpu suite
+and Clippy are verified at the integrated head. No new file, none deleted; the old tree and
+wgpu deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2 blocked.

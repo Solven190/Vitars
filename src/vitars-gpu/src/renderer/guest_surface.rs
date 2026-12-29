@@ -1397,6 +1397,15 @@ impl Recorder {
                     surface.image.view,
                     stored_width,
                     stored_height,
+                    // The grid leaves shader-read where
+                    // the resolve below averages it, and
+                    // in its resting transfer-source
+                    // layout where no resolve stands.
+                    if readback {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                    },
                 )?)
             } else {
                 None
@@ -1432,6 +1441,7 @@ impl Recorder {
                     surface.image.view,
                     stored_width,
                     stored_height,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 )?;
                 framebuffers.push(draw.framebuffer);
                 (Some(draw), None, picture)
@@ -1462,6 +1472,7 @@ impl Recorder {
                     image.view,
                     plan.width,
                     plan.height,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 )?;
                 framebuffers.push(draw.framebuffer);
                 let named = (

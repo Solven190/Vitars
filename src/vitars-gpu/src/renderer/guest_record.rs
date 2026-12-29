@@ -2705,6 +2705,7 @@ impl Recorder {
                             dest_view,
                             plan.width,
                             plan.height,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         ) {
                             Ok(draw) => draw,
                             Err(why) => {
@@ -3145,6 +3146,7 @@ impl Recorder {
                         dest_view,
                         picture_width,
                         height,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     ) {
                         Ok(draw) => draw,
                         Err(why) => {
@@ -3349,48 +3351,25 @@ impl Recorder {
                     self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::TRANSFER | layout_sync(picture_layout).0,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[
-                            barrier(
-                                decode.raw_image,
-                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            )
-                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                            .dst_access_mask(vk::AccessFlags::SHADER_READ),
-                            barrier(
-                                picture,
-                                picture_layout,
-                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                            )
-                            .src_access_mask(layout_sync(picture_layout).1)
-                            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
-                        ],
-                    );
-                    self.record_aux(self.prerender, &decode.draw);
-                    self.guest_barriers.set(self.guest_barriers.get() + 1);
-                    self.device.cmd_pipeline_barrier(
-                        self.prerender,
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::PipelineStageFlags::VERTEX_SHADER
-                            | vk::PipelineStageFlags::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
                         &[barrier(
-                            picture,
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            decode.raw_image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         )
-                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                         .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                     );
+                    // The decode pass writes the picture
+                    // whole from undefined and leaves it
+                    // shader-read for the seed, its
+                    // external dependencies ordering both
+                    // edges; no barrier stands either side.
+                    self.record_aux(self.prerender, &decode.draw);
                 }
                 None => {
                     self.guest_barriers.set(self.guest_barriers.get() + 1);
@@ -4110,39 +4089,15 @@ impl Recorder {
         }
     }
 
-    /// Record one packed-format conversion in the
-    /// prerender half: the raw reconstruction stands
-    /// shader-read where its copies left it, the
-    /// auxiliary pass decodes it whole into the owned
-    /// image, and the owned image returns to the
-    /// shader-read layout the draw binds it in.
-    fn record_guest_convert(
-        &self,
-        command: vk::CommandBuffer,
-        image: vk::Image,
-        convert: &GuestTextureConvert,
-    ) {
+    /// Record one packed-format conversion: the raw
+    /// reconstruction stands shader-read where its
+    /// copies left it, and the auxiliary pass decodes
+    /// it whole into the owned image, leaving that
+    /// image in the shader-read layout the draw binds
+    /// it in, so no barrier stands between the pass
+    /// and the draw.
+    fn record_guest_convert(&self, command: vk::CommandBuffer, convert: &GuestTextureConvert) {
         self.record_aux(command, &convert.draw);
-        unsafe {
-            self.guest_barriers.set(self.guest_barriers.get() + 1);
-            self.device.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(image)
-                    .subresource_range(colour_range())
-                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-            );
-        }
     }
 
     fn destroy_guest_texture(&mut self, texture: GuestTextureObjects) {
@@ -5812,7 +5767,7 @@ impl Recorder {
                     );
                 }
                 if let Some(convert) = &texture.convert {
-                    self.record_guest_convert(self.render, image, convert);
+                    self.record_guest_convert(self.render, convert);
                 }
                 continue;
             }
@@ -5906,7 +5861,7 @@ impl Recorder {
                 );
             }
             if let Some(convert) = &texture.convert {
-                self.record_guest_convert(self.render, image, convert);
+                self.record_guest_convert(self.render, convert);
             }
         }
     }
@@ -6506,41 +6461,36 @@ impl Recorder {
                                     .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?
                                     .1
                             };
-                            self.guest_barriers.set(self.guest_barriers.get() + 1);
-                            self.device.cmd_pipeline_barrier(
-                                self.prerender,
-                                layout_sync(from).0,
-                                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                                vk::DependencyFlags::empty(),
-                                &[],
-                                &[],
-                                &[barrier(
-                                    convert.source,
-                                    from,
-                                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                                    convert.aspect,
-                                )
-                                .src_access_mask(layout_sync(from).1)
-                                .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-                            );
+                            // A plane an earlier conversion
+                            // this pass already read in the
+                            // fragment stage reads again with
+                            // no barrier whole; a plane
+                            // resting read-only behind an
+                            // earlier pass still transitions,
+                            // ordering that pass's access
+                            // before this read. The
+                            // conversion pass leaves its
+                            // image shader-read for the draw.
+                            if !converted_depth.contains(&convert.source) {
+                                self.guest_barriers.set(self.guest_barriers.get() + 1);
+                                self.device.cmd_pipeline_barrier(
+                                    self.prerender,
+                                    layout_sync(from).0,
+                                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                    vk::DependencyFlags::empty(),
+                                    &[],
+                                    &[],
+                                    &[barrier(
+                                        convert.source,
+                                        from,
+                                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                                        convert.aspect,
+                                    )
+                                    .src_access_mask(layout_sync(from).1)
+                                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                                );
+                            }
                             self.record_aux(self.prerender, &convert.draw);
-                            self.guest_barriers.set(self.guest_barriers.get() + 1);
-                            self.device.cmd_pipeline_barrier(
-                                self.prerender,
-                                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                                vk::PipelineStageFlags::VERTEX_SHADER
-                                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                                vk::DependencyFlags::empty(),
-                                &[],
-                                &[],
-                                &[colour_barrier(
-                                    image,
-                                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                )
-                                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                                .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-                            );
                             if !converted_depth.contains(&convert.source) {
                                 converted_depth.push(convert.source);
                             }
@@ -6784,7 +6734,7 @@ impl Recorder {
                                 self.scene.note_prerender_op()?;
                             }
                             if let Some(convert) = &texture.convert {
-                                self.record_guest_convert(self.prerender, image, convert);
+                                self.record_guest_convert(self.prerender, convert);
                                 self.scene.note_prerender_op()?;
                             }
                             if !texture_plan.upload_copies.is_empty()
@@ -6949,7 +6899,7 @@ impl Recorder {
                         }
                         self.scene.note_prerender_op()?;
                         if let Some(convert) = &texture.convert {
-                            self.record_guest_convert(self.prerender, image, convert);
+                            self.record_guest_convert(self.prerender, convert);
                             self.scene.note_prerender_op()?;
                             if !texture_plan.upload_copies.is_empty() {
                                 self.record_guest_levels(
@@ -6992,22 +6942,31 @@ impl Recorder {
                     } else {
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                     };
-                    self.guest_barriers.set(self.guest_barriers.get() + 1);
-                    self.device.cmd_pipeline_barrier(
-                        self.prerender,
-                        layout_sync(layout).0,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[colour_barrier(
-                            source,
-                            layout,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        )
-                        .src_access_mask(layout_sync(layout).1)
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-                    );
+                    // The overlay seed left the picture
+                    // shader-read, synced for the fragment
+                    // stage whole, so it seeds with no
+                    // barrier; a picture resting
+                    // shader-read behind an earlier pass
+                    // still transitions, ordering that
+                    // pass's access before the seed read.
+                    if plan.seed_crops.is_empty() && plan.seed_bytes.is_empty() {
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
+                        self.device.cmd_pipeline_barrier(
+                            self.prerender,
+                            layout_sync(layout).0,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[colour_barrier(
+                                source,
+                                layout,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            )
+                            .src_access_mask(layout_sync(layout).1)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                        );
+                    }
                     let colour_image = attachments.colour_image.expect("seed stands colour");
                     let from = if shader_read.contains(&colour_image) {
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
@@ -7420,39 +7379,46 @@ impl Recorder {
                 // the grid. The grid returns to its
                 // resting layout beside it.
                 if let Some(resolve) = &attachments.resolve_readback {
-                    // The raw grid stands in the picture; the
-                    // scaled attachment stands apart from it
-                    // and resolves into it whole.
-                    let source = if plan.scale > 1 {
-                        attachments.colour_image.expect("scaled colour")
-                    } else {
-                        attachments
-                            .picture_image
-                            .expect("resolved readback stands colour")
-                    };
-                    self.guest_barriers.set(self.guest_barriers.get() + 1);
-                    self.device.cmd_pipeline_barrier(
-                        self.render,
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[colour_barrier(
-                            source,
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        )
-                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-                    );
+                    // The scaled attachment stands apart
+                    // from the picture and transitions to
+                    // shader-read whole; the raw grid
+                    // stands in the picture already
+                    // shader-read behind its expansion, so
+                    // the resolve reads it with no barrier
+                    // between the two passes.
+                    if plan.scale > 1 {
+                        let source = attachments.colour_image.expect("scaled colour");
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
+                        self.device.cmd_pipeline_barrier(
+                            self.render,
+                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[colour_barrier(
+                                source,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            )
+                            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                        );
+                    }
                     self.record_aux(self.render, resolve);
                 }
                 // The named depth planes copy out whole
                 // in this submission, harvesting at the
-                // finish; the attachment returns to its
-                // layout for the hand-off after it.
-                self.record_depth_readback(self.render, plan, attachments);
+                // finish; where the hand-off copy follows
+                // the attachment stands in the layout
+                // that copy reads, with no return to the
+                // attachment layout between them.
+                self.record_depth_readback(
+                    self.render,
+                    plan,
+                    attachments,
+                    attachments.depth_store_image.is_some(),
+                );
                 // The depth hand-off out: the attachment
                 // copies into the retained store where the
                 // two stand apart.
@@ -7464,37 +7430,64 @@ impl Recorder {
                     } else {
                         attachments.depth_store_layout
                     };
+                    // The attachment's layout as the
+                    // readback left it: transfer-source
+                    // behind a plain copy, so only the
+                    // store transitions; read-only behind
+                    // a plane expansion; its attachment
+                    // layout where no readback stood.
+                    let (source_layout, source_stage, source_access) =
+                        match (attachments.depth_readback.is_some(), plan.samples) {
+                            (true, 1) => (
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::AccessFlags::TRANSFER_READ,
+                            ),
+                            (true, _) => (
+                                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                vk::AccessFlags::SHADER_READ,
+                            ),
+                            (false, _) => (
+                                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                            ),
+                        };
+                    let mut transitions = Vec::new();
+                    if source_layout != vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
+                        transitions.push(
+                            barrier(
+                                image,
+                                source_layout,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                depth_aspect,
+                            )
+                            .src_access_mask(source_access)
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+                        );
+                    }
+                    transitions.push(
+                        barrier(
+                            store,
+                            store_layout,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            depth_aspect,
+                        )
+                        .src_access_mask(layout_sync(store_layout).1)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+                    );
                     self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.render,
-                        vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
-                            | layout_sync(store_layout).0,
+                        source_stage | layout_sync(store_layout).0,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
-                        &[
-                            barrier(
-                                image,
-                                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                                depth_aspect,
-                            )
-                            .src_access_mask(
-                                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                            )
-                            .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
-                            barrier(
-                                store,
-                                store_layout,
-                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                depth_aspect,
-                            )
-                            .src_access_mask(layout_sync(store_layout).1)
-                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
-                        ],
+                        &transitions,
                     );
                     self.device.cmd_copy_image(
                         self.render,
@@ -7510,11 +7503,18 @@ impl Recorder {
                 // back whole where its bytes were named,
                 // or presented in place from there where
                 // they were not.
-                if let Some(picture_image) = attachments.picture_image {
+                // An expansion with no resolve behind it
+                // and a scaled resolve both leave the
+                // picture in its resting layout whole, so
+                // no barrier stands there; every other
+                // picture transitions below.
+                let picture_rests = plan.scale > 1
+                    || (attachments.expand.is_some() && attachments.resolve_readback.is_none());
+                if let Some(picture_image) = attachments.picture_image.filter(|_| !picture_rests) {
                     // A raw picture stands shader-read behind
-                    // its resolve; a scaled picture was the
-                    // resolve's destination and stands in the
-                    // colour-attachment layout it wrote.
+                    // its resolve; any other picture stands
+                    // in the colour-attachment layout its
+                    // pass wrote.
                     let resolved = attachments.resolve_readback.is_some() && plan.scale == 1;
                     self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
@@ -7545,24 +7545,10 @@ impl Recorder {
                         .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
                     );
                 }
-                if let Some(resolved_image) = attachments.resolved_image {
-                    self.guest_barriers.set(self.guest_barriers.get() + 1);
-                    self.device.cmd_pipeline_barrier(
-                        self.render,
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[colour_barrier(
-                            resolved_image,
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        )
-                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
-                    );
-                }
+                // The resolved picture stands in
+                // transfer-source layout behind its
+                // resolve pass whole; the copy below
+                // reads it with no barrier between.
                 if let (Some(picture_image), Some(readback)) = (
                     attachments.resolved_image.or(attachments.picture_image),
                     &attachments.readback,

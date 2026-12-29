@@ -124,9 +124,18 @@ impl Recorder {
             }
         };
         let kind = key.kind();
-        let pass = self.aux_pass(AuxKind::Resolve { colour: kind }, 1)?;
-        let at =
-            self.aux_pipeline(AuxKind::Resolve { colour: kind }, samples, true, pass, false)?;
+        let pass = self.aux_pass(
+            AuxKind::Resolve { colour: kind },
+            1,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )?;
+        let at = self.aux_pipeline(
+            AuxKind::Resolve { colour: kind },
+            samples,
+            true,
+            pass,
+            false,
+        )?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)
@@ -462,20 +471,16 @@ impl Recorder {
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
-                    &[
-                        grid_barrier(
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        )
-                        .src_access_mask(vk::AccessFlags::SHADER_READ)
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
-                        barrier(
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        )
-                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ),
-                    ],
+                    // The resolve pass leaves its picture
+                    // shader-read for the quad whole; only
+                    // the grid returns to its resting
+                    // layout here.
+                    &[grid_barrier(
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    )
+                    .src_access_mask(vk::AccessFlags::SHADER_READ)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
                 );
             }
             self.record_present_quad(command, pass, framebuffer, extent, format, plan, false)?;

@@ -120,11 +120,65 @@ impl AuxCount {
 
 /// One cached auxiliary render pass: a single colour
 /// attachment written whole by a fullscreen triangle, so
-/// it loads nothing and stores everything.
+/// it loads nothing and stores everything, leaving its
+/// destination in the layout the next reader names.
 pub(super) struct AuxPass {
     kind: AuxKind,
     samples: u32,
+    final_layout: vk::ImageLayout,
     pub(super) pass: vk::RenderPass,
+}
+
+/// The external dependencies one auxiliary pass stands:
+/// its attachment writes wait for every earlier read or
+/// write of the destination whole, and the reader the
+/// final layout names - a shader sample or a transfer
+/// copy - waits for those writes, so no explicit barrier
+/// stands between the pass and that reader.
+pub(super) fn aux_dependencies(final_layout: vk::ImageLayout) -> [vk::SubpassDependency; 2] {
+    let (dst_stage, dst_access) = match final_layout {
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+            vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::AccessFlags::SHADER_READ,
+        ),
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_READ,
+        ),
+        _ => (
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        ),
+    };
+    [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(
+                vk::PipelineStageFlags::VERTEX_SHADER
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::TRANSFER,
+            )
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::INPUT_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            )
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(dst_stage)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(dst_access),
+    ]
 }
 
 /// One cached auxiliary pipeline with its set layout: one
@@ -207,13 +261,11 @@ impl Recorder {
         &mut self,
         kind: AuxKind,
         samples: u32,
+        final_layout: vk::ImageLayout,
     ) -> Result<vk::RenderPass, RecorderError> {
-        if let Some(held) = self
-            .guest_surfaces
-            .aux_passes
-            .iter()
-            .find(|held| held.kind == kind && held.samples == samples)
-        {
+        if let Some(held) = self.guest_surfaces.aux_passes.iter().find(|held| {
+            held.kind == kind && held.samples == samples && held.final_layout == final_layout
+        }) {
             return Ok(held.pass);
         }
         // A wide conversion decodes into the float
@@ -248,16 +300,18 @@ impl Recorder {
                         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                         .initial_layout(vk::ImageLayout::UNDEFINED)
-                        .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)])
+                        .final_layout(final_layout)])
                     .subpasses(&[vk::SubpassDescription::default()
                         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                        .color_attachments(&colour_ref)]),
+                        .color_attachments(&colour_ref)])
+                    .dependencies(&aux_dependencies(final_layout)),
                 None,
             )
         }?;
         self.guest_surfaces.aux_passes.push(AuxPass {
             kind,
             samples,
+            final_layout,
             pass,
         });
         Ok(pass)
@@ -473,6 +527,7 @@ impl Recorder {
     /// pipeline for its kind, a framebuffer over the
     /// destination view, and a descriptor set naming the
     /// source view, allocated from the scene's pool.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_aux(
         &mut self,
         pool: vk::DescriptorPool,
@@ -483,6 +538,7 @@ impl Recorder {
         dest_view: vk::ImageView,
         width: u32,
         height: u32,
+        final_layout: vk::ImageLayout,
     ) -> Result<AuxDraw, RecorderError> {
         let pass_samples = match kind {
             AuxKind::Seed { .. } => samples,
@@ -491,7 +547,7 @@ impl Recorder {
             | AuxKind::Convert { .. }
             | AuxKind::DepthConvert { .. } => 1,
         };
-        let pass = self.aux_pass(kind, pass_samples)?;
+        let pass = self.aux_pass(kind, pass_samples, final_layout)?;
         let at = self.aux_pipeline(kind, samples, raw, pass, false)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
@@ -614,7 +670,7 @@ impl Recorder {
         let AuxKind::DepthConvert { format_word, .. } = kind else {
             return Err(RecorderError::Refused(super::PlanRefusal::GuestShape));
         };
-        let pass = self.depth_aux_pass(format_word)?;
+        let pass = self.depth_aux_pass(format_word, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
         let at = self.aux_pipeline(kind, 1, false, pass, false)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];

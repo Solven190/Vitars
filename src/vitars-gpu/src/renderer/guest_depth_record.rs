@@ -30,7 +30,7 @@ use super::super::msaa::{
 use super::super::state::DepthFormat;
 use super::guest_pass::GuestScenePlan;
 use super::guest_surface::{GuestAttachments, GuestImage};
-use super::guest_surface_aux::{AuxCount, AuxDraw};
+use super::guest_surface_aux::{AuxCount, AuxDraw, aux_dependencies};
 use super::{HostBuffer, Recorder, RecorderError};
 
 /// One cached depth-expansion pass: a single colour
@@ -38,6 +38,7 @@ use super::{HostBuffer, Recorder, RecorderError};
 /// whole by a fullscreen triangle.
 pub(super) struct DepthAuxPass {
     format_word: u32,
+    final_layout: vk::ImageLayout,
     pub(super) pass: vk::RenderPass,
 }
 
@@ -49,6 +50,7 @@ pub(super) struct DepthAuxPipeline {
     samples: u32,
     depth: bool,
     format_word: u32,
+    pass: vk::RenderPass,
     set_layout: vk::DescriptorSetLayout,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
@@ -164,12 +166,13 @@ impl Recorder {
     pub(super) fn depth_aux_pass(
         &mut self,
         format_word: u32,
+        final_layout: vk::ImageLayout,
     ) -> Result<vk::RenderPass, RecorderError> {
         if let Some(held) = self
             .guest_surfaces
             .depth_aux_passes
             .iter()
-            .find(|held| held.format_word == format_word)
+            .find(|held| held.format_word == format_word && held.final_layout == final_layout)
         {
             return Ok(held.pass);
         }
@@ -188,16 +191,19 @@ impl Recorder {
                         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                         .initial_layout(vk::ImageLayout::UNDEFINED)
-                        .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)])
+                        .final_layout(final_layout)])
                     .subpasses(&[vk::SubpassDescription::default()
                         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                        .color_attachments(&colour_ref)]),
+                        .color_attachments(&colour_ref)])
+                    .dependencies(&aux_dependencies(final_layout)),
                 None,
             )
         }?;
-        self.guest_surfaces
-            .depth_aux_passes
-            .push(DepthAuxPass { format_word, pass });
+        self.guest_surfaces.depth_aux_passes.push(DepthAuxPass {
+            format_word,
+            final_layout,
+            pass,
+        });
         Ok(pass)
     }
 
@@ -208,9 +214,17 @@ impl Recorder {
         format_word: u32,
         pass: vk::RenderPass,
     ) -> Result<usize, RecorderError> {
-        if let Some(at) = self.guest_surfaces.depth_aux_pipelines.iter().position(|held| {
-            held.samples == samples && held.depth == depth && held.format_word == format_word
-        }) {
+        if let Some(at) = self
+            .guest_surfaces
+            .depth_aux_pipelines
+            .iter()
+            .position(|held| {
+                held.samples == samples
+                    && held.depth == depth
+                    && held.format_word == format_word
+                    && held.pass == pass
+            })
+        {
             return Ok(at);
         }
         let wgsl = depth_expand_wgsl(samples, depth);
@@ -227,6 +241,7 @@ impl Recorder {
                 samples,
                 depth,
                 format_word,
+                pass,
                 set_layout,
                 layout,
                 pipeline,
@@ -299,7 +314,8 @@ impl Recorder {
         let pool = pool.expect("expansion pool sized by the caller");
         let mut draws = Vec::new();
         for plane in [expand.depth, expand.stencil].into_iter().flatten() {
-            let pass = self.depth_aux_pass(plane.format_word)?;
+            let pass =
+                self.depth_aux_pass(plane.format_word, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
             let at = self.depth_aux_pipeline(plan.samples, plane.depth, plane.format_word, pass)?;
             let (set_layout, layout, pipeline) = {
                 let held = &self.guest_surfaces.depth_aux_pipelines[at];
@@ -397,15 +413,20 @@ impl Recorder {
     }
 
     /// Record one named writeback's copies into the open
-    /// render command buffer, after the pass: the depth
-    /// attachment leaves and returns to its attachment
-    /// layout whole, so the hand-off copy and the
-    /// retained layout spelling after it stand unchanged.
+    /// render command buffer, after the pass. Where the
+    /// hand-off copy follows in the same recording the
+    /// attachment stands in the layout that copy reads -
+    /// transfer-source after a plain copy, read-only
+    /// after a plane expansion - instead of returning to
+    /// its attachment layout only for the hand-off to
+    /// leave it again; where no hand-off stands it
+    /// returns whole, the layout commit records.
     pub(super) fn record_depth_readback(
         &self,
         command: vk::CommandBuffer,
         plan: &GuestScenePlan,
         attachments: &GuestAttachments,
+        handoff: bool,
     ) {
         let (Some(readback), Some(depth), Some(image)) = (
             &attachments.depth_readback,
@@ -502,16 +523,18 @@ impl Recorder {
                         &regions,
                     );
                 }
-                barrier(
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags::TRANSFER,
-                    attachment_stages,
-                    vk::AccessFlags::TRANSFER_READ,
-                    attachment_access,
-                    image,
-                    aspect,
-                );
+                if !handoff {
+                    barrier(
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags::TRANSFER,
+                        attachment_stages,
+                        vk::AccessFlags::TRANSFER_READ,
+                        attachment_access,
+                        image,
+                        aspect,
+                    );
+                }
             }
             Some(expand) => {
                 barrier(
@@ -530,17 +553,11 @@ impl Recorder {
                     } else {
                         expand.stencil.expect("stencil plane drawn")
                     };
+                    // The expansion pass leaves its plane
+                    // in transfer-source layout whole, so
+                    // the copy reads it with no barrier
+                    // between the pass and the copy.
                     self.record_aux(command, draw);
-                    barrier(
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                        vk::AccessFlags::TRANSFER_READ,
-                        *dest,
-                        vk::ImageAspectFlags::COLOR,
-                    );
                     unsafe {
                         self.device.cmd_copy_image_to_buffer(
                             command,
@@ -551,16 +568,18 @@ impl Recorder {
                         );
                     }
                 }
-                barrier(
-                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    attachment_stages,
-                    vk::AccessFlags::SHADER_READ,
-                    attachment_access,
-                    image,
-                    aspect,
-                );
+                if !handoff {
+                    barrier(
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        attachment_stages,
+                        vk::AccessFlags::SHADER_READ,
+                        attachment_access,
+                        image,
+                        aspect,
+                    );
+                }
             }
         }
     }
