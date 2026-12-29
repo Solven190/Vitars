@@ -1021,6 +1021,57 @@ fn painted_region_small(scenes: &[RenderScene], data_addr: u32, cap_texels: u32)
     small(span(xo, xs), span(yo, ys))
 }
 
+/// One planning fill's list pricing whole: the
+/// allocation events and allocated capacity bytes
+/// its pushes and reserves stood, and the lists a
+/// standing shell answered with no growth beside
+/// them, as the recorder's summary counts them.
+/// The extraction judgement fills its own lists
+/// under a pricing it drops whole; those lists
+/// stand outside the summary count and stay owed
+/// their own.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PlanListPricing {
+    pub(super) allocs: u64,
+    pub(super) bytes: u64,
+    pub(super) reused: u64,
+}
+
+impl PlanListPricing {
+    /// Push one entry whole, pricing the allocation
+    /// where the list grows past its standing
+    /// capacity.
+    pub(super) fn push<T>(&mut self, list: &mut Vec<T>, entry: T) {
+        let stood = list.capacity();
+        list.push(entry);
+        if list.capacity() != stood {
+            self.allocs += 1;
+            self.bytes += (list.capacity() * std::mem::size_of::<T>()) as u64;
+        }
+    }
+
+    /// Reserve `needed` entries whole, pricing the
+    /// one exact allocation where the standing
+    /// capacity falls short.
+    pub(super) fn reserve<T>(&mut self, list: &mut Vec<T>, needed: usize) {
+        if list.capacity() < needed {
+            list.reserve_exact(needed - list.len());
+            self.allocs += 1;
+            self.bytes += (list.capacity() * std::mem::size_of::<T>()) as u64;
+        }
+    }
+
+    /// Count one list a standing shell answered
+    /// whole: it stood at capacity before the fill
+    /// and stands there after it, no allocation
+    /// between them.
+    pub(super) fn stood<T>(&mut self, list: &Vec<T>, before: usize) {
+        if before > 0 && list.capacity() == before {
+            self.reused += 1;
+        }
+    }
+}
+
 /// The overlay crops over `keys` in record order for
 /// one descriptor spelling - a sampled window, or the
 /// seed a composing pass starts from: where every
@@ -1035,14 +1086,24 @@ fn painted_region_small(scenes: &[RenderScene], data_addr: u32, cap_texels: u32)
 /// claims no texel and stands aside; one touching
 /// tight rows any other way, or past the crop cap,
 /// makes the overlay unspellable whole, never
-/// half-copied.
+/// half-copied. The crops spell into the caller's
+/// empty shell whole and stand there where the
+/// overlay spells; where it does not, the shell
+/// stands empty again for its return, its grown
+/// capacity standing for the next attempt, as the
+/// reference shape holds its surface state across
+/// scenes instead of gathering it afresh.
 pub(super) fn overlay_crops(
     keys: &[ColourKey],
     addr: u32,
     width: u32,
     height: u32,
     row_bytes: u32,
-) -> Option<Vec<GuestTextureCrop>> {
+    crops: &mut Vec<GuestTextureCrop>,
+    pricing: &mut PlanListPricing,
+) -> bool {
+    debug_assert!(crops.is_empty());
+    let stood = crops.capacity();
     let rows: Vec<(u128, u128, u32)> = (0..height)
         .map(|y| {
             let start = u128::from(addr) + u128::from(y) * u128::from(row_bytes);
@@ -1053,11 +1114,11 @@ pub(super) fn overlay_crops(
         rows.first().map_or(0, |row| row.0),
         rows.last().map_or(0, |row| row.1),
     );
-    let mut judged: Option<Vec<GuestTextureCrop>> = Some(Vec::new());
+    let mut judged = true;
     for key in keys {
         let mut budget = MAX_INTERVALS;
         let Some(tight) = tight_intervals(key, None, lo, hi, &mut budget) else {
-            judged = None;
+            judged = false;
             break;
         };
         if !intervals_intersect(&tight, &rows) {
@@ -1074,7 +1135,7 @@ pub(super) fn overlay_crops(
             && key.addr.is_multiple_of(4)
             && row_bytes >= width * 4;
         if !spellable {
-            judged = None;
+            judged = false;
             break;
         }
         // Each descriptor row is a byte interval
@@ -1090,7 +1151,6 @@ pub(super) fn overlay_crops(
         let stride = i128::from(key.pitch_px()) * 4;
         let tight = i128::from(key.width) * 4;
         let mut unspellable = false;
-        let crops = judged.as_mut().expect("judging");
         let before = crops.len();
         for &(row_start, row_end, y) in &rows {
             let rel_start = row_start as i128 - i128::from(key.addr);
@@ -1134,7 +1194,7 @@ pub(super) fn overlay_crops(
                     {
                         last.height += 1;
                     }
-                    _ => crops.push(crop),
+                    _ => pricing.push(crops, crop),
                 }
                 if crops.len() > MAX_TEXTURE_CROPS {
                     break;
@@ -1145,17 +1205,20 @@ pub(super) fn overlay_crops(
             }
         }
         if unspellable {
-            judged = None;
+            judged = false;
             break;
         }
-        let crops = judged.as_mut().expect("judging");
         if crops.len() == before || crops.len() > MAX_TEXTURE_CROPS {
             // Tight rows touch but no segment
             // spells them, or the overlay stands
             // past its crop cap: unspellable whole.
-            judged = None;
+            judged = false;
             break;
         }
+    }
+    pricing.stood(crops, stood);
+    if !judged {
+        crops.clear();
     }
     judged
 }
@@ -1177,7 +1240,9 @@ pub(super) fn overlay_crops(
 /// byte and stands aside; one touching tight rows in
 /// a form nothing here reads, or past the segment
 /// cap, makes the overlay unspellable whole, never
-/// half-painted.
+/// half-painted. The groups and their segments
+/// spell into the caller's shells whole, as the
+/// crops beside them spell.
 pub(super) fn overlay_segments(
     keys: &[ColourKey],
     addr: u32,
@@ -1186,9 +1251,27 @@ pub(super) fn overlay_segments(
     row_bytes: u32,
     desc_bpp: usize,
     word_row: u32,
-) -> Option<Vec<GuestSeedBytes>> {
+    groups: &mut Vec<GuestSeedBytes>,
+    segment_shells: &mut Vec<Vec<(usize, usize, usize)>>,
+    pricing: &mut PlanListPricing,
+) -> bool {
+    debug_assert!(groups.is_empty());
+    let stood = groups.capacity();
+    // The groups spell into the caller's empty shell
+    // whole, each group's segments into a shell the
+    // lent pool stands; where the overlay does not
+    // spell, every segment shell returns to the pool
+    // and the group shell stands empty again for its
+    // return, as the crops beside them spell.
+    let fail = |groups: &mut Vec<GuestSeedBytes>,
+                segment_shells: &mut Vec<Vec<(usize, usize, usize)>>| {
+        for group in groups.drain(..) {
+            segment_shells.push(group.segments);
+        }
+        false
+    };
     if width == 0 || height == 0 || row_bytes == 0 || desc_bpp == 0 || word_row == 0 {
-        return None;
+        return fail(groups, segment_shells);
     }
     let tight_row = u128::from(width) * desc_bpp as u128;
     let rows: Vec<(u128, u128, u32)> = (0..height)
@@ -1201,15 +1284,20 @@ pub(super) fn overlay_segments(
         rows.first().map_or(0, |row| row.0),
         rows.last().map_or(0, |row| row.1),
     );
-    let mut groups: Vec<GuestSeedBytes> = Vec::new();
     let mut segments_total = 0usize;
     for key in keys {
         let mut budget = MAX_INTERVALS;
-        let tight = tight_intervals(key, None, lo, hi, &mut budget)?;
+        let Some(tight) = tight_intervals(key, None, lo, hi, &mut budget) else {
+            pricing.stood(groups, stood);
+            return fail(groups, segment_shells);
+        };
         if !intervals_intersect(&tight, &rows) {
             continue;
         }
-        let geometry = SurfaceGeometry::new(*key)?;
+        let Some(geometry) = SurfaceGeometry::new(*key) else {
+            pricing.stood(groups, stood);
+            return fail(groups, segment_shells);
+        };
         // A descriptor texel wider than the surface's
         // own stands whole here: the segments paint
         // guest bytes, not texels, so the wider texel
@@ -1221,7 +1309,19 @@ pub(super) fn overlay_segments(
         // closer than its word row, so consecutive rows
         // overlap each other and a tight row can meet
         // several of them whole.
-        let mut segments: Vec<(usize, usize, usize)> = Vec::new();
+        // The widest standing segment shell answers
+        // first, as the plan pools beside it spell.
+        let widest = segment_shells
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, shell)| shell.capacity())
+            .map(|(at, _)| at);
+        let mut segments = widest
+            .map(|at| segment_shells.swap_remove(at))
+            .unwrap_or_default();
+        debug_assert!(segments.is_empty());
+        let segments_stood = segments.capacity();
+        let mut unspellable = false;
         for &(row_start, row_end, y) in &rows {
             let first = tight.partition_point(|&(_, tight_end, _)| tight_end <= row_start);
             for &(tight_start, tight_end, sy) in &tight[first..] {
@@ -1234,38 +1334,53 @@ pub(super) fn overlay_segments(
                     continue;
                 }
                 let dst =
-                    usize::try_from(u128::from(y) * u128::from(word_row) + (seg_start - row_start))
-                        .ok()?;
+                    usize::try_from(u128::from(y) * u128::from(word_row) + (seg_start - row_start));
                 let src = usize::try_from(
                     u128::from(sy) * geometry.tight
                         + (seg_start - (u128::from(key.addr) + u128::from(sy) * geometry.pitch)),
-                )
-                .ok()?;
-                let len = usize::try_from(seg_end - seg_start).ok()?;
+                );
+                let len = usize::try_from(seg_end - seg_start);
+                let (Ok(dst), Ok(src), Ok(len)) = (dst, src, len) else {
+                    unspellable = true;
+                    break;
+                };
                 match segments.last_mut() {
                     Some(last) if last.0 + last.2 == dst && last.1 + last.2 == src => {
                         last.2 += len;
                     }
-                    _ => segments.push((dst, src, len)),
+                    _ => pricing.push(&mut segments, (dst, src, len)),
                 }
                 if segments.len() > MAX_SEED_SEGMENTS {
-                    return None;
+                    unspellable = true;
+                    break;
                 }
             }
+            if unspellable {
+                break;
+            }
         }
-        if segments.is_empty() {
-            return None;
+        pricing.stood(&segments, segments_stood);
+        if unspellable || segments.is_empty() {
+            segment_shells.push(segments);
+            pricing.stood(groups, stood);
+            return fail(groups, segment_shells);
         }
         segments_total += segments.len();
         if segments_total > MAX_SEED_SEGMENTS {
-            return None;
+            segment_shells.push(segments);
+            pricing.stood(groups, stood);
+            return fail(groups, segment_shells);
         }
-        groups.push(GuestSeedBytes {
-            key: *key,
-            segments,
-        });
+        pricing.push(
+            groups,
+            GuestSeedBytes {
+                key: *key,
+                segments,
+            },
+        );
     }
-    Some(groups)
+    pricing.stood(groups, stood);
+    true
 }
 
 /// One clear colour as the target format's own guest
@@ -1915,6 +2030,8 @@ impl GuestRecorder {
             self.recorder.guest_patch_entry_summary();
         let (inner_list_allocs, inner_list_bytes, inner_list_reused) =
             self.recorder.guest_inner_list_summary();
+        let (plan_list_allocs, plan_list_bytes, plan_list_reused) =
+            self.recorder.guest_plan_list_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} \
@@ -1941,7 +2058,7 @@ impl GuestRecorder {
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
              desc_sets_allocated={} desc_write_allocs={} \
              desc_write_bytes={} desc_write_reused={} object_allocs={} \
-             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
+             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -2054,6 +2171,9 @@ impl GuestRecorder {
             inner_list_allocs,
             inner_list_bytes,
             inner_list_reused,
+            plan_list_allocs,
+            plan_list_bytes,
+            plan_list_reused,
             dual_hits,
             dual_misses,
             super::facts::extract_draw_counts().0 - self.extract_at_open.0,
@@ -3631,66 +3751,93 @@ impl GuestRecorder {
                 // surface under its neighbours included -
                 // its own bytes encode and decode as the
                 // proven CPU seed quantises them.
-                let crops = if decode.is_none() && covered {
+                // The seed lists stand in pooled shells
+                // whole, the exact surface's own crop or
+                // group retained out in place instead of
+                // collecting a second list beside the
+                // first; a shell the overlay refused
+                // returns empty for the next seed.
+                let mut pricing = PlanListPricing::default();
+                let mut crop_shell = Vec::new();
+                let crops_spell = decode.is_none() && covered && {
+                    crop_shell = self.recorder.take_plan_crop_shell();
                     overlay_crops(
                         &earlier,
                         target_addr,
                         colour_key.width,
                         colour_key.height,
                         descriptor.row_bytes,
+                        &mut crop_shell,
+                        &mut pricing,
                     )
-                } else {
-                    None
                 };
-                match crops {
-                    Some(crops) => {
-                        seed_zero = !crops_cover(colour_key.width, colour_key.height, &crops);
-                        seed_crops = crops
-                            .into_iter()
-                            .filter(|crop| crop.key != colour_key)
-                            .collect();
-                    }
-                    None => {
-                        let word_row = (colour_key.width * guest_bpp as u32).div_ceil(4) * 4;
-                        let groups = covered
-                            .then(|| {
-                                overlay_segments(
-                                    &earlier,
-                                    target_addr,
-                                    colour_key.width,
-                                    colour_key.height,
-                                    descriptor.row_bytes,
-                                    guest_bpp,
-                                    word_row,
-                                )
-                            })
-                            .flatten();
-                        let Some(groups) = groups else {
-                            return Err(GuestError::Refused {
-                                reason: IneligibleReason::ChainShape,
-                                detail: format!(
-                                    "required overlay seed unavailable target {:#x} {}x{} stride {}",
-                                    target_addr, width, height, stride_px
-                                ),
-                            });
-                        };
-                        seed_zero = !byte_segments_cover(
-                            colour_key.width * guest_bpp as u32,
-                            word_row,
+                if crops_spell {
+                    seed_zero = !crops_cover(colour_key.width, colour_key.height, &crop_shell);
+                    crop_shell.retain(|crop| crop.key != colour_key);
+                    seed_crops = crop_shell;
+                } else {
+                    self.recorder.return_plan_crop_shell(crop_shell);
+                    let word_row = (colour_key.width * guest_bpp as u32).div_ceil(4) * 4;
+                    let mut group_shell = Vec::new();
+                    let mut segment_shells = Vec::new();
+                    let groups_spell = covered && {
+                        group_shell = self.recorder.take_plan_group_shell();
+                        segment_shells = self.recorder.take_plan_segment_shells();
+                        overlay_segments(
+                            &earlier,
+                            target_addr,
+                            colour_key.width,
                             colour_key.height,
-                            &groups,
+                            descriptor.row_bytes,
+                            guest_bpp,
+                            word_row,
+                            &mut group_shell,
+                            &mut segment_shells,
+                            &mut pricing,
+                        )
+                    };
+                    self.recorder.return_plan_segment_shells(segment_shells);
+                    if !groups_spell {
+                        self.recorder.return_plan_group_shell(group_shell);
+                        self.recorder.note_plan_list_pricing(
+                            pricing.allocs,
+                            pricing.bytes,
+                            pricing.reused,
                         );
-                        seed_bytes = if decode.is_some() {
-                            groups
-                        } else {
-                            groups
-                                .into_iter()
-                                .filter(|group| group.key != colour_key)
-                                .collect()
-                        };
-                        seed_decode = decode;
+                        return Err(GuestError::Refused {
+                            reason: IneligibleReason::ChainShape,
+                            detail: format!(
+                                "required overlay seed unavailable target {:#x} {}x{} stride {}",
+                                target_addr, width, height, stride_px
+                            ),
+                        });
                     }
+                    seed_zero = !byte_segments_cover(
+                        colour_key.width * guest_bpp as u32,
+                        word_row,
+                        colour_key.height,
+                        &group_shell,
+                    );
+                    if decode.is_none() {
+                        // The exact surface's own group
+                        // stands aside in place, its
+                        // segment shell returning whole
+                        // beside the groups that stand.
+                        let mut at = 0;
+                        while at < group_shell.len() {
+                            if group_shell[at].key == colour_key {
+                                let group = group_shell.remove(at);
+                                self.recorder.return_plan_segment_shell(group.segments);
+                            } else {
+                                at += 1;
+                            }
+                        }
+                    }
+                    seed_bytes = group_shell;
+                    seed_decode = decode;
                 }
+                self.recorder
+                    .note_plan_list_pricing(pricing.allocs, pricing.bytes, pricing.reused);
                 load_colour = true;
             }
         }
@@ -5044,6 +5191,7 @@ impl GuestRecorder {
             guest_unwritten: tex.guest_bytes_unwritten,
         };
         let mut injections: Vec<GuestPlaneInjection> = Vec::new();
+        let mut pricing = PlanListPricing::default();
         if in_chain
             && spelling.is_some()
             && !recycled_plane
@@ -5073,12 +5221,29 @@ impl GuestRecorder {
                         "texture samples a retained depth plane in a crossing no mixed plan spells",
                     ));
                 };
+                // The injections and their segments
+                // stand in pooled shells whole,
+                // reserving their exact counts once
+                // where the mixed plan spelled them.
+                let injections_stood = if plan.injections.is_empty() {
+                    0
+                } else {
+                    injections = self.recorder.take_plan_injection_shell();
+                    let stood = injections.capacity();
+                    pricing.reserve(&mut injections, plan.injections.len());
+                    stood
+                };
                 for injection in plan.injections {
                     let writer = injection.writer;
                     let Some((key, sample_only, sampleable)) = self
                         .recorder
                         .guest_plane_source(writer, tex.guest_bytes_unwritten)
                     else {
+                        self.recorder.note_plan_list_pricing(
+                            pricing.allocs,
+                            pricing.bytes,
+                            pricing.reused,
+                        );
                         return Err(plane_refusal(
                             IneligibleReason::Texture,
                             "texture samples a retained depth plane with no standing source",
@@ -5088,12 +5253,22 @@ impl GuestRecorder {
                     let has_stencil = DepthFormat::from_word(key.format_word as u32)
                         .is_some_and(|format| format.has_stencil());
                     if !sampleable {
+                        self.recorder.note_plan_list_pricing(
+                            pricing.allocs,
+                            pricing.bytes,
+                            pricing.reused,
+                        );
                         return Err(plane_refusal(
                             IneligibleReason::DepthLoad,
                             "texture samples a retained depth plane that cannot sample per-sample",
                         ));
                     }
                     if needs_stencil && !has_stencil {
+                        self.recorder.note_plan_list_pricing(
+                            pricing.allocs,
+                            pricing.bytes,
+                            pricing.reused,
+                        );
                         return Err(plane_refusal(
                             IneligibleReason::StencilState,
                             "texture samples a retained depth plane whose stencil byte no surface carries",
@@ -5106,9 +5281,16 @@ impl GuestRecorder {
                     // word offset, its length whole.
                     let desc_tight = usize::try_from(tight_row).unwrap_or(usize::MAX);
                     let raw_row = raw_width as usize * 4;
-                    let mut segments = Vec::with_capacity(injection.segments.len());
+                    let mut segments = self.recorder.take_plan_segment_shell();
+                    let segments_stood = segments.capacity();
+                    pricing.reserve(&mut segments, injection.segments.len());
                     for (dst, src, len) in injection.segments {
                         if desc_tight == 0 {
+                            self.recorder.note_plan_list_pricing(
+                                pricing.allocs,
+                                pricing.bytes,
+                                pricing.reused,
+                            );
                             return Err(plane_refusal(
                                 IneligibleReason::Texture,
                                 "texture samples a retained depth plane in a crossing no mixed plan spells",
@@ -5118,29 +5300,41 @@ impl GuestRecorder {
                             .checked_mul(raw_row)
                             .and_then(|row| row.checked_add(dst % desc_tight));
                         let Some(moved) = moved else {
+                            self.recorder.note_plan_list_pricing(
+                                pricing.allocs,
+                                pricing.bytes,
+                                pricing.reused,
+                            );
                             return Err(plane_refusal(
                                 IneligibleReason::Texture,
                                 "texture samples a retained depth plane in a crossing no mixed plan spells",
                             ));
                         };
-                        segments.push((moved, src, len));
+                        pricing.push(&mut segments, (moved, src, len));
                     }
-                    injections.push(GuestPlaneInjection {
-                        key,
-                        sample_only,
-                        stencil: injection.stencil,
-                        guest_format: writer.guest_format,
-                        writer_width: writer.width,
-                        sample_bytes: if injection.stencil {
-                            1
-                        } else {
-                            writer.depth_sample_bytes()
+                    pricing.stood(&segments, segments_stood);
+                    pricing.push(
+                        &mut injections,
+                        GuestPlaneInjection {
+                            key,
+                            sample_only,
+                            stencil: injection.stencil,
+                            guest_format: writer.guest_format,
+                            writer_width: writer.width,
+                            sample_bytes: if injection.stencil {
+                                1
+                            } else {
+                                writer.depth_sample_bytes()
+                            },
+                            segments,
                         },
-                        segments,
-                    });
+                    );
                 }
+                pricing.stood(&injections, injections_stood);
             }
         }
+        self.recorder
+            .note_plan_list_pricing(pricing.allocs, pricing.bytes, pricing.reused);
         // The overlay crops, where every surface whose
         // tight rows touch the descriptor's spells the
         // meeting row segments in the guest byte space,
@@ -5155,6 +5349,12 @@ impl GuestRecorder {
         // instead, byte-shifted as guest memory lies;
         // one touching tight rows any other way makes
         // it unspellable whole, never half-copied.
+        // The crops and byte groups stand in pooled
+        // shells whole beside the injections; a shell
+        // the overlay refused returns empty for the
+        // next descriptor, its grown capacity standing
+        // for the same shape again.
+        let mut pricing = PlanListPricing::default();
         let crops = if meeting.is_empty() || spelling.is_none() {
             None
         } else if exact.is_some_and(|key| key != own) && meeting.len() == 1 && injections.is_empty()
@@ -5169,20 +5369,30 @@ impl GuestRecorder {
             // writes.
             Some(Vec::new())
         } else {
-            overlay_crops(
+            let mut shell = self.recorder.take_plan_crop_shell();
+            if overlay_crops(
                 &meeting,
                 tex.data_addr,
                 raw_width,
                 tex.height,
                 tex.row_bytes,
-            )
+                &mut shell,
+                &mut pricing,
+            ) {
+                Some(shell)
+            } else {
+                self.recorder.return_plan_crop_shell(shell);
+                None
+            }
         };
         let tight_row_bytes = match spelling {
             Some(RetainedSpelling::Convert { .. }) => tex.width.saturating_mul(desc_bpp as u32),
             _ => tex.width.saturating_mul(4),
         };
         let byte_groups = if crops.is_none() && !meeting.is_empty() && spelling.is_some() {
-            overlay_segments(
+            let mut shell = self.recorder.take_plan_group_shell();
+            let mut segment_shells = self.recorder.take_plan_segment_shells();
+            let spell = overlay_segments(
                 &meeting,
                 tex.data_addr,
                 tex.width,
@@ -5193,10 +5403,22 @@ impl GuestRecorder {
                     _ => 4,
                 },
                 raw_width * 4,
-            )
+                &mut shell,
+                &mut segment_shells,
+                &mut pricing,
+            );
+            self.recorder.return_plan_segment_shells(segment_shells);
+            if spell {
+                Some(shell)
+            } else {
+                self.recorder.return_plan_group_shell(shell);
+                None
+            }
         } else {
             None
         };
+        self.recorder
+            .note_plan_list_pricing(pricing.allocs, pricing.bytes, pricing.reused);
         // The zero grace, judged by the retained
         // overlay judgement whole over every standing
         // surface that could anchor or cover the
@@ -5307,6 +5529,10 @@ impl GuestRecorder {
             (Some(key), Some(crops), _)
                 if key != own && crops.len() <= 1 && injections.is_empty() =>
             {
+                // The exact surface binds in place; the
+                // crop shell the overlay spelled returns
+                // empty whole beside it.
+                self.recorder.return_plan_crop_shell(crops);
                 (Some(key), Vec::new(), Vec::new(), false)
             }
             (_, Some(crops), _) if crops_cover(raw_width, tex.height, &crops) => {
@@ -5596,6 +5822,62 @@ impl GuestRecorder {
         .map(&judged)
     }
 
+    /// One window crop in a pooled shell whole,
+    /// reserving its exact count once and priced
+    /// beside the plan lists it stands among.
+    fn plan_crop_shell(&mut self, crop: GuestTextureCrop) -> Vec<GuestTextureCrop> {
+        let mut pricing = PlanListPricing::default();
+        let mut shell = self.recorder.take_plan_crop_shell();
+        let stood = shell.capacity();
+        pricing.reserve(&mut shell, 1);
+        pricing.push(&mut shell, crop);
+        pricing.stood(&shell, stood);
+        self.recorder
+            .note_plan_list_pricing(pricing.allocs, pricing.bytes, pricing.reused);
+        shell
+    }
+
+    /// One window byte overlay group in pooled
+    /// shells whole: its segments a row apiece and
+    /// the group beside them, reserving their exact
+    /// counts once and priced as the crop shell
+    /// beside it spells.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_overlay_shell(
+        &mut self,
+        own: ColourKey,
+        rect: (u32, u32),
+        width: u32,
+        height: u32,
+        raw_width: u32,
+        guest_bpp: usize,
+        desc_bpp: usize,
+    ) -> Vec<GuestSeedBytes> {
+        let mut pricing = PlanListPricing::default();
+        let mut segments = self.recorder.take_plan_segment_shell();
+        let segments_stood = segments.capacity();
+        pricing.reserve(&mut segments, height as usize);
+        for y in 0..height {
+            pricing.push(
+                &mut segments,
+                (
+                    (y * raw_width * 4) as usize,
+                    ((rect.1 + y) * own.width + rect.0) as usize * guest_bpp,
+                    width as usize * desc_bpp,
+                ),
+            );
+        }
+        pricing.stood(&segments, segments_stood);
+        let mut shell = self.recorder.take_plan_group_shell();
+        let stood = shell.capacity();
+        pricing.reserve(&mut shell, 1);
+        pricing.push(&mut shell, GuestSeedBytes { key: own, segments });
+        pricing.stood(&shell, stood);
+        self.recorder
+            .note_plan_list_pricing(pricing.allocs, pricing.bytes, pricing.reused);
+        shell
+    }
+
     /// One self-window binding as the plan spells it:
     /// the window rectangle copied out of the colour
     /// attachment into the texture's own image - live
@@ -5640,27 +5922,29 @@ impl GuestRecorder {
             width: tex.width,
             height: tex.height,
         };
-        let overlay = || {
-            vec![GuestSeedBytes {
-                key: own,
-                segments: (0..tex.height)
-                    .map(|y| {
-                        (
-                            (y * raw_width * 4) as usize,
-                            ((rect.1 + y) * own.width + rect.0) as usize * guest_bpp,
-                            tex.width as usize * desc_bpp,
-                        )
-                    })
-                    .collect(),
-            }]
-        };
         let (crops, overlay_bytes, self_live, clear_proof) = match source {
-            SelfWindowSource::Live if own.format == 0 => (vec![crop], Vec::new(), true, None),
-            SelfWindowSource::Live => (Vec::new(), overlay(), true, None),
-            SelfWindowSource::Start if ranges.load_colour && own.format == 0 => {
-                (vec![crop], Vec::new(), false, None)
+            SelfWindowSource::Live if own.format == 0 => {
+                (self.plan_crop_shell(crop), Vec::new(), true, None)
             }
-            SelfWindowSource::Start if ranges.load_colour => (Vec::new(), overlay(), false, None),
+            SelfWindowSource::Live => (
+                Vec::new(),
+                self.plan_overlay_shell(
+                    own, rect, tex.width, tex.height, raw_width, guest_bpp, desc_bpp,
+                ),
+                true,
+                None,
+            ),
+            SelfWindowSource::Start if ranges.load_colour && own.format == 0 => {
+                (self.plan_crop_shell(crop), Vec::new(), false, None)
+            }
+            SelfWindowSource::Start if ranges.load_colour => (
+                Vec::new(),
+                self.plan_overlay_shell(
+                    own, rect, tex.width, tex.height, raw_width, guest_bpp, desc_bpp,
+                ),
+                false,
+                None,
+            ),
             SelfWindowSource::Start => (
                 Vec::new(),
                 Vec::new(),

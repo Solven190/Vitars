@@ -106,7 +106,8 @@ use super::super::texture::{
 };
 use super::super::vertex::{FetchFormat, IndexWidth};
 use super::guest_pass::{
-    GuestAttributePlan, GuestDrawPlan, GuestResidentIdentity, GuestScenePlan, GuestSeedBytes,
+    GuestAttributePlan, GuestDrawPlan, GuestPlaneInjection, GuestResidentIdentity, GuestScenePlan,
+    GuestSeedBytes,
     GuestSeedDecode, GuestTextureCrop, GuestTexturePlan, MAX_GUEST_PIPELINES,
     MAX_GUEST_PIPELINES_HARD, judge_guest_plan,
     judged_accesses, judged_layout, judged_stages, vertex_format,
@@ -939,6 +940,25 @@ const GUEST_CROP_SHELL_CAPACITY: usize = 64;
 const GUEST_VIEW_SHELL_CAPACITY: usize = 2;
 const GUEST_GROUP_SHELL_CAPACITY: usize = 8;
 
+/// Planning-side plan list shells held between
+/// passes, and the capacity a held shell may stand
+/// at whole a list, past which a returned shell
+/// drops instead of standing: crops at twice the
+/// crop cap whole, so the shell a diagonal overlay
+/// grew past the cap before refusing stands for
+/// its next attempt beside the crops a plan
+/// carries, overlay and injection groups at the
+/// groups a mixed or byte overlay spells, and
+/// segment lists at a whole window's rows beside
+/// them, held fewer where each stands wider, as
+/// the inner list shells beside them cap whole.
+const GUEST_PLAN_SHELL_CAP: usize = 512;
+const GUEST_PLAN_CROP_SHELL_CAPACITY: usize = 128;
+const GUEST_PLAN_GROUP_SHELL_CAPACITY: usize = 8;
+const GUEST_PLAN_SEGMENT_SHELL_CAP: usize = 64;
+const GUEST_PLAN_SEGMENT_SHELL_CAPACITY: usize = 4096;
+
+
 /// Take one object list shell whole: a returned shell
 /// whose standing capacity answers `needed` with no
 /// allocation, or a shell reserving that exact count
@@ -1383,6 +1403,179 @@ impl Recorder {
             self.guest_inner_list_reused,
         )
     }
+
+    /// Planning-side plan list counts whole, for the
+    /// summary line: the crop, group, injection and
+    /// segment lists guest planning stands, their
+    /// allocation events, allocated capacity bytes
+    /// and takes a standing capacity answered with
+    /// no allocation beside it. The extraction
+    /// judgement's own overlay lists, the mixed
+    /// judgement's inner lists and the row and cover
+    /// temporaries beside them stand outside this
+    /// count whole and stay owed their own.
+    pub(crate) fn guest_plan_list_summary(&self) -> (u64, u64, u64) {
+        (
+            self.guest_plan_list_allocs,
+            self.guest_plan_list_bytes,
+            self.guest_plan_list_reused,
+        )
+    }
+
+    /// Price one planning fill whole: the allocation
+    /// events and capacity bytes its pushes and
+    /// reserves stood, and the lists a standing
+    /// shell answered with no growth beside them.
+    pub(crate) fn note_plan_list_pricing(&mut self, allocs: u64, bytes: u64, reused: u64) {
+        self.guest_plan_list_allocs += allocs;
+        self.guest_plan_list_bytes += bytes;
+        self.guest_plan_list_reused += reused;
+    }
+
+    /// The widest standing shell in one plan list
+    /// pool whole: a fill's count stands unknown
+    /// where it takes its shell, so the widest
+    /// capacity answers first and a refused crop
+    /// attempt's grown shell stands for its next
+    /// attempt instead of under the small shells a
+    /// window returned beside it.
+    fn take_widest_shell<T>(pool: &mut Vec<Vec<T>>) -> Vec<T> {
+        let Some(at) = pool
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, shell)| shell.capacity())
+            .map(|(at, _)| at)
+        else {
+            return Vec::new();
+        };
+        pool.swap_remove(at)
+    }
+
+    /// One empty plan crop shell whole: a returned
+    /// shell where one stands, a fresh empty list
+    /// where none does, priced by its fill.
+    pub(crate) fn take_plan_crop_shell(&mut self) -> Vec<GuestTextureCrop> {
+        let shell = Self::take_widest_shell(&mut self.guest_plan_crop_shells);
+        debug_assert!(shell.is_empty());
+        shell
+    }
+
+    /// Return one emptied plan crop shell whole,
+    /// under its caps.
+    pub(crate) fn return_plan_crop_shell(&mut self, shell: Vec<GuestTextureCrop>) {
+        return_shell(
+            &mut self.guest_plan_crop_shells,
+            shell,
+            GUEST_PLAN_SHELL_CAP,
+            GUEST_PLAN_CROP_SHELL_CAPACITY,
+        );
+    }
+
+    /// One empty plan byte-group shell whole, as
+    /// [`Self::take_plan_crop_shell`] spells.
+    pub(crate) fn take_plan_group_shell(&mut self) -> Vec<GuestSeedBytes> {
+        let shell = Self::take_widest_shell(&mut self.guest_plan_group_shells);
+        debug_assert!(shell.is_empty());
+        shell
+    }
+
+    /// Return one emptied plan byte-group shell
+    /// whole, under its caps; its groups' segment
+    /// shells return beside it first.
+    pub(crate) fn return_plan_group_shell(&mut self, mut shell: Vec<GuestSeedBytes>) {
+        for group in shell.drain(..) {
+            self.return_plan_segment_shell(group.segments);
+        }
+        return_shell(
+            &mut self.guest_plan_group_shells,
+            shell,
+            GUEST_PLAN_SHELL_CAP,
+            GUEST_PLAN_GROUP_SHELL_CAPACITY,
+        );
+    }
+
+    /// One empty plan injection shell whole, as
+    /// [`Self::take_plan_crop_shell`] spells.
+    pub(crate) fn take_plan_injection_shell(&mut self) -> Vec<GuestPlaneInjection> {
+        let shell = Self::take_widest_shell(&mut self.guest_plan_injection_shells);
+        debug_assert!(shell.is_empty());
+        shell
+    }
+
+    /// Return one emptied plan injection shell
+    /// whole, under its caps; its injections'
+    /// segment shells return beside it first.
+    pub(crate) fn return_plan_injection_shell(&mut self, mut shell: Vec<GuestPlaneInjection>) {
+        for injection in shell.drain(..) {
+            self.return_plan_segment_shell(injection.segments);
+        }
+        return_shell(
+            &mut self.guest_plan_injection_shells,
+            shell,
+            GUEST_PLAN_SHELL_CAP,
+            GUEST_PLAN_GROUP_SHELL_CAPACITY,
+        );
+    }
+
+    /// One empty plan segment shell whole, as
+    /// [`Self::take_plan_crop_shell`] spells.
+    pub(crate) fn take_plan_segment_shell(&mut self) -> Vec<(usize, usize, usize)> {
+        let shell = Self::take_widest_shell(&mut self.guest_plan_segment_shells);
+        debug_assert!(shell.is_empty());
+        shell
+    }
+
+    /// Return one emptied plan segment shell whole,
+    /// under its caps.
+    pub(crate) fn return_plan_segment_shell(&mut self, shell: Vec<(usize, usize, usize)>) {
+        return_shell(
+            &mut self.guest_plan_segment_shells,
+            shell,
+            GUEST_PLAN_SEGMENT_SHELL_CAP,
+            GUEST_PLAN_SEGMENT_SHELL_CAPACITY,
+        );
+    }
+
+    /// The standing plan segment shells whole, lent
+    /// to one overlay fill that takes a shell a
+    /// group as it spells them; the caller restores
+    /// what stands unused beside it whole.
+    pub(crate) fn take_plan_segment_shells(&mut self) -> Vec<Vec<(usize, usize, usize)>> {
+        std::mem::take(&mut self.guest_plan_segment_shells)
+    }
+
+    /// Restore lent plan segment shells whole, each
+    /// under its caps beside the shells standing.
+    pub(crate) fn return_plan_segment_shells(&mut self, shells: Vec<Vec<(usize, usize, usize)>>) {
+        for shell in shells {
+            self.return_plan_segment_shell(shell);
+        }
+    }
+
+    /// Return every planning-side list one plan
+    /// carries whole: its seed crops and byte
+    /// groups, and each draw texture's crops,
+    /// overlay groups and injections with their
+    /// segment lists beside them. The caller proved
+    /// nothing submitted names the plan: its finish
+    /// fence completed, the device idled, its build
+    /// failed, or it never submitted.
+    fn reclaim_plan_lists(&mut self, plan: &mut GuestScenePlan) {
+        self.return_plan_crop_shell(std::mem::take(&mut plan.seed_crops));
+        self.return_plan_group_shell(std::mem::take(&mut plan.seed_bytes));
+        for draw in &mut plan.draws {
+            for texture in draw
+                .fragment_textures
+                .iter_mut()
+                .chain(&mut draw.vertex_textures)
+            {
+                self.return_plan_crop_shell(std::mem::take(&mut texture.crops));
+                self.return_plan_group_shell(std::mem::take(&mut texture.overlay_bytes));
+                self.return_plan_injection_shell(std::mem::take(&mut texture.injections));
+            }
+        }
+    }
+
 
     /// The patch entry scratch standing empty at
     /// `needed` bytes whole: the standing capacity
@@ -5074,7 +5267,7 @@ impl Recorder {
     /// an intervening write left stale.
     fn build_guest_pass(
         &mut self,
-        plan: GuestScenePlan,
+        mut plan: GuestScenePlan,
         readback: bool,
         buffers: Option<(vk::CommandBuffer, vk::CommandBuffer)>,
         commit_at_record: bool,
@@ -5082,6 +5275,7 @@ impl Recorder {
     ) -> Result<GuestPassFlight, RecorderError> {
         if let Err(why) = judge_guest_plan(&plan, self.max_image_dimension_2d) {
             self.retire_servings(servings);
+            self.reclaim_plan_lists(&mut plan);
             return Err(RecorderError::Refused(why));
         }
         self.guest_serving_graveyard.extend(prune_servings(servings, &plan));
@@ -5092,6 +5286,7 @@ impl Recorder {
             Ok(attachments) => attachments,
             Err(why) => {
                 self.retire_servings(servings);
+                self.reclaim_plan_lists(&mut plan);
                 return Err(why);
             }
         };
@@ -5192,6 +5387,7 @@ impl Recorder {
                 self.retire_servings(servings);
                 self.fail_guest_surfaces(&plan);
                 self.destroy_guest_attachments(attachments);
+                self.reclaim_plan_lists(&mut plan);
                 return Err(why);
             }
         };
@@ -5424,6 +5620,7 @@ impl Recorder {
             if buffers.is_none() {
                 self.reset_guest_pair();
             }
+            self.reclaim_plan_lists(&mut plan);
             return Err(why);
         }
         if commit_at_record {
@@ -5517,7 +5714,8 @@ impl Recorder {
     /// finish fence completed, the device idled, or
     /// they never submitted.
     fn destroy_guest_passes(&mut self, passes: Vec<GuestPassFlight>) {
-        for pass in passes {
+        for mut pass in passes {
+            self.reclaim_plan_lists(&mut pass.plan);
             self.destroy_guest_objects(pass.objects);
             for arena in pass.arenas {
                 self.release_host_buffer(arena);

@@ -5546,3 +5546,52 @@ No new file, none deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2
 blocked.
+
+Planning-side plan lists stand in pooled shells
+whole. A plan's crops, overlay and seed byte
+groups, plane injections and the segment lists
+inside those groups grew from empty or reserved
+exact and died with the plan a scene, the seed's
+exact surface collecting a second list beside the
+first and a diagonal overlay's refused crop
+attempt growing past the crop cap and dropping
+whole beside them, each list allocating however
+many scenes spelled the same shape, as the
+reference shape holds its surface state in its
+cache instead of gathering it afresh. The lists
+now take pooled shells planning fills whole - the
+widest standing shell first, so a refused crop
+attempt's grown shell answers its next attempt -
+reserve exact where the mixed plan or the window
+spells their counts, retain the seed's exact
+surface out in place, and return empty where the
+finish, the idle, the unsubmitted abort or a
+build failure proved nothing submitted names
+their contents; a shell a planning refusal
+dropped returns nothing and its next take
+allocates counted whole. Shells cap whole: 512 a
+list at capacity 128 crops and eight groups, 64
+segment shells at capacity 4096, past which a
+returned shell drops. The extraction judgement's
+own overlay lists, the mixed judgement's inner
+lists, the row and cover temporaries and the
+serving and staged plan clones beside this slice
+stay owed their own. The summary counts
+plan_list_allocs, plan_list_bytes and
+plan_list_reused. Fail-before: one round of a
+depth conversion, a window over two surfaces, a
+diagonal byte group and a mixed descriptor stood
+at 17 plan list allocations and 15,928 allocated
+capacity bytes, repeated whole in the next round.
+After: 14 allocations and 15,520 bytes, two lists
+reusing shells an earlier chain returned, and the
+same shapes at fresh addresses reusing all eight
+later lists with no second allocation, pixels
+exact against the proven chain on lavapipe.
+Full vitars-gpu suite 932 passed, 93 ignored,
+baseline 932 and 93; Clippy vitars-gpu
+--all-targets clean with -D warnings. No new
+file, none deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2
+blocked.

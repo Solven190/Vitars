@@ -70,7 +70,7 @@ use vitars_platform::gpu::{
 use vitars_platform::knobs::MsaaMode;
 
 use super::eligibility::SceneFacts;
-use super::guest::{overlay_crops, overlay_segments};
+use super::guest::{PlanListPricing, overlay_crops, overlay_segments};
 use super::guest_window::{FillSurface, judge_window_fill, window_meets};
 use super::msaa::{Setting, StoredGrid, TargetGrid, sample_count};
 use super::recorder::{byte_segments_cover, crops_cover};
@@ -4666,17 +4666,36 @@ fn judge_bound_texture(
         return BoundJudgement::Undecided;
     }
     let exact = exact_shape && tex.levels == 1;
+    // The extraction judgement's overlay lists stand
+    // fresh here and drop with the judgement whole;
+    // the plan lists guest planning stands in pooled
+    // shells beside them, and these stay owed their
+    // own.
+    let mut pricing = PlanListPricing::default();
+    let mut crop_shell = Vec::new();
     let crops = if exact {
         Some(Vec::new())
+    } else if overlay_crops(
+        &meeting,
+        tex.data_addr,
+        raw_width,
+        tex.height,
+        tex.row_bytes,
+        &mut crop_shell,
+        &mut pricing,
+    ) {
+        Some(crop_shell)
     } else {
-        overlay_crops(&meeting, tex.data_addr, raw_width, tex.height, tex.row_bytes)
+        None
     };
     let tight_row_bytes = match spelling {
         Some(RetainedSpelling::Convert { .. }) => tex.width.saturating_mul(desc_bpp as u32),
         _ => tex.width.saturating_mul(4),
     };
-    let byte_groups = if crops.is_none() {
-        overlay_segments(
+    let mut group_shell = Vec::new();
+    let mut segment_shells = Vec::new();
+    let byte_groups = if crops.is_none()
+        && overlay_segments(
             &meeting,
             tex.data_addr,
             tex.width,
@@ -4687,7 +4706,11 @@ fn judge_bound_texture(
                 _ => 4,
             },
             raw_width * 4,
-        )
+            &mut group_shell,
+            &mut segment_shells,
+            &mut pricing,
+        ) {
+        Some(group_shell)
     } else {
         None
     };

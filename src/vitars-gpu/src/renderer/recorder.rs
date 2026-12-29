@@ -759,6 +759,28 @@ pub struct Recorder {
     guest_inner_list_allocs: u64,
     guest_inner_list_bytes: u64,
     guest_inner_list_reused: u64,
+    /// Planning-side plan list shells finished passes
+    /// returned empty, held for a later plan of the
+    /// same shape: a texture's or seed's crops, its
+    /// overlay or seed byte groups, its plane
+    /// injections and the segment lists inside those
+    /// groups beside them, with the lists' allocation
+    /// events, allocated capacity bytes and takes a
+    /// standing capacity answered with no allocation
+    /// beside it. A shell returns only where the
+    /// finish fence, the idle, the unsubmitted abort
+    /// or a build failure proved nothing submitted
+    /// names its contents, as the inner list shells
+    /// beside them spell; a plan a refusal dropped
+    /// in planning returns nothing and its next take
+    /// allocates counted whole.
+    guest_plan_crop_shells: Vec<Vec<GuestTextureCrop>>,
+    guest_plan_group_shells: Vec<Vec<guest_pass::GuestSeedBytes>>,
+    guest_plan_injection_shells: Vec<Vec<guest_pass::GuestPlaneInjection>>,
+    guest_plan_segment_shells: Vec<Vec<(usize, usize, usize)>>,
+    guest_plan_list_allocs: u64,
+    guest_plan_list_bytes: u64,
+    guest_plan_list_reused: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1341,6 +1363,13 @@ impl Recorder {
             guest_inner_list_allocs: 0,
             guest_inner_list_bytes: 0,
             guest_inner_list_reused: 0,
+            guest_plan_crop_shells: Vec::new(),
+            guest_plan_group_shells: Vec::new(),
+            guest_plan_injection_shells: Vec::new(),
+            guest_plan_segment_shells: Vec::new(),
+            guest_plan_list_allocs: 0,
+            guest_plan_list_bytes: 0,
+            guest_plan_list_reused: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,

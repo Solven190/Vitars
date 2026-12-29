@@ -6694,22 +6694,27 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
     );
 }
 
-/// A texture's inner lists stand in pooled shells
-/// whole: its crops, its aspect views and its patch
-/// and byte group lists reserve exact once and return
-/// empty where the finish proved nothing submitted
-/// names their contents, and the same shapes at fresh
-/// addresses answer from those shells with no second
-/// allocation, instead of every list allocating and
-/// dying with its texture a scene, the aspect views
-/// and their source pairs growing from empty beside
-/// them. The source pairs spell in a standing array
-/// on the stack, as the reference shape holds its
-/// aspect views in named fields instead of gathering
-/// them afresh. Pixels stand exact against the proven
-/// chain either way.
+/// A texture's inner lists and the plan's own crop,
+/// injection and segment lists stand in pooled shells
+/// whole: the inner crops, aspect views and patch
+/// and byte group lists reserve exact once, the plan
+/// crops, overlay groups, injections and their
+/// segments spell into shells planning takes and the
+/// finish returns empty where it proved nothing
+/// submitted names their contents, and the same
+/// shapes at fresh addresses answer from those
+/// shells with no second allocation, instead of
+/// every list allocating and dying with its texture
+/// or plan a scene, the aspect views and their
+/// source pairs growing from empty beside them. The
+/// source pairs spell in a standing array on the
+/// stack, as the reference shape holds its aspect
+/// views in named fields and its surface state in
+/// its cache instead of gathering them afresh.
+/// Pixels stand exact against the proven chain
+/// either way.
 #[test]
-fn texture_inner_lists_stand_in_pooled_shells_across_scenes() {
+fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -6940,6 +6945,31 @@ fn texture_inner_lists_stand_in_pooled_shells_across_scenes() {
         2,
         "the mixed crop and views reuse standing shells: {summary}"
     );
+    // The plan lists a round whole: the window's
+    // crops, the diagonal's refused crop attempt and
+    // its byte group and segments, and the mixed
+    // descriptor's crops, injection and segments,
+    // with the seed and window lists the chains'
+    // composing passes spell beside them. Two lists
+    // answer from shells an earlier chain in the
+    // round returned whole, so fourteen allocations
+    // stand where seventeen stood with no shell
+    // returning.
+    assert_eq!(
+        count(&summary, "plan_list_allocs="),
+        14,
+        "plan list allocations first round: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "plan_list_bytes="),
+        15520,
+        "plan list bytes first round: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "plan_list_reused="),
+        2,
+        "two plan lists reuse standing shells: {summary}"
+    );
 
     // The same shapes at fresh addresses build their
     // inner lists whole again and answer from the
@@ -6961,5 +6991,26 @@ fn texture_inner_lists_stand_in_pooled_shells_across_scenes() {
         count(&summary, "inner_list_reused="),
         8,
         "all six later lists reuse the shells whole: {summary}"
+    );
+    // The same plan shapes at fresh addresses spell
+    // every list into a standing shell whole, the
+    // diagonal's refused crop attempt included: no
+    // second plan list allocation stands beside the
+    // first round's, and eight more lists answer
+    // from the shells.
+    assert_eq!(
+        count(&summary, "plan_list_allocs="),
+        14,
+        "the plan shells stand across scenes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "plan_list_bytes="),
+        15520,
+        "no second plan list allocation bytes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "plan_list_reused="),
+        10,
+        "all eight later plan lists reuse the shells whole: {summary}"
     );
 }
