@@ -781,6 +781,31 @@ pub struct Recorder {
     guest_plan_list_allocs: u64,
     guest_plan_list_bytes: u64,
     guest_plan_list_reused: u64,
+    /// Serving and staged plan list shells whole
+    /// beside the plan list shells above: the upload
+    /// copies, proof-less texels and colour and depth
+    /// source lists a held serving key or a staged
+    /// skeleton stands in, returned where its serving
+    /// retires or its staged scene plans past, with
+    /// the cloned lists' allocation events, allocated
+    /// capacity bytes and takes a standing capacity
+    /// answered with no allocation beside it. The
+    /// crops, groups, injections and segments beside
+    /// them stand in their own shells below, counted
+    /// here where a clone fills them, so a held key
+    /// never takes a shell planning or extraction
+    /// stands its next list in.
+    guest_plan_copy_shells: Vec<Vec<super::texture::Copy>>,
+    guest_serving_crop_shells: Vec<Vec<GuestTextureCrop>>,
+    guest_serving_group_shells: Vec<Vec<guest_pass::GuestSeedBytes>>,
+    guest_serving_injection_shells: Vec<Vec<guest_pass::GuestPlaneInjection>>,
+    guest_serving_segment_shells: Vec<Vec<(usize, usize, usize)>>,
+    guest_serving_texel_shells: Vec<Vec<u8>>,
+    guest_serving_colour_shells: Vec<Vec<(super::retained::ColourKey, Option<vk::Image>)>>,
+    guest_serving_depth_shells: Vec<Vec<(super::retained::DepthKey, bool, Option<vk::Image>)>>,
+    guest_serving_plan_allocs: u64,
+    guest_serving_plan_bytes: u64,
+    guest_serving_plan_reused: u64,
     /// The covered-interval shell standing empty
     /// across scenes whole, with the row and cover
     /// temporaries' allocation events, allocated
@@ -1382,6 +1407,17 @@ impl Recorder {
             guest_plan_list_allocs: 0,
             guest_plan_list_bytes: 0,
             guest_plan_list_reused: 0,
+            guest_plan_copy_shells: Vec::new(),
+            guest_serving_crop_shells: Vec::new(),
+            guest_serving_group_shells: Vec::new(),
+            guest_serving_injection_shells: Vec::new(),
+            guest_serving_segment_shells: Vec::new(),
+            guest_serving_texel_shells: Vec::new(),
+            guest_serving_colour_shells: Vec::new(),
+            guest_serving_depth_shells: Vec::new(),
+            guest_serving_plan_allocs: 0,
+            guest_serving_plan_bytes: 0,
+            guest_serving_plan_reused: 0,
             guest_row_cover_scratch: super::retained::RowCoverScratch::default(),
             guest_row_cover_allocs: 0,
             guest_row_cover_bytes: 0,
@@ -2492,6 +2528,7 @@ pub use guest_pass::{
     GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
     GuestResidentIdentity, GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop,
     GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS,
+    ServingProof,
 };
 pub(crate) use guest_pass::{byte_segments_cover, crops_cover};
 pub use guest_record::{GuestChainRecording, GuestFlight};

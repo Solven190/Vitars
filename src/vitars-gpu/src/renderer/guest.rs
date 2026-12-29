@@ -224,7 +224,7 @@ use super::recorder::{
     GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
     GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop,
     GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS,
-    Recorder, RecorderError, byte_segments_cover, crops_cover,
+    Recorder, RecorderError, ServingProof, byte_segments_cover, crops_cover,
 };
 pub(super) use super::retained::PlanListPricing;
 use super::retained::{
@@ -1517,68 +1517,11 @@ fn surface_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
     lines
 }
 
-/// What a retained serving's staged texels stand from,
-/// beyond the plan shape beside them: a zero base the
-/// shape spells whole, the guest levels after it proved
-/// by their decode handle, or a self-window clear proved
-/// by the clear and the target spelling it encodes
-/// through, so changed levels or another clear under one
-/// shape never dedup onto the first binding's pixels.
-enum ServingProof {
-    Shape,
-    Levels {
-        texels: vitars_platform::gpu::Texels,
-        levels: u32,
-        bytes: usize,
-    },
-    Clear {
-        clear: [u32; 4],
-        own_format: u32,
-        desc_bpp: usize,
-    },
-}
-
-impl ServingProof {
-    fn proves(&self, other: &ServingProof) -> bool {
-        match (self, other) {
-            (ServingProof::Shape, ServingProof::Shape) => true,
-            (
-                ServingProof::Levels {
-                    texels,
-                    levels,
-                    bytes,
-                },
-                ServingProof::Levels {
-                    texels: candidate,
-                    levels: candidate_levels,
-                    bytes: candidate_bytes,
-                },
-            ) => {
-                levels == candidate_levels
-                    && bytes == candidate_bytes
-                    && texels.same_decode(candidate)
-            }
-            (
-                ServingProof::Clear {
-                    clear,
-                    own_format,
-                    desc_bpp,
-                },
-                ServingProof::Clear {
-                    clear: candidate,
-                    own_format: candidate_format,
-                    desc_bpp: candidate_bpp,
-                },
-            ) => clear == candidate && own_format == candidate_format && desc_bpp == candidate_bpp,
-            _ => false,
-        }
-    }
-}
 
 /// One retained serving already staged by the scene now
 /// planning: its plan shape whole beside the stage it
-/// staged under, texels dropped, and the source those
-/// texels stood from, so a later binding of the same
+/// staged under, texels dropped under the proof the
+/// plan carries, so a later binding of the same
 /// serving in the same scene plans empty beside that
 /// stage and records as the hit the first binding's
 /// serving answers - the first binding records first and
@@ -1588,7 +1531,6 @@ impl ServingProof {
 /// the standing serving itself answers at record.
 struct StagedServing {
     plan: GuestTexturePlan,
-    proof: ServingProof,
 }
 
 /// The guest recorder: the device-owning recorder beside
@@ -2027,6 +1969,8 @@ impl GuestRecorder {
             self.recorder.guest_inner_list_summary();
         let (plan_list_allocs, plan_list_bytes, plan_list_reused) =
             self.recorder.guest_plan_list_summary();
+        let (serving_plan_allocs, serving_plan_bytes, serving_plan_reused) =
+            self.recorder.guest_serving_plan_summary();
         let (row_cover_allocs, row_cover_bytes, row_cover_reused) =
             self.recorder.guest_row_cover_summary();
         format!(
@@ -2058,7 +2002,7 @@ impl GuestRecorder {
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
              desc_sets_allocated={} desc_write_allocs={} \
              desc_write_bytes={} desc_write_reused={} object_allocs={} \
-             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
+             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -2184,6 +2128,9 @@ impl GuestRecorder {
             plan_list_allocs,
             plan_list_bytes,
             plan_list_reused,
+            serving_plan_allocs,
+            serving_plan_bytes,
+            serving_plan_reused,
             dual_hits,
             dual_misses,
             super::facts::extract_draw_counts().0 - self.extract_at_open.0,
@@ -3380,7 +3327,14 @@ impl GuestRecorder {
         // resident cache whole, pending entries included,
         // and its servings stand pooled at record, the
         // first binding here staging whole beside them.
-        self.staged_servings.clear();
+        // The staged skeletons' lists return to the
+        // serving plan pools whole, so this scene's
+        // staged clones stand in their shells instead
+        // of allocating beside the last scene's.
+        for staged in self.staged_servings.drain(..) {
+            let mut plan = staged.plan;
+            self.recorder.reclaim_serving_plan(&mut plan);
+        }
         // Overlay judgements no binding of the last
         // scene took return their shells to the plan
         // pools whole, so extraction below fills from
@@ -4432,6 +4386,7 @@ impl GuestRecorder {
                 depth: None,
                 resident: Some(resident),
                 serving_stage: 0,
+                proof: None,
             });
         }
         // Miss path only: the upload reads these bytes
@@ -4509,6 +4464,7 @@ impl GuestRecorder {
             depth: None,
             resident: Some(resident),
             serving_stage: 0,
+            proof: None,
         })
     }
 
@@ -4534,13 +4490,15 @@ impl GuestRecorder {
         texels: impl FnOnce() -> Result<Vec<u8>, GuestError>,
     ) -> Result<GuestTexturePlan, GuestError> {
         debug_assert!(plan.texels.is_empty() && plan.serving_stage == 0);
+        plan.proof = Some(proof);
         if let Some(staged) = self
             .staged_servings
             .iter()
-            .find(|staged| staged.plan.same_serving(&plan) && staged.proof.proves(&proof))
+            .find(|staged| staged.plan.same_serving(&plan))
         {
             plan.serving_stage = staged.plan.serving_stage;
-            plan.upload_copies = Vec::new();
+            self.recorder
+                .return_plan_copy_shell(std::mem::take(&mut plan.upload_copies));
             self.serving_staged_dedup += 1;
             return Ok(plan);
         }
@@ -4555,10 +4513,12 @@ impl GuestRecorder {
         plan.serving_stage = self.serving_stage_next;
         self.serving_stage_next += 1;
         self.serving_staged += staged_len as u64;
-        self.staged_servings.push(StagedServing {
-            plan: plan.clone(),
-            proof,
-        });
+        // The staged skeleton stands in pooled shells
+        // whole beside the plan, its proof-spelled
+        // texels dropped, where the clone allocated
+        // every list afresh a scene.
+        let skeleton = self.recorder.clone_serving_plan(&plan);
+        self.staged_servings.push(StagedServing { plan: skeleton });
         plan.texels = texels;
         Ok(plan)
     }
@@ -5034,6 +4994,7 @@ impl GuestRecorder {
                     }),
                     resident: None,
                     serving_stage: 0,
+                    proof: None,
                 }));
             }
             recycled_plane = true;
@@ -5155,9 +5116,7 @@ impl GuestRecorder {
         // before any reconstruction stands.
         let seam_supported = match tex.base_format {
             0x1b => tex.texel == TexelSeam::Rgba16Float,
-            0x1e => {
-                tex.texel == TexelSeam::Rg32Float && (tex.swizzle >> 12) & 0x7 == 0
-            }
+            0x1e => tex.texel == TexelSeam::Rg32Float && (tex.swizzle >> 12) & 0x7 == 0,
             base if vitars_platform::gpu::wide_base_format(base) => {
                 matches!(tex.texel, TexelSeam::Rgba8 | TexelSeam::Rgba16Float)
             }
@@ -6006,6 +5965,7 @@ impl GuestRecorder {
             depth: None,
             resident: None,
             serving_stage: 0,
+            proof: None,
         };
         if zero_len == 0 && !guest_chain {
             return Ok(judged(plan));
@@ -6225,6 +6185,7 @@ impl GuestRecorder {
             depth: None,
             resident: None,
             serving_stage: 0,
+            proof: None,
         };
         let Some(proof) = clear_proof else {
             return Ok(plan);
@@ -6299,6 +6260,7 @@ impl GuestRecorder {
             depth: None,
             resident: None,
             serving_stage: 0,
+            proof: None,
         }
     }
 

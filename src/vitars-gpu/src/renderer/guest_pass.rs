@@ -182,6 +182,77 @@ impl PartialEq for GuestResidentIdentity {
     }
 }
 
+/// What a retained serving's staged texels stand from,
+/// beyond the plan shape beside them: a zero base the
+/// shape spells whole, the guest levels after it proved
+/// by their decode handle, or a self-window clear proved
+/// by the clear and the target spelling it encodes
+/// through, so changed levels or another clear under one
+/// shape never dedup onto the first binding's pixels.
+/// The plan carries it whole, so the staged skeleton and
+/// the held serving key drop the texels it spells
+/// instead of cloning them beside the shape.
+#[derive(Clone, Debug)]
+pub enum ServingProof {
+    Shape,
+    Levels {
+        texels: vitars_platform::gpu::Texels,
+        levels: u32,
+        bytes: usize,
+    },
+    Clear {
+        clear: [u32; 4],
+        own_format: u32,
+        desc_bpp: usize,
+    },
+}
+
+impl ServingProof {
+    /// Whether this proof spells the same staged texels
+    /// as `other` whole, by decode handle or clear
+    /// spelling, never by reading a texel either way.
+    pub fn proves(&self, other: &ServingProof) -> bool {
+        match (self, other) {
+            (ServingProof::Shape, ServingProof::Shape) => true,
+            (
+                ServingProof::Levels {
+                    texels,
+                    levels,
+                    bytes,
+                },
+                ServingProof::Levels {
+                    texels: candidate,
+                    levels: candidate_levels,
+                    bytes: candidate_bytes,
+                },
+            ) => {
+                levels == candidate_levels
+                    && bytes == candidate_bytes
+                    && texels.same_decode(candidate)
+            }
+            (
+                ServingProof::Clear {
+                    clear,
+                    own_format,
+                    desc_bpp,
+                },
+                ServingProof::Clear {
+                    clear: candidate,
+                    own_format: candidate_format,
+                    desc_bpp: candidate_bpp,
+                },
+            ) => clear == candidate && own_format == candidate_format && desc_bpp == candidate_bpp,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq for ServingProof {
+    fn eq(&self, other: &Self) -> bool {
+        self.proves(other)
+    }
+}
+
 /// One bound texture as the texture plan judged it: the
 /// texels to upload whole and the sampler spelling, or
 /// the retained colour surface standing exact at the
@@ -319,6 +390,14 @@ pub struct GuestTexturePlan {
     /// answers. Zero beside every plan staging no
     /// serving texels.
     pub serving_stage: u64,
+    /// What the staged texels stand from, where
+    /// planning staged a serving whole: the held
+    /// serving key and the staged skeleton drop the
+    /// texels this proof spells and answer a later
+    /// binding by it whole. `None` beside every plan
+    /// staging no serving texels, whose texels stand
+    /// as they spell or not at all.
+    pub proof: Option<ServingProof>,
 }
 
 impl GuestTexturePlan {
@@ -402,8 +481,13 @@ impl GuestTexturePlan {
                 self.serving_stage == plan.serving_stage
             } else {
                 self.upload_copies == plan.upload_copies
-                    && ((self.zero_base && self.upload_copies.is_empty())
-                        || self.texels == plan.texels)
+                    && match (&self.proof, &plan.proof) {
+                        (Some(held), Some(candidate)) => held.proves(candidate),
+                        _ => {
+                            (self.zero_base && self.upload_copies.is_empty())
+                                || self.texels == plan.texels
+                        }
+                    }
             }
     }
 }

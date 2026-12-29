@@ -8,8 +8,8 @@
 //! device opens, unless `VITARS_REQUIRE_VULKAN`
 //! requires one.
 
-use super::*;
 use super::tests::{at_addr, eligible};
+use super::*;
 use crate::vulkan::oracle_fixtures::{
     colour_fragment, dest_fragment, dest_kill_fragment, draw, knob_read_lock, open_device,
     sampler_vertex_program, scene, textured_draw, vertices_at,
@@ -7393,5 +7393,241 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
         count(&summary, "plan_list_allocs="),
         7,
         "the refusing binding rebuilds no list beside it: {summary}"
+    );
+}
+
+/// A serving or staged plan stands in pooled shells
+/// whole beside the plan it copies: the staged
+/// skeleton and the held serving key share their
+/// crops, byte groups, injections, upload copies and
+/// source lists into shells a retired serving or a
+/// cleared staged entry returned, reserving exact
+/// once, and the texels a proof spells whole - the
+/// guest levels by their decode handle, a clear by
+/// its spelling - drop from the held key instead of
+/// cloning beside it, as the reference shape holds
+/// its surface state in its cache instead of
+/// gathering it afresh. Changed levels and a changed
+/// clear build their own serving whole, a mip
+/// descriptor no guest chain spells refuses by the
+/// same name, and pixels stand exact against the
+/// proven chain either way.
+#[test]
+fn serving_and_staged_plan_clones_stand_in_pooled_shells() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let run = |guest: &mut GuestRecorder,
+               renderer: &mut GxmSceneRenderer,
+               chain: &[RenderScene],
+               clear: [f32; 4],
+               what: &str| {
+        let ours = guest
+            .execute_chain(chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
+        let proven = drawn(proven_chain(renderer, &device, chain, clear, 64));
+        assert_same_targets(&ours, &proven, what);
+    };
+    // A 4x5 grace reader over the writer's 8x4
+    // surface carrying the guest's own levels, as
+    // the staged-once shape spells it: one crop, two
+    // upload copies and 100 staged texels whole.
+    let reader = |level: [u8; 4]| {
+        let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.key = 0x5eed_0000 + u64::from(level[0]);
+        tex.data_addr = 0x4000;
+        tex.width = 4;
+        tex.height = 5;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.swizzle = 0;
+        tex.levels = 3;
+        tex.mip_filter = 1;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.lod_min = 2;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([0, 0, 255, 255].repeat(20));
+        let mips = level.repeat(5);
+        tex.guest_mips = Some(vitars_platform::gpu::GuestMips {
+            levels: 3,
+            bytes: mips.len(),
+            texels: Texels::ready(mips),
+        });
+        sample
+    };
+    let grace = |level: [u8; 4]| {
+        let sample = reader(level);
+        vec![
+            at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+            at_addr(scene(vec![sample.clone(), sample.clone(), sample]), 0x8000),
+        ]
+    };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    run(
+        &mut guest,
+        &mut renderer,
+        &grace([9, 99, 199, 255]),
+        clear,
+        "serving plan clone first",
+    );
+    let summary = guest.summary();
+    // The staged skeleton clones its crop and copies
+    // and the serving key its crop, copies and colour
+    // source whole, four exact reserves and 184
+    // bytes beside the copy shell a deduped binding
+    // returned, where the clones allocated beside them
+    // and the key cloned the 100 proof-spelled texels
+    // in a sixth allocation of 332 bytes whole.
+    assert_eq!(
+        count(&summary, "serving_plan_allocs="),
+        4,
+        "serving plan clone allocations first: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "serving_plan_bytes="),
+        184,
+        "serving plan clone bytes first: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "serving_plan_reused="),
+        1,
+        "serving plan clone reuses first: {summary}"
+    );
+
+    // The same chain again: the writer retires the
+    // pooled serving into the graveyard the finish
+    // flushes, so its crop and colour shells stand
+    // for the chain after, and this chain's serving
+    // clone reserves those two lists beside the
+    // shells the staged clear and a deduped binding
+    // returned whole.
+    run(
+        &mut guest,
+        &mut renderer,
+        &grace([9, 99, 199, 255]),
+        clear,
+        "serving plan clone again",
+    );
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "serving_plan_allocs="),
+        6,
+        "the retired serving shells stand for the next chain: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "serving_plan_bytes="),
+        272,
+        "only the graveyard-held lists reserve again: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "serving_plan_reused="),
+        4,
+        "the returned shells reuse whole beside them: {summary}"
+    );
+
+    // Changed guest levels under the same window
+    // build their own serving whole from the returned
+    // shells, never the pooled one's levels.
+    run(
+        &mut guest,
+        &mut renderer,
+        &grace([200, 30, 60, 255]),
+        clear,
+        "serving plan clone changed levels",
+    );
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "serving_plan_allocs="),
+        6,
+        "changed levels clone no list afresh: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "serving_plan_reused="),
+        9,
+        "changed levels reuse every shell: {summary}"
+    );
+
+    // A self-window clear reader stages its clear
+    // texels once and the held key drops them under
+    // the clear proof whole: no list and no texel
+    // clones beside the empty staged skeleton. The
+    // window again loads the surface the first
+    // chain retained and crops it whole, its colour
+    // source list reserving once beside the shells
+    // the pooled servings still hold.
+    let clear_window = || {
+        let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(32));
+        vec![at_addr(
+            scene(vec![sample.clone(), sample.clone(), sample]),
+            0x1000,
+        )]
+    };
+    run(
+        &mut guest,
+        &mut renderer,
+        &clear_window(),
+        [0.5, 0.25, 0.0, 0.5],
+        "serving plan clone clear",
+    );
+    run(
+        &mut guest,
+        &mut renderer,
+        &clear_window(),
+        [0.25, 0.5, 0.75, 0.5],
+        "serving plan clone changed clear",
+    );
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "serving_plan_allocs="),
+        7,
+        "the clear proof drops the key texels whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "serving_plan_bytes="),
+        312,
+        "no clear texel clone bytes: {summary}"
+    );
+
+    // A mip descriptor over the retained window no
+    // guest chain spells refuses by the same name
+    // over the shared lists, cloning nothing beside
+    // the refusal.
+    let mut refusing = grace([9, 99, 199, 255]);
+    let tex = &mut std::sync::Arc::make_mut(
+        &mut refusing[1].draws[0].gxp.as_mut().expect("gxp").textures,
+    )[0]
+    .tex;
+    tex.guest_mips = None;
+    assert!(matches!(
+        guest.execute_chain(&refusing, clear, 64),
+        Err(GuestError::Refused { detail, .. })
+            if detail == "mip descriptor over retained colour without a guest chain"
+    ));
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "serving_plan_allocs="),
+        7,
+        "the refusing binding clones no list beside it: {summary}"
     );
 }

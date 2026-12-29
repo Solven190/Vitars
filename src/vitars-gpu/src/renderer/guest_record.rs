@@ -103,8 +103,8 @@ use super::super::shader::{
     BindingShape, DescriptorKind, Stage, TRIVIAL_FRAGMENT_WGSL, guest_bindings, translate,
 };
 use super::super::texture::{
-    AddressMode, RetainedSpelling, UploadFormat, byte_patch_entry_count, convert_is_wide,
-    spell_byte_patch_entries,
+    AddressMode, Copy as UploadCopy, RetainedSpelling, UploadFormat, byte_patch_entry_count,
+    convert_is_wide, spell_byte_patch_entries,
 };
 use super::super::vertex::{FetchFormat, IndexWidth};
 use super::guest_pass::{
@@ -959,7 +959,14 @@ const GUEST_PLAN_CROP_SHELL_CAPACITY: usize = 128;
 const GUEST_PLAN_GROUP_SHELL_CAPACITY: usize = 8;
 const GUEST_PLAN_SEGMENT_SHELL_CAP: usize = 64;
 const GUEST_PLAN_SEGMENT_SHELL_CAPACITY: usize = 4096;
-
+/// Serving plan shells beside the plan list shells
+/// above: upload copies at a whole chain's levels,
+/// proof-less texels held fewer where each stands
+/// wider, and the colour and depth source lists a
+/// serving names beside its plan whole.
+const GUEST_SERVING_TEXEL_SHELL_CAP: usize = 16;
+const GUEST_SERVING_TEXEL_SHELL_CAPACITY: usize = 8 * 1024 * 1024;
+const GUEST_SERVING_SOURCE_SHELL_CAPACITY: usize = 128;
 
 /// Take one object list shell whole: a returned shell
 /// whose standing capacity answers `needed` with no
@@ -1435,6 +1442,22 @@ impl Recorder {
         self.guest_plan_list_reused += reused;
     }
 
+    /// Serving and staged plan clone counts whole,
+    /// for the summary line: the lists a held serving
+    /// key or a staged skeleton stands in pooled
+    /// shells, their allocation events, allocated
+    /// capacity bytes and takes a standing capacity
+    /// answered with no allocation beside it. The
+    /// texels a proof spells drop from the key whole
+    /// and stand in no count beside it.
+    pub(crate) fn guest_serving_plan_summary(&self) -> (u64, u64, u64) {
+        (
+            self.guest_serving_plan_allocs,
+            self.guest_serving_plan_bytes,
+            self.guest_serving_plan_reused,
+        )
+    }
+
     /// Row and cover temporary counts whole, for the
     /// summary line: the covered shell's and any
     /// cover fallback's allocation events, allocated
@@ -1590,6 +1613,242 @@ impl Recorder {
         }
     }
 
+    /// One empty plan upload-copy shell whole, as
+    /// [`Self::take_plan_crop_shell`] spells.
+    fn take_plan_copy_shell(&mut self) -> Vec<UploadCopy> {
+        let shell = Self::take_widest_shell(&mut self.guest_plan_copy_shells);
+        debug_assert!(shell.is_empty());
+        shell
+    }
+
+    /// Return one emptied plan upload-copy shell
+    /// whole, under its caps.
+    pub(crate) fn return_plan_copy_shell(&mut self, shell: Vec<UploadCopy>) {
+        return_shell(
+            &mut self.guest_plan_copy_shells,
+            shell,
+            GUEST_PLAN_SHELL_CAP,
+            GUEST_SERVING_SOURCE_SHELL_CAPACITY,
+        );
+    }
+
+    /// Fill one pooled shell from `entries` whole,
+    /// reserving their exact count once and pricing
+    /// the reserve or the standing capacity beside
+    /// the serving plan counts, where the clone
+    /// allocated every list afresh.
+    fn fill_serving_shell<T: Copy>(
+        &mut self,
+        mut shell: Vec<T>,
+        entries: &[T],
+        pricing: &mut PlanListPricing,
+    ) -> Vec<T> {
+        let stood = shell.capacity();
+        pricing.reserve(&mut shell, entries.len());
+        shell.extend_from_slice(entries);
+        pricing.stood(&shell, stood);
+        shell
+    }
+
+    /// Price one serving plan fill whole beside the
+    /// summary counts.
+    fn note_serving_plan_pricing(&mut self, pricing: PlanListPricing) {
+        self.guest_serving_plan_allocs += pricing.allocs;
+        self.guest_serving_plan_bytes += pricing.bytes;
+        self.guest_serving_plan_reused += pricing.reused;
+    }
+
+    /// One held copy of `plan` whole for a staged
+    /// skeleton or a serving key: every list stands
+    /// in a pooled shell reserving its exact count
+    /// once, the segment lists inside their groups
+    /// and injections beside them, and the texels a
+    /// proof spells - or a zero base standing alone
+    /// spells - drop whole instead of cloning beside
+    /// the shape, as the reference shape holds its
+    /// surface state in its cache instead of
+    /// gathering it afresh. Proof-less texels stand
+    /// in a pooled byte shell the same way, so a
+    /// later binding answers from the proof or the
+    /// texels exactly as the clone answered.
+    pub(crate) fn clone_serving_plan(&mut self, plan: &GuestTexturePlan) -> GuestTexturePlan {
+        let mut pricing = PlanListPricing::default();
+        let crops_shell = Self::take_widest_shell(&mut self.guest_serving_crop_shells);
+        debug_assert!(crops_shell.is_empty());
+        let crops = self.fill_serving_shell(crops_shell, &plan.crops, &mut pricing);
+        let mut overlay_bytes = Self::take_widest_shell(&mut self.guest_serving_group_shells);
+        debug_assert!(overlay_bytes.is_empty());
+        let stood = overlay_bytes.capacity();
+        pricing.reserve(&mut overlay_bytes, plan.overlay_bytes.len());
+        for group in &plan.overlay_bytes {
+            let segments_shell =
+                Self::take_widest_shell(&mut self.guest_serving_segment_shells);
+            debug_assert!(segments_shell.is_empty());
+            let segments = self.fill_serving_shell(segments_shell, &group.segments, &mut pricing);
+            pricing.push(
+                &mut overlay_bytes,
+                GuestSeedBytes {
+                    key: group.key,
+                    segments,
+                },
+            );
+        }
+        pricing.stood(&overlay_bytes, stood);
+        let mut injections =
+            Self::take_widest_shell(&mut self.guest_serving_injection_shells);
+        debug_assert!(injections.is_empty());
+        let stood = injections.capacity();
+        pricing.reserve(&mut injections, plan.injections.len());
+        for injection in &plan.injections {
+            let segments_shell =
+                Self::take_widest_shell(&mut self.guest_serving_segment_shells);
+            debug_assert!(segments_shell.is_empty());
+            let segments =
+                self.fill_serving_shell(segments_shell, &injection.segments, &mut pricing);
+            pricing.push(
+                &mut injections,
+                GuestPlaneInjection {
+                    key: injection.key,
+                    sample_only: injection.sample_only,
+                    stencil: injection.stencil,
+                    guest_format: injection.guest_format,
+                    writer_width: injection.writer_width,
+                    sample_bytes: injection.sample_bytes,
+                    segments,
+                },
+            );
+        }
+        pricing.stood(&injections, stood);
+        let copies_shell = self.take_plan_copy_shell();
+        let upload_copies =
+            self.fill_serving_shell(copies_shell, &plan.upload_copies, &mut pricing);
+        let texels = if plan.proof.is_some() || (plan.zero_base && plan.upload_copies.is_empty()) {
+            Vec::new()
+        } else {
+            let shell = Self::take_widest_shell(&mut self.guest_serving_texel_shells);
+            debug_assert!(shell.is_empty());
+            self.fill_serving_shell(shell, &plan.texels, &mut pricing)
+        };
+        self.note_serving_plan_pricing(pricing);
+        GuestTexturePlan {
+            width: plan.width,
+            height: plan.height,
+            texels,
+            sampler: plan.sampler,
+            source: plan.source,
+            crops,
+            overlay_bytes,
+            retained: plan.retained,
+            depth: plan.depth,
+            injections,
+            self_live: plan.self_live,
+            format: plan.format,
+            levels: plan.levels,
+            generate_mips: plan.generate_mips,
+            upload_copies,
+            zero_base: plan.zero_base,
+            layers: plan.layers,
+            cube: plan.cube,
+            unit: plan.unit,
+            dummy: plan.dummy,
+            resident: plan.resident.clone(),
+            serving_stage: plan.serving_stage,
+            proof: plan.proof.clone(),
+        }
+    }
+
+    /// Return every list one held serving or staged
+    /// plan carries whole to the pools beside it:
+    /// its crops, byte groups, injections and their
+    /// segment lists, its upload copies and any
+    /// proof-less texels. The caller proved nothing
+    /// submitted names the plan: its serving retired,
+    /// its staged scene planned past, or its pool
+    /// place evicted whole.
+    pub(crate) fn reclaim_serving_plan(&mut self, plan: &mut GuestTexturePlan) {
+        return_shell(
+            &mut self.guest_serving_crop_shells,
+            std::mem::take(&mut plan.crops),
+            GUEST_PLAN_SHELL_CAP,
+            GUEST_PLAN_CROP_SHELL_CAPACITY,
+        );
+        let mut groups = std::mem::take(&mut plan.overlay_bytes);
+        for group in groups.drain(..) {
+            return_shell(
+                &mut self.guest_serving_segment_shells,
+                group.segments,
+                GUEST_PLAN_SEGMENT_SHELL_CAP,
+                GUEST_PLAN_SEGMENT_SHELL_CAPACITY,
+            );
+        }
+        return_shell(
+            &mut self.guest_serving_group_shells,
+            groups,
+            GUEST_PLAN_SHELL_CAP,
+            GUEST_PLAN_GROUP_SHELL_CAPACITY,
+        );
+        let mut injections = std::mem::take(&mut plan.injections);
+        for injection in injections.drain(..) {
+            return_shell(
+                &mut self.guest_serving_segment_shells,
+                injection.segments,
+                GUEST_PLAN_SEGMENT_SHELL_CAP,
+                GUEST_PLAN_SEGMENT_SHELL_CAPACITY,
+            );
+        }
+        return_shell(
+            &mut self.guest_serving_injection_shells,
+            injections,
+            GUEST_PLAN_SHELL_CAP,
+            GUEST_PLAN_GROUP_SHELL_CAPACITY,
+        );
+        self.return_plan_copy_shell(std::mem::take(&mut plan.upload_copies));
+        return_shell(
+            &mut self.guest_serving_texel_shells,
+            std::mem::take(&mut plan.texels),
+            GUEST_SERVING_TEXEL_SHELL_CAP,
+            GUEST_SERVING_TEXEL_SHELL_CAPACITY,
+        );
+    }
+
+    /// Retire one serving whole: its owned image
+    /// destroys and its held plan and source lists
+    /// return to their pools beside it, where the
+    /// caller proved nothing submitted names them.
+    fn reclaim_serving(&mut self, mut serving: GuestServing) {
+        self.reclaim_serving_plan(&mut serving.plan);
+        return_shell(
+            &mut self.guest_serving_colour_shells,
+            std::mem::take(&mut serving.colour),
+            GUEST_PLAN_SHELL_CAP,
+            GUEST_SERVING_SOURCE_SHELL_CAPACITY,
+        );
+        return_shell(
+            &mut self.guest_serving_depth_shells,
+            std::mem::take(&mut serving.depth),
+            GUEST_PLAN_SHELL_CAP,
+            GUEST_SERVING_SOURCE_SHELL_CAPACITY,
+        );
+        serving.destroy_owned(&self.device);
+    }
+
+    /// The owned servings of one aborted recording
+    /// whole, standing for the pool beside it: the
+    /// servings binding a source in place reclaim
+    /// their plan and source lists to the pools
+    /// instead of dropping them with the recording.
+    fn retain_owned_servings(&mut self, servings: Vec<GuestServing>) -> Vec<GuestServing> {
+        let mut kept = Vec::new();
+        for serving in servings {
+            if serving.owned.is_some() {
+                kept.push(serving);
+            } else {
+                self.reclaim_serving(serving);
+            }
+        }
+        kept
+    }
+
     /// The standing overlay shells whole, lent to
     /// extraction for one scene: its crop, byte-group
     /// and segment pools move out whole and what
@@ -1640,6 +1899,7 @@ impl Recorder {
                 self.return_plan_crop_shell(std::mem::take(&mut texture.crops));
                 self.return_plan_group_shell(std::mem::take(&mut texture.overlay_bytes));
                 self.return_plan_injection_shell(std::mem::take(&mut texture.injections));
+                self.return_plan_copy_shell(std::mem::take(&mut texture.upload_copies));
             }
         }
     }
@@ -2406,8 +2666,8 @@ impl Recorder {
     /// the caller proved the fence drained or the
     /// recorded passes naming them destroyed whole.
     fn flush_serving_graveyard(&mut self) {
-        for serving in self.guest_serving_graveyard.drain(..) {
-            serving.destroy_owned(&self.device);
+        for serving in std::mem::take(&mut self.guest_serving_graveyard) {
+            self.reclaim_serving(serving);
         }
     }
 
@@ -2451,9 +2711,15 @@ impl Recorder {
                     .position(|held| held.plan.same_serving(&serving.plan))
                 {
                     let old = self.guest_serving_pool.remove(at);
-                    old.destroy_owned(&self.device);
+                    self.reclaim_serving(old);
                 }
                 self.guest_serving_pool.push(serving);
+            } else {
+                // A serving binding its source in place
+                // drops here whole, its plan and source
+                // lists returning to their pools beside
+                // the fence that drained.
+                self.reclaim_serving(serving);
             }
         }
         const SERVING_POOL_CAP_BYTES: u64 = 128 * 1024 * 1024;
@@ -2475,7 +2741,7 @@ impl Recorder {
                 break;
             };
             let evicted = self.guest_serving_pool.remove(at);
-            evicted.destroy_owned(&self.device);
+            self.reclaim_serving(evicted);
             self.guest_serving_evicted += 1;
         }
     }
@@ -2720,17 +2986,32 @@ impl Recorder {
     /// the plan that built it, the view later draws
     /// bind, and every retained colour and plane source
     /// it read.
-    fn guest_serving(&self, plan: GuestTexturePlan, view: vk::ImageView) -> GuestServing {
-        let colour = plan
-            .retained_keys()
-            .map(|key| {
-                (
-                    key,
-                    self.guest_sample_source(key).map(|(image, _, _)| image),
-                )
-            })
-            .collect();
-        let depth = plan
+    fn guest_serving(&mut self, plan: GuestTexturePlan, view: vk::ImageView) -> GuestServing {
+        // The source lists stand in pooled shells
+        // reserving their exact counts once, priced
+        // beside the held plan lists, where each
+        // serving collected them afresh.
+        let mut pricing = PlanListPricing::default();
+        let mut colour = Self::take_widest_shell(&mut self.guest_serving_colour_shells);
+        debug_assert!(colour.is_empty());
+        let stood = colour.capacity();
+        pricing.reserve(
+            &mut colour,
+            usize::from(plan.source.is_some()) + plan.crops.len() + plan.overlay_bytes.len(),
+        );
+        for key in plan.retained_keys() {
+            let image = self.guest_sample_source(key).map(|(image, _, _)| image);
+            pricing.push(&mut colour, (key, image));
+        }
+        pricing.stood(&colour, stood);
+        let mut depth = Self::take_widest_shell(&mut self.guest_serving_depth_shells);
+        debug_assert!(depth.is_empty());
+        let stood = depth.capacity();
+        pricing.reserve(
+            &mut depth,
+            usize::from(plan.depth.is_some()) + plan.injections.len(),
+        );
+        for (key, sample_only) in plan
             .depth
             .map(|sample| (sample.key, sample.sample_only))
             .into_iter()
@@ -2739,15 +3020,14 @@ impl Recorder {
                     .iter()
                     .map(|injection| (injection.key, injection.sample_only)),
             )
-            .map(|(key, sample_only)| {
-                (
-                    key,
-                    sample_only,
-                    self.guest_depth_image(key, sample_only)
-                        .map(|(image, _)| image),
-                )
-            })
-            .collect();
+        {
+            let image = self
+                .guest_depth_image(key, sample_only)
+                .map(|(image, _)| image);
+            pricing.push(&mut depth, (key, sample_only, image));
+        }
+        pricing.stood(&depth, stood);
+        self.note_serving_plan_pricing(pricing);
         GuestServing {
             plan,
             view,
@@ -5212,10 +5492,7 @@ impl Recorder {
         // Pooled servings survive an abort whole: the
         // recorded work naming them died unsubmitted,
         // and their sources stand as they stood.
-        self.guest_serving_pool = servings
-            .into_iter()
-            .filter(|serving| serving.owned.is_some())
-            .collect();
+        self.guest_serving_pool = self.retain_owned_servings(servings);
         self.flush_serving_graveyard();
         self.drop_pending_textures();
         self.flush_guest_graveyard();
@@ -5267,10 +5544,7 @@ impl Recorder {
         let pass = match self.build_guest_pass(plan, readback, None, defer_commit, &mut servings) {
             Ok(pass) => pass,
             Err(why) => {
-                self.guest_serving_pool = servings
-                    .into_iter()
-                    .filter(|serving| serving.owned.is_some())
-                    .collect();
+                self.guest_serving_pool = self.retain_owned_servings(servings);
                 self.flush_serving_graveyard();
                 self.drop_pending_textures();
                 self.flush_guest_graveyard();
@@ -6401,16 +6675,15 @@ impl Recorder {
                         Err(RecorderError::Refused(PlanRefusal::GuestShape))
                     }
                     None => {
-                        // The held key stands once a chain,
-                        // its zero base dropped whole: the
-                        // shape beside it spells those
-                        // texels, and no draw clones or
-                        // compares them to find its hit.
-                        let mut key = plan.clone();
+                        // The held key stands once a chain
+                        // in pooled shells whole, its
+                        // proof-spelled or zero-base texels
+                        // dropped: the shape and proof
+                        // beside it spell those texels, and
+                        // no draw clones or compares them
+                        // to find its hit.
+                        let mut key = self.clone_serving_plan(plan);
                         key.unit = 0;
-                        if key.zero_base && key.upload_copies.is_empty() {
-                            key.texels = Vec::new();
-                        }
                         normalized = Some(key);
                         self.guest_texture(pool, plan)
                     }

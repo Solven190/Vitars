@@ -5791,3 +5791,50 @@ No new file, none deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2
 blocked.
+
+A serving or staged plan stands in pooled shells
+whole beside the plan it copies. Planning cloned
+the staged skeleton whole a scene and recording
+cloned the held serving key whole a serving, every
+crop, byte group, injection, segment and upload
+copy list allocating afresh beside the plan, the
+colour and depth source lists collecting afresh
+beside the key, and the key cloning the staged
+texels whole wherever a zero base carried the
+guest levels or a clear spelled them, comparing
+those texels at every later binding, as the
+reference shape holds its surface state in its
+cache instead of gathering it afresh. The plan now
+carries its serving proof whole - the guest levels
+by their decode handle, a clear by its spelling,
+a zero base by its shape - so the skeleton and the
+key drop the texels the proof spells and a later
+binding answers by the proof exactly as the staged
+dedup already answered, changed levels or another
+clear building their own serving whole. Every
+cloned list and source list stands in its own
+pooled shell reserving its exact count once,
+returned where its serving retires, evicts or
+drops in place, where its staged scene plans past,
+and where an aborted recording drops it, never
+taking a shell planning or extraction stands its
+next list in; proof-less texels stand in a pooled
+byte shell the same way. Fail-before, a grace
+reader carrying the guest levels sampled by three
+draws: six clone allocations and 332 bytes, the
+100 proof-spelled texels cloned in the key whole.
+After: four exact reserves and 184 bytes beside
+the copy shell a deduped binding returned, the
+same chain again reserving only the crop and
+colour lists its retired serving still held in
+the graveyard, changed levels and a self-window
+clear building whole with no second allocation
+beside them, pixels exact against the proven
+chain on lavapipe and the mip refusal named whole
+over the shared lists. Full vitars-gpu suite 934
+passed, 93 ignored, baseline 933 and 93; Clippy
+vitars-gpu --all-targets clean with -D warnings.
+No new file, none deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2
+blocked.
