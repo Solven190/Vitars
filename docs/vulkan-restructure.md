@@ -4973,3 +4973,49 @@ pass in the reconciled tree and the full vitars-gpu suite
 and Clippy are verified at the integrated head. No new file, none deleted; the old tree and
 wgpu deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2 blocked.
+
+Retained colour and depth rest in their readers'
+layouts whole. The picture rested transfer-source
+behind every chain, so presenting the final image
+flipped it shader-read around the quad and back,
+a raw grid flipped around its present resolve and
+the resolved picture flipped after it, and depth
+rested in its attachment or transfer layout behind
+its pass, its readback returning there only for a
+later reader to leave it again. Colour now rests
+shader-read, the layout its sampled, seed and
+present readers name - an expansion grid and a
+scaled picture no copy follows leave there whole,
+a plain picture transitions there at the tail, and
+a final diagnostic copy settles back there - while
+a picture a readback copy read rests transfer-source
+behind that copy, no barrier flipping it solely to
+rest and its next reader transitioning from there
+in the barrier it already stands. Depth rests depth
+read-only whole however its pass left it: a plain
+readback returns there, an expansion already left
+it there with no return barrier, and a store behind
+its hand-off copy, an adopted store with no readback
+return and a load source apart from the store settle
+there at the tail, riding the colour tail barrier
+where one stands. Presenting flips nothing: the
+quad samples the resting picture in place, and a raw
+grid rests shader-read for its resolve, whose
+external dependencies order the resolved picture
+before the quad. Every consumer was audited against
+the recorded layout - exact and seed sources, seed
+crops, window fills, colour and depth loads, depth
+hand-off and sampled conversion, serving reuse -
+each transitioning from where the surface stands in
+the barrier it already stood. Fail-before: a steady
+final chain with a retained depth store plus its
+present stood 5 barriers, a raw final plus its
+present 6, a steady raw chain with both depth planes
+named 9. After: 3, 3 and 8, a split depth load-and-
+store chain standing 11 either way, pixels and
+planes exact against the proven chain on lavapipe
+throughout. Reconciled onto the ledger stack; the named lavapipe tests
+pass in the reconciled tree and the full vitars-gpu suite
+and Clippy are verified at the integrated head. No new file, none deleted; the old tree and
+wgpu deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2 blocked.

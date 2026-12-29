@@ -1397,15 +1397,12 @@ impl Recorder {
                     surface.image.view,
                     stored_width,
                     stored_height,
-                    // The grid leaves shader-read where
-                    // the resolve below averages it, and
-                    // in its resting transfer-source
-                    // layout where no resolve stands.
-                    if readback {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    } else {
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-                    },
+                    // The grid rests shader-read whole:
+                    // the resolve below averages it there,
+                    // and where no resolve stands the
+                    // present resolve or a later sample
+                    // reads it in place.
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 )?)
             } else {
                 None
@@ -1441,7 +1438,15 @@ impl Recorder {
                     surface.image.view,
                     stored_width,
                     stored_height,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    // The picture leaves in its reader's
+                    // layout whole: transfer-source where
+                    // the readback copy follows, resting
+                    // shader-read where none stands.
+                    if readback {
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    },
                 )?;
                 framebuffers.push(draw.framebuffer);
                 (Some(draw), None, picture)
@@ -1621,7 +1626,12 @@ impl Recorder {
     /// the generation this commit records, and its
     /// retirements wait in the graveyard for the finish
     /// fence instead of dying under the submission.
-    pub(super) fn commit_guest_surfaces(&mut self, plan: &GuestScenePlan, defer_retire: bool) {
+    pub(super) fn commit_guest_surfaces(
+        &mut self,
+        plan: &GuestScenePlan,
+        attachments: &GuestAttachments,
+        defer_retire: bool,
+    ) {
         self.guest_surfaces.defer_retire = defer_retire;
         self.guest_surfaces.sequence += 1;
         // The planes this pass named claim against a
@@ -1731,7 +1741,27 @@ impl Recorder {
                 .position(|surface| surface.key == plan.colour_key)
         {
             let mut surface = self.guest_surfaces.colour.remove(at);
-            surface.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+            // The picture rests in its reader's
+            // layout whole: shader-read, the layout
+            // its sampled, seed and present readers
+            // name, where the tail settled it there;
+            // transfer-source where a readback copy
+            // was its last reader and no barrier flips
+            // it solely to rest, its next reader
+            // transitioning from there in the barrier
+            // it already stands. A final diagnostic
+            // copy settles back shader-read whole, so
+            // its present still flips nothing.
+            let diag_final = attachments.diag_grid.is_some() && plan.final_pass;
+            let copy_read = ((attachments.readback.is_some()
+                && attachments.resolved_image.is_none())
+                || attachments.diag_grid.is_some())
+                && !diag_final;
+            surface.layout = if copy_read {
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            };
             surface.last_used = sequence;
             surface.written = sequence;
             surface.written_chain = self.guest_surfaces.chain;
@@ -1739,17 +1769,19 @@ impl Recorder {
             self.guest_surfaces.colour.push(surface);
         }
         if let Some(depth) = plan.depth {
-            if let Some(load) = depth
-                .load
-                .filter(|_| depth.load_served && depth.load != depth.store)
-                && let Some(surface) = self
-                    .guest_surfaces
-                    .depth
-                    .iter_mut()
-                    .rev()
-                    .find(|surface| surface.key == load && !surface.sample_only)
+            if let Some(load) = depth.load.filter(|_| {
+                depth.load_served && (depth.load != depth.store || depth.sample_store)
+            }) && let Some(surface) = self
+                .guest_surfaces
+                .depth
+                .iter_mut()
+                .rev()
+                .find(|surface| surface.key == load && !surface.sample_only)
             {
-                surface.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                // A load source apart from the store
+                // rests depth read-only whole behind
+                // its hand-off copy, as the store does.
+                surface.layout = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
                 surface.last_used = sequence;
             }
             if let Some(store) = depth.store
@@ -1765,12 +1797,12 @@ impl Recorder {
                 // keeps its own ending with the chain.
                 surface.sample_only = depth.sample_store;
                 surface.written_chain = self.guest_surfaces.chain;
-                surface.layout =
-                    if !depth.sample_store && (depth.load == depth.store || depth.load.is_none()) {
-                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                    } else {
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL
-                    };
+                // The store rests depth read-only
+                // whole, the layout its sampled reader
+                // names, however the pass left it: the
+                // attachment itself, a hand-off copy's
+                // destination or a readback's return.
+                surface.layout = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
                 surface.last_used = sequence;
                 surface.written = sequence;
                 self.guest_surfaces.depth.push(surface);

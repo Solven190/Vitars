@@ -136,13 +136,13 @@ impl Recorder {
             self.max_image_dimension_2d,
         )
         .map_err(RecorderError::PresentRefused)?;
-        let Some((image, view)) = self.guest_final_source(key, generation) else {
+        let Some(view) = self.guest_final_source(key, generation) else {
             return Err(RecorderError::PresentRefused(
                 PresentRefusal::FinalImageGone,
             ));
         };
         self.wait_presented()?;
-        let (view, image, resolve) = self.stage_present_final(key, picture, image, view)?;
+        let (view, resolve) = self.stage_present_final(key, picture, view)?;
         self.prepare_present_final(&plan, view)?;
         let format = vk::Format::R8G8B8A8_UNORM;
         self.ensure_present_offscreen(plan.image_extent, format)?;
@@ -150,7 +150,7 @@ impl Recorder {
         let (pass, framebuffer, extent) = (target.pass, target.framebuffer, target.extent);
         let outcome = self.submit_present_offscreen(|recorder, command| {
             recorder.record_present_final(
-                command, pass, framebuffer, extent, format, &plan, image, resolve,
+                command, pass, framebuffer, extent, format, &plan, resolve,
             )
         });
         self.finish_present_final(outcome.as_ref().ok().map(|_| {

@@ -358,7 +358,7 @@ fn aux_tail_stands_no_barrier_before_its_reader() {
     );
     let raw_barriers = summary_count(&guest.summary(), "barriers") - before;
     eprintln!("raw aux tail barriers a chain: {raw_barriers}");
-    assert_eq!(raw_barriers, 9, "raw aux tail barrier count");
+    assert_eq!(raw_barriers, 8, "raw aux tail barrier count");
 
     // Split depth load and store, both planes named:
     // the readback copies stand before the hand-off

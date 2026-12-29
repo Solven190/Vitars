@@ -420,7 +420,9 @@ impl Recorder {
     /// after a plane expansion - instead of returning to
     /// its attachment layout only for the hand-off to
     /// leave it again; where no hand-off stands it
-    /// returns whole, the layout commit records.
+    /// settles in its resting depth read-only layout
+    /// whole, the layout commit records, and an
+    /// expansion already left it there.
     pub(super) fn record_depth_readback(
         &self,
         command: vk::CommandBuffer,
@@ -526,11 +528,14 @@ impl Recorder {
                 if !handoff {
                     barrier(
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                         vk::PipelineStageFlags::TRANSFER,
-                        attachment_stages,
+                        attachment_stages
+                            | vk::PipelineStageFlags::VERTEX_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
                         vk::AccessFlags::TRANSFER_READ,
-                        attachment_access,
+                        vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags::SHADER_READ,
                         image,
                         aspect,
                     );
@@ -568,18 +573,10 @@ impl Recorder {
                         );
                     }
                 }
-                if !handoff {
-                    barrier(
-                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        attachment_stages,
-                        vk::AccessFlags::SHADER_READ,
-                        attachment_access,
-                        image,
-                        aspect,
-                    );
-                }
+                // No hand-off stands: the attachment
+                // already rests depth read-only behind
+                // its expansion whole, so no return
+                // barrier stands here.
             }
         }
     }

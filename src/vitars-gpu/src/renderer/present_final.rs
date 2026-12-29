@@ -8,11 +8,11 @@
 //! retention retiring it, moves that generation or
 //! removes the surface, and presenting the stale
 //! identity refuses by name instead of sampling
-//! another picture. The image rests in transfer-source
-//! layout, transitions to shader-read for the quad and
-//! returns, and the next chain waits the present fence
-//! before it may overwrite or retire it. The retained
-//! CPU picture identity in the quad stands untouched
+//! another picture. The image rests shader-read whole,
+//! the layout the quad samples, so presenting flips
+//! nothing around the quad, and the next chain waits
+//! the present fence before it may overwrite or retire
+//! it. The retained CPU picture identity in the quad stands untouched
 //! across a final present, so a later CPU present of
 //! that picture still uploads nothing. A raw final
 //! stands stored as its sample grid: presenting it
@@ -20,8 +20,9 @@
 //! GPU first, a fullscreen pass averaging each
 //! sample block whole texel by texel, and the quad
 //! samples that resolved
-//! image; the grid itself never moves or changes
-//! layout, so the next chain finds it as it stood.
+//! image; the grid rests shader-read whole and never
+//! changes layout, so the next chain finds it as it
+//! stood.
 
 use ash::vk;
 
@@ -53,14 +54,6 @@ pub(super) struct PresentResolved {
     framebuffer: vk::Framebuffer,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
-}
-
-/// One raw grid resolving into the picture extent
-/// before the quad samples it: the grid image to
-/// transition around the resolve draw.
-pub(super) struct FinalResolve {
-    grid: vk::Image,
-    draw: AuxDraw,
 }
 
 impl Recorder {
@@ -99,10 +92,10 @@ impl Recorder {
     /// retained image itself where it stores the
     /// picture whole, or the resolved image a raw grid
     /// averages into at the picture extent. Returns
-    /// the view the descriptor names, the image the
-    /// quad samples and the resolve to record before
-    /// it. A grid that does not divide into the
-    /// picture by a raw count refuses whole. The
+    /// the view the descriptor names and the resolve
+    /// to record before the quad. A grid that does not
+    /// divide into the picture by a raw count refuses
+    /// whole. The
     /// caller waited the present fence, so a resolved
     /// image an earlier present sampled may retire or
     /// rewrite here.
@@ -110,11 +103,10 @@ impl Recorder {
         &mut self,
         key: ColourKey,
         picture: (u32, u32),
-        image: vk::Image,
         view: vk::ImageView,
-    ) -> Result<(vk::ImageView, vk::Image, Option<FinalResolve>), RecorderError> {
+    ) -> Result<(vk::ImageView, Option<AuxDraw>), RecorderError> {
         if (key.width, key.height) == picture {
-            return Ok((view, image, None));
+            return Ok((view, None));
         }
         let samples = match (key.width, key.height, picture) {
             (w, h, (pw, ph)) if pw != 0 && ph != 0 && w == pw * 2 && h == ph => 2,
@@ -161,19 +153,15 @@ impl Recorder {
         }
         Ok((
             resolved.view,
-            resolved.image,
-            Some(FinalResolve {
-                grid: image,
-                draw: AuxDraw {
-                    count: AuxCount::Resolve,
-                    pass,
-                    framebuffer: resolved.framebuffer,
-                    pipeline,
-                    layout,
-                    set: resolved.set,
-                    width: picture.0,
-                    height: picture.1,
-                },
+            Some(AuxDraw {
+                count: AuxCount::Resolve,
+                pass,
+                framebuffer: resolved.framebuffer,
+                pipeline,
+                layout,
+                set: resolved.set,
+                width: picture.0,
+                height: picture.1,
             }),
         ))
     }
@@ -389,16 +377,16 @@ impl Recorder {
     }
 
     /// Record the quad sampling a guest final image in
-    /// place: the retained image rests in
-    /// transfer-source layout, transitions to
-    /// shader-read for the quad, and returns to
-    /// transfer-source after it, so its owner finds
-    /// the resting layout the chain commit recorded.
-    /// The descriptor already names its view. Where a
-    /// raw grid resolves first, a fullscreen pass
-    /// averages each sample block whole into the
-    /// resolved image this samples, and the grid
-    /// returns to its resting layout after it.
+    /// place: the retained image rests shader-read
+    /// whole, the layout the quad samples, so no
+    /// barrier flips it around the quad and its owner
+    /// finds the resting layout the chain commit
+    /// recorded. Where a raw grid resolves first, a
+    /// fullscreen pass averages each sample block whole
+    /// into the resolved image this samples: the grid
+    /// rests shader-read for that pass, its external
+    /// dependencies order the resolved picture before
+    /// the quad, and neither image changes layout.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_present_final(
         &mut self,
@@ -408,142 +396,12 @@ impl Recorder {
         extent: (u32, u32),
         format: vk::Format,
         plan: &PresentPlan,
-        image: vk::Image,
-        resolve: Option<FinalResolve>,
+        resolve: Option<AuxDraw>,
     ) -> Result<(), RecorderError> {
-        let barrier = |from: vk::ImageLayout, to: vk::ImageLayout| {
-            vk::ImageMemoryBarrier::default()
-                .old_layout(from)
-                .new_layout(to)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(image)
-                .subresource_range(colour_range())
-        };
-        if let Some(resolve) = resolve {
-            // SAFETY: recording on the live command
-            // buffer; the grid outlives the submission
-            // through the guest surface store and the
-            // resolved image through the recorder, and
-            // the next chain waits the present fence
-            // before it may overwrite either. The
-            // resolved contents are rewritten whole, so
-            // its old layout stands undefined whatever a
-            // failed earlier cycle left it in.
-            let grid_barrier = |from: vk::ImageLayout, to: vk::ImageLayout| {
-                vk::ImageMemoryBarrier::default()
-                    .old_layout(from)
-                    .new_layout(to)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(resolve.grid)
-                    .subresource_range(colour_range())
-            };
-            unsafe {
-                self.guest_barriers.set(self.guest_barriers.get() + 1);
-                self.device.cmd_pipeline_barrier(
-                    command,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                        | vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[grid_barrier(
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    )
-                    .src_access_mask(
-                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                            | vk::AccessFlags::TRANSFER_READ,
-                    )
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-                );
-            }
-            self.record_aux(command, &resolve.draw);
-            unsafe {
-                self.guest_barriers.set(self.guest_barriers.get() + 1);
-                self.device.cmd_pipeline_barrier(
-                    command,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    // The resolve pass leaves its picture
-                    // shader-read for the quad whole; only
-                    // the grid returns to its resting
-                    // layout here.
-                    &[grid_barrier(
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    )
-                    .src_access_mask(vk::AccessFlags::SHADER_READ)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
-                );
-            }
-            self.record_present_quad(command, pass, framebuffer, extent, format, plan, false)?;
-            unsafe {
-                self.guest_barriers.set(self.guest_barriers.get() + 1);
-                self.device.cmd_pipeline_barrier(
-                    command,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[barrier(
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    )
-                    .src_access_mask(vk::AccessFlags::SHADER_READ)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
-                );
-            }
-            return Ok(());
+        if let Some(resolve) = &resolve {
+            self.record_aux(command, resolve);
         }
-        // SAFETY: recording on the live command buffer;
-        // the retained image outlives the submission
-        // through the guest surface store, and the next
-        // chain waits the present fence before it may
-        // overwrite or retire it.
-        unsafe {
-            self.guest_barriers.set(self.guest_barriers.get() + 1);
-            self.device.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier(
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                )
-                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-            );
-        }
-        self.record_present_quad(command, pass, framebuffer, extent, format, plan, false)?;
-        unsafe {
-            self.guest_barriers.set(self.guest_barriers.get() + 1);
-            self.device.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier(
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                )
-                .src_access_mask(vk::AccessFlags::SHADER_READ)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
-            );
-        }
-        Ok(())
+        self.record_present_quad(command, pass, framebuffer, extent, format, plan, false)
     }
 
     /// The generation one retained colour surface
@@ -559,11 +417,11 @@ impl Recorder {
             .map(|surface| surface.last_used)
     }
 
-    /// The retained colour image and view one final
+    /// The retained colour view one final
     /// image presents in place, where the surface still
     /// stands at the generation it was handed back at
-    /// and rests in the transfer-source layout the
-    /// chain commit left it in. `None` where a later
+    /// and rests in the shader-read layout the chain
+    /// commit left it in. `None` where a later
     /// scene wrote or sampled it, or retention retired
     /// it: presenting then would sample another
     /// picture, so the caller refuses by name.
@@ -571,20 +429,15 @@ impl Recorder {
         &self,
         key: ColourKey,
         generation: u64,
-    ) -> Option<(vk::Image, vk::ImageView)> {
+    ) -> Option<vk::ImageView> {
         self.guest_surfaces
             .colour
             .iter()
             .find(|surface| {
                 surface.key == key
                     && surface.last_used == generation
-                    && surface.layout == vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                    && surface.layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
             })
-            .map(|surface| {
-                (
-                    surface.image.image,
-                    surface.image.present_view.unwrap_or(surface.image.view),
-                )
-            })
+            .map(|surface| surface.image.present_view.unwrap_or(surface.image.view))
     }
 }

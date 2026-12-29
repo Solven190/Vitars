@@ -1079,6 +1079,100 @@ fn bench_guest_chain_against_proven() {
     );
 }
 
+/// One summary counter whole, by its `name=` spelling.
+fn summary_count(summary: &str, name: &str) -> u64 {
+    summary
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("summary names {name}: {summary}"))
+        .parse()
+        .expect("counter number")
+}
+
+/// Retained colour and depth rest in the layout their
+/// readers name - shader-read and depth read-only - so
+/// presenting the final image flips nothing around the
+/// quad, a raw grid resolves with no flip either side,
+/// and the depth resting transition rides the colour
+/// tail barrier whole. Steady barrier counts a chain
+/// plus its present, pixels exact either way.
+#[test]
+fn resting_reader_layout_presents_without_flip_flop() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // A plain final with a retained depth store beside
+    // it: the tail leaves both surfaces resting where
+    // their readers stand.
+    let mut depth_scene = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000);
+    depth_scene.depth_addr = 0x4000;
+    depth_scene.stencil_addr = 0x5000;
+    depth_scene.zls_control = 0x0006_6000;
+    let chain = vec![depth_scene];
+    let targets = guest.execute_chain(&chain, clear, 0).expect("depth chain");
+    assert!(targets[0].final_image.is_some(), "final image stands");
+    let presented = final_pixels(&mut guest, &targets[0]);
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [255, 0, 0, 255]),
+        "depth final presents exact"
+    );
+    let before = summary_count(&guest.summary(), "barriers");
+    let targets = guest
+        .execute_chain(&chain, clear, 0)
+        .expect("depth chain steady");
+    let presented = final_pixels(&mut guest, &targets[0]);
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [255, 0, 0, 255]),
+        "depth final presents exact steady"
+    );
+    let depth_barriers = summary_count(&guest.summary(), "barriers") - before;
+    eprintln!("resting depth chain plus present barriers: {depth_barriers}");
+    assert_eq!(depth_barriers, 3, "resting depth barrier count");
+
+    // A raw final grid: the expansion leaves it
+    // shader-read whole, the present resolve averages
+    // it and the quad samples the resolved picture,
+    // no barrier flipping either image.
+    let mut raw = at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x8000);
+    {
+        let target = raw.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+    }
+    let chain = vec![raw];
+    let targets = guest.execute_chain(&chain, clear, 0).expect("raw chain");
+    assert!(targets[0].final_image.is_some(), "raw final image stands");
+    let presented = final_pixels(&mut guest, &targets[0]);
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [0, 255, 0, 255]),
+        "raw final presents exact"
+    );
+    let before = summary_count(&guest.summary(), "barriers");
+    let targets = guest
+        .execute_chain(&chain, clear, 0)
+        .expect("raw chain steady");
+    let presented = final_pixels(&mut guest, &targets[0]);
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [0, 255, 0, 255]),
+        "raw final presents exact steady"
+    );
+    let raw_barriers = summary_count(&guest.summary(), "barriers") - before;
+    eprintln!("resting raw chain plus present barriers: {raw_barriers}");
+    assert_eq!(raw_barriers, 3, "resting raw barrier count");
+}
+
+
 #[test]
 fn final_image_presents_in_place_and_refuses_stale() {
     let _knob = knob_read_lock();
