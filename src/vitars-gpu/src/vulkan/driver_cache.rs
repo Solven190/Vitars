@@ -28,7 +28,6 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 
-use super::Device;
 
 /// File name inside the cache directory.
 const CACHE_FILE: &str = "vitars-pipeline-cache.bin";
@@ -73,7 +72,8 @@ pub(crate) struct DriverCacheStore {
 /// retries empty; a failed empty creation keeps the null
 /// cache pipelines were created with before persistence.
 pub(crate) fn create_driver_cache(
-    device: &Device,
+    device: &ash::Device,
+    identity: CacheIdentity,
     cache_dir: Option<&Path>,
 ) -> (vk::PipelineCache, Option<DriverCacheStore>) {
     let mut store = cache_dir.and_then(|dir| {
@@ -86,7 +86,7 @@ pub(crate) fn create_driver_cache(
         }
         Some(DriverCacheStore {
             path: dir.join(CACHE_FILE),
-            identity: device.pipeline_cache_identity(),
+            identity,
             loaded_bytes: 0,
             saved_pipelines: 0,
             last_save: Instant::now(),
@@ -98,7 +98,7 @@ pub(crate) fn create_driver_cache(
         store.loaded_bytes = data.len();
         Some(data)
     });
-    let handle = device.handle();
+    let handle = device;
     let create = |initial: Option<&[u8]>| {
         let mut info = vk::PipelineCacheCreateInfo::default();
         if let Some(data) = initial {

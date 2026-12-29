@@ -59,7 +59,11 @@ impl GxmSceneRenderer {
     }
 
     fn build(device: &Device, cache_dir: Option<&std::path::Path>) -> Self {
-        let (pipeline_cache, driver_cache) = create_driver_cache(device, cache_dir);
+        let (pipeline_cache, driver_cache) = create_driver_cache(
+            device.handle(),
+            device.pipeline_cache_identity(),
+            cache_dir,
+        );
         Self {
             state: GxmState {
                 device: device.handle().clone(),

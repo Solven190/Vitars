@@ -2020,6 +2020,18 @@ impl GuestRecorder {
         Ok(Self::over(Recorder::open()?))
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_with_cache_dir(
+        cache_dir: &std::path::Path,
+    ) -> Result<Self, GuestError> {
+        Ok(Self::over(Recorder::open_with_cache_dir(cache_dir)?))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn driver_cache_loaded_bytes(&self) -> usize {
+        self.recorder.driver_cache_loaded_bytes()
+    }
+
     /// Deny the in-place destination spelling whole in
     /// tests, as the opt-out knob does on a device.
     #[cfg(test)]
@@ -2513,12 +2525,13 @@ impl GuestRecorder {
         window: *mut std::ffi::c_void,
         width: u32,
         height: u32,
+        cache_dir: &std::path::Path,
     ) -> Result<Self, GuestError> {
         if select_renderer(value) != RendererChoice::Refounded {
             return Err(GuestError::NotSelected);
         }
         Ok(Self::over(Recorder::open_android_selected(
-            value, window, width, height,
+            value, window, width, height, cache_dir,
         )?))
     }
 

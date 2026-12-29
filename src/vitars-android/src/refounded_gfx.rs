@@ -155,12 +155,13 @@ impl RefoundedGfx {
         width: u32,
         height: u32,
         renderer: Arc<Mutex<Option<GeneralRenderer>>>,
+        cache_dir: &std::path::Path,
     ) -> Result<RefoundedGfx, String> {
         #[cfg(target_os = "android")]
         {
             let value = vitars_platform::knobs::var("VITARS_RENDERER").ok();
             let recorder =
-                GuestRecorder::open_android_selected(value.as_deref(), window, width, height)
+                GuestRecorder::open_android_selected(value.as_deref(), window, width, height, cache_dir)
                     .map_err(|why| format!("{why:?}"))?;
             // A renderer bound to a previous wgpu device
             // must not survive into a backend that has

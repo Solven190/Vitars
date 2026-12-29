@@ -493,7 +493,7 @@ impl Recorder {
             }
             let created = unsafe {
                 self.device
-                    .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                    .create_graphics_pipelines(self.driver_pipeline_cache, &[info], None)
             };
             match created {
                 Ok(pipelines) => Ok(pipelines[0]),
@@ -520,6 +520,7 @@ impl Recorder {
                 return Err(why);
             }
         };
+        self.note_pipeline_created();
         Ok((set_layout, layout, pipeline))
     }
 
@@ -982,7 +983,7 @@ impl Recorder {
             }?;
             let created = unsafe {
                 self.device.create_compute_pipelines(
-                    vk::PipelineCache::null(),
+                    self.driver_pipeline_cache,
                     &[vk::ComputePipelineCreateInfo::default()
                         .stage(
                             vk::PipelineShaderStageCreateInfo::default()
@@ -1017,6 +1018,7 @@ impl Recorder {
                 return Err(why);
             }
         };
+        self.note_pipeline_created();
         Ok(PatchPipeline {
             kind,
             set_layout,

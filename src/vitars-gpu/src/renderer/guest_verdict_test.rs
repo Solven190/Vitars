@@ -729,3 +729,38 @@ fn a_refusal_memo_signature_names_the_chain_shape_exact() {
     bare[0].draws[0].gxp = None;
     assert!(sign(&bare).is_none(), "no guest payload, no memo");
 }
+
+/// The refounded guest path compiles through the
+/// driver pipeline cache whole: a cold recorder in a
+/// cache directory persists its guest pipelines at
+/// drop, and the next recorder loads those exact
+/// bytes as initial data instead of recompiling from
+/// a null cache every launch.
+#[test]
+fn guest_pipelines_persist_through_the_driver_cache() {
+    let _knob = knob_read_lock();
+    if open_device().is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "vitars-guest-driver-cache-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("cache dir");
+    let chain = vec![scene(vec![eligible(textured_draw(2, 0.25, 0.75))])];
+    let mut cold = GuestRecorder::open_with_cache_dir(&dir).expect("cold guest opens");
+    assert_eq!(cold.driver_cache_loaded_bytes(), 0);
+    cold.execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64)
+        .expect("cold chain draws");
+    drop(cold);
+    let saved = std::fs::read(dir.join("vitars-pipeline-cache.bin"))
+        .expect("persisted guest cache");
+    assert!(!saved.is_empty(), "guest cache file stands whole");
+    let mut warm = GuestRecorder::open_with_cache_dir(&dir).expect("warm guest opens");
+    assert_eq!(warm.driver_cache_loaded_bytes(), saved.len());
+    warm.execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64)
+        .expect("warm chain draws");
+    drop(warm);
+    let _ = std::fs::remove_dir_all(&dir);
+}

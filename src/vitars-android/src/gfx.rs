@@ -743,6 +743,7 @@ impl Gfx {
                 width,
                 height,
                 renderer.clone(),
+                cache_dir,
             ) {
                 Ok(gfx) => return Ok(Gfx::Refounded(Box::new(gfx))),
                 Err(why) => {

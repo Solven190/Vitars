@@ -2634,16 +2634,23 @@ impl Recorder {
             }
         };
         let fragment_module = if draw.fragment_elided {
-            let words = match translate(TRIVIAL_FRAGMENT_WGSL, None) {
+            // The trivial fragment's words stand one
+            // spelling whole: translated once, not on
+            // every elided pipeline miss.
+            static TRIVIAL_WORDS: std::sync::OnceLock<Result<Vec<u32>, ()>> =
+                std::sync::OnceLock::new();
+            let words = match TRIVIAL_WORDS
+                .get_or_init(|| translate(TRIVIAL_FRAGMENT_WGSL, None).map_err(|_| ()))
+            {
                 Ok(words) => words,
-                Err(_) => {
+                Err(()) => {
                     unsafe { self.device.destroy_shader_module(module, None) };
                     return Err(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.trivial_fragment_translate;fragment_elided={}", draw.fragment_elided))));
                 }
             };
             match unsafe {
                 self.device
-                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
             } {
                 Ok(fragment) => Some(fragment),
                 Err(why) => {
@@ -2787,7 +2794,7 @@ impl Recorder {
         }
         let created = unsafe {
             self.device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                .create_graphics_pipelines(self.driver_pipeline_cache, &[info], None)
         };
         unsafe {
             self.device.destroy_shader_module(module, None);
@@ -2806,6 +2813,7 @@ impl Recorder {
                 return Err(why.into());
             }
         };
+        self.note_pipeline_created();
         self.guest_pipelines.push(GuestPipeline {
             key,
             last_used: clock,

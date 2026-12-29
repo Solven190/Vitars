@@ -72,6 +72,7 @@ use super::state::ColourKind;
 use super::texture::{FormatFeatures, TextureLimits, UploadFormat};
 use super::vertex::VertexLimits;
 use super::{RendererChoice, select_renderer};
+use crate::vulkan::driver_cache::{DriverCacheStore, create_driver_cache};
 
 /// One draw in a governed plan. Positions are corrected
 /// clip space, x right and y down, as `transform` spells
@@ -570,6 +571,20 @@ pub struct Recorder {
     /// against, read once at opening whole.
     extraction_device: ExtractionDevice,
     device: ash::Device,
+    /// The driver pipeline cache every pipeline this
+    /// recorder creates goes through whole, guest, aux
+    /// and present alike, so the driver keeps each
+    /// compiled program instead of recompiling it on
+    /// every miss the in-memory cache evicted. Null
+    /// only where creation itself failed.
+    driver_pipeline_cache: vk::PipelineCache,
+    /// Persistence for that cache where a cache
+    /// directory stands: loaded at open, saved as
+    /// pipelines accumulate and at drop.
+    driver_cache_store: std::cell::RefCell<Option<DriverCacheStore>>,
+    /// Pipelines created through the driver cache
+    /// whole; the save cadence counts from it.
+    pipelines_created: std::cell::Cell<u64>,
     queue: vk::Queue,
     decision: DeviceDecision,
     max_image_dimension_2d: u32,
@@ -941,7 +956,38 @@ impl Recorder {
                 None,
             )
         }?;
-        Self::open_on(entry, instance, None)
+        Self::open_on(entry, instance, None, None)
+    }
+
+    /// Headless opening whose driver pipeline cache
+    /// persists in `cache_dir`, for the persistence
+    /// test; production reaches a cache directory
+    /// through the Android opening whole.
+    #[cfg(test)]
+    pub(crate) fn open_with_cache_dir(
+        cache_dir: &std::path::Path,
+    ) -> Result<Self, RecorderError> {
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|_| RecorderError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        let instance = unsafe {
+            entry.create_instance(
+                &vk::InstanceCreateInfo::default().application_info(
+                    &vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_0),
+                ),
+                None,
+            )
+        }?;
+        Self::open_on(entry, instance, None, Some(cache_dir))
+    }
+
+    /// Persisted driver-cache bytes loaded at open;
+    /// zero cold, rejected or without a directory.
+    #[cfg(test)]
+    pub(crate) fn driver_cache_loaded_bytes(&self) -> usize {
+        self.driver_cache_store
+            .borrow()
+            .as_ref()
+            .map_or(0, |store| store.loaded_bytes())
     }
 
     /// Open presenting on an Android native window,
@@ -960,6 +1006,7 @@ impl Recorder {
         window: *mut std::ffi::c_void,
         width: u32,
         height: u32,
+        cache_dir: &std::path::Path,
     ) -> Result<Self, RecorderError> {
         if select_renderer(value) != RendererChoice::Refounded {
             return Err(RecorderError::NotSelected);
@@ -996,7 +1043,9 @@ impl Recorder {
         };
         // The surface is destroyed inside on every
         // error path, before the instance can drop.
-        let mut recorder = Self::open_on(entry, instance, Some((surface_loader.clone(), surface)))?;
+        let cache_dir = (!cache_dir.as_os_str().is_empty()).then_some(cache_dir);
+        let mut recorder =
+            Self::open_on(entry, instance, Some((surface_loader.clone(), surface)), cache_dir)?;
         recorder.attach_present(surface_loader, surface, width, height)?;
         Ok(recorder)
     }
@@ -1005,6 +1054,7 @@ impl Recorder {
         entry: ash::Entry,
         instance: ash::Instance,
         surface: Option<(ash::khr::surface::Instance, vk::SurfaceKHR)>,
+        cache_dir: Option<&std::path::Path>,
     ) -> Result<Self, RecorderError> {
         // Read every candidate as plain values; judgement
         // lives in `device`, creation reads its decision.
@@ -1207,6 +1257,7 @@ impl Recorder {
             max_image_dimension_2d,
             memory,
             family,
+            cache_dir,
         ) {
             Ok(recorder) => Ok(recorder),
             Err(why) => {
@@ -1238,6 +1289,7 @@ impl Recorder {
         max_image_dimension_2d: u32,
         memory: vk::PhysicalDeviceMemoryProperties,
         family: u32,
+        cache_dir: Option<&std::path::Path>,
     ) -> Result<Self, RecorderError> {
         if decision.features.dual_source_blend {
             // The linker's dual-source plan gate, raised
@@ -1246,6 +1298,20 @@ impl Recorder {
             // guest plan judge the lowering from it.
             vitars_shader::module::set_dual_source_blend(true);
         }
+        // The driver cache stands before the first
+        // pipeline this recorder creates, loaded from
+        // the cache directory where one stands, so no
+        // creation compiles outside it.
+        let properties = unsafe { instance.get_physical_device_properties(physical) };
+        let (driver_pipeline_cache, driver_cache_store) = create_driver_cache(
+            &device,
+            (
+                properties.vendor_id,
+                properties.device_id,
+                properties.pipeline_cache_uuid,
+            ),
+            cache_dir,
+        );
         let pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(family);
@@ -1310,6 +1376,7 @@ impl Recorder {
         }?;
         let solid_pipeline = Self::pipeline(
             &device,
+            driver_pipeline_cache,
             render_pass,
             solid_layout,
             SOLID_VERTEX,
@@ -1317,6 +1384,7 @@ impl Recorder {
         )?;
         let textured_pipeline = Self::pipeline(
             &device,
+            driver_pipeline_cache,
             render_pass,
             textured_layout,
             TEXTURED_VERTEX,
@@ -1374,6 +1442,9 @@ impl Recorder {
             ),
             extraction_device,
             device,
+            driver_pipeline_cache,
+            driver_cache_store: std::cell::RefCell::new(driver_cache_store),
+            pipelines_created: std::cell::Cell::new(2),
             queue,
             decision,
             max_image_dimension_2d,
@@ -1537,6 +1608,7 @@ impl Recorder {
 
     fn pipeline(
         device: &ash::Device,
+        cache: vk::PipelineCache,
         render_pass: vk::RenderPass,
         layout: vk::PipelineLayout,
         vertex_wgsl: &str,
@@ -1572,7 +1644,7 @@ impl Recorder {
         let (vs_name, fs_name) = (c"vs", c"fs");
         let created = unsafe {
             device.create_graphics_pipelines(
-                vk::PipelineCache::null(),
+                cache,
                 &[vk::GraphicsPipelineCreateInfo::default()
                     .stages(&[
                         vk::PipelineShaderStageCreateInfo::default()
@@ -1644,6 +1716,19 @@ impl Recorder {
     /// The opening judgement this recorder executes under.
     pub fn decision(&self) -> DeviceDecision {
         self.decision
+    }
+
+    /// One pipeline created through the driver cache:
+    /// counted whole, and the persisted cache saves
+    /// where the cadence earns it, so a loading burst
+    /// of guest compiles reaches disk before a kill
+    /// can lose it.
+    pub(super) fn note_pipeline_created(&self) {
+        let created = self.pipelines_created.get() + 1;
+        self.pipelines_created.set(created);
+        if let Some(store) = &mut *self.driver_cache_store.borrow_mut() {
+            store.save_if_due(&self.device, self.driver_pipeline_cache, created);
+        }
     }
 
     /// The device answers fact extraction judges a
@@ -2596,6 +2681,17 @@ impl Drop for Recorder {
             self.device
                 .destroy_descriptor_set_layout(self.textured_set_layout, None);
             self.device.destroy_render_pass(self.render_pass, None);
+            if let Some(store) = &mut *self.driver_cache_store.borrow_mut() {
+                store.save_final(
+                    &self.device,
+                    self.driver_pipeline_cache,
+                    self.pipelines_created.get(),
+                );
+            }
+            if self.driver_pipeline_cache != vk::PipelineCache::null() {
+                self.device
+                    .destroy_pipeline_cache(self.driver_pipeline_cache, None);
+            }
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.render_pool, None);
             self.device.destroy_command_pool(self.prerender_pool, None);

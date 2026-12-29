@@ -602,7 +602,7 @@ impl Recorder {
         ];
         let created = unsafe {
             self.device.create_graphics_pipelines(
-                vk::PipelineCache::null(),
+                self.driver_pipeline_cache,
                 &[vk::GraphicsPipelineCreateInfo::default()
                     .stages(&[
                         vk::PipelineShaderStageCreateInfo::default()
@@ -679,6 +679,7 @@ impl Recorder {
                 return Err(why.into());
             }
         };
+        self.note_pipeline_created();
         self.present_quad
             .as_mut()
             .expect("quad")
