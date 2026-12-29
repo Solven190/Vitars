@@ -563,25 +563,43 @@ struct TexturePlanMemo {
     pending: bool,
 }
 
-/// Entries each front cache holds whole. A scene
-/// alternates a handful of programs, bodies and
-/// geometries draw to draw; one entry missed nearly
-/// every draw on a real title, and eight cover the
-/// alternating set without holding a title's whole
-/// working set of packed geometry.
-const FRONT_CAP: usize = 8;
+/// Entries and held bytes each front cache stands
+/// whole. A real title names some ninety distinct
+/// geometries and uniform bodies a chain, alternating
+/// draw to draw; eight entries missed most draws and
+/// re-packed or re-padded them every frame. The
+/// geometry and uniform fronts hold a title's whole
+/// working set under a byte budget instead, and the
+/// link front, whose entries name shared programs
+/// alone, holds its alternating set by count.
+const GEOMETRY_FRONT_CAP: usize = 1024;
+const GEOMETRY_FRONT_BYTES: usize = 32 * 1024 * 1024;
+const UNIFORM_FRONT_CAP: usize = 1024;
+const UNIFORM_FRONT_BYTES: usize = 16 * 1024 * 1024;
+const LINK_FRONT_CAP: usize = 256;
 
 /// Stand one entry in a front cache whole: an entry
 /// naming the same key replaces its predecessor, the
 /// newest stands last, and the oldest leaves past
-/// the cap, so the alternating set a scene names
-/// stays resident instead of evicting itself.
-fn front_insert<T>(cache: &mut Vec<T>, entry: T, same: impl Fn(&T, &T) -> bool) {
+/// the entry cap or the held-byte budget, so the
+/// working set a title names stays resident instead
+/// of evicting itself. One entry past the budget
+/// alone still stands, the newest draw's own.
+fn front_insert<T>(
+    cache: &mut Vec<T>,
+    cap: usize,
+    budget: usize,
+    bytes: impl Fn(&T) -> usize,
+    entry: T,
+    same: impl Fn(&T, &T) -> bool,
+) {
     if let Some(at) = cache.iter().position(|held| same(held, &entry)) {
         cache.remove(at);
     }
     cache.push(entry);
-    if cache.len() > FRONT_CAP {
+    while cache.len() > 1
+        && (cache.len() > cap || cache.iter().map(&bytes).sum::<usize>() > budget)
+    {
         cache.remove(0);
     }
 }
@@ -7140,6 +7158,9 @@ impl GuestRecorder {
         let geometry_block: std::sync::Arc<[u8]> = geometry_block.into();
         front_insert(
             &mut self.geometry_front,
+            GEOMETRY_FRONT_CAP,
+            GEOMETRY_FRONT_BYTES,
+            |held: &GeometryFront| held.geometry.len() + held.vertices.len() + held.indices.len(),
             GeometryFront {
                 linked: linked.clone(),
                 attributes: gxp.attributes.clone(),
@@ -7356,6 +7377,9 @@ impl GuestRecorder {
                 if vitars_shader::emission_epoch() == epoch {
                     front_insert(
                         &mut self.link_front,
+                        LINK_FRONT_CAP,
+                        usize::MAX,
+                        |_: &LinkFront| 0,
                         LinkFront {
                             vprog: gxp.vprog.clone(),
                             fprog: gxp.fprog.clone(),
@@ -7955,6 +7979,9 @@ impl GuestRecorder {
                 }
                 front_insert(
                     &mut self.uniform_front,
+                    UNIFORM_FRONT_CAP,
+                    UNIFORM_FRONT_BYTES,
+                    |held: &UniformFront| held.vert_sa.len() + held.frag_sa.len(),
                     UniformFront {
                         vert_source: gxp.vert_sa.clone(),
                         frag_source: gxp.frag_sa.clone(),
