@@ -655,6 +655,36 @@ struct DrawBodyPlacement {
 /// limit spells where the per-draw buffers stood.
 const BODY_ARENA_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 
+/// One chain's placed bodies whole: every distinct
+/// geometry and SA bank allocation, and every
+/// distinct clip block, stands once in the arena
+/// that first placed it, and every later draw in the
+/// chain naming it binds that placement instead of
+/// copying the body into its own scene's arena
+/// again. The arenas die together past the chain's
+/// fence, so no placement outlives its buffer; a
+/// failed pass truncates the memo to where it began,
+/// its arenas released whole.
+#[derive(Default)]
+pub(super) struct GuestBodyMemo {
+    /// The bodies stand held strong, so no address
+    /// can be reused by another body while the chain
+    /// records.
+    arcs: Vec<(std::sync::Arc<[u8]>, vk::Buffer, u64)>,
+    clips: Vec<([u8; 112], vk::Buffer, u64)>,
+}
+
+impl GuestBodyMemo {
+    fn lengths(&self) -> (usize, usize) {
+        (self.arcs.len(), self.clips.len())
+    }
+
+    fn truncate(&mut self, lengths: (usize, usize)) {
+        self.arcs.truncate(lengths.0);
+        self.clips.truncate(lengths.1);
+    }
+}
+
 pub(crate) struct GuestTextureObjects {
     /// The uploaded image whole, where the texture
     /// uploads; `None` where a retained surface binds in
@@ -1224,6 +1254,7 @@ pub struct GuestFlight {
 pub struct GuestChainRecording {
     passes: Vec<GuestPassFlight>,
     servings: Vec<GuestServing>,
+    body: GuestBodyMemo,
 }
 
 fn address_mode(mode: AddressMode) -> vk::SamplerAddressMode {
@@ -5839,6 +5870,7 @@ impl Recorder {
         Ok(GuestChainRecording {
             passes: Vec::new(),
             servings: std::mem::take(&mut self.guest_serving_pool),
+            body: GuestBodyMemo::default(),
         })
     }
 
@@ -5861,7 +5893,15 @@ impl Recorder {
             return Err(RecorderError::ChainPending);
         }
         let buffers = self.allocate_guest_pair()?;
-        match self.build_guest_pass(plan, readback, Some(buffers), true, &mut recording.servings) {
+        let body_at = recording.body.lengths();
+        match self.build_guest_pass(
+            plan,
+            readback,
+            Some(buffers),
+            true,
+            &mut recording.servings,
+            &mut recording.body,
+        ) {
             Ok(pass) => match self.scene.mark_recorded() {
                 Ok(()) => {
                     recording.passes.push(pass);
@@ -5878,6 +5918,7 @@ impl Recorder {
                 }
             },
             Err(why) => {
+                recording.body.truncate(body_at);
                 self.free_guest_pair(buffers);
                 Err(why)
             }
@@ -5895,7 +5936,9 @@ impl Recorder {
         recording: GuestChainRecording,
     ) -> Result<GuestFlight, RecorderError> {
         self.guest_chain_open = false;
-        let GuestChainRecording { passes, servings } = recording;
+        let GuestChainRecording {
+            passes, servings, ..
+        } = recording;
         if passes.is_empty() {
             self.guest_serving_pool = servings;
             return Err(RecorderError::ChainPending);
@@ -5955,7 +5998,9 @@ impl Recorder {
     pub fn abort_guest_chain(&mut self, recording: GuestChainRecording) {
         self.guest_chain_open = false;
         let count = recording.passes.len() as u64;
-        let GuestChainRecording { passes, servings } = recording;
+        let GuestChainRecording {
+            passes, servings, ..
+        } = recording;
         self.destroy_guest_passes(passes);
         // Pooled servings survive an abort whole: the
         // recorded work naming them died unsubmitted,
@@ -6009,7 +6054,15 @@ impl Recorder {
         // alone: no chain carries them to a later pass,
         // and its objects die at its own finish.
         let mut servings: Vec<GuestServing> = std::mem::take(&mut self.guest_serving_pool);
-        let pass = match self.build_guest_pass(plan, readback, None, defer_commit, &mut servings) {
+        let mut body = GuestBodyMemo::default();
+        let pass = match self.build_guest_pass(
+            plan,
+            readback,
+            None,
+            defer_commit,
+            &mut servings,
+            &mut body,
+        ) {
             Ok(pass) => pass,
             Err(why) => {
                 self.guest_serving_pool = self.retain_owned_servings(servings);
@@ -6082,6 +6135,7 @@ impl Recorder {
         buffers: Option<(vk::CommandBuffer, vk::CommandBuffer)>,
         commit_at_record: bool,
         servings: &mut Vec<GuestServing>,
+        body: &mut GuestBodyMemo,
     ) -> Result<GuestPassFlight, RecorderError> {
         let mut row_cover_pricing = PlanListPricing::default();
         let judged = judge_guest_plan(&plan, self.max_image_dimension_2d, &mut row_cover_pricing);
@@ -6329,7 +6383,7 @@ impl Recorder {
         let mut arenas: Vec<super::HostBuffer> = Vec::new();
         let mut placements: Vec<DrawBodyPlacement> = Vec::new();
         if built.is_ok() {
-            match self.build_body_arena(&plan) {
+            match self.build_body_arena(&plan, body) {
                 Ok((taken, placed)) => {
                     arenas = taken;
                     placements = placed;
@@ -6802,62 +6856,110 @@ impl Recorder {
     fn build_body_arena(
         &mut self,
         plan: &GuestScenePlan,
+        memo: &mut GuestBodyMemo,
     ) -> Result<(Vec<super::HostBuffer>, Vec<DrawBodyPlacement>), RecorderError> {
-        // Layout first whole: per draw, its chunk and
-        // the offset each piece stands at in it.
-        struct Layout {
-            chunk: usize,
-            vert_sa: Option<u64>,
-            frag_sa: Option<u64>,
-            clip: u64,
-            geometry: u64,
+        // One piece's placement whole: standing in an
+        // earlier arena of this chain, or placed fresh
+        // in one of this scene's chunks at its offset.
+        #[derive(Clone, Copy)]
+        enum Piece {
+            Standing(vk::Buffer, u64),
+            Fresh(usize, u64),
         }
+        struct Layout {
+            vert_sa: Option<Piece>,
+            frag_sa: Option<Piece>,
+            clip: Piece,
+            geometry: Piece,
+        }
+        let memo_at = memo.lengths();
         let align = |at: u64, to: u64| at.div_ceil(to) * to;
         let mut layouts: Vec<Layout> = Vec::with_capacity(plan.draws.len());
         let mut chunk_bytes: Vec<u64> = Vec::new();
         let mut at = 0u64;
+        // Fresh pieces this scene places, by memo index
+        // and chunk, so their buffers stand once the
+        // chunks allocate whole.
+        let mut fresh_arcs: Vec<(usize, usize)> = Vec::new();
+        let mut fresh_clips: Vec<(usize, usize)> = Vec::new();
         for draw in &plan.draws {
-            let geometry_bytes = draw.geometry.len() as u64;
-            let piece = |at: u64, len: usize| -> (Option<u64>, u64) {
-                if len == 0 {
-                    (None, at)
-                } else {
-                    let placed = align(at, 256);
-                    (Some(placed), placed + len as u64)
-                }
+            // The pieces this draw places fresh, priced
+            // whole before any stands: a draw past the
+            // chunk cap starts a new chunk, its fresh
+            // pieces together in one.
+            let arc_fresh = |memo: &GuestBodyMemo, body: &std::sync::Arc<[u8]>| {
+                !body.is_empty()
+                    && !memo
+                        .arcs
+                        .iter()
+                        .any(|(held, _, _)| std::sync::Arc::ptr_eq(held, body))
             };
-            let (vert_sa, after) = piece(at, draw.vert_sa.len());
-            let (frag_sa, after) = piece(after, draw.frag_sa.len());
-            let clip = align(after, 256);
-            let geometry = align(clip + draw.clip_block.len() as u64, 16);
-            let end = geometry + geometry_bytes;
-            if at > 0 && end > BODY_ARENA_CHUNK_BYTES {
+            let fresh_bytes = [
+                (arc_fresh(memo, &draw.vert_sa), draw.vert_sa.len(), 256u64),
+                (arc_fresh(memo, &draw.frag_sa), draw.frag_sa.len(), 256),
+                (
+                    !memo.clips.iter().any(|(clip, _, _)| *clip == draw.clip_block),
+                    draw.clip_block.len(),
+                    256,
+                ),
+                (arc_fresh(memo, &draw.geometry), draw.geometry.len(), 16),
+            ]
+            .iter()
+            .filter(|(fresh, _, _)| *fresh)
+            .fold(at, |at, (_, len, to)| align(at, *to) + *len as u64);
+            if at > 0 && fresh_bytes > BODY_ARENA_CHUNK_BYTES {
                 chunk_bytes.push(at);
                 at = 0;
-                let (vert_sa, after) = piece(at, draw.vert_sa.len());
-                let (frag_sa, after) = piece(after, draw.frag_sa.len());
-                let clip = align(after, 256);
-                let geometry = align(clip + draw.clip_block.len() as u64, 16);
-                at = geometry + geometry_bytes;
-                layouts.push(Layout {
-                    chunk: chunk_bytes.len(),
-                    vert_sa,
-                    frag_sa,
-                    clip,
-                    geometry,
-                });
-            } else {
-                layouts.push(Layout {
-                    chunk: chunk_bytes.len(),
-                    vert_sa,
-                    frag_sa,
-                    clip,
-                    geometry,
-                });
-                at = end;
             }
+            let chunk = chunk_bytes.len();
+            let mut place_arc = |memo: &mut GuestBodyMemo,
+                                 body: &std::sync::Arc<[u8]>,
+                                 to: u64,
+                                 at: &mut u64|
+             -> Option<Piece> {
+                if body.is_empty() {
+                    return None;
+                }
+                if let Some(&(_, buffer, offset)) = memo
+                    .arcs
+                    .iter()
+                    .find(|(held, _, _)| std::sync::Arc::ptr_eq(held, body))
+                {
+                    return Some(Piece::Standing(buffer, offset));
+                }
+                let offset = align(*at, to);
+                *at = offset + body.len() as u64;
+                fresh_arcs.push((memo.arcs.len(), chunk));
+                memo.arcs.push((body.clone(), vk::Buffer::null(), offset));
+                Some(Piece::Fresh(chunk, offset))
+            };
+            let vert_sa = place_arc(memo, &draw.vert_sa, 256, &mut at);
+            let frag_sa = place_arc(memo, &draw.frag_sa, 256, &mut at);
+            let clip = match memo
+                .clips
+                .iter()
+                .find(|(clip, _, _)| *clip == draw.clip_block)
+            {
+                Some(&(_, buffer, offset)) => Piece::Standing(buffer, offset),
+                None => {
+                    let offset = align(at, 256);
+                    at = offset + draw.clip_block.len() as u64;
+                    fresh_clips.push((memo.clips.len(), chunk));
+                    memo.clips
+                        .push((draw.clip_block, vk::Buffer::null(), offset));
+                    Piece::Fresh(chunk, offset)
+                }
+            };
+            let geometry = place_arc(memo, &draw.geometry, 16, &mut at)
+                .expect("geometry stands bytes");
+            layouts.push(Layout {
+                vert_sa,
+                frag_sa,
+                clip,
+                geometry,
+            });
         }
-        if !plan.draws.is_empty() {
+        if at > 0 || chunk_bytes.is_empty() && !plan.draws.is_empty() {
             chunk_bytes.push(at);
         }
         let usage = vk::BufferUsageFlags::UNIFORM_BUFFER
@@ -6868,8 +6970,15 @@ impl Recorder {
             for &bytes in &chunk_bytes {
                 arenas.push(self.take_host_buffer(bytes.max(1), usage)?);
             }
-            // One map a chunk, every placement of its
-            // draws written under it whole.
+            for &(index, chunk) in &fresh_arcs {
+                memo.arcs[index].1 = arenas[chunk].buffer;
+            }
+            for &(index, chunk) in &fresh_clips {
+                memo.clips[index].1 = arenas[chunk].buffer;
+            }
+            // One map a chunk, every fresh placement of
+            // its draws written under it whole; a
+            // standing piece writes nothing again.
             for (chunk, arena) in arenas.iter().enumerate() {
                 let mapped = unsafe {
                     self.device.map_memory(
@@ -6881,39 +6990,39 @@ impl Recorder {
                 };
                 let base = mapped.cast::<u8>();
                 for (draw, layout) in plan.draws.iter().zip(&layouts) {
-                    if layout.chunk != chunk {
-                        continue;
-                    }
-                    let write = |offset: u64, bytes: &[u8]| unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            base.add(offset as usize),
-                            bytes.len(),
-                        );
+                    let write = |piece: Option<Piece>, bytes: &[u8]| {
+                        if let Some(Piece::Fresh(at_chunk, offset)) = piece
+                            && at_chunk == chunk
+                        {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    bytes.as_ptr(),
+                                    base.add(offset as usize),
+                                    bytes.len(),
+                                );
+                            }
+                        }
                     };
-                    if let Some(offset) = layout.vert_sa {
-                        write(offset, &draw.vert_sa);
-                    }
-                    if let Some(offset) = layout.frag_sa {
-                        write(offset, &draw.frag_sa);
-                    }
-                    write(layout.clip, &draw.clip_block);
-                    write(layout.geometry, &draw.geometry);
+                    write(layout.vert_sa, &draw.vert_sa);
+                    write(layout.frag_sa, &draw.frag_sa);
+                    write(Some(layout.clip), &draw.clip_block);
+                    write(Some(layout.geometry), &draw.geometry);
                 }
                 unsafe {
                     self.device.unmap_memory(arena.memory);
                 }
             }
+            let placed = |piece: Piece| match piece {
+                Piece::Standing(buffer, offset) => (buffer, offset),
+                Piece::Fresh(chunk, offset) => (arenas[chunk].buffer, offset),
+            };
             Ok(layouts
                 .iter()
-                .map(|layout| {
-                    let buffer = arenas[layout.chunk].buffer;
-                    DrawBodyPlacement {
-                        vert_sa: layout.vert_sa.map(|offset| (buffer, offset)),
-                        frag_sa: layout.frag_sa.map(|offset| (buffer, offset)),
-                        clip: (buffer, layout.clip),
-                        geometry: (buffer, layout.geometry),
-                    }
+                .map(|layout| DrawBodyPlacement {
+                    vert_sa: layout.vert_sa.map(placed),
+                    frag_sa: layout.frag_sa.map(placed),
+                    clip: placed(layout.clip),
+                    geometry: placed(layout.geometry),
                 })
                 .collect())
         })();
@@ -6924,6 +7033,7 @@ impl Recorder {
                 Ok((arenas, placements))
             }
             Err(why) => {
+                memo.truncate(memo_at);
                 for arena in arenas {
                     self.release_host_buffer(arena);
                 }

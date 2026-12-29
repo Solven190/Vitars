@@ -8076,3 +8076,59 @@ fn extraction_lists_stand_in_pooled_shells_across_passes() {
             if detail == "mip descriptor over retained colour without a guest chain"
     ));
 }
+
+/// A real-shaped chain whole: eight scenes of thirty
+/// draws alternating two retained targets, the shape a
+/// title's frame stands in. The pass owns its
+/// attachment transitions, so no explicit barrier
+/// stands around a scene's attachments, and one
+/// distinct body places once for the chain however
+/// many draws name it; pixels stand exact against the
+/// proven chain.
+#[test]
+fn a_real_shaped_chain_stands_few_barriers_and_one_body() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let one = eligible(draw([0.25, 0.5, 0.75, 1.0]));
+    let chain: Vec<RenderScene> = (0..8)
+        .map(|scene_at| {
+            at_addr(
+                scene((0..30).map(|_| one.clone()).collect()),
+                if scene_at % 2 == 0 { 0x4000 } else { 0x8000 },
+            )
+        })
+        .collect();
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("real-shaped chain");
+    let summary = guest.summary();
+    assert!(
+        count(&summary, "barriers=") <= 8,
+        "attachment transitions ride the pass: {summary}"
+    );
+    assert!(
+        count(&summary, "body_arena_bytes=") <= 64 * 1024,
+        "one distinct body places once: {summary}"
+    );
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets.len(), proven.len(), "target count");
+    for (ours, proven) in targets.iter().zip(&proven) {
+        assert_eq!(ours.rgba, &*proven.rgba, "real-shaped pixels");
+    }
+}
