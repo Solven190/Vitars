@@ -691,6 +691,15 @@ pub struct Recorder {
     guest_desc_sets: Vec<guest_record::GuestDescriptorSets>,
     guest_desc_sets_reused: u64,
     guest_desc_sets_allocated: u64,
+    /// The descriptor write lists standing cleared
+    /// between passes, their capacity reused whole,
+    /// with the allocation events, allocated capacity
+    /// bytes and passes a standing capacity answered
+    /// with no allocation beside it.
+    guest_desc_writes: guest_record::GuestDescriptorWrites,
+    guest_desc_write_allocs: u64,
+    guest_desc_write_bytes: u64,
+    guest_desc_write_reused: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1248,6 +1257,10 @@ impl Recorder {
             guest_desc_sets: Vec::new(),
             guest_desc_sets_reused: 0,
             guest_desc_sets_allocated: 0,
+            guest_desc_writes: Default::default(),
+            guest_desc_write_allocs: 0,
+            guest_desc_write_bytes: 0,
+            guest_desc_write_reused: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,

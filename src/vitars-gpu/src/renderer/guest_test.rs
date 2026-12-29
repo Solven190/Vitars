@@ -1071,3 +1071,83 @@ fn pipeline_attributes_spell_once_across_recorded_draws() {
         "the later scene shares whole: {summary}"
     );
 }
+
+/// The descriptor writes stand in one standing scratch
+/// whole: the buffer infos, image infos, write specs
+/// and flush list reserve the pass's exact write count
+/// once, and a later pass of the same shape answers
+/// from that capacity with no allocation beside it,
+/// instead of four lists growing from empty and dying
+/// a pass. Pixels stand exact against the proven chain
+/// either way.
+#[test]
+fn descriptor_writes_stand_in_one_scratch_across_passes() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let sample = eligible(textured_draw(2, 0.0, 1.0));
+    let shape = scene((0..64).map(|_| sample.clone()).collect());
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain");
+    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "desc_write_allocs="),
+        4,
+        "four write lists reserve once for 64 draws: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_write_reused="),
+        0,
+        "no standing capacity answers the first pass: {summary}"
+    );
+    // Three buffer writes and the sampler pair a draw:
+    // 192 buffer infos, 128 image infos, and 320 specs
+    // and flush writes beside them, each list reserved
+    // exact once. The spec stands 32 bytes whole.
+    let bytes = (192 * std::mem::size_of::<ash::vk::DescriptorBufferInfo>()
+        + 128 * std::mem::size_of::<ash::vk::DescriptorImageInfo>()
+        + 320 * 32
+        + 320 * std::mem::size_of::<ash::vk::WriteDescriptorSet>()) as u64;
+    assert_eq!(
+        count(&summary, "desc_write_bytes="),
+        bytes,
+        "write bytes reserved exact whole: {summary}"
+    );
+
+    // The same shape in a later scene answers from the
+    // standing scratch whole: no second allocation
+    // stands beside it.
+    let shape = at_addr(shape, 0x20_0000);
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain again");
+    assert_eq!(ours[0].rgba, proven, "textured pixels again");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "desc_write_allocs="),
+        4,
+        "the scratch stands across scenes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_write_bytes="),
+        bytes,
+        "no second write allocation bytes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_write_reused="),
+        1,
+        "the later pass reuses the scratch whole: {summary}"
+    );
+}

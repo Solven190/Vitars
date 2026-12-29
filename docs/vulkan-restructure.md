@@ -5334,3 +5334,42 @@ vitars-gpu --all-targets clean with -D warnings. No
 new file, none deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2 blocked.
+
+Descriptor writes stand in one standing scratch
+whole. A pass gathered its writes in four lists
+growing from empty and dying at its end: the buffer
+infos, the image infos, the write specs naming them
+by place, and the flush list spelled beside those
+for the one update call, each list reallocating
+through its doublings however many passes spelled
+the same shape, as the reference shape holds its
+descriptor state across draws instead of gathering
+it afresh. The four lists now stand cleared in the
+recorder between passes and reserve the pass's
+exact write count once, counted from the plan's own
+spellings - a buffer write a non-empty SA bank and
+the clip block a draw, a window write a window
+standing, an image write a destination reader and
+the sampler pair a texture - so the gather and the
+flush spell in the standing capacity whole and no
+list grows past its reserve. Past a 2 MiB capacity
+the scratch drops at the pass's end instead of
+standing, as the held pools beside it cap whole,
+and a pass drawing nothing allocates nothing. The
+pipeline creation descriptions beside this slice
+stand only where a pipeline is created, never a
+draw recorded, so they stay owed their own. The
+summary counts desc_write_allocs, desc_write_bytes
+and desc_write_reused. Fail-before: one scene of 64
+textured draws stood at 22 write-list allocations
+and 71,360 allocated capacity bytes, repeated whole
+in the next scene. After: 4 allocations and 38,400
+bytes reserved exact, and the same shape in a later
+scene reuses the scratch whole with no second
+allocation, pixels exact against the proven chain
+on lavapipe throughout. Full vitars-gpu suite 928
+passed, 93 ignored, baseline 927 and 93; Clippy
+vitars-gpu --all-targets clean with -D warnings. No
+new file, none deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2 blocked.

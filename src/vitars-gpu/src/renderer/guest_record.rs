@@ -841,17 +841,67 @@ impl GuestDescriptorSets {
 const GUEST_DESCRIPTOR_SET_BUNDLE_CAP: usize = 16;
 const GUEST_DESCRIPTOR_SET_CAP: usize = 16384;
 
-/// One pass's draw descriptor writes gathered whole:
-/// the infos stand owned beside the write specs
-/// naming them by place, and one update call spells
-/// every draw's sets before recording, as the proven
-/// scene writes its sets in one call, where every
-/// draw updated its own sets alone.
+/// One pass's draw descriptor writes gathered whole
+/// in the recorder's standing scratch: the infos stand
+/// owned beside the write specs naming them by place,
+/// the flush list beside those, and one update call
+/// spells every draw's sets before recording, as the
+/// proven scene writes its sets in one call, where
+/// every draw updated its own sets alone. The lists
+/// reserve the pass's exact write count once and stand
+/// cleared between passes, so a later pass of the same
+/// shape gathers and flushes in the standing capacity
+/// whole, where four lists grew from empty and died a
+/// pass. Past the scratch cap the lists drop at the
+/// pass's end instead of standing, as the held pools
+/// beside them cap whole.
 #[derive(Default)]
-struct GuestDescriptorWrites {
+pub(super) struct GuestDescriptorWrites {
     buffers: Vec<vk::DescriptorBufferInfo>,
     images: Vec<vk::DescriptorImageInfo>,
     specs: Vec<GuestDescriptorWrite>,
+    writes: Vec<vk::WriteDescriptorSet<'static>>,
+    /// Allocation events this pass's lists stood, and
+    /// the capacity bytes those events allocated whole:
+    /// every growth of a list, priced as it stands.
+    allocs: u64,
+    bytes: u64,
+}
+
+/// Write-list capacity held between passes, past which
+/// the scratch drops whole at a pass's end.
+const GUEST_DESCRIPTOR_WRITE_SCRATCH_CAP_BYTES: usize = 2 * 1024 * 1024;
+
+/// Push one entry, pricing the allocation where the
+/// list grows whole.
+fn push_priced<T>(
+    list: &mut Vec<T>,
+    entry: T,
+    allocs: &mut u64,
+    bytes: &mut u64,
+) {
+    let stood = list.capacity();
+    list.push(entry);
+    if list.capacity() != stood {
+        *allocs += 1;
+        *bytes += (list.capacity() * std::mem::size_of::<T>()) as u64;
+    }
+}
+
+/// Reserve a list to `needed` entries whole, pricing
+/// the one allocation where the standing capacity
+/// falls short.
+fn reserve_priced<T>(
+    list: &mut Vec<T>,
+    needed: usize,
+    allocs: &mut u64,
+    bytes: &mut u64,
+) {
+    if list.capacity() < needed {
+        list.reserve_exact(needed - list.len());
+        *allocs += 1;
+        *bytes += (list.capacity() * std::mem::size_of::<T>()) as u64;
+    }
 }
 
 struct GuestDescriptorWrite {
@@ -867,6 +917,75 @@ enum GuestDescriptorInfo {
 }
 
 impl GuestDescriptorWrites {
+    /// Stand empty for the next pass, capacity and the
+    /// pass's own pricing reset whole.
+    fn clear(&mut self) {
+        self.buffers.clear();
+        self.images.clear();
+        self.specs.clear();
+        self.writes.clear();
+        self.allocs = 0;
+        self.bytes = 0;
+    }
+
+    /// Capacity bytes the four lists stand at whole.
+    fn capacity_bytes(&self) -> usize {
+        self.buffers.capacity()
+            * std::mem::size_of::<vk::DescriptorBufferInfo>()
+            + self.images.capacity()
+                * std::mem::size_of::<vk::DescriptorImageInfo>()
+            + self.specs.capacity()
+                * std::mem::size_of::<GuestDescriptorWrite>()
+            + self.writes.capacity()
+                * std::mem::size_of::<vk::WriteDescriptorSet>()
+    }
+
+    /// Reserve the exact writes `plan` gathers whole:
+    /// a buffer write a non-empty SA bank and the clip
+    /// block a draw, a window write a window standing,
+    /// an image write a destination reader and the
+    /// sampler pair a texture, the specs and the flush
+    /// list spelling their sum beside them. The count
+    /// is the gather's own, so no list grows past it.
+    fn reserve_for(&mut self, plan: &GuestScenePlan) {
+        let mut buffers = 0usize;
+        let mut images = 0usize;
+        for draw in &plan.draws {
+            buffers += usize::from(!draw.vert_sa.is_empty())
+                + usize::from(!draw.frag_sa.is_empty())
+                + 1
+                + usize::from(draw.vert_window.is_some())
+                + usize::from(draw.frag_window.is_some());
+            images += usize::from(draw.needs_dest)
+                + 2 * (draw.fragment_textures.len()
+                    + draw.vertex_textures.len());
+        }
+        reserve_priced(
+            &mut self.buffers,
+            buffers,
+            &mut self.allocs,
+            &mut self.bytes,
+        );
+        reserve_priced(
+            &mut self.images,
+            images,
+            &mut self.allocs,
+            &mut self.bytes,
+        );
+        reserve_priced(
+            &mut self.specs,
+            buffers + images,
+            &mut self.allocs,
+            &mut self.bytes,
+        );
+        reserve_priced(
+            &mut self.writes,
+            buffers + images,
+            &mut self.allocs,
+            &mut self.bytes,
+        );
+    }
+
     fn buffer(
         &mut self,
         set: vk::DescriptorSet,
@@ -874,13 +993,24 @@ impl GuestDescriptorWrites {
         ty: vk::DescriptorType,
         info: vk::DescriptorBufferInfo,
     ) {
-        self.specs.push(GuestDescriptorWrite {
+        let spec = GuestDescriptorWrite {
             set,
             binding,
             ty,
             info: GuestDescriptorInfo::Buffer(self.buffers.len()),
-        });
-        self.buffers.push(info);
+        };
+        push_priced(
+            &mut self.specs,
+            spec,
+            &mut self.allocs,
+            &mut self.bytes,
+        );
+        push_priced(
+            &mut self.buffers,
+            info,
+            &mut self.allocs,
+            &mut self.bytes,
+        );
     }
 
     fn image(
@@ -890,41 +1020,64 @@ impl GuestDescriptorWrites {
         ty: vk::DescriptorType,
         info: vk::DescriptorImageInfo,
     ) {
-        self.specs.push(GuestDescriptorWrite {
+        let spec = GuestDescriptorWrite {
             set,
             binding,
             ty,
             info: GuestDescriptorInfo::Image(self.images.len()),
-        });
-        self.images.push(info);
+        };
+        push_priced(
+            &mut self.specs,
+            spec,
+            &mut self.allocs,
+            &mut self.bytes,
+        );
+        push_priced(
+            &mut self.images,
+            info,
+            &mut self.allocs,
+            &mut self.bytes,
+        );
     }
 
     /// Spell every gathered write and update the sets
-    /// in one call; answers whether a call stood.
-    fn flush(&self, device: &ash::Device) -> bool {
+    /// in one call; answers whether a call stood. The
+    /// flush list stands in the scratch beside the
+    /// infos its writes name by place, cleared at the
+    /// pass's end before either moves.
+    fn flush(&mut self, device: &ash::Device) -> bool {
         if self.specs.is_empty() {
             return false;
         }
-        let writes: Vec<vk::WriteDescriptorSet> = self
-            .specs
-            .iter()
-            .map(|spec| {
-                let write = vk::WriteDescriptorSet::default()
-                    .dst_set(spec.set)
-                    .dst_binding(spec.binding)
-                    .descriptor_type(spec.ty);
-                match spec.info {
-                    GuestDescriptorInfo::Buffer(at) => {
-                        write.buffer_info(std::slice::from_ref(&self.buffers[at]))
-                    }
-                    GuestDescriptorInfo::Image(at) => {
-                        write.image_info(std::slice::from_ref(&self.images[at]))
-                    }
+        self.writes.clear();
+        for at in 0..self.specs.len() {
+            // The write names an info in this scratch by
+            // place; both stand until the clear past the
+            // update call below, and neither list moves
+            // between the spelling and that call, so the
+            // place stands whole for the call reading it.
+            let mut write = vk::WriteDescriptorSet::default();
+            write.dst_set = self.specs[at].set;
+            write.dst_binding = self.specs[at].binding;
+            write.descriptor_count = 1;
+            write.descriptor_type = self.specs[at].ty;
+            match self.specs[at].info {
+                GuestDescriptorInfo::Buffer(info) => {
+                    write.p_buffer_info = &self.buffers[info];
                 }
-            })
-            .collect();
+                GuestDescriptorInfo::Image(info) => {
+                    write.p_image_info = &self.images[info];
+                }
+            }
+            push_priced(
+                &mut self.writes,
+                write,
+                &mut self.allocs,
+                &mut self.bytes,
+            );
+        }
         unsafe {
-            device.update_descriptor_sets(&writes, &[]);
+            device.update_descriptor_sets(&self.writes, &[]);
         }
         true
     }
@@ -1056,11 +1209,26 @@ impl Recorder {
     /// Descriptor pool and draw-set counts whole, for
     /// the summary line: pools held, created and
     /// reused, the draw-set allocation and update
-    /// calls, and the draw-set bundles and sets held,
-    /// reused and allocated whole.
+    /// calls, the draw-set bundles and sets held,
+    /// reused and allocated whole, and the write lists'
+    /// allocation events, allocated capacity bytes and
+    /// passes a standing capacity answered whole.
     pub(crate) fn guest_descriptor_summary(
         &self,
-    ) -> (usize, u64, u64, u64, u64, usize, usize, u64, u64) {
+    ) -> (
+        usize,
+        u64,
+        u64,
+        u64,
+        u64,
+        usize,
+        usize,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+    ) {
         (
             self.guest_desc_pools.len(),
             self.guest_desc_pools_created,
@@ -1074,6 +1242,9 @@ impl Recorder {
                 .sum(),
             self.guest_desc_sets_reused,
             self.guest_desc_sets_allocated,
+            self.guest_desc_write_allocs,
+            self.guest_desc_write_bytes,
+            self.guest_desc_write_reused,
         )
     }
 
@@ -4721,8 +4892,10 @@ impl Recorder {
                 Err(why) => built = Err(why),
             }
         }
-        let mut writes = GuestDescriptorWrites::default();
+        let mut writes = std::mem::take(&mut self.guest_desc_writes);
+        writes.clear();
         if built.is_ok() {
+            writes.reserve_for(&plan);
             let held_sets: &[[vk::DescriptorSet; 4]] = match &draw_sets {
                 Some(held) => &held.sets,
                 None => &[],
@@ -4755,6 +4928,17 @@ impl Recorder {
         }
         if built.is_ok() && writes.flush(&self.device) {
             self.guest_desc_set_updates += 1;
+        }
+        self.guest_desc_write_allocs += writes.allocs;
+        self.guest_desc_write_bytes += writes.bytes;
+        if writes.allocs == 0 && !writes.specs.is_empty() {
+            self.guest_desc_write_reused += 1;
+        }
+        writes.clear();
+        if writes.capacity_bytes()
+            <= GUEST_DESCRIPTOR_WRITE_SCRATCH_CAP_BYTES
+        {
+            self.guest_desc_writes = writes;
         }
         let outcome = built.and_then(|()| {
             // Recording names the standing pair whole;

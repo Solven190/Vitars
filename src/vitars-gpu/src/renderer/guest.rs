@@ -1903,6 +1903,9 @@ impl GuestRecorder {
             desc_sets_retained,
             desc_sets_reused,
             desc_sets_allocated,
+            desc_write_allocs,
+            desc_write_bytes,
+            desc_write_reused,
         ) = self.recorder.guest_descriptor_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
@@ -1928,7 +1931,8 @@ impl GuestRecorder {
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
-             desc_sets_allocated={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
+             desc_sets_allocated={} desc_write_allocs={} \
+             desc_write_bytes={} desc_write_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -2026,6 +2030,9 @@ impl GuestRecorder {
             desc_sets_retained,
             desc_sets_reused,
             desc_sets_allocated,
+            desc_write_allocs,
+            desc_write_bytes,
+            desc_write_reused,
             dual_hits,
             dual_misses,
             super::facts::extract_draw_counts().0 - self.extract_at_open.0,
