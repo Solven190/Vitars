@@ -5742,3 +5742,52 @@ vitars-gpu --all-targets clean with -D warnings.
 No new file, none deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2 blocked.
+
+A repeated planning binding shares the standing
+overlay whole past the first take. Extraction
+spelled one judgement a descriptor and meeting
+set and planning took its crops or byte groups
+whole at the first binding, so a second binding
+of the same descriptor in the scene walked the
+rows and surfaces again and rebuilt the same
+lists by growth beside the first, however many
+draws bound it, as the reference shape holds its
+surface state in its cache instead of gathering
+it afresh. The judgement now counts the bindings
+extraction asked it whole: planning shares the
+standing lists into pooled shells reserving
+their exact counts once beside each binding but
+the last it expects, the judgement standing for
+the next binding beside them, and the last
+expected binding takes the standing lists whole
+with no copy beside it, a lone binding taking
+them whole as it stood. A refused spelling
+stands `None` whole at every binding alike, and
+a binding refusing downstream of the overlay
+refuses by the same name over the shared lists;
+planning asking past extraction's count spells
+its own whole, as a descriptor extraction never
+judged spells, and what no binding took returns
+its shells to the plan pools when the next scene
+plans beside it. Fail-before, a window over two
+surfaces and a diagonal byte group each sampled
+by three draws of one scene: six shared asks
+stood where extraction and planning asked twelve
+whole, and the later bindings rebuilt their lists
+in 15 plan list allocations and 6,912 allocated
+capacity bytes. After: ten shared asks beside
+extraction's first spellings, seven exact
+reserves and 2,400 bytes, and the same shapes at
+fresh addresses sharing every ask again with no
+second allocation and seven later lists reusing
+their shells whole, pixels exact against the
+proven chain on lavapipe and the downstream mip
+refusal named whole over the shared crops. The
+serving and staged plan clones beside this slice
+stay owed their own. Full vitars-gpu suite 933
+passed, 93 ignored, baseline 932 and 93; Clippy
+vitars-gpu --all-targets clean with -D warnings.
+No new file, none deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2
+blocked.

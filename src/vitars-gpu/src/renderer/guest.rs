@@ -1702,11 +1702,13 @@ pub struct GuestRecorder {
     mixed_scratch: MixedScratch,
     /// The overlay judgements extraction stood for
     /// the scene now planning, by descriptor and
-    /// meeting identity: planning takes a standing
-    /// judgement's crops or byte groups whole where
-    /// its descriptor matches, and what no binding
-    /// took returns its shells to the plan pools
-    /// when the next scene plans beside it.
+    /// meeting identity: planning shares a standing
+    /// judgement's crops or byte groups into pooled
+    /// shells where its descriptor matches, the
+    /// last expected binding taking them whole, and
+    /// what no binding took returns its shells to
+    /// the plan pools when the next scene plans
+    /// beside it.
     bound_overlays: Vec<OverlayJudgement>,
     /// Whether the device fetches each attribute format
     /// asked about, memoised: the answer is the device's
@@ -5445,36 +5447,89 @@ impl GuestRecorder {
         // already spelled this descriptor's overlay
         // over the same meeting set, its standing
         // lists answer whole and planning walks no
-        // rows beside them; a descriptor extraction
-        // never judged, or judged over another meeting
-        // set, spells its own beside it.
+        // rows beside them: a binding extraction
+        // asked beside others shares the lists into a
+        // pooled shell reserving exact once and the
+        // judgement stands for the next binding, the
+        // last expected binding taking the standing
+        // lists whole with no copy beside it, a
+        // refused spelling standing `None` whole at
+        // every binding alike. A descriptor
+        // extraction never judged, judged over
+        // another meeting set, or asked in planning
+        // past extraction's count spells its own
+        // beside it.
         let mut pricing = PlanListPricing::default();
         let exact_alone =
             exact.is_some_and(|key| key != own) && meeting.len() == 1 && injections.is_empty();
-        let mut shared = if meeting.is_empty() || spelling.is_none() || exact_alone {
+        let shared = if meeting.is_empty() || spelling.is_none() || exact_alone {
             None
         } else {
             let desc_bpp = match spelling {
                 Some(RetainedSpelling::Convert { .. }) => desc_bpp,
                 _ => 4,
             };
-            self.bound_overlays
-                .iter()
-                .position(|standing| {
-                    standing.matches(
-                        tex.data_addr,
-                        tex.width,
-                        tex.height,
-                        tex.row_bytes,
-                        raw_width,
-                        desc_bpp,
-                        &meeting,
-                    )
-                })
-                .map(|at| {
-                    self.overlay_shared += 1;
-                    self.bound_overlays.swap_remove(at)
-                })
+            let at = self.bound_overlays.iter().position(|standing| {
+                standing.matches(
+                    tex.data_addr,
+                    tex.width,
+                    tex.height,
+                    tex.row_bytes,
+                    raw_width,
+                    desc_bpp,
+                    &meeting,
+                )
+            });
+            at.map(|at| {
+                self.overlay_shared += 1;
+                if self.bound_overlays[at].asks > 1 {
+                    self.bound_overlays[at].asks -= 1;
+                    // The standing lists share into
+                    // pooled shells whole, reserving
+                    // their exact counts once and
+                    // priced as the plan lists beside
+                    // them spell; the judgement stands
+                    // for the next binding beside them.
+                    let crops = self.bound_overlays[at].crops.as_ref().map(|standing| {
+                        let mut shell = self.recorder.take_plan_crop_shell();
+                        let stood = shell.capacity();
+                        pricing.reserve(&mut shell, standing.len());
+                        shell.extend_from_slice(standing);
+                        pricing.stood(&shell, stood);
+                        shell
+                    });
+                    let byte_groups =
+                        self.bound_overlays[at].byte_groups.as_ref().map(|standing| {
+                            let mut shell = self.recorder.take_plan_group_shell();
+                            let stood = shell.capacity();
+                            pricing.reserve(&mut shell, standing.len());
+                            for group in standing {
+                                let mut segments = self.recorder.take_plan_segment_shell();
+                                let segments_stood = segments.capacity();
+                                pricing.reserve(&mut segments, group.segments.len());
+                                segments.extend_from_slice(&group.segments);
+                                pricing.stood(&segments, segments_stood);
+                                pricing.push(
+                                    &mut shell,
+                                    GuestSeedBytes {
+                                        key: group.key,
+                                        segments,
+                                    },
+                                );
+                            }
+                            pricing.stood(&shell, stood);
+                            shell
+                        });
+                    (crops, byte_groups)
+                } else {
+                    let standing = self.bound_overlays.swap_remove(at);
+                    (standing.crops, standing.byte_groups)
+                }
+            })
+        };
+        let (shared_stands, mut shared_crops, mut shared_groups) = match shared {
+            Some((crops, byte_groups)) => (true, crops, byte_groups),
+            None => (false, None, None),
         };
         let crops = if meeting.is_empty() || spelling.is_none() {
             None
@@ -5488,8 +5543,8 @@ impl GuestRecorder {
             // likewise, never binding the attachment it
             // writes.
             Some(Vec::new())
-        } else if let Some(standing) = shared.as_mut() {
-            standing.crops.take()
+        } else if shared_stands {
+            shared_crops.take()
         } else {
             let mut shell = self.recorder.take_plan_crop_shell();
             if overlay_crops(
@@ -5511,9 +5566,9 @@ impl GuestRecorder {
             Some(RetainedSpelling::Convert { .. }) => tex.width.saturating_mul(desc_bpp as u32),
             _ => tex.width.saturating_mul(4),
         };
-        let byte_groups = if let Some(standing) = shared.as_mut() {
+        let byte_groups = if shared_stands {
             if crops.is_none() {
-                standing.byte_groups.take()
+                shared_groups.take()
             } else {
                 None
             }

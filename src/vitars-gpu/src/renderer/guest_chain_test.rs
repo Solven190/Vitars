@@ -7160,3 +7160,238 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
         "eight later covered lists reuse the shell whole: {summary}"
     );
 }
+
+/// A repeated planning binding of one overlay
+/// descriptor answers from the standing judgement
+/// whole past the first take: extraction spells the
+/// crops or byte groups once, every planning binding
+/// of the scene shares that spelling into a pooled
+/// shell beside it instead of the first take
+/// consuming it and later bindings walking the rows
+/// and surfaces again, and a later binding refusing
+/// downstream of the overlay refuses by the same
+/// name over the shared lists. The same shapes at
+/// fresh addresses answer from the pooled shells
+/// with no second allocation, as the reference shape
+/// holds its surface state in its cache instead of
+/// gathering it afresh. Pixels stand exact against
+/// the proven chain either way.
+#[test]
+fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let sized = |mut shape: RenderScene, width: u32, height: u32| {
+        let target = shape.target.as_mut().expect("target");
+        target.width = width;
+        target.height = height;
+        target.stride_px = width;
+        for draw in &mut shape.draws {
+            let viewport = [
+                width as f32 / 2.0,
+                width as f32 / 2.0,
+                height as f32 / 2.0,
+                -(height as f32) / 2.0,
+                0.5,
+                0.5,
+            ];
+            draw.viewport = viewport;
+            draw.gxp.as_mut().expect("gxp").viewport = viewport;
+        }
+        shape
+    };
+    // A window over two retained surfaces at `base`,
+    // sampled by three draws of one scene whole: its
+    // crops copy the overlay rectangles beside each.
+    let window = |base: u32| {
+        let mut lower = at_addr(
+            scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]),
+            base + 0x40,
+        );
+        lower.target.as_mut().expect("target").height = 2;
+        let mut sample = eligible(textured_draw(2, 0.125, 0.875));
+        let gxp = sample.gxp.as_mut().expect("gxp");
+        let mut vertices = gxp.vertices.to_vec();
+        for (corner, v) in [0.125f32, 0.125, 0.875, 0.875].into_iter().enumerate() {
+            let at = corner * 32 + 20;
+            vertices[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        gxp.vertices = vertices.into();
+        let tex = &mut std::sync::Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = base + 0x10;
+        tex.width = 4;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(4 * 4));
+        vec![
+            at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), base),
+            lower,
+            at_addr(
+                scene(vec![sample.clone(), sample.clone(), sample]),
+                base + 0x4000,
+            ),
+        ]
+    };
+    // The diagonal sampled overlay past the crop cap
+    // at `base`, sampled by three draws whole: its
+    // byte group paints the meeting segments beside
+    // each.
+    let diagonal = |base: u32| {
+        let mut sample = eligible(textured_draw(2, 0.0, 1.0));
+        let gxp = sample.gxp.as_mut().expect("gxp");
+        let mut vertices = gxp.vertices.to_vec();
+        for (corner, v) in [0.0f32, 0.0, 1.0, 1.0].into_iter().enumerate() {
+            let at = corner * 32 + 20;
+            vertices[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        gxp.vertices = vertices.into();
+        let tex = &mut std::sync::Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = base;
+        tex.width = 40;
+        tex.height = 40;
+        tex.row_bytes = 164;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(40 * 40));
+        vec![
+            sized(
+                at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), base),
+                40,
+                40,
+            ),
+            sized(
+                at_addr(
+                    scene(vec![sample.clone(), sample.clone(), sample]),
+                    base + 0x4_0000,
+                ),
+                40,
+                40,
+            ),
+        ]
+    };
+    let run = |guest: &mut GuestRecorder, chain: &[RenderScene], cap: u32, what: &str| {
+        let proven = drawn(proven_chain(
+            &mut GxmSceneRenderer::new(&device),
+            &device,
+            chain,
+            clear,
+            cap,
+        ));
+        let ours = guest
+            .execute_chain(chain, clear, cap)
+            .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+    };
+    let round = |guest: &mut GuestRecorder, shift: u32, what: &str| {
+        run(guest, &window(0x20_0000 + shift), 64, what);
+        run(guest, &diagonal(0x30_0000 + shift), 4096, what);
+    };
+
+    round(&mut guest, 0, "repeated overlay first");
+    let summary = guest.summary();
+    // Each descriptor stands three planning bindings
+    // whole beside extraction's three asks: the
+    // standing judgement answers every one, the
+    // first two sharing their lists into pooled
+    // shells reserving exact once and the last
+    // taking the standing lists whole, seven exact
+    // reserves and 2,400 bytes where the first take
+    // consumed the judgement and the later bindings
+    // rebuilt their lists by growth in fifteen
+    // allocations and 6,912 bytes beside it, six
+    // shared asks standing where ten stand whole.
+    assert_eq!(
+        count(&summary, "overlay_shared="),
+        10,
+        "extraction and planning share every repeated ask: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "plan_list_allocs="),
+        7,
+        "repeated overlay plan list allocations first round: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "plan_list_bytes="),
+        2400,
+        "repeated overlay plan list bytes first round: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "plan_list_reused="),
+        0,
+        "repeated overlay plan list reuses first round: {summary}"
+    );
+
+    // The same repeated shapes at fresh addresses
+    // spell into the shells the first round's plans
+    // and standing judgements returned whole: no
+    // second allocation stands beside the first
+    // round's, every later list reusing its shell.
+    round(&mut guest, 0x100_0000, "repeated overlay again");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "overlay_shared="),
+        20,
+        "every repeated ask shares again: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "plan_list_allocs="),
+        7,
+        "the repeated overlay shells stand across scenes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "plan_list_bytes="),
+        2400,
+        "no second repeated overlay plan list bytes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "plan_list_reused="),
+        7,
+        "every later repeated list reuses its shell: {summary}"
+    );
+
+    // A later binding of the window descriptor
+    // declaring a mip chain no guest levels spell
+    // refuses downstream of the shared crops by the
+    // same name the rebuilt crops refused under,
+    // the first binding planning whole beside it.
+    let mut refusing = window(0x120_0000);
+    let sample_scene = refusing.last_mut().expect("sample scene");
+    sample_scene.draws.truncate(2);
+    let tex = &mut std::sync::Arc::make_mut(
+        &mut sample_scene.draws[1]
+            .gxp
+            .as_mut()
+            .expect("gxp")
+            .textures,
+    )[0]
+        .tex;
+    tex.levels = 2;
+    tex.guest_mips = None;
+    assert!(matches!(
+        guest.execute_chain(&refusing, clear, 64),
+        Err(GuestError::Refused { detail, .. })
+            if detail == "mip descriptor over retained colour without a guest chain"
+    ));
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "overlay_shared="),
+        23,
+        "the refusing binding shares the standing crops whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "plan_list_allocs="),
+        7,
+        "the refusing binding rebuilds no list beside it: {summary}"
+    );
+}

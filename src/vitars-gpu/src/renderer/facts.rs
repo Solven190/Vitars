@@ -811,6 +811,17 @@ pub(crate) struct OverlayJudgement {
     meeting: Vec<ColourKey>,
     pub(crate) crops: Option<Vec<GuestTextureCrop>>,
     pub(crate) byte_groups: Option<Vec<GuestSeedBytes>>,
+    /// The bindings extraction asked this judgement
+    /// whole: planning shares the standing lists
+    /// into a pooled shell beside each binding but
+    /// the last it expects and takes them whole at
+    /// that one, so a repeated planning binding
+    /// walks no rows past the first take and a lone
+    /// binding still takes the lists with no copy
+    /// beside it. Planning asking past the count
+    /// spells its own whole, as a descriptor
+    /// extraction never judged spells.
+    pub(crate) asks: u32,
 }
 
 impl OverlayJudgement {
@@ -4875,7 +4886,7 @@ fn judge_bound_texture(
     // meeting set answers whole: a repeated binding
     // walks no rows and grows no list beside the
     // first binding's judgement.
-    if let Some(standing) = out.overlays.iter().find(|standing| {
+    if let Some(standing) = out.overlays.iter_mut().find(|standing| {
         standing.matches(
             tex.data_addr,
             tex.width,
@@ -4904,6 +4915,7 @@ fn judge_bound_texture(
         out.row_cover_bytes += pricing.bytes;
         out.row_cover_reused += pricing.reused;
         let spelled = standing.crops.is_some() || standing.byte_groups.is_some();
+        standing.asks = standing.asks.saturating_add(1);
         out.overlay_shared += 1;
         return verdict(covered, spelled);
     }
@@ -4984,6 +4996,7 @@ fn judge_bound_texture(
         meeting,
         crops,
         byte_groups,
+        asks: 1,
     });
     verdict(covered, spelled)
 }
