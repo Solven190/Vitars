@@ -4853,3 +4853,42 @@ Dynarmic pin and Boost setup. Organisation: no new
 file, no file deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate: 0 pass, 8 partial, 2 blocked.
+
+The uniform slice's split left the link beside the
+uniforms and textures: 7.2-7.5 ms whole over the
+steady bench's 21 chains (preparation 3.4, the
+memoised call 3.8-4.0) and 5.4 over the heavy
+bench's eleven. Every steady draw prepared its
+link options whole and called the memoised link
+again, though the capture hands consecutive draws
+of one program the same vertex, fragment and
+patched-against programs, guest attributes, bound
+textures, fragment SA bank and fragment memory
+windows by shared allocation.
+
+One front entry now stands in front of the link
+judgement: the last linked program, its source
+allocations held strong so no address can be
+reused by another program while the entry stands,
+beside the device, pass and state words whole and
+the emission epoch. A draw naming those
+allocations under the same words and epoch replays
+the linked program and its dual-source ask; the
+options the allocations do not name are functions
+of those allocations whole. Anything else prepares
+and links fresh whole and stands at the front in
+its turn; a link that fails stands nowhere, so its
+refusal judges per draw as before, and an emission
+arm flipping under the link stands the entry
+nowhere. The summary counts link_front_hits and
+link_front_misses beside uniform_front_hits.
+Fail-before: no count stood and every one of the
+bench's draws prepared and called the link whole.
+After: 64 identical textured draws in each of four
+passes link once whole beside 255 replays, a fresh
+fragment allocation alternating with the first
+linking whole each time, pixels exact against the
+proven chain on lavapipe. Organisation: no new
+file, no file deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate: 0 pass, 8 partial, 2 blocked.

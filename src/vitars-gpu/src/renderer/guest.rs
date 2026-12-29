@@ -616,6 +616,47 @@ struct UniformFront {
     clip_block: [u8; 112],
 }
 
+/// The last linked program, standing at the front of
+/// the link judgement: a draw naming the same vertex,
+/// fragment and patched-against programs, guest
+/// attributes, bound textures, fragment SA bank and
+/// fragment memory windows by shared allocation,
+/// under the same device, pass and state words whole
+/// and the same emission epoch, replays the linked
+/// program instead of preparing its options and
+/// calling the memoised link again. The source
+/// allocations stand held strong, so no address can
+/// be reused by another draw while the entry stands;
+/// the options the allocations do not name - the
+/// dual-source ask the fragment bytes and banks
+/// judge, the zero-bias units the bound textures
+/// name, the guest attributes the attribute list
+/// spells - are functions of those allocations
+/// whole, and the epoch names the emission arms the
+/// link spelled under. Anything else prepares and
+/// links fresh whole and stands at the front in its
+/// turn; a link that fails stands nowhere, so its
+/// refusal judges per draw as before.
+struct LinkFront {
+    vprog: std::sync::Arc<[u8]>,
+    fprog: std::sync::Arc<[u8]>,
+    patched: std::sync::Arc<[u8]>,
+    attributes: std::sync::Arc<[vitars_platform::gpu::GxpAttr]>,
+    textures: std::sync::Arc<[vitars_platform::gpu::GxpTex]>,
+    frag_sa: std::sync::Arc<[u8]>,
+    frag_windows: Vec<(u32, std::sync::Arc<[u8]>)>,
+    device_dual: bool,
+    raw64: bool,
+    depth_only: bool,
+    alpha_single: bool,
+    blend_mask: u8,
+    fragment_enabled: bool,
+    samples: u32,
+    epoch: u64,
+    asked: bool,
+    linked: std::sync::Arc<vitars_shader::LinkedProgram>,
+}
+
 fn unsupported(what: &'static str) -> GuestError {
     GuestError::Unsupported(what)
 }
@@ -1456,6 +1497,11 @@ pub struct GuestRecorder {
     uniform_front: Option<UniformFront>,
     uniform_front_hits: u64,
     uniform_front_misses: u64,
+    /// The last linked program, replayed whole where
+    /// the next draw names its allocations again.
+    link_front: Option<LinkFront>,
+    link_front_hits: u64,
+    link_front_misses: u64,
     /// Test seam: deny the in-place spelling whole, as
     /// the opt-out knob does, so the copy split records
     /// at one sample beside the multisampled shapes.
@@ -1552,6 +1598,9 @@ impl GuestRecorder {
             uniform_front: None,
             uniform_front_hits: 0,
             uniform_front_misses: 0,
+            link_front: None,
+            link_front_hits: 0,
+            link_front_misses: 0,
             #[cfg(test)]
             force_dest_copy: false,
             scenes_recorded: 0,
@@ -1708,7 +1757,7 @@ impl GuestRecorder {
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
-             desc_sets_allocated={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} frames_held={} \
+             desc_sets_allocated={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -1797,6 +1846,8 @@ impl GuestRecorder {
             self.geometry_front_misses,
             self.uniform_front_hits,
             self.uniform_front_misses,
+            self.link_front_hits,
+            self.link_front_misses,
             self.frames.held(),
             colour_held,
             depth_held,
@@ -5750,42 +5801,108 @@ impl GuestRecorder {
         let _ = crate::gpu_state::gxp_dest_blend_lowering();
         let _ = crate::gpu_state::gxp_dest_enabled();
         let device_dual = self.recorder.decision().features.dual_source_blend;
-        let asked = self.dual_asked(gxp);
-        let guest_attrs: Vec<(u32, u8, u8)> = gxp
-            .attributes
-            .iter()
-            .map(|attr| (u32::from(attr.reg_index), attr.gxm_format, attr.components))
-            .collect();
         let written_mask = if ranges.alpha_single {
             alpha_single_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
         } else {
             colour_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
         };
         let raw64 = ranges.colour_kind == ColourKind::Raw64;
-        let linked = vitars_shader::link_programs_memo_arc(
-            &gxp.vprog,
-            &gxp.fprog,
-            vitars_shader::LinkOptions {
-                // A linear destination read blends from
-                // the second source in the unit, with no
-                // pass split or attachment read; a
-                // multisampled read names its sample.
-                dual_source: dual_source_asked(asked, device_dual, raw64) && !ranges.depth_only,
-                dest_multisampled: samples > 1 && self.reads_dest(&gxp.fprog),
-                guest_attrs,
-                colour_output_masked_off: ranges.depth_only || written_mask == 0,
-                raw64_output: raw64 && !ranges.depth_only,
-                alpha_to_red: ranges.alpha_single && !ranges.depth_only,
-                zero_bias_units: super::facts::zero_bias_units(gxp),
-                patched_against: (!gxp.fprog_patched_vprog.is_empty())
-                    .then(|| gxp.fprog_patched_vprog.clone()),
-                ..Default::default()
-            },
-        )
-        .map_err(|why| GuestError::Refused {
-            reason: IneligibleReason::LinkFailed,
-            detail: format!("{why:?}"),
-        })?;
+        // A draw naming the front link's allocations
+        // whole, under the same pass and state words
+        // and emission epoch, replays its linked
+        // program and dual-source ask; anything else
+        // prepares and links fresh whole below.
+        let epoch = vitars_shader::emission_epoch();
+        let front = self.link_front.as_ref().and_then(|front| {
+            (std::sync::Arc::ptr_eq(&front.vprog, &gxp.vprog)
+                && std::sync::Arc::ptr_eq(&front.fprog, &gxp.fprog)
+                && std::sync::Arc::ptr_eq(&front.patched, &gxp.fprog_patched_vprog)
+                && std::sync::Arc::ptr_eq(&front.attributes, &gxp.attributes)
+                && std::sync::Arc::ptr_eq(&front.textures, &gxp.textures)
+                && std::sync::Arc::ptr_eq(&front.frag_sa, &gxp.frag_sa)
+                && front.frag_windows.len() == gxp.frag_mem_windows.len()
+                && front
+                    .frag_windows
+                    .iter()
+                    .zip(&gxp.frag_mem_windows)
+                    .all(|(held, named)| {
+                        held.0 == named.0 && std::sync::Arc::ptr_eq(&held.1, &named.1)
+                    })
+                && front.device_dual == device_dual
+                && front.raw64 == raw64
+                && front.depth_only == ranges.depth_only
+                && front.alpha_single == ranges.alpha_single
+                && front.blend_mask == gxp.blend_state[0]
+                && front.fragment_enabled == gxp.fragment_program_enabled
+                && front.samples == samples
+                && front.epoch == epoch)
+                .then(|| (front.linked.clone(), front.asked))
+        });
+        let (linked, asked) = match front {
+            Some(body) => {
+                self.link_front_hits += 1;
+                body
+            }
+            None => {
+                self.link_front_misses += 1;
+                let asked = self.dual_asked(gxp);
+                let guest_attrs: Vec<(u32, u8, u8)> = gxp
+                    .attributes
+                    .iter()
+                    .map(|attr| (u32::from(attr.reg_index), attr.gxm_format, attr.components))
+                    .collect();
+                let linked = vitars_shader::link_programs_memo_arc(
+                    &gxp.vprog,
+                    &gxp.fprog,
+                    vitars_shader::LinkOptions {
+                        // A linear destination read blends from
+                        // the second source in the unit, with no
+                        // pass split or attachment read; a
+                        // multisampled read names its sample.
+                        dual_source: dual_source_asked(asked, device_dual, raw64)
+                            && !ranges.depth_only,
+                        dest_multisampled: samples > 1 && self.reads_dest(&gxp.fprog),
+                        guest_attrs,
+                        colour_output_masked_off: ranges.depth_only || written_mask == 0,
+                        raw64_output: raw64 && !ranges.depth_only,
+                        alpha_to_red: ranges.alpha_single && !ranges.depth_only,
+                        zero_bias_units: super::facts::zero_bias_units(gxp),
+                        patched_against: (!gxp.fprog_patched_vprog.is_empty())
+                            .then(|| gxp.fprog_patched_vprog.clone()),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|why| GuestError::Refused {
+                    reason: IneligibleReason::LinkFailed,
+                    detail: format!("{why:?}"),
+                })?;
+                // An arm flipping under the link stands
+                // the entry nowhere: the spelling it
+                // produced names neither epoch whole.
+                if vitars_shader::emission_epoch() == epoch {
+                    self.link_front = Some(LinkFront {
+                        vprog: gxp.vprog.clone(),
+                        fprog: gxp.fprog.clone(),
+                        patched: gxp.fprog_patched_vprog.clone(),
+                        attributes: gxp.attributes.clone(),
+                        textures: gxp.textures.clone(),
+                        frag_sa: gxp.frag_sa.clone(),
+                        frag_windows: gxp.frag_mem_windows.clone(),
+                        device_dual,
+                        raw64,
+                        depth_only: ranges.depth_only,
+                        alpha_single: ranges.alpha_single,
+                        blend_mask: gxp.blend_state[0],
+                        fragment_enabled: gxp.fragment_program_enabled,
+                        samples,
+                        epoch,
+                        asked,
+                        linked: linked.clone(),
+                    });
+                }
+                (linked, asked)
+            }
+        };
         // Sampler counts against the device's descriptor
         // limits whole, as the proven planner judges them:
         // a stage past its per-stage count, or both stages
