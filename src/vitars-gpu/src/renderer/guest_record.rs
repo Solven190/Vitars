@@ -96,7 +96,9 @@ use ash::vk;
 use super::super::guest_depth::GuestDepthWriteback;
 use super::super::input::{PassSpelling, reader_barrier};
 use super::super::msaa::sample_flag_word;
-use super::super::retained::{ColourKey, DepthKey, guest_bytes_per_pixel};
+use super::super::retained::{
+    ColourKey, DepthKey, PlanListPricing, RowCoverScratch, guest_bytes_per_pixel,
+};
 use super::super::shader::{
     BindingShape, DescriptorKind, Stage, TRIVIAL_FRAGMENT_WGSL, guest_bindings, translate,
 };
@@ -1414,8 +1416,7 @@ impl Recorder {
     /// shells, counted in the summary's overlay
     /// counts beside them; the mixed judgement's
     /// inner lists and the row and cover temporaries
-    /// beside them stand outside both counts whole
-    /// and stay owed their own.
+    /// beside them stand in their own counts whole.
     pub(crate) fn guest_plan_list_summary(&self) -> (u64, u64, u64) {
         (
             self.guest_plan_list_allocs,
@@ -1432,6 +1433,41 @@ impl Recorder {
         self.guest_plan_list_allocs += allocs;
         self.guest_plan_list_bytes += bytes;
         self.guest_plan_list_reused += reused;
+    }
+
+    /// Row and cover temporary counts whole, for the
+    /// summary line: the covered shell's and any
+    /// cover fallback's allocation events, allocated
+    /// capacity bytes and takes the standing shell
+    /// answered with no allocation beside it, the row
+    /// sets themselves generating where walked.
+    pub(crate) fn guest_row_cover_summary(&self) -> (u64, u64, u64) {
+        (
+            self.guest_row_cover_allocs,
+            self.guest_row_cover_bytes,
+            self.guest_row_cover_reused,
+        )
+    }
+
+    /// Price one row and cover judgement whole, as
+    /// [`Self::note_plan_list_pricing`] spells.
+    pub(crate) fn note_row_cover_pricing(&mut self, allocs: u64, bytes: u64, reused: u64) {
+        self.guest_row_cover_allocs += allocs;
+        self.guest_row_cover_bytes += bytes;
+        self.guest_row_cover_reused += reused;
+    }
+
+    /// The standing covered-interval shell whole,
+    /// lent to one coverage judgement and returned
+    /// empty beside it.
+    pub(crate) fn take_row_cover_scratch(&mut self) -> RowCoverScratch {
+        std::mem::take(&mut self.guest_row_cover_scratch)
+    }
+
+    /// Return the emptied covered-interval shell to
+    /// stand between judgements whole.
+    pub(crate) fn return_row_cover_scratch(&mut self, scratch: RowCoverScratch) {
+        self.guest_row_cover_scratch = scratch;
     }
 
     /// The widest standing shell in one plan list
@@ -1567,15 +1603,13 @@ impl Recorder {
             crops: std::mem::take(&mut self.guest_plan_crop_shells),
             groups: std::mem::take(&mut self.guest_plan_group_shells),
             segments: std::mem::take(&mut self.guest_plan_segment_shells),
+            row_cover: std::mem::take(&mut self.guest_row_cover_scratch),
         }
     }
 
     /// Restore lent overlay shells whole, each under
     /// its caps beside the shells standing.
-    pub(crate) fn return_overlay_shells(
-        &mut self,
-        shells: super::super::facts::OverlayShells,
-    ) {
+    pub(crate) fn return_overlay_shells(&mut self, shells: super::super::facts::OverlayShells) {
         for shell in shells.crops {
             self.return_plan_crop_shell(shell);
         }
@@ -1583,6 +1617,7 @@ impl Recorder {
             self.return_plan_group_shell(shell);
         }
         self.return_plan_segment_shells(shells.segments);
+        self.return_row_cover_scratch(shells.row_cover);
     }
 
     /// Return every planning-side list one plan
@@ -5306,12 +5341,20 @@ impl Recorder {
         commit_at_record: bool,
         servings: &mut Vec<GuestServing>,
     ) -> Result<GuestPassFlight, RecorderError> {
-        if let Err(why) = judge_guest_plan(&plan, self.max_image_dimension_2d) {
+        let mut row_cover_pricing = PlanListPricing::default();
+        let judged = judge_guest_plan(&plan, self.max_image_dimension_2d, &mut row_cover_pricing);
+        self.note_row_cover_pricing(
+            row_cover_pricing.allocs,
+            row_cover_pricing.bytes,
+            row_cover_pricing.reused,
+        );
+        if let Err(why) = judged {
             self.retire_servings(servings);
             self.reclaim_plan_lists(&mut plan);
             return Err(RecorderError::Refused(why));
         }
-        self.guest_serving_graveyard.extend(prune_servings(servings, &plan));
+        self.guest_serving_graveyard
+            .extend(prune_servings(servings, &plan));
         for serving in servings.iter_mut() {
             serving.fresh = false;
         }

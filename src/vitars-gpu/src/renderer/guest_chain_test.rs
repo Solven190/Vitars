@@ -7026,6 +7026,29 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
         0,
         "no mixed shell stands whole first round: {summary}"
     );
+    // The row and cover temporaries a round whole:
+    // descriptor and surface rows, geometries and
+    // candidates generate where walked, crop and byte
+    // cover judge by standing arrays and cursors, and
+    // the one covered list reserves its exact upper
+    // bound in a standing shell and merges in place,
+    // where 125 allocations and 59,816 bytes stood
+    // fresh beside them.
+    assert_eq!(
+        count(&summary, "row_cover_allocs="),
+        3,
+        "row cover allocations first round: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "row_cover_bytes="),
+        1600,
+        "row cover bytes first round: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "row_cover_reused="),
+        5,
+        "five covered lists reuse the standing shell: {summary}"
+    );
 
     // The same shapes at fresh addresses build their
     // inner lists whole again and answer from the
@@ -7114,5 +7137,26 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
         count(&summary, "mixed_list_reused="),
         4,
         "four later mixed lists reuse the shells whole: {summary}"
+    );
+    // The same row and cover shapes at fresh
+    // addresses generate their rows where walked and
+    // answer every later covered list from the
+    // standing shell whole, where 290 allocations and
+    // 149,872 bytes stood fresh across both rounds
+    // beside them.
+    assert_eq!(
+        count(&summary, "row_cover_allocs="),
+        3,
+        "the covered shell stands across scenes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "row_cover_bytes="),
+        1600,
+        "no second row cover allocation bytes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "row_cover_reused="),
+        13,
+        "eight later covered lists reuse the shell whole: {summary}"
     );
 }

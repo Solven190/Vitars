@@ -229,12 +229,12 @@ use super::recorder::{
 pub(super) use super::retained::PlanListPricing;
 use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, MixedScratch, PlaneWriter,
-    SampleDescriptor,
-    Seam, SeedNeed, SelfDecision, SelfWindowSource, SurfaceGeometry, TargetFacts,
-    classify_self_window, descriptor_bytes, descriptor_tight_intersects_range,
-    guest_bytes_per_pixel, intervals_intersect, mixed_overlay_plan_scratch, overlay_covers, overlay_shape,
-    plane_intersects, rect_covers_window, resolve_depth, seed_need, self_window_may_convert,
-    self_window_rect, self_window_wins, surface_tight_intersects_descriptor, tight_intervals,
+    RowIntervals, SampleDescriptor, Seam, SeedNeed, SelfDecision, SelfWindowSource,
+    SurfaceGeometry, TargetFacts, classify_self_window, descriptor_bytes,
+    descriptor_tight_intersects_range, guest_bytes_per_pixel, intervals_intersect,
+    mixed_overlay_plan_scratch, overlay_covers_scratch, overlay_shape, plane_intersects,
+    rect_covers_window, resolve_depth, seed_need, self_window_may_convert, self_window_rect,
+    self_window_wins, surface_tight_intersects_descriptor, tight_intervals,
 };
 use super::shader::{
     BindingShape, DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling, guest_bindings,
@@ -1055,16 +1055,16 @@ pub(super) fn overlay_crops(
 ) -> bool {
     debug_assert!(crops.is_empty());
     let stood = crops.capacity();
-    let rows: Vec<(u128, u128, u32)> = (0..height)
-        .map(|y| {
-            let start = u128::from(addr) + u128::from(y) * u128::from(row_bytes);
-            (start, start + u128::from(width) * 4, y)
-        })
-        .collect();
-    let (lo, hi) = (
-        rows.first().map_or(0, |row| row.0),
-        rows.last().map_or(0, |row| row.1),
+    // The descriptor rows are an arithmetic
+    // progression generated where walked, never a
+    // list a judgement beside the crops themselves.
+    let rows = RowIntervals::full(
+        u128::from(addr),
+        u128::from(row_bytes),
+        u128::from(width) * 4,
+        height,
     );
+    let (lo, hi) = (rows.lo(), rows.hi());
     let mut judged = true;
     for key in keys {
         let mut budget = MAX_INTERVALS;
@@ -1072,7 +1072,7 @@ pub(super) fn overlay_crops(
             judged = false;
             break;
         };
-        if !intervals_intersect(&tight, &rows) {
+        if !intervals_intersect(tight, rows) {
             continue;
         }
         // A narrower-stride surface prices its pitch
@@ -1103,7 +1103,7 @@ pub(super) fn overlay_crops(
         let tight = i128::from(key.width) * 4;
         let mut unspellable = false;
         let before = crops.len();
-        for &(row_start, row_end, y) in &rows {
+        for (row_start, row_end, y) in rows {
             let rel_start = row_start as i128 - i128::from(key.addr);
             let rel_end = row_end as i128 - i128::from(key.addr);
             let first = ((rel_start - tight).div_euclid(stride) + 1).max(0);
@@ -1225,16 +1225,8 @@ pub(super) fn overlay_segments(
         return fail(groups, segment_shells);
     }
     let tight_row = u128::from(width) * desc_bpp as u128;
-    let rows: Vec<(u128, u128, u32)> = (0..height)
-        .map(|y| {
-            let start = u128::from(addr) + u128::from(y) * u128::from(row_bytes);
-            (start, start + tight_row, y)
-        })
-        .collect();
-    let (lo, hi) = (
-        rows.first().map_or(0, |row| row.0),
-        rows.last().map_or(0, |row| row.1),
-    );
+    let rows = RowIntervals::full(u128::from(addr), u128::from(row_bytes), tight_row, height);
+    let (lo, hi) = (rows.lo(), rows.hi());
     let mut segments_total = 0usize;
     for key in keys {
         let mut budget = MAX_INTERVALS;
@@ -1242,7 +1234,7 @@ pub(super) fn overlay_segments(
             pricing.stood(groups, stood);
             return fail(groups, segment_shells);
         };
-        if !intervals_intersect(&tight, &rows) {
+        if !intervals_intersect(tight, rows) {
             continue;
         }
         let Some(geometry) = SurfaceGeometry::new(*key) else {
@@ -1273,9 +1265,20 @@ pub(super) fn overlay_segments(
         debug_assert!(segments.is_empty());
         let segments_stood = segments.capacity();
         let mut unspellable = false;
-        for &(row_start, row_end, y) in &rows {
-            let first = tight.partition_point(|&(_, tight_end, _)| tight_end <= row_start);
-            for &(tight_start, tight_end, sy) in &tight[first..] {
+        // The tight rows walk by a standing cursor: it
+        // advances past the rows this descriptor row
+        // left behind, and a clone of it scans the rows
+        // this row meets, which a narrow pitch may meet
+        // again whole beside the next row.
+        let mut tight_cursor = tight;
+        let mut tight_peek = tight_cursor.next();
+        for (row_start, row_end, y) in rows {
+            while tight_peek.is_some_and(|(_, tight_end, _)| tight_end <= row_start) {
+                tight_peek = tight_cursor.next();
+            }
+            let mut scan_cursor = tight_cursor;
+            let mut scan_peek = tight_peek;
+            while let Some((tight_start, tight_end, sy)) = scan_peek {
                 if tight_start >= row_end {
                     break;
                 }
@@ -1305,6 +1308,7 @@ pub(super) fn overlay_segments(
                     unspellable = true;
                     break;
                 }
+                scan_peek = scan_cursor.next();
             }
             if unspellable {
                 break;
@@ -2021,6 +2025,8 @@ impl GuestRecorder {
             self.recorder.guest_inner_list_summary();
         let (plan_list_allocs, plan_list_bytes, plan_list_reused) =
             self.recorder.guest_plan_list_summary();
+        let (row_cover_allocs, row_cover_bytes, row_cover_reused) =
+            self.recorder.guest_row_cover_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} \
@@ -2042,6 +2048,7 @@ impl GuestRecorder {
              guest_attr_allocs={} guest_attr_bytes={} guest_attr_shared={} \
              overlay_allocs={} overlay_bytes={} overlay_shared={} overlay_reused={} \
              mixed_list_allocs={} mixed_list_bytes={} mixed_list_reused={} \
+             row_cover_allocs={} row_cover_bytes={} row_cover_reused={} \
              pipeline_attr_allocs={} pipeline_attr_bytes={} pipeline_attr_shared={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
@@ -2133,6 +2140,9 @@ impl GuestRecorder {
             self.mixed_list_allocs,
             self.mixed_list_bytes,
             self.mixed_list_reused,
+            row_cover_allocs,
+            row_cover_bytes,
+            row_cover_reused,
             pipeline_attr_allocs,
             pipeline_attr_bytes,
             pipeline_attr_shared,
@@ -3500,6 +3510,11 @@ impl GuestRecorder {
         self.overlay_bytes += extracted.overlay_bytes;
         self.overlay_shared += extracted.overlay_shared;
         self.overlay_reused += extracted.overlay_reused;
+        self.recorder.note_row_cover_pricing(
+            extracted.row_cover_allocs,
+            extracted.row_cover_bytes,
+            extracted.row_cover_reused,
+        );
         if let Some(refusal) = &extracted.verdict {
             return Err(GuestError::Refused {
                 reason: refusal.reason,
@@ -3761,8 +3776,18 @@ impl GuestRecorder {
                     float_chain: false,
                     guest_unwritten: false,
                 };
-                let covered = overlay_shape(&descriptor, &earlier)
-                    .is_some_and(|shape| overlay_covers(&shape, &earlier, &[]));
+                let mut row_cover_pricing = PlanListPricing::default();
+                let mut row_cover_scratch = self.recorder.take_row_cover_scratch();
+                let covered = overlay_shape(&descriptor, &earlier).is_some_and(|shape| {
+                    overlay_covers_scratch(
+                        &shape,
+                        &earlier,
+                        &[],
+                        &mut row_cover_scratch,
+                        &mut row_cover_pricing,
+                    )
+                });
+                self.recorder.return_row_cover_scratch(row_cover_scratch);
                 // Plain pictures take crops where they spell
                 // the overlay whole; a non-plain picture
                 // always stands in guest bytes, decoded
@@ -3791,7 +3816,12 @@ impl GuestRecorder {
                     )
                 };
                 if crops_spell {
-                    seed_zero = !crops_cover(colour_key.width, colour_key.height, &crop_shell);
+                    seed_zero = !crops_cover(
+                        colour_key.width,
+                        colour_key.height,
+                        &crop_shell,
+                        &mut row_cover_pricing,
+                    );
                     crop_shell.retain(|crop| crop.key != colour_key);
                     seed_crops = crop_shell;
                 } else {
@@ -3823,6 +3853,11 @@ impl GuestRecorder {
                             pricing.bytes,
                             pricing.reused,
                         );
+                        self.recorder.note_row_cover_pricing(
+                            row_cover_pricing.allocs,
+                            row_cover_pricing.bytes,
+                            row_cover_pricing.reused,
+                        );
                         return Err(GuestError::Refused {
                             reason: IneligibleReason::ChainShape,
                             detail: format!(
@@ -3836,6 +3871,7 @@ impl GuestRecorder {
                         word_row,
                         colour_key.height,
                         &group_shell,
+                        &mut row_cover_pricing,
                     );
                     if decode.is_none() {
                         // The exact surface's own group
@@ -3857,6 +3893,11 @@ impl GuestRecorder {
                 }
                 self.recorder
                     .note_plan_list_pricing(pricing.allocs, pricing.bytes, pricing.reused);
+                self.recorder.note_row_cover_pricing(
+                    row_cover_pricing.allocs,
+                    row_cover_pricing.bytes,
+                    row_cover_pricing.reused,
+                );
                 load_colour = true;
             }
         }
@@ -5233,13 +5274,23 @@ impl GuestRecorder {
                     ));
                 }
                 let mut mixed_pricing = PlanListPricing::default();
+                let mut row_cover_pricing = PlanListPricing::default();
                 let mut mixed_scratch = std::mem::take(&mut self.mixed_scratch);
+                let mut row_cover_scratch = self.recorder.take_row_cover_scratch();
                 let mixed = mixed_overlay_plan_scratch(
                     &overlay_descriptor,
                     &standing,
                     &writers,
                     &mut mixed_scratch,
                     &mut mixed_pricing,
+                    &mut row_cover_scratch,
+                    &mut row_cover_pricing,
+                );
+                self.recorder.return_row_cover_scratch(row_cover_scratch);
+                self.recorder.note_row_cover_pricing(
+                    row_cover_pricing.allocs,
+                    row_cover_pricing.bytes,
+                    row_cover_pricing.reused,
                 );
                 self.mixed_list_allocs += mixed_pricing.allocs;
                 self.mixed_list_bytes += mixed_pricing.bytes;
@@ -5509,13 +5560,21 @@ impl GuestRecorder {
         // no surface meets the descriptor at all; a
         // tight neighbour nothing here spells still
         // refuses inexact below, grace or none.
+        let mut row_cover_pricing = PlanListPricing::default();
         let grace = in_chain
             && spelling.is_some()
             && crops.as_ref().is_none_or(|crops| {
-                !crops_cover(raw_width, tex.height, crops) && !(exact.is_some() && crops.len() <= 1)
+                !crops_cover(raw_width, tex.height, crops, &mut row_cover_pricing)
+                    && !(exact.is_some() && crops.len() <= 1)
             })
             && byte_groups.as_ref().is_none_or(|groups| {
-                !byte_segments_cover(tight_row_bytes, raw_width * 4, tex.height, groups)
+                !byte_segments_cover(
+                    tight_row_bytes,
+                    raw_width * 4,
+                    tex.height,
+                    groups,
+                    &mut row_cover_pricing,
+                )
             })
             && (crops.is_some() || byte_groups.is_some() || meeting.is_empty())
             && {
@@ -5544,10 +5603,26 @@ impl GuestRecorder {
                             .saturating_sub(1),
                         tex.guest_bytes_unwritten,
                     );
-                    overlay_shape(&overlay_descriptor, &standing)
-                        .is_some_and(|shape| overlay_covers(&shape, &standing, &[]))
+                    let mut row_cover_scratch = self.recorder.take_row_cover_scratch();
+                    let covered =
+                        overlay_shape(&overlay_descriptor, &standing).is_some_and(|shape| {
+                            overlay_covers_scratch(
+                                &shape,
+                                &standing,
+                                &[],
+                                &mut row_cover_scratch,
+                                &mut row_cover_pricing,
+                            )
+                        });
+                    self.recorder.return_row_cover_scratch(row_cover_scratch);
+                    covered
                 }
             };
+        self.recorder.note_row_cover_pricing(
+            row_cover_pricing.allocs,
+            row_cover_pricing.bytes,
+            row_cover_pricing.reused,
+        );
         // An exact surface with no other tight neighbour
         // binds in place; an overlay covering the whole
         // descriptor copies out, the exact surface under
@@ -5602,6 +5677,31 @@ impl GuestRecorder {
             }
             return Err(unsupported("texture samples the scene's own target"));
         }
+        let mut row_cover_pricing = PlanListPricing::default();
+        let exact_alone_crops = exact.is_some_and(|key| key != own)
+            && crops.as_ref().is_some_and(|crops| crops.len() <= 1)
+            && injections.is_empty();
+        let crops_covered = !exact_alone_crops
+            && crops.as_ref().is_some_and(|crops| {
+                crops_cover(raw_width, tex.height, crops, &mut row_cover_pricing)
+            });
+        let groups_reached = !crops_covered
+            && (crops.is_none() || (injections.is_empty() && !grace));
+        let groups_covered = groups_reached
+            && byte_groups.as_ref().is_some_and(|groups| {
+                byte_segments_cover(
+                    tight_row_bytes,
+                    raw_width * 4,
+                    tex.height,
+                    groups,
+                    &mut row_cover_pricing,
+                )
+            });
+        self.recorder.note_row_cover_pricing(
+            row_cover_pricing.allocs,
+            row_cover_pricing.bytes,
+            row_cover_pricing.reused,
+        );
         let (source, crops, overlay_bytes, zero_base) = match (exact, crops, byte_groups) {
             (Some(key), Some(crops), _)
                 if key != own && crops.len() <= 1 && injections.is_empty() =>
@@ -5612,9 +5712,7 @@ impl GuestRecorder {
                 self.recorder.return_plan_crop_shell(crops);
                 (Some(key), Vec::new(), Vec::new(), false)
             }
-            (_, Some(crops), _) if crops_cover(raw_width, tex.height, &crops) => {
-                (None, crops, Vec::new(), false)
-            }
+            (_, Some(crops), _) if crops_covered => (None, crops, Vec::new(), false),
             (_, Some(crops), _) if !injections.is_empty() => {
                 // The mixed plan proved the crops, the
                 // injections and the zero grace cover the
@@ -5624,11 +5722,7 @@ impl GuestRecorder {
                 (None, crops, Vec::new(), true)
             }
             (_, Some(crops), _) if grace => (None, crops, Vec::new(), true),
-            (_, _, Some(groups))
-                if byte_segments_cover(tight_row_bytes, raw_width * 4, tex.height, &groups) =>
-            {
-                (None, Vec::new(), groups, false)
-            }
+            (_, _, Some(groups)) if groups_covered => (None, Vec::new(), groups, false),
             (_, _, Some(groups)) if !injections.is_empty() => {
                 // The mixed plan proved the byte overlay,
                 // the injections and the zero grace cover

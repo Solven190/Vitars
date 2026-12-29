@@ -781,6 +781,18 @@ pub struct Recorder {
     guest_plan_list_allocs: u64,
     guest_plan_list_bytes: u64,
     guest_plan_list_reused: u64,
+    /// The covered-interval shell standing empty
+    /// across scenes whole, with the row and cover
+    /// temporaries' allocation events, allocated
+    /// capacity bytes and takes the standing shell
+    /// answered with no allocation beside it: the row
+    /// sets generate where walked, so this shell and
+    /// a cover fallback past its standing spelling
+    /// are the lists that still allocate beside them.
+    guest_row_cover_scratch: super::retained::RowCoverScratch,
+    guest_row_cover_allocs: u64,
+    guest_row_cover_bytes: u64,
+    guest_row_cover_reused: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1370,6 +1382,10 @@ impl Recorder {
             guest_plan_list_allocs: 0,
             guest_plan_list_bytes: 0,
             guest_plan_list_reused: 0,
+            guest_row_cover_scratch: super::retained::RowCoverScratch::default(),
+            guest_row_cover_allocs: 0,
+            guest_row_cover_bytes: 0,
+            guest_row_cover_reused: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,
@@ -2475,10 +2491,9 @@ mod present_swapchain;
 pub use guest_pass::{
     GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
     GuestResidentIdentity, GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop,
-    GuestTexturePlan,
-    GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS, byte_segments_cover,
-    crops_cover, judge_guest_plan,
+    GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS,
 };
+pub(crate) use guest_pass::{byte_segments_cover, crops_cover};
 pub use guest_record::{GuestChainRecording, GuestFlight};
 #[cfg(test)]
 pub(crate) use guest_record::{GuestObjects, GuestTextureObjects};

@@ -31,8 +31,8 @@ use super::super::input::{Accesses, Layout, PassSpelling, Stages};
 use super::super::msaa::{DepthWriteback, colour_attachments, grid_scale, sample_flag_word};
 use super::super::pipeline::Topology;
 use super::super::retained::{
-    ColourKey, DepthKey, MIXED_PLANE_MAX_BYTES, MIXED_PLANE_MAX_SEGMENTS, PlaneWriter,
-    descriptor_bytes,
+    ColourKey, DepthKey, MIXED_PLANE_MAX_BYTES, MIXED_PLANE_MAX_SEGMENTS, PlanListPricing,
+    PlaneWriter, descriptor_bytes,
 };
 use super::super::state::{
     ColourKind, DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
@@ -412,73 +412,183 @@ impl GuestTexturePlan {
 /// `height` texture: the union of their destination
 /// rectangles is the whole extent, so no texel samples
 /// bytes no crop wrote. Judged over the crops' own
-/// row edges, never texel by texel.
-pub fn crops_cover(width: u32, height: u32, crops: &[GuestTextureCrop]) -> bool {
+/// row edges, never texel by texel. At the crop cap
+/// the edges and spans stand in standing arrays on
+/// the stack; past it a fallback list allocates
+/// priced into `pricing` whole.
+pub(crate) fn crops_cover(
+    width: u32,
+    height: u32,
+    crops: &[GuestTextureCrop],
+    pricing: &mut PlanListPricing,
+) -> bool {
     if width == 0 || height == 0 || crops.is_empty() {
         return false;
     }
-    let mut edges: Vec<u32> = vec![0, height];
-    for crop in crops {
-        edges.push(crop.dst_y.min(height));
-        edges.push(crop.dst_y.saturating_add(crop.height).min(height));
+    if crops.len() > MAX_TEXTURE_CROPS {
+        let mut edges: Vec<u32> = Vec::with_capacity(crops.len() * 2 + 2);
+        pricing.note_alloc::<u32>(edges.capacity());
+        edges.push(0);
+        edges.push(height);
+        for crop in crops {
+            edges.push(crop.dst_y.min(height));
+            edges.push(crop.dst_y.saturating_add(crop.height).min(height));
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        return crops_cover_edges(width, crops, &edges, pricing);
     }
-    edges.sort_unstable();
-    edges.dedup();
+    let mut edges = [0u32; MAX_TEXTURE_CROPS * 2 + 2];
+    let mut count = 0usize;
+    edges[count] = 0;
+    count += 1;
+    edges[count] = height;
+    count += 1;
+    for crop in crops {
+        edges[count] = crop.dst_y.min(height);
+        count += 1;
+        edges[count] = crop.dst_y.saturating_add(crop.height).min(height);
+        count += 1;
+    }
+    edges[..count].sort_unstable();
+    let mut deduped = 0usize;
+    for read in 0..count {
+        if deduped == 0 || edges[read] != edges[deduped - 1] {
+            edges[deduped] = edges[read];
+            deduped += 1;
+        }
+    }
+    crops_cover_edges(width, crops, &edges[..deduped], pricing)
+}
+
+/// [`crops_cover`] over its sorted row edges whole.
+fn crops_cover_edges(
+    width: u32,
+    crops: &[GuestTextureCrop],
+    edges: &[u32],
+    pricing: &mut PlanListPricing,
+) -> bool {
     edges.windows(2).all(|band| {
         let (top, bottom) = (band[0], band[1]);
         if top >= bottom {
             return true;
         }
-        let mut spans: Vec<(u32, u32)> = crops
-            .iter()
-            .filter(|crop| crop.dst_y <= top && crop.dst_y.saturating_add(crop.height) >= bottom)
-            .map(|crop| (crop.dst_x, crop.dst_x.saturating_add(crop.width)))
-            .collect();
-        spans.sort_unstable();
-        let mut covered_to = 0u32;
-        for (start, end) in spans {
-            if start > covered_to {
-                return false;
-            }
-            covered_to = covered_to.max(end);
+        if crops.len() > MAX_TEXTURE_CROPS {
+            let mut spans: Vec<(u32, u32)> = crops
+                .iter()
+                .filter(|crop| {
+                    crop.dst_y <= top && crop.dst_y.saturating_add(crop.height) >= bottom
+                })
+                .map(|crop| (crop.dst_x, crop.dst_x.saturating_add(crop.width)))
+                .collect();
+            pricing.note_alloc::<(u32, u32)>(spans.capacity());
+            spans.sort_unstable();
+            return spans_cover(width, &spans);
         }
-        covered_to >= width
+        let mut spans = [(0u32, 0u32); MAX_TEXTURE_CROPS];
+        let mut count = 0usize;
+        for crop in crops {
+            if crop.dst_y <= top && crop.dst_y.saturating_add(crop.height) >= bottom {
+                spans[count] = (crop.dst_x, crop.dst_x.saturating_add(crop.width));
+                count += 1;
+            }
+        }
+        spans[..count].sort_unstable();
+        spans_cover(width, &spans[..count])
     })
+}
+
+/// Whether sorted destination spans cover `[0, width)`.
+fn spans_cover(width: u32, spans: &[(u32, u32)]) -> bool {
+    let mut covered_to = 0u32;
+    for &(start, end) in spans {
+        if start > covered_to {
+            return false;
+        }
+        covered_to = covered_to.max(end);
+    }
+    covered_to >= width
 }
 
 /// Whether the byte groups cover every byte of a
 /// `width` by `height` picture's tight rows: the
 /// union of their destination segments is the whole
 /// extent, so no byte stands from stale contents
-/// where the zero grace does not answer it.
-pub fn byte_segments_cover(
+/// where the zero grace does not answer it. Each
+/// group's segments stand in destination order as
+/// the overlay spelled them, so the groups merge by
+/// standing cursors where they stand; a group past
+/// the standing count or out of order falls back to
+/// the sorted span list, priced into `pricing`.
+pub(crate) fn byte_segments_cover(
     tight_row: u32,
     word_row: u32,
     height: u32,
     groups: &[GuestSeedBytes],
+    pricing: &mut PlanListPricing,
 ) -> bool {
     if tight_row == 0 || word_row < tight_row || height == 0 || groups.is_empty() {
         return false;
     }
-    let mut spans: Vec<(usize, usize)> = groups
-        .iter()
-        .flat_map(|group| group.segments.iter().map(|&(dst, _, len)| (dst, dst + len)))
-        .collect();
-    spans.sort_unstable();
+    let ordered = groups.len() <= 64
+        && groups
+            .iter()
+            .all(|group| group.segments.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    if !ordered {
+        let mut spans: Vec<(usize, usize)> = groups
+            .iter()
+            .flat_map(|group| {
+                group
+                    .segments
+                    .iter()
+                    .map(|&(dst, _, len)| (dst, dst.saturating_add(len)))
+            })
+            .collect();
+        pricing.note_alloc::<(usize, usize)>(spans.capacity());
+        spans.sort_unstable();
+        return (0..height).all(|y| {
+            let start = y as usize * word_row as usize;
+            let end = start + tight_row as usize;
+            let mut covered_to = start;
+            for &(span_start, span_end) in &spans {
+                if span_start > covered_to {
+                    break;
+                }
+                covered_to = covered_to.max(span_end);
+                if covered_to >= end {
+                    break;
+                }
+            }
+            covered_to >= end
+        });
+    }
+    let mut at = [0usize; 64];
+    let mut covered_to = 0usize;
     (0..height).all(|y| {
         let start = y as usize * word_row as usize;
         let end = start + tight_row as usize;
-        let mut covered_to = start;
-        for &(span_start, span_end) in &spans {
+        covered_to = covered_to.max(start);
+        while covered_to < end {
+            // The next segment in destination order
+            // across the groups' standing cursors.
+            let mut next: Option<(usize, usize, usize)> = None;
+            for (group_at, group) in groups.iter().enumerate() {
+                if let Some(&(dst, _, len)) = group.segments.get(at[group_at])
+                    && next.is_none_or(|(held, _, _)| dst < held)
+                {
+                    next = Some((dst, dst.saturating_add(len), group_at));
+                }
+            }
+            let Some((span_start, span_end, group_at)) = next else {
+                return false;
+            };
             if span_start > covered_to {
-                break;
+                return false;
             }
             covered_to = covered_to.max(span_end);
-            if covered_to >= end {
-                break;
-            }
+            at[group_at] += 1;
         }
-        covered_to >= end
+        true
     })
 }
 
@@ -848,9 +958,10 @@ pub const MAX_GUEST_PIPELINES_HARD: usize = 4096;
 /// judgement upstream already proved these; this check
 /// is the recorder refusing a plan it cannot spell,
 /// whoever built it.
-pub fn judge_guest_plan(
+pub(crate) fn judge_guest_plan(
     plan: &GuestScenePlan,
     max_image_dimension_2d: u32,
+    row_cover_pricing: &mut PlanListPricing,
 ) -> Result<(), PlanRefusal> {
     if plan.width == 0
         || plan.height == 0
@@ -1327,6 +1438,7 @@ pub fn judge_guest_plan(
                                 texture.raw_width() * 4,
                                 texture.height,
                                 &texture.overlay_bytes,
+                                row_cover_pricing,
                             ))
                         || texture.overlay_bytes.iter().any(|group| {
                             super::super::retained::SurfaceGeometry::new(group.key).is_none()
@@ -1447,7 +1559,12 @@ pub fn judge_guest_plan(
                 || (!texture.crops.is_empty()
                     && texture.texels.is_empty()
                     && !serving_deduped
-                    && !crops_cover(texture.raw_width(), texture.height, &texture.crops))
+                    && !crops_cover(
+                        texture.raw_width(),
+                        texture.height,
+                        &texture.crops,
+                        row_cover_pricing,
+                    ))
                 // The injections stand over the crops'
                 // reconstruction alone, within the mixed
                 // plan's caps, each segment inside the

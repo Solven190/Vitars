@@ -75,10 +75,10 @@ use super::guest_window::{FillSurface, judge_window_fill, window_meets};
 use super::msaa::{Setting, StoredGrid, TargetGrid, sample_count};
 use super::recorder::{GuestSeedBytes, GuestTextureCrop, byte_segments_cover, crops_cover};
 use super::retained::{
-    ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, HeldDepth, MAX_INTERVALS, SampleDescriptor,
-    Seam, SeedNeed, descriptor_bytes, guest_bytes_per_pixel, overlay_covers, overlay_shape,
-    resolve_depth, seed_need, self_window_may_convert, self_window_rect,
-    surface_tight_intersects_descriptor,
+    ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, HeldDepth, MAX_INTERVALS, RowCoverScratch,
+    SampleDescriptor, Seam, SeedNeed, descriptor_bytes, guest_bytes_per_pixel,
+    overlay_covers_scratch, overlay_shape, resolve_depth, seed_need, self_window_may_convert,
+    self_window_rect, surface_tight_intersects_descriptor,
 };
 use super::state::{
     DepthFormat, DepthIntentFacts, alpha_single_write_mask, colour_write_mask, depth_intent,
@@ -767,6 +767,15 @@ pub struct ExtractedFacts {
     /// Overlay lists a standing shell answered whole
     /// in extraction's fill, no allocation beside it.
     pub overlay_reused: u64,
+    /// Row and cover temporary allocations extraction
+    /// stands, the allocated capacity bytes they hold
+    /// whole, and the takes the standing covered shell
+    /// answered: the row sets generate where walked,
+    /// so only that shell and a cover fallback past
+    /// its standing spelling allocate beside them.
+    pub row_cover_allocs: u64,
+    pub row_cover_bytes: u64,
+    pub row_cover_reused: u64,
     /// The overlay judgements extraction stood whole,
     /// by descriptor and meeting identity: planning
     /// takes the standing crops or byte groups whole
@@ -830,6 +839,7 @@ impl OverlayJudgement {
 
 /// Empty overlay list shells lent to extraction
 /// whole: the crop, byte-group and segment shells
+/// and the covered-interval shell beside them,
 /// finished plans returned, held for a later overlay
 /// of the same shape instead of every extraction
 /// growing its lists from empty and dropping them
@@ -841,6 +851,7 @@ pub(crate) struct OverlayShells {
     pub(crate) crops: Vec<Vec<GuestTextureCrop>>,
     pub(crate) groups: Vec<Vec<GuestSeedBytes>>,
     pub(crate) segments: Vec<Vec<(usize, usize, usize)>>,
+    pub(crate) row_cover: RowCoverScratch,
 }
 
 impl OverlayShells {
@@ -1348,6 +1359,7 @@ fn seed_verdict(
     scene: &RenderScene,
     context: &ExtractionContext,
     draws_anything: bool,
+    out: &mut ExtractedFacts,
 ) -> SeedVerdict {
     if context.single_scene || !draws_anything {
         return SeedVerdict::NotNeeded;
@@ -1400,8 +1412,19 @@ fn seed_verdict(
         float_chain: false,
         guest_unwritten: false,
     };
-    let covered = overlay_shape(&descriptor, &earlier)
-        .is_some_and(|shape| overlay_covers(&shape, &earlier, &[]));
+    let mut pricing = PlanListPricing::default();
+    let covered = overlay_shape(&descriptor, &earlier).is_some_and(|shape| {
+        overlay_covers_scratch(
+            &shape,
+            &earlier,
+            &[],
+            &mut out.overlay_shells.row_cover,
+            &mut pricing,
+        )
+    });
+    out.row_cover_allocs += pricing.allocs;
+    out.row_cover_bytes += pricing.bytes;
+    out.row_cover_reused += pricing.reused;
     if covered {
         SeedVerdict::Served
     } else {
@@ -1699,7 +1722,7 @@ pub(crate) fn extract_with_overlay_shells(
     // disposition or a required seed no spelling serves
     // is the chain-shape fact at its site; an unstated
     // disposition or seed stands undecided beside it.
-    let seed = seed_verdict(scene, context, draws_anything);
+    let seed = seed_verdict(scene, context, draws_anything, &mut out);
     if !context.single_scene {
         match context.disposition {
             Some(PassDisposition::Refuse(class)) => out.fact(
@@ -4741,8 +4764,22 @@ fn judge_bound_texture(
                 })
                 .map(|surface| surface.key())
                 .collect();
-            overlay_shape(&sample_descriptor, &standing)
-                .is_some_and(|shape| overlay_covers(&shape, &standing, &[]))
+            {
+                let mut pricing = PlanListPricing::default();
+                let covered = overlay_shape(&sample_descriptor, &standing).is_some_and(|shape| {
+                    overlay_covers_scratch(
+                        &shape,
+                        &standing,
+                        &[],
+                        &mut out.overlay_shells.row_cover,
+                        &mut pricing,
+                    )
+                });
+                out.row_cover_allocs += pricing.allocs;
+                out.row_cover_bytes += pricing.bytes;
+                out.row_cover_reused += pricing.reused;
+                covered
+            }
         }
     };
     if meeting.is_empty() {
@@ -4849,13 +4886,23 @@ fn judge_bound_texture(
             &meeting,
         )
     }) {
+        let mut pricing = PlanListPricing::default();
         let covered = standing
             .crops
             .as_ref()
-            .is_some_and(|crops| crops_cover(raw_width, tex.height, crops))
+            .is_some_and(|crops| crops_cover(raw_width, tex.height, crops, &mut pricing))
             || standing.byte_groups.as_ref().is_some_and(|groups| {
-                byte_segments_cover(tight_row_bytes, raw_width * 4, tex.height, groups)
+                byte_segments_cover(
+                    tight_row_bytes,
+                    raw_width * 4,
+                    tex.height,
+                    groups,
+                    &mut pricing,
+                )
             });
+        out.row_cover_allocs += pricing.allocs;
+        out.row_cover_bytes += pricing.bytes;
+        out.row_cover_reused += pricing.reused;
         let spelled = standing.crops.is_some() || standing.byte_groups.is_some();
         out.overlay_shared += 1;
         return verdict(covered, spelled);
@@ -4910,12 +4957,22 @@ fn judge_bound_texture(
     out.overlay_allocs += pricing.allocs;
     out.overlay_bytes += pricing.bytes;
     out.overlay_reused += pricing.reused;
+    let mut row_cover_pricing = PlanListPricing::default();
     let covered = crops
         .as_ref()
-        .is_some_and(|crops| crops_cover(raw_width, tex.height, crops))
+        .is_some_and(|crops| crops_cover(raw_width, tex.height, crops, &mut row_cover_pricing))
         || byte_groups.as_ref().is_some_and(|groups| {
-            byte_segments_cover(tight_row_bytes, raw_width * 4, tex.height, groups)
+            byte_segments_cover(
+                tight_row_bytes,
+                raw_width * 4,
+                tex.height,
+                groups,
+                &mut row_cover_pricing,
+            )
         });
+    out.row_cover_allocs += row_cover_pricing.allocs;
+    out.row_cover_bytes += row_cover_pricing.bytes;
+    out.row_cover_reused += row_cover_pricing.reused;
     let spelled = crops.is_some() || byte_groups.is_some();
     out.overlays.push(OverlayJudgement {
         addr: tex.data_addr,

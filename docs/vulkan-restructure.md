@@ -5697,3 +5697,48 @@ Clippy vitars-gpu --all-targets clean with
 tree and wgpu deletion stay gated on phone proof,
 Dynarmic untouched. Swap gate 0 pass, 8 partial,
 2 blocked.
+
+The row and cover temporaries now generate or
+stand whole beside the judgements that walk them.
+Descriptor, target, tight and padding row sets
+were collected fresh a judgement - candidate,
+geometry and row lists in the overlay shape, a
+descriptor row list a crop and a segment spelling,
+tight lists a surface and a mixed writer, and the
+covered and merged lists a cover judgement, with
+edge and span lists a crop cover and a collected
+span list a byte cover beside them - however many
+scenes spelled the same rows, as the reference
+shape holds its surface state in its cache instead
+of gathering it afresh. A row set is now one
+arithmetic progression walked by a cursor where it
+is judged, the overlay shape scalar whole, and the
+covered intervals stand in one shell the recorder
+lends across extraction, seed, mixed, grace and
+source judgements, reserved at their spelled upper
+bound once and merged in place, dropping past
+16,384 intervals. A crop cover at the crop cap
+stands its edges and spans in arrays on the stack
+and a byte cover merges ordered groups by standing
+cursors; past either shape the fallback list
+allocates and is priced whole, never hidden. The
+summary counts row_cover_allocs, row_cover_bytes
+and row_cover_reused. Fail-before, one round of a
+depth conversion, a window over two surfaces, a
+diagonal byte group and a mixed descriptor: 125
+row and cover allocations and 59,816 allocated
+capacity bytes, 290 and 149,872 across the same
+shapes at fresh addresses beside them. After: 3
+allocations and 1,600 bytes with five later
+judgements reusing the standing shell whole, and
+3 allocations and 1,600 bytes across both rounds
+with thirteen reuses, pixels and refusals exact
+against the proven chain on lavapipe. A repeated
+planning binding past the first take and the
+serving and staged plan clones beside this slice
+stay owed their own. Full vitars-gpu suite 932
+passed, 93 ignored, baseline 932 and 93; Clippy
+vitars-gpu --all-targets clean with -D warnings.
+No new file, none deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2 blocked.

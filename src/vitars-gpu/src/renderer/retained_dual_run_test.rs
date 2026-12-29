@@ -912,7 +912,7 @@ fn overlay_coverage_matches_the_proven_judgement() {
         let mine = overlay_shape(&mine_desc, &surfaces);
         assert_eq!(mine.is_some(), proven.is_some(), "shape {desc:?}");
         if let (Some(mine_shape), Some(proven_shape)) = (&mine, &proven) {
-            assert_eq!(mine_shape.rows, proven_shape.rows);
+            assert_eq!(mine_shape.rows().collect::<Vec<_>>(), proven_shape.rows);
             assert_eq!(mine_shape.anchored, proven_shape.anchored);
             assert_eq!(mine_shape.desc_bpp, proven_shape.desc_bpp);
             assert_eq!(
@@ -947,7 +947,8 @@ fn overlay_coverage_matches_the_proven_judgement() {
         let mut mine_budget = 16usize;
         let mut proven_budget = 16usize;
         assert_eq!(
-            row_intervals(base, pitch, width, height, lo, hi, &mut mine_budget),
+            row_intervals(base, pitch, width, height, lo, hi, &mut mine_budget)
+                .map(|rows| rows.collect::<Vec<_>>()),
             proven_rows(base, pitch, width, height, lo, hi, &mut proven_budget),
         );
         assert_eq!(mine_budget, proven_budget);

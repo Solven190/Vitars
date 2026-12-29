@@ -325,18 +325,23 @@ pub fn seed_need(key: ColourKey, earlier: &[ColourKey]) -> SeedNeed {
     // Tight rows sit inside priced ranges, so a priced
     // miss is a tight miss without walking rows: the
     // steady pass pays the cheap test, and the row walk
-    // stands only where a candidate writer stands.
-    let candidates: Vec<&ColourKey> = earlier
-        .iter()
-        .enumerate()
-        .filter(|(at, held)| {
-            **held != key
-                && !latest_exact.is_some_and(|exact| *at < exact)
-                && held.overlaps_range(key.addr, key.bytes())
-        })
-        .map(|(_, held)| held)
-        .collect();
-    if candidates.is_empty() || key.width == 0 || key.height == 0 {
+    // stands only where a candidate writer stands. The
+    // candidates and both row sets are arithmetic
+    // progressions judged in place, as the reference
+    // shape holds its surface state in its cache
+    // instead of gathering lists afresh.
+    let candidate = |at: usize, held: &ColourKey| {
+        *held != key
+            && !latest_exact.is_some_and(|exact| at < exact)
+            && held.overlaps_range(key.addr, key.bytes())
+    };
+    if key.width == 0
+        || key.height == 0
+        || !earlier
+            .iter()
+            .enumerate()
+            .any(|(at, held)| candidate(at, held))
+    {
         return SeedNeed::None;
     }
     if key.height as usize > MAX_INTERVALS {
@@ -345,23 +350,18 @@ pub fn seed_need(key: ColourKey, earlier: &[ColourKey]) -> SeedNeed {
     let bpp = guest_bytes_per_pixel(key.format).unwrap_or(4) as u128;
     let pitch = u128::from(key.pitch_px()) * bpp;
     let tight = u128::from(key.width) * bpp;
-    let rows: Vec<(u128, u128, u32)> = (0..key.height)
-        .map(|y| {
-            let start = u128::from(key.addr) + u128::from(y) * pitch;
-            (start, start + tight, y)
-        })
-        .collect();
-    let (lo, hi) = (
-        rows.first().map_or(0, |row| row.0),
-        rows.last().map_or(0, |row| row.1),
-    );
+    let rows = RowIntervals::full(u128::from(key.addr), pitch, tight, key.height);
+    let (lo, hi) = (rows.lo(), rows.hi());
     let mut exempt = false;
-    for held in candidates {
+    for (at, held) in earlier.iter().enumerate() {
+        if !candidate(at, held) {
+            continue;
+        }
         let mut budget = MAX_INTERVALS;
         let Some(intervals) = tight_intervals(held, None, lo, hi, &mut budget) else {
             return SeedNeed::Required;
         };
-        if intervals_intersect(&intervals, &rows) {
+        if intervals_intersect(intervals, rows) {
             let reformat = held.addr == key.addr
                 && held.width == key.width
                 && held.height == key.height
@@ -937,25 +937,46 @@ impl SurfaceGeometry {
     }
 }
 
-/// The descriptor's tight rows and the surfaces'
-/// geometry, where the descriptor is a spelling
-/// reconstruction can honour at all. Coverage is judged
-/// separately. Written guest bytes do not refuse: the
-/// surfaces are ones an earlier pass rendered, so the
-/// chain proves which surface the address names and the
-/// guest bytes are a previous frame's writeback, stale
-/// by construction. A sample only a retained surface
-/// answers still needs the unwritten witness, and its
-/// caller enforces it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The descriptor's tight rows as the arithmetic
+/// progression they are, where the descriptor is a
+/// spelling reconstruction can honour at all: base,
+/// pitch, tight width and height stand as scalars and
+/// each surface's geometry derives from its key where
+/// judged, so no row or geometry list allocates a
+/// judgement, as the reference shape holds its
+/// surface state in its cache instead of gathering it
+/// afresh. Coverage is judged separately. Written
+/// guest bytes do not refuse: the surfaces are ones an
+/// earlier pass rendered, so the chain proves which
+/// surface the address names and the guest bytes are a
+/// previous frame's writeback, stale by construction.
+/// A sample only a retained surface answers still
+/// needs the unwritten witness, and its caller
+/// enforces it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlayShape {
     pub desc_bpp: usize,
-    pub rows: Vec<(u128, u128, u32)>,
-    pub geometries: Vec<Option<SurfaceGeometry>>,
+    pub addr: u32,
+    pub height: u32,
+    pub row_bytes: u32,
+    pub tight_row: u128,
     /// Starts at a surface's base or within the alias
     /// slack past it, so the zero grace applies. Past
     /// the slack only tight-row coverage answers.
     pub anchored: bool,
+}
+
+impl OverlayShape {
+    /// The descriptor's tight rows whole, generated
+    /// where walked.
+    pub fn rows(self) -> RowIntervals {
+        RowIntervals::full(
+            u128::from(self.addr),
+            u128::from(self.row_bytes),
+            self.tight_row,
+            self.height,
+        )
+    }
 }
 
 pub fn overlay_shape(
@@ -978,35 +999,109 @@ pub fn overlay_shape(
     {
         return None;
     }
-    let geometries: Vec<Option<SurfaceGeometry>> = surfaces
-        .iter()
-        .map(|&key| SurfaceGeometry::new(key))
-        .collect();
     // The descriptor starts at a surface's base or within
     // the alias slack past it, the witness that it names
     // that allocation and not a recycled one beside it.
-    let anchored = geometries.iter().flatten().any(|geometry| {
-        descriptor.addr >= geometry.key.addr && descriptor.addr - geometry.key.addr <= ANCHOR_SLACK
+    let anchored = surfaces.iter().any(|&key| {
+        SurfaceGeometry::new(key).is_some()
+            && descriptor.addr >= key.addr
+            && descriptor.addr - key.addr <= ANCHOR_SLACK
     });
-    let rows = (0..descriptor.height)
-        .map(|y| {
-            let start = descriptor.addr as u128 + y as u128 * descriptor.row_bytes as u128;
-            (start, start + tight_row, y)
-        })
-        .collect();
     Some(OverlayShape {
         desc_bpp,
-        rows,
-        geometries,
+        addr: descriptor.addr,
+        height: descriptor.height,
+        row_bytes: descriptor.row_bytes,
+        tight_row,
         anchored,
     })
+}
+
+/// One pitched row set as a cursor over its arithmetic
+/// progression: `(start, end, row)` intervals generated
+/// where walked, never gathered into a list a
+/// judgement. `count` is the row range the budget
+/// priced whole, an upper bound on the intervals the
+/// span filter yields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowIntervals {
+    base: u128,
+    pitch: u128,
+    width: u128,
+    next: u128,
+    end: u128,
+    lo: u128,
+    hi: u128,
+    count: usize,
+}
+
+impl RowIntervals {
+    /// Every row of one pitched set whole.
+    pub(super) fn full(base: u128, pitch: u128, width: u128, height: u32) -> Self {
+        Self {
+            base,
+            pitch,
+            width,
+            next: 0,
+            end: u128::from(height),
+            lo: 0,
+            hi: u128::MAX,
+            count: height as usize,
+        }
+    }
+
+    fn empty() -> Self {
+        Self::full(0, 0, 0, 0)
+    }
+
+    /// The first row's start, or 0 where no row stands.
+    pub(super) fn lo(self) -> u128 {
+        if self.count == 0 { 0 } else { self.base }
+    }
+
+    /// The last row's end, or 0 where no row stands.
+    /// Only a full row set answers it whole; a filtered
+    /// set's span stands in its `lo` and `hi` bounds.
+    pub(super) fn hi(self) -> u128 {
+        if self.count == 0 {
+            0
+        } else {
+            self.base + (self.end - 1) * self.pitch + self.width
+        }
+    }
+
+    /// The row range the budget priced whole.
+    pub(super) fn count(self) -> usize {
+        self.count
+    }
+}
+
+impl Iterator for RowIntervals {
+    type Item = (u128, u128, u32);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.next < self.end {
+            let y = self.next;
+            self.next += 1;
+            let start = self.base + y * self.pitch;
+            if start < self.hi && start + self.width > self.lo {
+                return Some((start, start + self.width, y as u32));
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.count))
+    }
 }
 
 /// The row intervals of one pitched surface intersecting
 /// `[lo, hi)`, as `(start, end, row)`, or `None` past
 /// the interval budget. Only rows the span can touch
 /// are enumerated, however tall the surface declares
-/// itself.
+/// itself, and they generate where walked instead of
+/// standing in a list a judgement.
 pub fn row_intervals(
     base: u128,
     pitch: u128,
@@ -1015,38 +1110,41 @@ pub fn row_intervals(
     lo: u128,
     hi: u128,
     budget: &mut usize,
-) -> Option<Vec<(u128, u128, u32)>> {
+) -> Option<RowIntervals> {
     if width == 0 || pitch == 0 || height == 0 || hi <= base {
-        return Some(Vec::new());
+        return Some(RowIntervals::empty());
     }
     let first = lo.saturating_sub(base + width - 1) / pitch;
     let end = (((hi - 1 - base) / pitch) + 1).min(height as u128);
     if end <= first {
-        return Some(Vec::new());
+        return Some(RowIntervals::empty());
     }
     let count = usize::try_from(end - first).ok()?;
     *budget = budget.checked_sub(count)?;
-    let mut intervals = Vec::with_capacity(count);
-    for y in first..end {
-        let start = base + y * pitch;
-        if start < hi && start + width > lo {
-            intervals.push((start, start + width, y as u32));
-        }
-    }
-    Some(intervals)
+    Some(RowIntervals {
+        base,
+        pitch,
+        width,
+        next: first,
+        end,
+        lo,
+        hi,
+        count,
+    })
 }
 
-/// Whether two sorted row-interval lists share a byte.
-pub fn intervals_intersect(a: &[(u128, u128, u32)], b: &[(u128, u128, u32)]) -> bool {
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i].0 < b[j].1 && b[j].0 < a[i].1 {
+/// Whether two sorted row-interval sets share a byte,
+/// walked by two cursors where they stand.
+pub fn intervals_intersect(mut a: RowIntervals, mut b: RowIntervals) -> bool {
+    let (mut left, mut right) = (a.next(), b.next());
+    while let (Some(x), Some(y)) = (left, right) {
+        if x.0 < y.1 && y.0 < x.1 {
             return true;
         }
-        if a[i].1 <= b[j].1 {
-            i += 1;
+        if x.1 <= y.1 {
+            left = a.next();
         } else {
-            j += 1;
+            right = b.next();
         }
     }
     false
@@ -1063,7 +1161,7 @@ pub fn tight_intervals(
     lo: u128,
     hi: u128,
     budget: &mut usize,
-) -> Option<Vec<(u128, u128, u32)>> {
+) -> Option<RowIntervals> {
     let (pitch, tight) = match geometry {
         Some(geometry) => (geometry.pitch, geometry.tight),
         None => {
@@ -1074,6 +1172,18 @@ pub fn tight_intervals(
     row_intervals(key.addr as u128, pitch, tight, key.height, lo, hi, budget)
 }
 
+/// The one cover list a coverage judgement still
+/// gathers - the surfaces' tight and grace intervals
+/// sorted and merged whole - standing empty in a shell
+/// across scenes instead of allocating a judgement, as
+/// the reference shape holds its surface state in its
+/// cache instead of gathering it afresh. Past its cap
+/// a returned shell drops instead of standing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RowCoverScratch {
+    covered: Vec<(u128, u128)>,
+}
+
 /// Whether the overlay of `surfaces`, in pass order,
 /// covers every tight row of the descriptor: each byte
 /// is a surface's tight-row byte, or - only for a
@@ -1082,28 +1192,92 @@ pub fn tight_intervals(
 /// surface whose layout reconstruction cannot encode
 /// refuses the spelling where its rows touch the
 /// descriptor's, whatever covers the rest: those bytes
-/// are its, in a form nothing here reads.
+/// are its, in a form nothing here reads. The row sets
+/// generate where walked and the covered intervals
+/// merge in the standing shell in place, so no merged
+/// list stands beside them.
 pub fn overlay_covers(
     shape: &OverlayShape,
     surfaces: &[ColourKey],
     extra: &[(u128, u128)],
 ) -> bool {
-    let lo = shape.rows.first().map_or(0, |row| row.0);
-    let hi = shape.rows.last().map_or(0, |row| row.1);
-    let mut budget = MAX_INTERVALS - shape.rows.len();
-    let mut covered: Vec<(u128, u128)> = Vec::new();
-    for (key, geometry) in surfaces.iter().zip(&shape.geometries) {
+    overlay_covers_scratch(
+        shape,
+        surfaces,
+        extra,
+        &mut RowCoverScratch::default(),
+        &mut PlanListPricing::default(),
+    )
+}
+
+/// [`overlay_covers`] gathering its covered intervals
+/// into the standing `scratch` shell whole and pricing
+/// that one list into `pricing`.
+pub(super) fn overlay_covers_scratch(
+    shape: &OverlayShape,
+    surfaces: &[ColourKey],
+    extra: &[(u128, u128)],
+    scratch: &mut RowCoverScratch,
+    pricing: &mut PlanListPricing,
+) -> bool {
+    debug_assert!(scratch.covered.is_empty());
+    let mut rows = shape.rows();
+    let (lo, hi) = (rows.lo(), rows.hi());
+    // Price the judgement whole first - budget,
+    // unspellable touch and the covered count - so a
+    // refusal allocates nothing and the shell reserves
+    // its exact upper bound once instead of growing
+    // through its doublings a judgement.
+    let mut budget = MAX_INTERVALS - shape.height as usize;
+    let mut needed = extra.len();
+    for key in surfaces {
+        let geometry = SurfaceGeometry::new(*key);
         let Some(tight) = tight_intervals(key, geometry.as_ref(), lo, hi, &mut budget) else {
             return false;
         };
-        if geometry.is_none() {
-            if intervals_intersect(&tight, &shape.rows) {
+        let Some(geometry) = geometry else {
+            if intervals_intersect(tight, rows) {
                 return false;
             }
             continue;
+        };
+        needed += tight.count();
+        if !shape.anchored {
+            continue;
         }
-        let geometry = geometry.as_ref().expect("checked");
-        covered.extend(tight.iter().map(|&(start, end, _)| (start, end)));
+        if geometry.pitch > geometry.tight {
+            let Some(padding) = row_intervals(
+                key.addr as u128 + geometry.tight,
+                geometry.pitch,
+                geometry.pitch - geometry.tight,
+                key.height,
+                lo,
+                hi,
+                &mut budget,
+            ) else {
+                return false;
+            };
+            needed += padding.count();
+        }
+        let past_end = key.addr as u128 + geometry.span();
+        if past_end < hi && past_end + geometry.pitch > lo {
+            needed += 1;
+        }
+    }
+    let covered = &mut scratch.covered;
+    let stood = covered.capacity();
+    pricing.reserve(covered, needed);
+    let mut budget = MAX_INTERVALS - shape.height as usize;
+    for key in surfaces {
+        let geometry = SurfaceGeometry::new(*key);
+        let Some(tight) = tight_intervals(key, geometry.as_ref(), lo, hi, &mut budget) else {
+            covered.clear();
+            return false;
+        };
+        let Some(geometry) = geometry else {
+            continue;
+        };
+        covered.extend(tight.map(|(start, end, _)| (start, end)));
         if !shape.anchored {
             continue;
         }
@@ -1119,9 +1293,10 @@ pub fn overlay_covers(
                 hi,
                 &mut budget,
             ) else {
+                covered.clear();
                 return false;
             };
-            covered.extend(padding.iter().map(|&(start, end, _)| (start, end)));
+            covered.extend(padding.map(|(start, end, _)| (start, end)));
         }
         let past_end = key.addr as u128 + geometry.span();
         if past_end < hi && past_end + geometry.pitch > lo {
@@ -1132,20 +1307,34 @@ pub fn overlay_covers(
     // reconstruction injects cover as tight rows do.
     covered.extend_from_slice(extra);
     covered.sort_unstable();
-    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(covered.len());
-    for interval in covered {
-        match merged.last_mut() {
-            Some(last) if interval.0 <= last.1 => last.1 = last.1.max(interval.1),
-            _ => merged.push(interval),
+    // Merge in place: the write cursor never passes the
+    // read cursor, so no second list stands beside it.
+    let mut merged = 0usize;
+    for read in 0..covered.len() {
+        let interval = covered[read];
+        if merged > 0 && interval.0 <= covered[merged - 1].1 {
+            covered[merged - 1].1 = covered[merged - 1].1.max(interval.1);
+        } else {
+            covered[merged] = interval;
+            merged += 1;
         }
     }
+    covered.truncate(merged);
     let mut at = 0;
-    shape.rows.iter().all(|&(start, end, _)| {
-        while at < merged.len() && merged[at].1 <= start {
+    let covers = rows.all(|(start, end, _)| {
+        while at < covered.len() && covered[at].1 <= start {
             at += 1;
         }
-        at < merged.len() && merged[at].0 <= start && merged[at].1 >= end
-    })
+        at < covered.len() && covered[at].0 <= start && covered[at].1 >= end
+    });
+    if needed > 0 {
+        pricing.stood(covered, stood);
+    }
+    covered.clear();
+    if covered.capacity() > 16384 {
+        *covered = Vec::new();
+    }
+    covers
 }
 
 /// The descriptor's tight-row shape - tight width and
@@ -1206,21 +1395,15 @@ pub fn surface_tight_intersects_descriptor(descriptor: &SampleDescriptor, key: &
     let Some((tight, pitch)) = descriptor_row_shape(descriptor) else {
         return descriptor.width > 0 && descriptor.height > 0;
     };
-    let rows: Vec<(u128, u128, u32)> = (0..descriptor.height)
-        .map(|y| {
-            let start = descriptor.addr as u128 + y as u128 * pitch;
-            (start, start + tight, y)
-        })
-        .collect();
-    let lo = rows.first().map_or(0, |row| row.0);
-    let hi = rows.last().map_or(0, |row| row.1);
+    let rows = RowIntervals::full(u128::from(descriptor.addr), pitch, tight, descriptor.height);
+    let (lo, hi) = (rows.lo(), rows.hi());
     let geometry = SurfaceGeometry::new(*key);
     let mut budget = MAX_INTERVALS;
     match tight_intervals(key, geometry.as_ref(), lo, hi, &mut budget) {
         // Past the interval budget the answer is yes
         // rather than a walk.
         None => true,
-        Some(intervals) => intervals_intersect(&intervals, &rows),
+        Some(intervals) => intervals_intersect(intervals, rows),
     }
 }
 
@@ -1347,11 +1530,14 @@ pub struct MixedPlan {
 /// lists under the same pricing whole, counted
 /// beside it in the summary's overlay counts, and
 /// the mixed judgement's inner lists under it in
-/// the summary's mixed list counts; the row and
-/// cover temporaries beside them stand outside
-/// both counts and stay owed their own.
+/// the summary's mixed list counts, and the row and
+/// cover temporaries beside them under it in the
+/// summary's row cover counts: the row sets generate
+/// where walked and the one covered list stands in a
+/// shell, so only that shell and a cover fallback
+/// past its standing spelling allocate beside them.
 #[derive(Clone, Copy, Default)]
-pub(super) struct PlanListPricing {
+pub(crate) struct PlanListPricing {
     pub(super) allocs: u64,
     pub(super) bytes: u64,
     pub(super) reused: u64,
@@ -1381,6 +1567,15 @@ impl PlanListPricing {
         }
     }
 
+    /// Price one list a fallback spelling allocated
+    /// whole at its standing capacity.
+    pub(super) fn note_alloc<T>(&mut self, capacity: usize) {
+        if capacity > 0 {
+            self.allocs += 1;
+            self.bytes += (capacity * std::mem::size_of::<T>()) as u64;
+        }
+    }
+
     /// Count one list a standing shell answered
     /// whole: it stood at capacity before the fill
     /// and stands there after it, no allocation
@@ -1405,11 +1600,14 @@ pub struct WriterSegment {
 
 /// Clip sorted writer row intervals `(start, end, row)`
 /// of tight width `tight` to the descriptor's rows,
-/// into the caller's empty shell whole.
+/// into the caller's empty shell whole. Both row sets
+/// walk by cursor where they stand; `interval_count`
+/// is the writer range the budget priced whole.
 pub(super) fn clip_to_rows(
-    intervals: &[(u128, u128, u32)],
+    mut intervals: impl Iterator<Item = (u128, u128, u32)>,
+    interval_count: usize,
     tight: u128,
-    rows: &[(u128, u128, u32)],
+    shape: &OverlayShape,
     desc_tight: usize,
     segments: &mut Vec<WriterSegment>,
     pricing: &mut PlanListPricing,
@@ -1420,27 +1618,27 @@ pub(super) fn clip_to_rows(
     // one exact reserve instead of growth doublings
     // beside it, and a diagonal spelling past it
     // grows counted whole.
-    pricing.reserve(segments, intervals.len().min(rows.len()));
-    let (mut i, mut j) = (0, 0);
-    while i < intervals.len() && j < rows.len() {
-        let (start, end) = (intervals[i].0.max(rows[j].0), intervals[i].1.min(rows[j].1));
+    pricing.reserve(segments, interval_count.min(shape.height as usize));
+    let mut rows = shape.rows();
+    let (mut interval, mut row) = (intervals.next(), rows.next());
+    while let (Some(x), Some(y)) = (interval, row) {
+        let (start, end) = (x.0.max(y.0), x.1.min(y.1));
         if start < end {
             pricing.push(
                 segments,
                 WriterSegment {
                     start,
                     end,
-                    dst: rows[j].2 as usize * desc_tight
-                        + usize::try_from(start - rows[j].0).ok()?,
-                    src: intervals[i].2 as usize * usize::try_from(tight).ok()?
-                        + usize::try_from(start - intervals[i].0).ok()?,
+                    dst: y.2 as usize * desc_tight + usize::try_from(start - y.0).ok()?,
+                    src: x.2 as usize * usize::try_from(tight).ok()?
+                        + usize::try_from(start - x.0).ok()?,
                 },
             );
         }
-        if intervals[i].1 <= rows[j].1 {
-            i += 1;
+        if x.1 <= y.1 {
+            interval = intervals.next();
         } else {
-            j += 1;
+            row = rows.next();
         }
     }
     Some(())
@@ -1654,12 +1852,16 @@ pub fn mixed_overlay_plan(
         writers,
         &mut MixedScratch::default(),
         &mut PlanListPricing::default(),
+        &mut RowCoverScratch::default(),
+        &mut PlanListPricing::default(),
     )
 }
 
 /// [`mixed_overlay_plan`] spelling its inner lists
 /// into the standing `scratch` shells whole and
-/// pricing them into `pricing`: the ordered writers
+/// pricing them into `pricing`, its final coverage
+/// gathering into the standing `row_cover` shell
+/// priced into `row_cover_pricing` beside them: the ordered writers
 /// and their segment shells, the claimed and injected
 /// intervals and the plan's injections beside them
 /// answer a later judgement of the same shape with
@@ -1672,6 +1874,8 @@ pub(super) fn mixed_overlay_plan_scratch(
     writers: &[ByteWriter],
     scratch: &mut MixedScratch,
     pricing: &mut PlanListPricing,
+    row_cover: &mut RowCoverScratch,
+    row_cover_pricing: &mut PlanListPricing,
 ) -> Option<(MixedPlan, OverlayShape)> {
     let mut work = MixedWork {
         ordered: std::mem::take(&mut scratch.ordered),
@@ -1680,7 +1884,16 @@ pub(super) fn mixed_overlay_plan_scratch(
         injections: std::mem::take(&mut scratch.injections),
         injection_caps: std::mem::take(&mut scratch.injection_caps),
     };
-    let judged = mixed_judgement(descriptor, surfaces, writers, scratch, &mut work, pricing);
+    let judged = mixed_judgement(
+        descriptor,
+        surfaces,
+        writers,
+        scratch,
+        &mut work,
+        pricing,
+        row_cover,
+        row_cover_pricing,
+    );
     scratch.recycle(&mut work);
     judged
 }
@@ -1694,12 +1907,14 @@ fn mixed_judgement(
     scratch: &mut MixedScratch,
     work: &mut MixedWork,
     pricing: &mut PlanListPricing,
+    row_cover: &mut RowCoverScratch,
+    row_cover_pricing: &mut PlanListPricing,
 ) -> Option<(MixedPlan, OverlayShape)> {
     let shape = overlay_shape(descriptor, surfaces)?;
     let desc_tight = descriptor.width as usize * shape.desc_bpp;
-    let lo = shape.rows.first().map_or(0, |row| row.0);
-    let hi = shape.rows.last().map_or(0, |row| row.1);
-    let mut budget = MAX_INTERVALS - shape.rows.len();
+    let rows = shape.rows();
+    let (lo, hi) = (rows.lo(), rows.hi());
+    let mut budget = MAX_INTERVALS - shape.height as usize;
     let ordered_stood = work.ordered.capacity();
     let claimed_stood = work.claimed.capacity();
     let injected_stood = work.injected.capacity();
@@ -1710,21 +1925,21 @@ fn mixed_judgement(
         match writer {
             ByteWriter::Colour(index) => {
                 let key = surfaces.get(*index)?;
-                let geometry = shape.geometries.get(*index)?;
+                let geometry = SurfaceGeometry::new(*key);
                 let tight = tight_intervals(key, geometry.as_ref(), lo, hi, &mut budget)?;
-                if geometry.is_none() {
-                    if intervals_intersect(&tight, &shape.rows) {
+                let Some(geometry) = geometry else {
+                    if intervals_intersect(tight, rows) {
                         return None;
                     }
                     continue;
-                }
-                let geometry = geometry.as_ref().expect("checked");
+                };
                 let mut segments = scratch.take_segment();
                 let stood = segments.capacity();
                 if clip_to_rows(
-                    &tight,
+                    tight,
+                    tight.count(),
                     geometry.tight,
-                    &shape.rows,
+                    &shape,
                     desc_tight,
                     &mut segments,
                     pricing,
@@ -1762,9 +1977,10 @@ fn mixed_judgement(
                         let mut segments = scratch.take_segment();
                         let stood = segments.capacity();
                         if clip_to_rows(
-                            &inject,
+                            inject.into_iter(),
+                            1,
                             origin as u128,
-                            &shape.rows,
+                            &shape,
                             desc_tight,
                             &mut segments,
                             pricing,
@@ -1788,9 +2004,10 @@ fn mixed_judgement(
                             let mut segments = scratch.take_segment();
                             let stood = segments.capacity();
                             if clip_to_rows(
-                                &blocked,
+                                blocked.into_iter(),
+                                1,
                                 0,
-                                &shape.rows,
+                                &shape,
                                 desc_tight,
                                 &mut segments,
                                 pricing,
@@ -1825,9 +2042,10 @@ fn mixed_judgement(
                     let mut segments = scratch.take_segment();
                     let stood = segments.capacity();
                     if clip_to_rows(
-                        &intervals,
+                        intervals,
+                        intervals.count(),
                         tight,
-                        &shape.rows,
+                        &shape,
                         desc_tight,
                         &mut segments,
                         pricing,
@@ -1868,9 +2086,10 @@ fn mixed_judgement(
                 let mut segments = scratch.take_segment();
                 let stood = segments.capacity();
                 if clip_to_rows(
-                    &spans[..span_count],
+                    spans[..span_count].iter().copied(),
+                    span_count,
                     0,
-                    &shape.rows,
+                    &shape,
                     desc_tight,
                     &mut segments,
                     pricing,
@@ -2018,7 +2237,13 @@ fn mixed_judgement(
             pricing.stood(&injection.segments, stood);
         }
     }
-    if !overlay_covers(&shape, surfaces, &work.injected) {
+    if !overlay_covers_scratch(
+        &shape,
+        surfaces,
+        &work.injected,
+        row_cover,
+        row_cover_pricing,
+    ) {
         return None;
     }
     Some((
