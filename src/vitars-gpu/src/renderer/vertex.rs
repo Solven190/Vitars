@@ -279,6 +279,25 @@ impl PackedAttribute {
     }
 }
 
+impl PartialEq for PackedAttribute {
+    fn eq(&self, other: &Self) -> bool {
+        self.location == other.location
+            && self.offset == other.offset
+            && self.format == other.format
+            && self.fill == other.fill
+            && match (self.guest, other.guest) {
+                (Some(held), Some(asked)) => {
+                    held.reg_index == asked.reg_index
+                        && held.offset == asked.offset
+                        && held.gxm_format == asked.gxm_format
+                        && held.components == asked.components
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 /// One draw's packed vertex row: its attributes in linked
 /// order and the row stride.
 #[derive(Clone, Debug)]
@@ -287,22 +306,26 @@ pub struct VertexLayout {
     pub stride: u32,
 }
 
-/// Judge one draw's vertex layout whole, once. `fetchable`
-/// answers whether this device fetches a format from a
-/// vertex buffer; a format it cannot fetch keeps the
-/// repacked lane rather than refusing the scene. A location
-/// past the device's attributes and an unknown guest format
-/// refuse by name, in linked order, and the attribute count
-/// refuses past its limit. The row's stride and offsets
-/// judge with the geometry, after the guest stride, as the
-/// proven plan orders them.
+/// Judge one draw's vertex layout whole, once, walking
+/// the linked attributes as the caller spells them: no
+/// linked list stands copied beside the packed rows the
+/// judgement stands. `fetchable` answers whether this
+/// device fetches a format from a vertex buffer; a format
+/// it cannot fetch keeps the repacked lane rather than
+/// refusing the scene. A location past the device's
+/// attributes and an unknown guest format refuse by name,
+/// in linked order, and the attribute count refuses past
+/// its limit. The row's stride and offsets judge with the
+/// geometry, after the guest stride, as the proven plan
+/// orders them.
 pub fn judge_layout(
-    linked: &[LinkedAttribute],
+    linked: impl ExactSizeIterator<Item = LinkedAttribute>,
     guest: &[GxpAttr],
     limits: VertexLimits,
     mut fetchable: impl FnMut(FetchFormat) -> bool,
 ) -> Result<VertexLayout, Refusal> {
-    let mut attributes = Vec::with_capacity(linked.len());
+    let count = linked.len();
+    let mut attributes = Vec::with_capacity(count);
     let mut offset = 0u32;
     for attr in linked {
         if attr.location >= limits.max_attributes {
@@ -325,7 +348,7 @@ pub fn judge_layout(
                 u64::from(bound.gxm_format),
             ));
         }
-        let format = spell(attr, bound, &mut fetchable);
+        let format = spell(&attr, bound, &mut fetchable);
         attributes.push(PackedAttribute {
             location: attr.location,
             offset,
@@ -335,8 +358,8 @@ pub fn judge_layout(
         });
         offset += format.bytes().next_multiple_of(4);
     }
-    if linked.len() as u64 > u64::from(limits.max_attributes) {
-        return Err(refuse(IneligibleReason::ResourceLimit, linked.len() as u64));
+    if count as u64 > u64::from(limits.max_attributes) {
+        return Err(refuse(IneligibleReason::ResourceLimit, count as u64));
     }
     let stride = if attributes.is_empty() {
         // The zero vec4 row a clamped index fetches where
@@ -888,24 +911,29 @@ mod tests {
 
     #[test]
     fn refusals_name_their_family_and_detail() {
-        let at_limit = judge_layout(&[linked(16, 0)], &[], limits(), |_| true);
+        let at_limit = judge_layout([linked(16, 0)].into_iter(), &[], limits(), |_| true);
         assert_eq!(
             at_limit.expect_err("location past the device"),
             refuse(IneligibleReason::Attribute, 16)
         );
-        let unknown = judge_layout(&[linked(0, 0)], &[guest(0, 0, 11, 4)], limits(), |_| true);
+        let unknown = judge_layout(
+            [linked(0, 0)].into_iter(),
+            &[guest(0, 0, 11, 4)],
+            limits(),
+            |_| true,
+        );
         assert_eq!(
             unknown.expect_err("unknown guest format"),
             refuse(IneligibleReason::Attribute, 11)
         );
         let many: Vec<_> = (0..17).map(|i| linked(i % 16, i)).collect();
         assert_eq!(
-            judge_layout(&many, &[], limits(), |_| true)
+            judge_layout(many.iter().copied(), &[], limits(), |_| true)
                 .expect_err("count past the device")
                 .reason,
             IneligibleReason::ResourceLimit
         );
-        let layout = judge_layout(&[], &[], limits(), |_| true).expect("zero row");
+        let layout = judge_layout([].into_iter(), &[], limits(), |_| true).expect("zero row");
         assert_eq!(layout.stride, 16);
         assert_eq!(
             judge_geometry(&layout, 0, 64, limits()).expect_err("zero guest stride"),

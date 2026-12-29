@@ -386,7 +386,15 @@ impl GuestPipelineKey {
             fragment_samplers: draw.fragment_textures.len(),
             vertex_samplers: draw.vertex_textures.len(),
             stride: draw.stride,
-            attributes: draw.attributes.clone(),
+            attributes: draw
+                .attributes
+                .iter()
+                .map(|attr| GuestAttributePlan {
+                    location: attr.location,
+                    offset: attr.offset,
+                    format: attr.format,
+                })
+                .collect(),
             cull_word: draw.state.cull.word(),
             clamp_enable: draw.state.depth.clamp_enable,
             blend_enable: blend.is_some_and(|blend| blend.enable),

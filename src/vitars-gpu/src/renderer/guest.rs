@@ -221,10 +221,10 @@ use super::msaa::{
 };
 use super::pipeline::topology;
 use super::recorder::{
-    GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
-    GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop, GuestTexturePlan,
-    GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS, Recorder,
-    RecorderError, byte_segments_cover, crops_cover,
+    GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
+    GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop,
+    GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS,
+    Recorder, RecorderError, byte_segments_cover, crops_cover,
 };
 use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, PlaneWriter, SampleDescriptor,
@@ -252,8 +252,8 @@ use super::texture::{
 use super::transform::{GuestGeometry, Orientation, SceneTransform, judge as judge_transform};
 use super::uniforms::{SaStage, UniformLimits, UniformRing, judge_sa, sa_range};
 use super::vertex::{
-    FetchFormat, GeometryRing, IndexWidth, LinkedAttribute, clamp_into, judge_geometry,
-    judge_indices, judge_layout, pack_into, surplus_fill,
+    FetchFormat, GeometryRing, IndexWidth, LinkedAttribute, PackedAttribute, clamp_into,
+    judge_geometry, judge_indices, judge_layout, pack_into, surplus_fill,
 };
 use super::{RendererChoice, select_renderer};
 use crate::vulkan::refusal::{
@@ -585,7 +585,7 @@ struct GeometryFront {
     primitive: u32,
     index_count: u32,
     index_u32: bool,
-    plan_attributes: Vec<GuestAttributePlan>,
+    plan_attributes: Vec<PackedAttribute>,
     stride: u32,
     packed_bytes: usize,
     upload_bytes: usize,
@@ -1591,6 +1591,14 @@ pub struct GuestRecorder {
     /// gate meets, never with the draws over them.
     window_answers: u64,
     window_shared: u64,
+    /// Linked-attribute allocations planning stands per
+    /// draw and the bytes they hold whole: one allocation
+    /// a draw is the shape, the layout judgement's packed
+    /// rows standing into the draw plan as they stand,
+    /// never a linked list and a plan list copied beside
+    /// them.
+    linked_attribute_allocs: u64,
+    linked_attribute_bytes: u64,
     /// Whether the device fetches each attribute format
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
@@ -1722,6 +1730,8 @@ impl GuestRecorder {
             dest_shared: 0,
             window_answers: 0,
             window_shared: 0,
+            linked_attribute_allocs: 0,
+            linked_attribute_bytes: 0,
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
@@ -1890,6 +1900,7 @@ impl GuestRecorder {
              geometry_allocs={} geometry_bytes={} \
              link_judgements={} link_shared={} dest_answers={} dest_shared={} \
              window_answers={} window_shared={} \
+             linked_attribute_allocs={} linked_attribute_bytes={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
@@ -1966,6 +1977,8 @@ impl GuestRecorder {
             self.dest_shared,
             self.window_answers,
             self.window_shared,
+            self.linked_attribute_allocs,
+            self.linked_attribute_bytes,
             self.modules.len(),
             self.modules.hits(),
             self.modules.identity_hits(),
@@ -5894,7 +5907,7 @@ impl GuestRecorder {
         gxp: &vitars_platform::gpu::GxpRecompile,
     ) -> Result<
         (
-            Vec<GuestAttributePlan>,
+            Vec<PackedAttribute>,
             u32,
             std::sync::Arc<[u8]>,
             usize,
@@ -5943,30 +5956,45 @@ impl GuestRecorder {
             return Ok((plan_attributes, stride, geometry, vertex_bytes, whole_count, width));
         }
         self.geometry_front_misses += 1;
-        let linked_attrs: Vec<LinkedAttribute> = linked
-            .vertex_bindings
-            .attributes
-            .iter()
-            .map(|attr| LinkedAttribute {
-                location: attr.location,
-                base_lane: attr.base_lane,
-                fill: std::array::from_fn(|c| surplus_fill(c, attr.surplus_fill[c].value())),
-                observed: std::array::from_fn(|c| attr.surplus_fill[c].observed()),
-                int_fetch: attr.int_fetch,
-                guest_components: attr.guest_components,
-            })
-            .collect();
+        // The layout judgement walks the linked
+        // program's attributes as they stand, so its
+        // packed rows are the one linked-attribute
+        // allocation a distinct draw plans, standing
+        // into the draw plan whole below.
+        if !linked.vertex_bindings.attributes.is_empty() {
+            self.linked_attribute_allocs += 1;
+            self.linked_attribute_bytes += (linked.vertex_bindings.attributes.len()
+                * std::mem::size_of::<PackedAttribute>()) as u64;
+        }
         let limits = self.recorder.vertex_limits();
         let fetchable = &mut self.fetchable;
         let recorder = &self.recorder;
-        let layout = judge_layout(&linked_attrs, &gxp.attributes, limits, |format| {
+        let layout = judge_layout(
+            linked
+                .vertex_bindings
+                .attributes
+                .iter()
+                .map(|attr| LinkedAttribute {
+                    location: attr.location,
+                    base_lane: attr.base_lane,
+                    fill: std::array::from_fn(|c| {
+                        surplus_fill(c, attr.surplus_fill[c].value())
+                    }),
+                    observed: std::array::from_fn(|c| attr.surplus_fill[c].observed()),
+                    int_fetch: attr.int_fetch,
+                    guest_components: attr.guest_components,
+                }),
+            &gxp.attributes,
+            limits,
+            |format| {
             if let Some((_, answer)) = fetchable.iter().find(|(held, _)| *held == format) {
                 return *answer;
             }
             let answer = recorder.vertex_fetchable(format);
-            fetchable.push((format, answer));
-            answer
-        })
+                fetchable.push((format, answer));
+                answer
+            },
+        )
         .map_err(|refusal| GuestError::Refused {
             reason: refusal.reason,
             detail: format!("vertex detail {}", refusal.detail),
@@ -6026,15 +6054,7 @@ impl GuestRecorder {
         );
         self.geometry_allocs += 1;
         self.geometry_bytes += geometry_block.len() as u64;
-        let plan_attributes: Vec<GuestAttributePlan> = layout
-            .attributes
-            .iter()
-            .map(|attr| GuestAttributePlan {
-                location: attr.location,
-                offset: attr.offset,
-                format: attr.format,
-            })
-            .collect();
+        let plan_attributes = layout.attributes;
         let geometry_block: std::sync::Arc<[u8]> = geometry_block.into();
         self.geometry_front = Some(GeometryFront {
             linked: linked.clone(),

@@ -885,3 +885,46 @@ fn scale_gate_shares_one_window_answer_across_draws() {
         "the later pass shares whole: {summary}"
     );
 }
+
+/// One distinct draw plans its linked attributes in one
+/// allocation whole: the layout judgement walks the
+/// linked program's attributes as they stand and its
+/// packed rows stand into the draw plan as they stand,
+/// so no linked list and no plan list copy them beside
+/// the layout. Pixels stand exact against the proven
+/// chain either way.
+#[test]
+fn one_draw_plans_one_linked_attribute_allocation() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let sample = eligible(textured_draw(2, 0.0, 1.0));
+    let shape = scene((0..64).map(|_| sample.clone()).collect());
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain");
+    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "linked_attribute_allocs="),
+        1,
+        "one linked attribute allocation a distinct draw: {summary}"
+    );
+    // Two linked attributes, position and colour, in
+    // the one packed-row allocation whole; identical
+    // draws replay the front geometry beside it.
+    assert_eq!(
+        count(&summary, "linked_attribute_bytes="),
+        2 * std::mem::size_of::<PackedAttribute>() as u64,
+        "linked attribute bytes in one allocation: {summary}"
+    );
+}

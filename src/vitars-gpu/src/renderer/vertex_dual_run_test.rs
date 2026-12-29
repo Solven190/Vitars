@@ -153,7 +153,7 @@ fn assert_same_pack(
     guest_stride: usize,
     fetchable: impl Fn(vk::Format) -> bool + Copy,
 ) -> VertexLayout {
-    let layout = judge_layout(linked, guest, limits(), |format| {
+    let layout = judge_layout(linked.iter().copied(), guest, limits(), |format| {
         fetchable(vk_format(format))
     })
     .unwrap_or_else(|refusal| panic!("{name} refused: {refusal:?}"));
@@ -1157,7 +1157,9 @@ fn bench_vertex_against_the_proven_pack() {
         .collect();
     let rounds = 20;
     for (name, fetchable) in [("repacked", false), ("native", true)] {
-        let layout = judge_layout(&shape, &bindings, limits(), |_| fetchable).expect("layout");
+        let layout =
+            judge_layout(shape.iter().copied(), &bindings, limits(), |_| fetchable)
+                .expect("layout");
         let mut dst = vec![0u8; 100_000 * layout.stride as usize];
         let started = std::time::Instant::now();
         for _ in 0..rounds {

@@ -5227,3 +5227,37 @@ and 93; Clippy vitars-gpu --all-targets clean with
 -D warnings. No new file, none deleted; the old tree
 and wgpu deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2 blocked.
+
+One draw plans its linked attributes in one allocation
+whole. Planning copied them three times over before
+recording read them: the linked program's attributes
+collected into a linked list, the layout judgement's
+packed rows beside it, and a plan list copied from
+those rows into the draw plan, each list priced a draw
+however many draws shared the one linked program. The
+layout judgement now walks the linked attributes as
+the caller spells them, no linked list standing beside
+its packed rows, and that one allocation stands into
+the draw plan whole, its guest binding and fill
+already packed into the geometry beside it and
+recording reading the location, offset and format
+alone, as the reference shape walks the program's
+attributes directly. The refusal sites and their order
+stand as they stood: a location past the device and an
+unknown guest format refuse in linked order, the count
+past its limit after them, and a draw declaring no
+attribute allocates nothing. The pipeline key spells
+its own attribute list at record as it cloned one
+before, and the guest-attribute spelling the link
+options carry stands beside this slice, owed its own.
+The summary counts linked_attribute_allocs and
+linked_attribute_bytes. Fail-before: one scene of 64
+textured draws stood at 192 linked-attribute
+allocations and 11,264 bytes. After: 64 and 6,144,
+pixels exact against the proven chain on lavapipe
+throughout. Full vitars-gpu suite 925 passed, 93
+ignored, baseline 924 and 93; Clippy vitars-gpu
+--all-targets clean with -D warnings. No new file,
+none deleted; the old tree and wgpu deletion stay
+gated on phone proof, Dynarmic untouched. Swap gate
+0 pass, 8 partial, 2 blocked.

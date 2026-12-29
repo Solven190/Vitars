@@ -41,7 +41,7 @@ use super::super::texture::{
     Copy, DepthSpelling, RetainedSpelling, SamplerState, UploadFormat, depth_spelling,
     retained_spelling,
 };
-use super::super::vertex::{FetchFormat, FetchKind, IndexWidth};
+use super::super::vertex::{FetchFormat, FetchKind, IndexWidth, PackedAttribute};
 use super::guest_surface::{GuestImage, ImageShape};
 use super::{PlanRefusal, Recorder, RecorderError, colour_format};
 
@@ -508,8 +508,12 @@ pub struct GuestDrawPlan {
     /// One packed-row attribute a linked location: where
     /// it lands and how the vertex stage fetches it, the
     /// guest's own format where the device fetches it
-    /// whole and the repacked lane where it cannot.
-    pub attributes: Vec<GuestAttributePlan>,
+    /// whole and the repacked lane where it cannot. The
+    /// layout judgement's allocation stands here whole,
+    /// its guest binding and fill already packed into the
+    /// geometry beside it; recording reads the location,
+    /// offset and format alone.
+    pub attributes: Vec<PackedAttribute>,
     pub stride: u32,
     /// The one geometry block whole, shared where
     /// consecutive draws name one geometry allocation:
