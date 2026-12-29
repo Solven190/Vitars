@@ -457,8 +457,12 @@ pub struct GuestDrawPlan {
     /// The clamped indices widened whole, shared with
     /// the packed rows they assemble.
     pub indices: Arc<[u32]>,
-    pub vert_sa: Vec<u8>,
-    pub frag_sa: Vec<u8>,
+    /// The padded SA banks whole, shared where
+    /// consecutive draws name one uniform body
+    /// allocation: the front entry pads them once and
+    /// every replaying draw binds the same banks.
+    pub vert_sa: Arc<[u8]>,
+    pub frag_sa: Arc<[u8]>,
     /// The guest-memory window block each stage binds
     /// beside its SA bank, packed whole by the window
     /// judgement; `None` where the program declares none.

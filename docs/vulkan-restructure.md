@@ -4795,3 +4795,61 @@ pin and Boost setup. Organisation: no new file, no
 file deleted; the old tree and wgpu deletion stay
 gated on phone proof, Dynarmic untouched. Swap
 gate: 0 pass, 8 partial, 2 blocked.
+
+A fresh split of the families the staging slice left
+standing, probed whole first with section timers on
+the same two workloads, lavapipe only, host load
+high and timings spread wide, ranked the uniforms
+and textures together first on the steady shape and
+the uniforms first on the heavy. On the four passes
+of 64 textured draws (21 chains) the uniforms stood
+10.2-13.7 ms whole (banks 2.7-3.3, clip block and
+placements 6.0-10.1), beside textures 10.5-12.7
+(lookup 5.5, the miss and hit branch 2.1-4.2 with
+its 84 scene misses) and the link 7.2-7.5
+(preparation 3.4, call 3.8-4.0); on the heavier
+960x544 six-pass chain the uniforms added about
+10 ms over its eleven chains beside the link's 5.4
+and the textures' 2.5. Every steady draw allocated
+and copied both SA banks whole and spelled its
+clip lanes whole, though the capture hands
+consecutive draws of one body the same SA and
+bound-texture allocations.
+
+One front entry now stands in front of the uniform
+judgement: the last uniform body padded and spelled
+whole, its SA and bound-texture source allocations
+held strong so no address can be reused by another
+body while the entry stands, beside the declared
+lane counts and the clip words whole. A draw naming
+those allocations under the same counts and words
+replays the padded banks, now shared whole in the
+draw plan, and the spelled clip block; anything
+else pads and spells fresh whole and stands at the
+front in its turn. The uniform ring still places
+every draw, replayed or not, in the same order, so
+its refusal stands per draw, and the window blocks
+beside the banks judge and place their own whole
+either way. The summary counts uniform_front_hits
+and uniform_front_misses beside geometry_front_hits.
+Fail-before: no count stood and every one of the
+bench's 5376 draws padded its banks whole. After:
+uniform_front_hits=5375 of 5376 draws over the
+steady bench's 21 chains and 4158 of 4224 over the
+heavy bench's eleven, a fresh SA allocation
+alternating with the first padding whole each time,
+pixels exact against the proven chain on lavapipe.
+Bench, lavapipe only, host load high and timings
+spread wide: the counts are the proof, the steady
+record spreading 250.5-1014.7 ms over 21 chains
+after against 492.4 before in neighbouring load
+windows, the proven chain 4.2-16.2 ms a chain
+across those same windows; the phone decides the
+felt gain. Full vitars-gpu suite 923 passed, 93
+ignored, baseline 922 and 93 at the staging slice;
+Clippy vitars-gpu --all-targets clean with
+-D warnings, workspace Clippy blocked locally by the
+Dynarmic pin and Boost setup. Organisation: no new
+file, no file deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate: 0 pass, 8 partial, 2 blocked.

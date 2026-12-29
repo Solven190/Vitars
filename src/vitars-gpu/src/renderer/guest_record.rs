@@ -5275,8 +5275,8 @@ impl Recorder {
     ) -> Result<GuestObjects, RecorderError> {
         let mut buffers = Vec::new();
         for (set, bytes, placed) in [
-            (sets[0], draw.vert_sa.as_slice(), placement.vert_sa),
-            (sets[1], draw.frag_sa.as_slice(), placement.frag_sa),
+            (sets[0], &draw.vert_sa[..], placement.vert_sa),
+            (sets[1], &draw.frag_sa[..], placement.frag_sa),
             (sets[3], draw.clip_block.as_slice(), Some(placement.clip)),
         ] {
             let Some((buffer, offset)) = placed else {

@@ -586,6 +586,36 @@ struct GeometryFront {
     clamped: std::sync::Arc<[u32]>,
 }
 
+/// The last uniform body judged whole, standing at
+/// the front of the uniform judgement: a draw naming
+/// the same SA bank and bound-texture allocations by
+/// shared allocation, under the same declared lane
+/// counts and the same clip words whole, replays the
+/// padded banks and the spelled clip block instead of
+/// allocating and copying both banks and spelling its
+/// clip lanes again. The source allocations stand
+/// held strong, so no address can be reused by
+/// another body while the entry stands, and the
+/// uniform limits the banks judged against stand
+/// fixed in the planner whole. Anything else pads
+/// and spells fresh whole and stands at the front in
+/// its turn; the uniform ring still places every
+/// draw, replayed or not, so its refusal stands per
+/// draw, and the window blocks beside the banks
+/// judge and place their own whole either way.
+struct UniformFront {
+    vert_source: std::sync::Arc<[u8]>,
+    frag_source: std::sync::Arc<[u8]>,
+    textures: std::sync::Arc<[vitars_platform::gpu::GxpTex]>,
+    vert_lanes: u32,
+    frag_lanes: u32,
+    clip_words: [u32; 6],
+    window: Option<[u32; 2]>,
+    vert_sa: std::sync::Arc<[u8]>,
+    frag_sa: std::sync::Arc<[u8]>,
+    clip_block: [u8; 112],
+}
+
 fn unsupported(what: &'static str) -> GuestError {
     GuestError::Unsupported(what)
 }
@@ -1421,6 +1451,11 @@ pub struct GuestRecorder {
     geometry_front: Option<GeometryFront>,
     geometry_front_hits: u64,
     geometry_front_misses: u64,
+    /// The last uniform body, replayed whole where
+    /// the next draw names its allocations again.
+    uniform_front: Option<UniformFront>,
+    uniform_front_hits: u64,
+    uniform_front_misses: u64,
     /// Test seam: deny the in-place spelling whole, as
     /// the opt-out knob does, so the copy split records
     /// at one sample beside the multisampled shapes.
@@ -1514,6 +1549,9 @@ impl GuestRecorder {
             geometry_front: None,
             geometry_front_hits: 0,
             geometry_front_misses: 0,
+            uniform_front: None,
+            uniform_front_hits: 0,
+            uniform_front_misses: 0,
             #[cfg(test)]
             force_dest_copy: false,
             scenes_recorded: 0,
@@ -1670,7 +1708,7 @@ impl GuestRecorder {
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
-             desc_sets_allocated={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} frames_held={} \
+             desc_sets_allocated={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -1757,6 +1795,8 @@ impl GuestRecorder {
             self.tex_plan_misses,
             self.geometry_front_hits,
             self.geometry_front_misses,
+            self.uniform_front_hits,
+            self.uniform_front_misses,
             self.frames.held(),
             colour_held,
             depth_held,
@@ -6109,23 +6149,27 @@ impl GuestRecorder {
 
         // Uniforms: SA banks judged and placed, padded to
         // the declared range; the clip block beside them.
+        // A draw naming the front body's allocations
+        // whole replays its padded banks and spelled
+        // clip block; the ring places every draw either
+        // way, in the same order, so its refusal stands
+        // per draw and no replay binds past the cap.
         let uniform_limits = UniformLimits {
             max_uniform_range: 65536,
             min_uniform_align: 256,
             min_storage_align: 256,
         };
-        let bank = |stage: SaStage,
-                    lanes: u32,
-                    bytes: &[u8],
-                    uniforms: &mut UniformRing|
-         -> Result<Vec<u8>, GuestError> {
+        let place_bank = |stage: SaStage,
+                          lanes: u32,
+                          uniforms: &mut UniformRing|
+         -> Result<bool, GuestError> {
             let Some(shape) =
                 judge_sa(stage, lanes, uniform_limits).map_err(|refusal| GuestError::Refused {
                     reason: refusal.reason,
                     detail: format!("uniform detail {}", refusal.detail),
                 })?
             else {
-                return Ok(Vec::new());
+                return Ok(false);
             };
             uniforms
                 .place(shape.range, uniform_limits.uniform_align())
@@ -6133,23 +6177,31 @@ impl GuestRecorder {
                     reason: refusal.reason,
                     detail: format!("uniform ring detail {}", refusal.detail),
                 })?;
-            let mut padded = vec![0u8; sa_range(lanes) as usize];
-            let take = bytes.len().min(padded.len());
-            padded[..take].copy_from_slice(&bytes[..take]);
-            Ok(padded)
+            Ok(true)
         };
-        let vert_sa = bank(
-            SaStage::Vertex,
-            linked.vertex_bindings.sa_lane_count,
-            &gxp.vert_sa,
-            &mut self.uniforms,
-        )?;
-        let frag_sa = bank(
-            SaStage::Fragment,
-            linked.fragment_bindings.sa_lane_count,
-            &gxp.frag_sa,
-            &mut self.uniforms,
-        )?;
+        let vert_lanes = linked.vertex_bindings.sa_lane_count;
+        let frag_lanes = linked.fragment_bindings.sa_lane_count;
+        let clip_words = [
+            clip.w_sign.to_bits(),
+            fit.a.to_bits(),
+            fit.c.to_bits(),
+            clip.depth_scale.to_bits(),
+            clip.depth_offset.to_bits(),
+            clip.y_sense.to_bits(),
+        ];
+        let clip_window = clip.window.map(|window| [window[0].to_bits(), window[1].to_bits()]);
+        let front = self.uniform_front.as_ref().and_then(|front| {
+            (std::sync::Arc::ptr_eq(&front.vert_source, &gxp.vert_sa)
+                && std::sync::Arc::ptr_eq(&front.frag_source, &gxp.frag_sa)
+                && std::sync::Arc::ptr_eq(&front.textures, &gxp.textures)
+                && front.vert_lanes == vert_lanes
+                && front.frag_lanes == frag_lanes
+                && front.clip_words == clip_words
+                && front.window == clip_window)
+                .then(|| (front.vert_sa.clone(), front.frag_sa.clone(), front.clip_block))
+        });
+        let vert_placed = place_bank(SaStage::Vertex, vert_lanes, &mut self.uniforms)?;
+        let frag_placed = place_bank(SaStage::Fragment, frag_lanes, &mut self.uniforms)?;
         for block in [&vert_window, &frag_window].into_iter().flatten() {
             self.uniforms
                 .place(block.bytes.len() as u64, uniform_limits.uniform_align())
@@ -6164,54 +6216,87 @@ impl GuestRecorder {
                 reason: refusal.reason,
                 detail: format!("clip block detail {}", refusal.detail),
             })?;
-
-        // The clip block the fixup reads: range with the
-        // measured sign word, fit with the depth encoding
-        // and mapping, vp with the y sense and window
-        // factors, and the samplers' LOD biases.
-        let mut lanes: [f32; 28] = [
-            0.0,
-            1.0,
-            clip.w_sign,
-            3.0,
-            fit.a,
-            fit.c,
-            clip.depth_scale,
-            clip.depth_offset,
-            clip.y_sense,
-            if clip.window.is_some() { 1.0 } else { 0.0 },
-            clip.window.map_or(0.0, |window| window[0]),
-            clip.window.map_or(0.0, |window| window[1]),
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-        ];
-        // Each bound fragment unit's bias in its own lane,
-        // every binding spelling it in order so a unit
-        // bound twice stands at its last bias, as the
-        // proven block spells it.
-        for bound in gxp.textures.iter() {
-            if bound.unit < 16 {
-                lanes[12 + bound.unit as usize] = bound.lod_bias;
+        let (vert_sa, frag_sa, clip_block) = match front {
+            Some(body) => {
+                self.uniform_front_hits += 1;
+                body
             }
-        }
-        let mut clip_block = [0u8; 112];
-        for (at, lane) in lanes.iter().enumerate() {
-            clip_block[at * 4..at * 4 + 4].copy_from_slice(&lane.to_le_bytes());
-        }
+            None => {
+                self.uniform_front_misses += 1;
+                let pad = |placed: bool, lanes: u32, bytes: &[u8]| -> std::sync::Arc<[u8]> {
+                    if !placed {
+                        return std::sync::Arc::from([]);
+                    }
+                    let mut padded = vec![0u8; sa_range(lanes) as usize];
+                    let take = bytes.len().min(padded.len());
+                    padded[..take].copy_from_slice(&bytes[..take]);
+                    padded.into()
+                };
+                let vert_sa = pad(vert_placed, vert_lanes, &gxp.vert_sa);
+                let frag_sa = pad(frag_placed, frag_lanes, &gxp.frag_sa);
+
+                // The clip block the fixup reads: range with the
+                // measured sign word, fit with the depth encoding
+                // and mapping, vp with the y sense and window
+                // factors, and the samplers' LOD biases.
+                let mut lanes: [f32; 28] = [
+                    0.0,
+                    1.0,
+                    clip.w_sign,
+                    3.0,
+                    fit.a,
+                    fit.c,
+                    clip.depth_scale,
+                    clip.depth_offset,
+                    clip.y_sense,
+                    if clip.window.is_some() { 1.0 } else { 0.0 },
+                    clip.window.map_or(0.0, |window| window[0]),
+                    clip.window.map_or(0.0, |window| window[1]),
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ];
+                // Each bound fragment unit's bias in its own lane,
+                // every binding spelling it in order so a unit
+                // bound twice stands at its last bias, as the
+                // proven block spells it.
+                for bound in gxp.textures.iter() {
+                    if bound.unit < 16 {
+                        lanes[12 + bound.unit as usize] = bound.lod_bias;
+                    }
+                }
+                let mut clip_block = [0u8; 112];
+                for (at, lane) in lanes.iter().enumerate() {
+                    clip_block[at * 4..at * 4 + 4].copy_from_slice(&lane.to_le_bytes());
+                }
+                self.uniform_front = Some(UniformFront {
+                    vert_source: gxp.vert_sa.clone(),
+                    frag_source: gxp.frag_sa.clone(),
+                    textures: gxp.textures.clone(),
+                    vert_lanes,
+                    frag_lanes,
+                    clip_words,
+                    window: clip_window,
+                    vert_sa: vert_sa.clone(),
+                    frag_sa: frag_sa.clone(),
+                    clip_block,
+                });
+                (vert_sa, frag_sa, clip_block)
+            }
+        };
 
         Ok(GuestDrawPlan {
             words,
