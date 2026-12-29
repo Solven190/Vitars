@@ -535,13 +535,22 @@ impl TexturePlanKey {
 /// handles the key alone cannot prove: where a
 /// decode carries no identity, only the same decode
 /// allocation names the same texels, as the resident
-/// cache proves its own hits.
+/// cache proves its own hits. A resident plan whose
+/// first binding this scene staged its texels stands
+/// stripped beside `pending`: planning runs whole
+/// before that first draw records its upload into the
+/// resident cache, so no entry proves a hit yet, and
+/// every later binding replays the stripped plan as
+/// the planned hit the first upload will answer at
+/// record, in draw order, instead of staging the
+/// texels again a draw.
 struct TexturePlanMemo {
     mix: u64,
     key: TexturePlanKey,
     source: vitars_platform::gpu::Texels,
     mips_source: Option<vitars_platform::gpu::Texels>,
     plan: GuestTexturePlan,
+    pending: bool,
 }
 
 /// The last geometry judged and packed whole, standing
@@ -3928,9 +3937,11 @@ impl GuestRecorder {
     /// judgement, staging placed in the ring the slot
     /// rewinds. Beside the plan, whether a later draw
     /// this scene may replay it whole: only where it
-    /// stages no texels and names no window of the
-    /// scene's own target, whose written rectangles
-    /// the draws between would move.
+    /// stages no texels, or stages a resident upload
+    /// the first binding answers for every later one,
+    /// and names no window of the scene's own target,
+    /// whose written rectangles the draws between
+    /// would move.
     fn plan_texture(
         &mut self,
         bound: &vitars_platform::gpu::GxpTex,
@@ -4131,7 +4142,9 @@ impl GuestRecorder {
         // for a later draw this scene whole, beside
         // every return it takes.
         let judged = |plan: GuestTexturePlan| {
-            let replayable = !own_overlap && plan.texels.is_empty() && !plan.self_live;
+            let replayable = !own_overlap
+                && !plan.self_live
+                && (plan.texels.is_empty() || plan.resident.is_some());
             (plan, replayable)
         };
         // A cube uploads whole: six captured faces, one
@@ -5354,12 +5367,17 @@ impl GuestRecorder {
                     // the ranges, store, knobs and device
                     // it judged against stand fixed across
                     // the scene's draws, and only a plan
-                    // staging no texels and naming no own
-                    // window stands in the memo, so the
-                    // written rectangles growing beside it
-                    // cannot move its answer. A resident
-                    // plan re-proves its hit, keeping the
-                    // cache's recency and epoch exact; an
+                    // staging no texels, or a resident
+                    // upload stripped of the texels its
+                    // first binding staged, and naming no
+                    // own window stands in the memo, so
+                    // the written rectangles growing beside
+                    // it cannot move its answer. A resident
+                    // hit re-proves itself, keeping the
+                    // cache's recency and epoch exact; a
+                    // pending upload proves nothing yet -
+                    // its first draw records before this
+                    // one and answers it whole - and an
                     // entry that no longer proves judges
                     // fresh whole.
                     let replay = self
@@ -5377,19 +5395,23 @@ impl GuestRecorder {
                                     _ => false,
                                 }
                         })
-                        .map(|memo| memo.plan.clone())
-                        .filter(|plan| match &plan.resident {
-                            Some(identity) => self.recorder.resident_hit(
-                                identity,
-                                plan.width,
-                                plan.height,
-                                plan.format,
-                                plan.levels,
-                                plan.layers,
-                                plan.cube,
-                            ),
-                            None => true,
-                        });
+                        .map(|memo| (memo.plan.clone(), memo.pending))
+                        .filter(|(plan, pending)| {
+                            *pending
+                                || match &plan.resident {
+                                    Some(identity) => self.recorder.resident_hit(
+                                        identity,
+                                        plan.width,
+                                        plan.height,
+                                        plan.format,
+                                        plan.levels,
+                                        plan.layers,
+                                        plan.cube,
+                                    ),
+                                    None => true,
+                                }
+                        })
+                        .map(|(plan, _)| plan);
                     let mut plan = match replay {
                         Some(plan) => {
                             self.tex_plan_hits += 1;
@@ -5404,11 +5426,23 @@ impl GuestRecorder {
                                 in_chain,
                                 self_read,
                             )?;
-                            // Past the cap a scene binding
-                            // ever more distinct textures
-                            // judges each fresh, as it did
-                            // before the memo stood.
-                            if replayable {
+                            // A staged resident upload the
+                            // cache admits stands stripped
+                            // and pending beside its first
+                            // binding; one past the cap
+                            // uploads per scene and stands
+                            // nowhere, as no entry will
+                            // answer a stripped replay.
+                            let pending = !plan.texels.is_empty();
+                            if replayable
+                                && (!pending
+                                    || Recorder::resident_admits(&plan))
+                            {
+                                let mut memo_plan = plan.clone();
+                                if pending {
+                                    memo_plan.texels = Vec::new();
+                                    memo_plan.upload_copies = Vec::new();
+                                }
                                 let memo = TexturePlanMemo {
                                     mix,
                                     key,
@@ -5418,7 +5452,8 @@ impl GuestRecorder {
                                         .guest_mips
                                         .as_ref()
                                         .map(|mips| mips.texels.clone()),
-                                    plan: plan.clone(),
+                                    plan: memo_plan,
+                                    pending,
                                 };
                                 // A stale entry under the
                                 // same key - its resident
@@ -5428,13 +5463,17 @@ impl GuestRecorder {
                                 // more distinct textures
                                 // judges each fresh, as it
                                 // did before the memo stood.
+                                // Stripped plans stand small,
+                                // so the cap holds a scene's
+                                // whole working set of
+                                // distinct textures.
                                 let standing = self
                                     .texture_plans
                                     .iter()
                                     .position(|held| held.mix == mix && held.key == key);
                                 match standing {
                                     Some(at) => self.texture_plans[at] = memo,
-                                    None if self.texture_plans.len() < 64 => {
+                                    None if self.texture_plans.len() < 512 => {
                                         self.texture_plans.push(memo);
                                     }
                                     None => {}

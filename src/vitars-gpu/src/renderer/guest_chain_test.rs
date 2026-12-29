@@ -5973,19 +5973,24 @@ fn a_bound_texture_judges_once_a_scene() {
     let mut guest = GuestRecorder::open().expect("guest opens");
     let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("chain");
     let summary = guest.summary();
-    // The first scene stages the upload whole a draw,
-    // no plan replaying staged texels; each later
-    // scene judges its first draw and replays the
-    // other 63 resident plans whole.
+    // The first scene stages the upload once and
+    // replays its stripped plan for the other 63
+    // draws; each later scene judges its first draw
+    // and replays the other 63 resident plans whole.
     assert_eq!(
         count(&summary, "tex_plan_hits="),
-        189,
+        252,
         "identical draws replay the texture plan: {summary}"
     );
     assert_eq!(
         count(&summary, "tex_plan_misses="),
-        67,
-        "one judgement a scene past the upload scene: {summary}"
+        4,
+        "one judgement a scene: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "tex_staged="),
+        8,
+        "the upload staged once whole: {summary}"
     );
     let mut renderer = GxmSceneRenderer::new(&device);
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
@@ -6008,7 +6013,7 @@ fn a_bound_texture_judges_once_a_scene() {
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "tex_plan_hits="),
-        2,
+        4,
         "each sampler shape replays its own plan: {summary}"
     );
 

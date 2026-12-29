@@ -4748,3 +4748,50 @@ the Dynarmic pin and Boost setup. Organisation: no
 new file, no file deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate: 0 pass, 8 partial, 2 blocked.
+
+One scene stages a resident texture once. The phone
+chain that first drew whole improved, then fell back
+as its finish wait collapsed and tex_staged exploded
+past a gigabyte: planning runs a scene whole before
+any draw records, so the resident entry a first
+binding uploads at record proved nothing to the
+second binding in planning, the texture-plan memo
+held only plans staging no texels, and every draw
+bound to one texture staged its texels whole again
+beside the one upload and the hits recording after
+it. The memo now holds a staged resident plan
+stripped of its texels and copies beside a pending
+mark, where the cache admits its image inside the
+cap whole, and every later binding that scene
+replays it as the planned hit the first draw's
+upload answers at record, in draw order; a plan past
+the cap uploads per scene and stands nowhere, an
+own-target window never replays as before, and the
+memo cap rises to 512 stripped plans so a scene's
+whole working set of distinct textures stands in it.
+A staged plan hitting the pinned copy at record -
+the same identity under a rebuilt identity-less
+decode - leaves the entry adopting that decode as
+proof, so the stripped replays behind it prove by
+identity instead of refusing against the old handle.
+Fail-before: 64 draws sampling one 64x64 texture
+staged 1,048,576 bytes beside one upload and 63
+hits, and the plain-texture bench's warmup chain
+staged 16,777,216. After: the same scene stages
+16,384 once, eighty distinct textures bound twice
+each stage once each, a rebuilt decode stages once
+beside no new upload, and the bench stands at
+262,144 staged bytes over its 21 chains, pixels
+exact against the proven chain on lavapipe; the
+heavy bench stages nothing, its servings standing
+whole. Bench timings under high host load spread
+too wide to price; the staged counts are the proof
+and the phone decides the felt gain. Full
+vitars-gpu suite 922 passed, 93 ignored, baseline
+921 and 93 at the geometry-front slice; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic
+pin and Boost setup. Organisation: no new file, no
+file deleted; the old tree and wgpu deletion stay
+gated on phone proof, Dynarmic untouched. Swap
+gate: 0 pass, 8 partial, 2 blocked.

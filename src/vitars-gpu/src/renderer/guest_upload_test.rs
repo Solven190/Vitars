@@ -648,6 +648,112 @@ fn a_resident_hit_stages_nothing_and_forces_no_decode() {
     let _ = device;
 }
 
+/// One scene stages a resident texture once however
+/// many draws bind it: planning runs whole before the
+/// first draw records its upload into the resident
+/// cache, so a later binding in the same scene stands
+/// on that first upload instead of staging the texels
+/// again a draw. Eighty distinct textures bound twice
+/// each, interleaved past any small memo, stage once
+/// each alike. Pixel-exact against the proven chain.
+#[test]
+fn a_scene_stages_one_resident_texture_once() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let tex = tex_mut(&mut sample);
+        tex.data_addr = 0x400_0000;
+        tex.width = 64;
+        tex.height = 64;
+        tex.row_bytes = 64 * 4;
+        tex.rgba = Texels::ready(
+            (0..64 * 64)
+                .flat_map(|at| [(at % 251) as u8, (at % 241) as u8, 128, 255])
+                .collect(),
+        );
+    }
+    let chain = vec![scene((0..64).map(|_| sample.clone()).collect())];
+    let ours = guest.execute_chain(&chain, CLEAR, 64).expect("first chain");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "tex_staged="),
+        64 * 64 * 4,
+        "one upload staged once for 64 draws: {summary}"
+    );
+    assert_eq!(count(&summary, "tex_uploads="), 1, "{summary}");
+    assert_eq!(count(&summary, "tex_hits="), 63, "{summary}");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = match renderer
+        .draw_chain(&device, &chain, CLEAR, 64)
+        .expect("proven")
+    {
+        GxmChainOutcome::Drawn(targets) => targets,
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("proven refused: {}", reason.as_str())
+        }
+    };
+    assert_eq!(ours[0].rgba.as_slice(), &*proven[0].rgba, "pixels");
+
+    // Eighty distinct identities, each bound twice with
+    // every first binding before any second: each stages
+    // its own 8x8 texels once, never twice.
+    let distinct: Vec<GxmDraw> = (0..80)
+        .map(|at| {
+            let mut draw = sample.clone();
+            let tex = tex_mut(&mut draw);
+            tex.key = 0x9000 + at;
+            tex.width = 8;
+            tex.height = 8;
+            tex.row_bytes = 8 * 4;
+            tex.rgba = Texels::ready([at as u8, 90, 160, 255].repeat(64));
+            draw
+        })
+        .collect();
+    let draws: Vec<GxmDraw> = distinct.iter().chain(&distinct).cloned().collect();
+    let chain = vec![scene(draws)];
+    guest.execute_chain(&chain, CLEAR, 64).expect("distinct chain");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "tex_staged="),
+        64 * 64 * 4 + 80 * 8 * 8 * 4,
+        "each distinct texture staged once: {summary}"
+    );
+    assert_eq!(count(&summary, "tex_uploads="), 81, "{summary}");
+
+    // The same identity under a rebuilt identity-less
+    // decode: identity proves nothing in planning, the
+    // first binding stages whole and hits the pinned
+    // copy at record, and the entry adopts that decode
+    // so the other 63 bindings stand on it stripped
+    // instead of staging to compare a draw.
+    let mut rebuilt = sample.clone();
+    tex_mut(&mut rebuilt).rgba = Texels::ready(
+        (0..64 * 64)
+            .flat_map(|at| [(at % 251) as u8, (at % 241) as u8, 128, 255])
+            .collect(),
+    );
+    let chain = vec![scene((0..64).map(|_| rebuilt.clone()).collect())];
+    let ours = guest.execute_chain(&chain, CLEAR, 64).expect("rebuilt chain");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "tex_staged="),
+        64 * 64 * 4 + 80 * 8 * 8 * 4 + 64 * 64 * 4,
+        "a rebuilt decode staged once: {summary}"
+    );
+    assert_eq!(count(&summary, "tex_uploads="), 81, "{summary}");
+    assert_eq!(ours[0].rgba.as_slice(), &*proven[0].rgba, "rebuilt pixels");
+}
+
 /// Plain-texture speed shape, run explicitly: one
 /// 256x256 texture sampled by 64 draws a pass at
 /// 960x544, the shape a gameplay pass carries, through

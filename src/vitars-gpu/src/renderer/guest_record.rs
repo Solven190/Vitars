@@ -1895,6 +1895,14 @@ impl Recorder {
             * u64::from(plan.layers.max(1))
     }
 
+    /// Whether one staged resident plan stands admitted
+    /// to the cache at record, its image inside the cap
+    /// whole: a plan past it uploads per scene and no
+    /// later binding may stand on an entry never made.
+    pub(crate) fn resident_admits(plan: &GuestTexturePlan) -> bool {
+        Self::resident_bytes(plan) <= RESIDENT_TEXTURE_CAP_BYTES
+    }
+
     /// Evict least recently used resident textures to
     /// the cap after one insert, sparing this chain's
     /// own set under the ceiling and every pending
@@ -2264,6 +2272,21 @@ impl Recorder {
                 // uploaded from.
                 self.guest_textures[at].addr = identity.addr;
                 self.guest_textures[at].span = identity.span;
+                // A staged plan that hits here proved
+                // its texels whole against the pinned
+                // copy, so the entry adopts its decode
+                // handles as proof: later bindings of
+                // that decode - this scene's stripped
+                // replays first - prove by identity
+                // instead of staging to compare again.
+                if !planned_hit {
+                    self.guest_textures[at].source =
+                        ResidentSource::of(&identity.source, false);
+                    if let Some(mips) = &identity.mips_source {
+                        self.guest_textures[at].mips_source =
+                            Some(ResidentSource::of(mips, true));
+                    }
+                }
                 let view = self.guest_textures[at].view;
                 let sampler = self.guest_sampler(plan.sampler)?;
                 self.guest_texture_hits += 1;
