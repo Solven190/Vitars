@@ -5503,3 +5503,46 @@ file, none deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2
 blocked.
+
+Texture inner lists stand in pooled shells whole.
+A texture's crops and its patch and byte group
+lists reserved exact and died with the texture a
+scene, and its aspect views and their source pairs
+grew from empty at one or two deep beside them,
+each list allocating whole however many scenes
+spelled the same shape, as the reference shape
+holds its aspect views in named fields in its
+cached surface instead of gathering them afresh.
+The crops, views and group lists now take pooled
+shells reserving their exact counts once - the
+crops standing, the needed aspects, the injections
+and byte groups beside them - return empty where
+the finish proved nothing submitted names their
+contents, on the failure paths beside them whole,
+and answer a later texture of the same shape with
+no allocation; the source pairs spell in a
+standing array on the stack, and a texture
+spelling no crop takes no shell. Shells cap
+whole: 512 a list, at capacity 64 crops, two
+views and eight groups, past which a returned
+shell drops. The plan's own crop, injection and
+segment lists beside this slice stay owed their
+own. The summary counts inner_list_allocs,
+inner_list_bytes and inner_list_reused.
+Fail-before: one round of a depth conversion, a
+window over two surfaces, a diagonal byte group
+and a mixed descriptor stood at 8 inner list
+allocations and 576 allocated capacity bytes,
+repeated whole in the next round. After: 4
+allocations and 344 bytes reserved exact, the
+mixed crop and views reusing the window and depth
+shells whole, and the same shapes at fresh
+addresses reusing all six lists with no second
+allocation, pixels exact against the proven chain
+on lavapipe throughout. Full vitars-gpu suite 932
+passed, 93 ignored, baseline 931 and 93; Clippy
+vitars-gpu --all-targets clean with -D warnings.
+No new file, none deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2
+blocked.

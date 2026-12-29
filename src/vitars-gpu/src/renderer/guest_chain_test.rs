@@ -6693,3 +6693,273 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
         "both later groups reuse the scratch whole: {summary}"
     );
 }
+
+/// A texture's inner lists stand in pooled shells
+/// whole: its crops, its aspect views and its patch
+/// and byte group lists reserve exact once and return
+/// empty where the finish proved nothing submitted
+/// names their contents, and the same shapes at fresh
+/// addresses answer from those shells with no second
+/// allocation, instead of every list allocating and
+/// dying with its texture a scene, the aspect views
+/// and their source pairs growing from empty beside
+/// them. The source pairs spell in a standing array
+/// on the stack, as the reference shape holds its
+/// aspect views in named fields instead of gathering
+/// them afresh. Pixels stand exact against the proven
+/// chain either way.
+#[test]
+fn texture_inner_lists_stand_in_pooled_shells_across_scenes() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let sized = |mut shape: RenderScene, width: u32, height: u32| {
+        let target = shape.target.as_mut().expect("target");
+        target.width = width;
+        target.height = height;
+        target.stride_px = width;
+        for draw in &mut shape.draws {
+            let viewport = [
+                width as f32 / 2.0,
+                width as f32 / 2.0,
+                height as f32 / 2.0,
+                -(height as f32) / 2.0,
+                0.5,
+                0.5,
+            ];
+            draw.viewport = viewport;
+            draw.gxp.as_mut().expect("gxp").viewport = viewport;
+        }
+        shape
+    };
+    // One exact retained depth plane sampled whole at
+    // `base`: its aspect views stand over the retained
+    // plane in the conversion.
+    let depth = |base: u32| {
+        let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
+        strip.region_clip = vitars_platform::gpu::RegionClip {
+            mode: vitars_platform::gpu::RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        strip.gxp.as_mut().expect("gxp").stencil = [
+            7 << 25,
+            0,
+            0,
+            2,
+            0xff,
+            0xff,
+            0xff,
+            7 << 25,
+            0,
+            0,
+            2,
+            0xff,
+            0xff,
+            0xff,
+        ];
+        let mut writer = at_addr(scene(vec![strip]), base);
+        writer.depth_addr = base + 0x3000;
+        writer.stencil_addr = base + 0x4000;
+        writer.zls_control = 0x0006_6000 | 0x4;
+        let mut sample = eligible(textured_draw(2, 0.0625, 0.9375));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = base + 0x3000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x15;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(8 * 4));
+        vec![writer, at_addr(scene(vec![sample]), base + 0x7000)]
+    };
+    // A window over two retained surfaces at `base`:
+    // its crops copy the overlay rectangles whole.
+    let window = |base: u32| {
+        let mut lower = at_addr(
+            scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]),
+            base + 0x40,
+        );
+        lower.target.as_mut().expect("target").height = 2;
+        let mut sample = eligible(textured_draw(2, 0.125, 0.875));
+        let gxp = sample.gxp.as_mut().expect("gxp");
+        let mut vertices = gxp.vertices.to_vec();
+        for (corner, v) in [0.125f32, 0.125, 0.875, 0.875].into_iter().enumerate() {
+            let at = corner * 32 + 20;
+            vertices[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        gxp.vertices = vertices.into();
+        let tex = &mut std::sync::Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = base + 0x10;
+        tex.width = 4;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(4 * 4));
+        vec![
+            at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), base),
+            lower,
+            at_addr(scene(vec![sample]), base + 0x4000),
+        ]
+    };
+    // The diagonal sampled overlay past the crop cap
+    // at `base`: its byte group paints the meeting
+    // segments whole.
+    let diagonal = |base: u32| {
+        let mut sample = eligible(textured_draw(2, 0.0, 1.0));
+        let gxp = sample.gxp.as_mut().expect("gxp");
+        let mut vertices = gxp.vertices.to_vec();
+        for (corner, v) in [0.0f32, 0.0, 1.0, 1.0].into_iter().enumerate() {
+            let at = corner * 32 + 20;
+            vertices[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        gxp.vertices = vertices.into();
+        let tex = &mut std::sync::Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = base;
+        tex.width = 40;
+        tex.height = 40;
+        tex.row_bytes = 164;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(40 * 40));
+        vec![
+            sized(
+                at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), base),
+                40,
+                40,
+            ),
+            sized(at_addr(scene(vec![sample]), base + 0x4_0000), 40, 40),
+        ]
+    };
+    // The mixed descriptor at `base`: the colour rows
+    // whole and the stored depth row injected byte
+    // for byte in its last row, its patch group and
+    // aspect views standing over the retained plane.
+    let mixed = |base: u32| {
+        let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
+        strip.region_clip = vitars_platform::gpu::RegionClip {
+            mode: vitars_platform::gpu::RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        strip.gxp.as_mut().expect("gxp").stencil = [
+            7 << 25,
+            0,
+            0,
+            2,
+            0xff,
+            0xff,
+            0xff,
+            7 << 25,
+            0,
+            0,
+            2,
+            0xff,
+            0xff,
+            0xff,
+        ];
+        let mut plane = at_addr(scene(vec![strip]), base - 0x3000);
+        plane.depth_addr = base + 0x80;
+        plane.stencil_addr = base + 0x1000;
+        plane.zls_control = 0x0006_6000 | 0x4;
+        let mut sample = eligible(textured_draw(2, 0.0625, 0.9375));
+        let gxp = sample.gxp.as_mut().expect("gxp");
+        let mut vertices = gxp.vertices.to_vec();
+        for corner in 0..4 {
+            let at = corner * 32 + 20;
+            vertices[at..at + 4].copy_from_slice(&0.9f32.to_le_bytes());
+        }
+        gxp.vertices = vertices.into();
+        let tex = &mut std::sync::Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = base;
+        tex.width = 8;
+        tex.height = 5;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.swizzle = 0;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(8 * 5));
+        vec![
+            at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), base),
+            plane,
+            at_addr(scene(vec![sample]), base + 0x4000),
+        ]
+    };
+    let run = |guest: &mut GuestRecorder, chain: &[RenderScene], cap: u32, what: &str| {
+        let proven = drawn(proven_chain(
+            &mut GxmSceneRenderer::new(&device),
+            &device,
+            chain,
+            clear,
+            cap,
+        ));
+        let ours = guest
+            .execute_chain(chain, clear, cap)
+            .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+    };
+    let round = |guest: &mut GuestRecorder, shift: u32, what: &str| {
+        run(guest, &depth(0x10_0000 + shift), 64, what);
+        run(guest, &window(0x20_0000 + shift), 64, what);
+        run(guest, &diagonal(0x30_0000 + shift), 4096, what);
+        run(guest, &mixed(0x40_0000 + shift), 64, what);
+    };
+
+    round(&mut guest, 0, "inner lists first");
+    let summary = guest.summary();
+    // Six inner lists a round whole: the depth
+    // conversion's views, the window's two crops, the
+    // diagonal's byte group, and the mixed
+    // descriptor's crop, patch group and views. The
+    // mixed crop and views answer from the window
+    // and depth shells standing beside them, so four
+    // lists reserve exact once: the views at two
+    // deep, the crops at two, and one group a patch
+    // and byte list beside them.
+    assert_eq!(
+        count(&summary, "inner_list_allocs="),
+        4,
+        "four exact reserves for six lists: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "inner_list_bytes="),
+        344,
+        "inner list bytes reserved exact: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "inner_list_reused="),
+        2,
+        "the mixed crop and views reuse standing shells: {summary}"
+    );
+
+    // The same shapes at fresh addresses build their
+    // inner lists whole again and answer from the
+    // pooled shells with no second allocation beside
+    // them.
+    round(&mut guest, 0x100_0000, "inner lists again");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "inner_list_allocs="),
+        4,
+        "the shells stand across scenes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "inner_list_bytes="),
+        344,
+        "no second inner list allocation bytes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "inner_list_reused="),
+        8,
+        "all six later lists reuse the shells whole: {summary}"
+    );
+}

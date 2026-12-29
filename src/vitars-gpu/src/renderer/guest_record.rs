@@ -747,7 +747,7 @@ struct GuestTexturePatch {
 /// and aspect it reads, the aspect views this scene
 /// made over it, its byte entries, and the compute
 /// draw writing them into the scratch.
-struct GuestPatchGroup {
+pub(super) struct GuestPatchGroup {
     key: super::super::retained::DepthKey,
     sample_only: bool,
     source: vk::Image,
@@ -777,7 +777,7 @@ struct GuestBytePatch {
 /// One byte group's objects: the retained image it
 /// reads, its segment entries, and the compute draw
 /// painting them into the scratch.
-struct GuestByteGroup {
+pub(super) struct GuestByteGroup {
     key: super::super::retained::ColourKey,
     entries: super::HostBuffer,
     draw: PatchDraw,
@@ -924,6 +924,20 @@ const GUEST_OBJECTS_SHELL_CAPACITY: usize = 2048;
 /// their group, never standing megabytes between
 /// scenes.
 const GUEST_PATCH_ENTRY_SCRATCH_CAP_BYTES: usize = 2 * 1024 * 1024;
+
+/// Texture inner list shells held between passes,
+/// and the capacity a held shell may stand at whole
+/// a list, past which a returned shell drops
+/// instead of standing: a texture's crops at the
+/// crop cap whole, its aspect views at the depth
+/// and stencil aspects beside them, and its patch
+/// and byte groups at the groups a mixed or byte
+/// overlay spells beside those, as the object list
+/// shells beside them cap whole.
+const GUEST_INNER_SHELL_CAP: usize = 512;
+const GUEST_CROP_SHELL_CAPACITY: usize = 64;
+const GUEST_VIEW_SHELL_CAPACITY: usize = 2;
+const GUEST_GROUP_SHELL_CAPACITY: usize = 8;
 
 /// Take one object list shell whole: a returned shell
 /// whose standing capacity answers `needed` with no
@@ -1353,6 +1367,20 @@ impl Recorder {
             self.guest_patch_entry_allocs,
             self.guest_patch_entry_bytes,
             self.guest_patch_entry_reused,
+        )
+    }
+
+    /// Texture inner list counts whole, for the
+    /// summary line: the crops, aspect views and
+    /// patch and byte group lists' allocation
+    /// events, allocated capacity bytes and takes a
+    /// standing capacity answered with no allocation
+    /// beside it.
+    pub(crate) fn guest_inner_list_summary(&self) -> (u64, u64, u64) {
+        (
+            self.guest_inner_list_allocs,
+            self.guest_inner_list_bytes,
+            self.guest_inner_list_reused,
         )
     }
 
@@ -2869,8 +2897,6 @@ impl Recorder {
                     None,
                 )?;
                 let converted = (|| -> Result<GuestDepthConvert, RecorderError> {
-                    let mut views = Vec::new();
-                    let mut sources = Vec::new();
                     let aspects = [
                         (
                             sample.spelling.needs_depth(),
@@ -2883,6 +2909,21 @@ impl Recorder {
                             vk::ImageAspectFlags::STENCIL,
                         ),
                     ];
+                    // The aspect views in a pooled shell
+                    // reserving the needed aspects exact
+                    // once, their source pairs in a standing
+                    // array on the stack beside them, where
+                    // both lists grew from empty a texture.
+                    let mut views = take_shell(
+                        &mut self.guest_view_shells,
+                        aspects.iter().filter(|&&(needed, _, _)| needed).count(),
+                        &mut self.guest_inner_list_allocs,
+                        &mut self.guest_inner_list_bytes,
+                        &mut self.guest_inner_list_reused,
+                    );
+                    let mut sources =
+                        [(0, <vk::ImageView as ash::vk::Handle>::from_raw(0)); 2];
+                    let mut source_count = 0usize;
                     for (needed, binding, aspect) in aspects {
                         if !needed {
                             continue;
@@ -2906,12 +2947,19 @@ impl Recorder {
                         match aspect_view {
                             Ok(aspect_view) => {
                                 views.push(aspect_view);
-                                sources.push((binding, aspect_view));
+                                sources[source_count] = (binding, aspect_view);
+                                source_count += 1;
                             }
                             Err(why) => {
-                                for view in views {
+                                for view in views.drain(..) {
                                     unsafe { self.device.destroy_image_view(view, None) };
                                 }
+                                return_shell(
+                                    &mut self.guest_view_shells,
+                                    views,
+                                    GUEST_INNER_SHELL_CAP,
+                                    GUEST_VIEW_SHELL_CAPACITY,
+                                );
                                 return Err(why.into());
                             }
                         }
@@ -2924,16 +2972,22 @@ impl Recorder {
                             expand: sample.expand,
                             format_word: sample.format_word,
                         },
-                        &sources,
+                        &sources[..source_count],
                         view,
                         plan.width,
                         plan.height,
                     ) {
                         Ok(draw) => draw,
                         Err(why) => {
-                            for view in views {
+                            for view in views.drain(..) {
                                 unsafe { self.device.destroy_image_view(view, None) };
                             }
+                            return_shell(
+                                &mut self.guest_view_shells,
+                                views,
+                                GUEST_INNER_SHELL_CAP,
+                                GUEST_VIEW_SHELL_CAPACITY,
+                            );
                             return Err(why);
                         }
                     };
@@ -3032,24 +3086,66 @@ impl Recorder {
         // crop source resolves before anything is
         // created, so a surface that no longer stands
         // refuses whole.
-        let mut crops = Vec::with_capacity(plan.crops.len());
+        // The crops in a pooled shell reserving their
+        // exact count once, where the list reserved
+        // exact and died with the texture a scene; a
+        // texture spelling no crop takes no shell.
+        let mut crops = if plan.crops.is_empty() {
+            Vec::new()
+        } else {
+            take_shell(
+                &mut self.guest_crop_shells,
+                plan.crops.len(),
+                &mut self.guest_inner_list_allocs,
+                &mut self.guest_inner_list_bytes,
+                &mut self.guest_inner_list_reused,
+            )
+        };
         for crop in &plan.crops {
-            let (image, _, _) = self
-                .guest_sample_source(crop.key)
-                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+            let Some((image, _, _)) = self.guest_sample_source(crop.key) else {
+                return_shell(
+                    &mut self.guest_crop_shells,
+                    crops,
+                    GUEST_INNER_SHELL_CAP,
+                    GUEST_CROP_SHELL_CAPACITY,
+                );
+                return Err(RecorderError::Refused(PlanRefusal::GuestShape));
+            };
             crops.push((image, *crop));
         }
         let staging = if plan.texels.is_empty() {
             None
         } else {
-            let staging = self
-                .take_host_buffer(plan.texels.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let staging = match self
+                .take_host_buffer(plan.texels.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)
+            {
+                Ok(staging) => staging,
+                Err(why) => {
+                    return_shell(
+                        &mut self.guest_crop_shells,
+                        crops,
+                        GUEST_INNER_SHELL_CAP,
+                        GUEST_CROP_SHELL_CAPACITY,
+                    );
+                    return Err(why);
+                }
+            };
             if let Err(why) = self.write_host(staging.memory, &plan.texels) {
                 self.release_host_buffer(staging);
+                return_shell(
+                    &mut self.guest_crop_shells,
+                    crops,
+                    GUEST_INNER_SHELL_CAP,
+                    GUEST_CROP_SHELL_CAPACITY,
+                );
                 return Err(why);
             }
             Some(staging)
         };
+        // The shell stands aside whole where the build
+        // below fails, so its capacity returns to the
+        // pool instead of dying with the failure.
+        let mut crops = Some(crops);
         // Every failure past here destroys what stands:
         // a sampler, image, view, bind, allocation or
         // auxiliary failure leaks neither image nor the
@@ -3230,7 +3326,7 @@ impl Recorder {
             };
             Ok(GuestTextureObjects {
                 owned: Some((image, image_memory, view, None)),
-                crops,
+                crops: crops.take().expect("crops stand"),
                 owned_view: None,
                 convert,
                 depth_convert: None,
@@ -3251,6 +3347,14 @@ impl Recorder {
             Err(why) => {
                 if let Some(staging) = staging {
                     self.release_host_buffer(staging);
+                }
+                if let Some(crops) = crops {
+                    return_shell(
+                        &mut self.guest_crop_shells,
+                        crops,
+                        GUEST_INNER_SHELL_CAP,
+                        GUEST_CROP_SHELL_CAPACITY,
+                    );
                 }
                 Err(why)
             }
@@ -3279,7 +3383,16 @@ impl Recorder {
                 | vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         let built = (|| -> Result<Vec<GuestPatchGroup>, RecorderError> {
-            let mut groups = Vec::with_capacity(plan.injections.len());
+            // The groups in a pooled shell reserving
+            // their exact count once, where the list
+            // reserved exact and died with the patch.
+            let mut groups = take_shell(
+                &mut self.guest_patch_group_shells,
+                plan.injections.len(),
+                &mut self.guest_inner_list_allocs,
+                &mut self.guest_inner_list_bytes,
+                &mut self.guest_inner_list_reused,
+            );
             for injection in &plan.injections {
                 let group = (|| -> Result<GuestPatchGroup, RecorderError> {
                     let (source, _) = self
@@ -3337,8 +3450,21 @@ impl Recorder {
                             vk::ImageAspectFlags::STENCIL,
                         ),
                     ];
-                    let mut views = Vec::new();
-                    let mut sources = Vec::new();
+                    // The aspect views in a pooled shell
+                    // reserving the needed aspects exact
+                    // once, their source pairs in a standing
+                    // array on the stack beside them, where
+                    // both lists grew from empty a texture.
+                    let mut views = take_shell(
+                        &mut self.guest_view_shells,
+                        aspects.iter().filter(|&&(needed, _, _)| needed).count(),
+                        &mut self.guest_inner_list_allocs,
+                        &mut self.guest_inner_list_bytes,
+                        &mut self.guest_inner_list_reused,
+                    );
+                    let mut sources =
+                        [(0, <vk::ImageView as ash::vk::Handle>::from_raw(0)); 2];
+                    let mut source_count = 0usize;
                     for (needed, binding, aspect) in aspects {
                         if !needed {
                             continue;
@@ -3362,12 +3488,19 @@ impl Recorder {
                         match aspect_view {
                             Ok(aspect_view) => {
                                 views.push(aspect_view);
-                                sources.push((binding, aspect_view));
+                                sources[source_count] = (binding, aspect_view);
+                                source_count += 1;
                             }
                             Err(why) => {
-                                for view in views {
+                                for view in views.drain(..) {
                                     unsafe { self.device.destroy_image_view(view, None) };
                                 }
+                                return_shell(
+                                    &mut self.guest_view_shells,
+                                    views,
+                                    GUEST_INNER_SHELL_CAP,
+                                    GUEST_VIEW_SHELL_CAPACITY,
+                                );
                                 self.release_host_buffer(entries);
                                 return Err(why.into());
                             }
@@ -3383,13 +3516,19 @@ impl Recorder {
                         scratch_bytes,
                         entries.buffer,
                         entry_count,
-                        &sources,
+                        &sources[..source_count],
                     ) {
                         Ok(draw) => draw,
                         Err(why) => {
-                            for view in views {
+                            for view in views.drain(..) {
                                 unsafe { self.device.destroy_image_view(view, None) };
                             }
+                            return_shell(
+                                &mut self.guest_view_shells,
+                                views,
+                                GUEST_INNER_SHELL_CAP,
+                                GUEST_VIEW_SHELL_CAPACITY,
+                            );
                             self.release_host_buffer(entries);
                             return Err(why);
                         }
@@ -3407,9 +3546,15 @@ impl Recorder {
                 match group {
                     Ok(group) => groups.push(group),
                     Err(why) => {
-                        for group in groups {
+                        for group in groups.drain(..) {
                             self.destroy_patch_group(group);
                         }
+                        return_shell(
+                            &mut self.guest_patch_group_shells,
+                            groups,
+                            GUEST_INNER_SHELL_CAP,
+                            GUEST_GROUP_SHELL_CAPACITY,
+                        );
                         return Err(why);
                     }
                 }
@@ -3425,19 +3570,31 @@ impl Recorder {
         }
     }
 
-    fn destroy_patch_group(&mut self, group: GuestPatchGroup) {
+    fn destroy_patch_group(&mut self, mut group: GuestPatchGroup) {
         unsafe {
-            for view in group.views {
+            for view in group.views.drain(..) {
                 self.device.destroy_image_view(view, None);
             }
         }
+        return_shell(
+            &mut self.guest_view_shells,
+            group.views,
+            GUEST_INNER_SHELL_CAP,
+            GUEST_VIEW_SHELL_CAPACITY,
+        );
         self.release_host_buffer(group.entries);
     }
 
-    fn destroy_guest_patch(&mut self, patch: GuestTexturePatch) {
-        for group in patch.groups {
+    fn destroy_guest_patch(&mut self, mut patch: GuestTexturePatch) {
+        for group in patch.groups.drain(..) {
             self.destroy_patch_group(group);
         }
+        return_shell(
+            &mut self.guest_patch_group_shells,
+            patch.groups,
+            GUEST_INNER_SHELL_CAP,
+            GUEST_GROUP_SHELL_CAPACITY,
+        );
         self.release_host_buffer(patch.scratch);
     }
 
@@ -3471,7 +3628,16 @@ impl Recorder {
                 | vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         let built = (|| -> Result<Vec<GuestByteGroup>, RecorderError> {
-            let mut groups = Vec::with_capacity(byte_groups.len());
+            // The groups in a pooled shell reserving
+            // their exact count once, where the list
+            // reserved exact and died with the patch.
+            let mut groups = take_shell(
+                &mut self.guest_byte_group_shells,
+                byte_groups.len(),
+                &mut self.guest_inner_list_allocs,
+                &mut self.guest_inner_list_bytes,
+                &mut self.guest_inner_list_reused,
+            );
             for group in byte_groups {
                 let built_group = (|| -> Result<GuestByteGroup, RecorderError> {
                     let (_, view, _) = self
@@ -3540,16 +3706,22 @@ impl Recorder {
                 match built_group {
                     Ok(group) => groups.push(group),
                     Err(why) => {
-                        for group in groups {
+                        for group in groups.drain(..) {
                             self.release_host_buffer(group.entries);
                         }
+                        return_shell(
+                            &mut self.guest_byte_group_shells,
+                            groups,
+                            GUEST_INNER_SHELL_CAP,
+                            GUEST_GROUP_SHELL_CAPACITY,
+                        );
                         return Err(why);
                     }
                 }
             }
             Ok(groups)
         })();
-        let groups = match built {
+        let mut groups = match built {
             Ok(groups) => groups,
             Err(why) => {
                 self.release_host_buffer(scratch);
@@ -3640,9 +3812,15 @@ impl Recorder {
                 match built {
                     Ok(decode) => Some(decode),
                     Err(why) => {
-                        for group in groups {
+                        for group in groups.drain(..) {
                             self.release_host_buffer(group.entries);
                         }
+                        return_shell(
+                            &mut self.guest_byte_group_shells,
+                            groups,
+                            GUEST_INNER_SHELL_CAP,
+                            GUEST_GROUP_SHELL_CAPACITY,
+                        );
                         self.release_host_buffer(scratch);
                         return Err(why);
                     }
@@ -3657,10 +3835,16 @@ impl Recorder {
         }))
     }
 
-    fn destroy_byte_patch(&mut self, patch: GuestBytePatch) {
-        for group in patch.groups {
+    fn destroy_byte_patch(&mut self, mut patch: GuestBytePatch) {
+        for group in patch.groups.drain(..) {
             self.release_host_buffer(group.entries);
         }
+        return_shell(
+            &mut self.guest_byte_group_shells,
+            patch.groups,
+            GUEST_INNER_SHELL_CAP,
+            GUEST_GROUP_SHELL_CAPACITY,
+        );
         if let Some(decode) = patch.decode {
             unsafe {
                 self.device
@@ -4574,7 +4758,7 @@ impl Recorder {
         self.record_aux(command, &convert.draw);
     }
 
-    fn destroy_guest_texture(&mut self, texture: GuestTextureObjects) {
+    fn destroy_guest_texture(&mut self, mut texture: GuestTextureObjects) {
         unsafe {
             if let Some(view) = texture.owned_view {
                 self.device.destroy_image_view(view, None);
@@ -4585,12 +4769,18 @@ impl Recorder {
                 self.device.destroy_image_view(convert.dest_view, None);
                 self.destroy_texture_image(convert.raw_image, convert.raw_memory, convert.raw_view);
             }
-            if let Some(convert) = texture.depth_convert {
+            if let Some(mut convert) = texture.depth_convert.take() {
                 self.device
                     .destroy_framebuffer(convert.draw.framebuffer, None);
-                for view in convert.views {
+                for view in convert.views.drain(..) {
                     self.device.destroy_image_view(view, None);
                 }
+                return_shell(
+                    &mut self.guest_view_shells,
+                    convert.views,
+                    GUEST_INNER_SHELL_CAP,
+                    GUEST_VIEW_SHELL_CAPACITY,
+                );
             }
             if let Some(patch) = texture.patch {
                 self.destroy_guest_patch(patch);
@@ -4609,6 +4799,12 @@ impl Recorder {
                 }
             }
         }
+        return_shell(
+            &mut self.guest_crop_shells,
+            std::mem::take(&mut texture.crops),
+            GUEST_INNER_SHELL_CAP,
+            GUEST_CROP_SHELL_CAPACITY,
+        );
     }
 
     /// Guest queue submissions behind the fence: one a

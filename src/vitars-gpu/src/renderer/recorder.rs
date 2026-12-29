@@ -741,6 +741,24 @@ pub struct Recorder {
     guest_patch_entry_allocs: u64,
     guest_patch_entry_bytes: u64,
     guest_patch_entry_reused: u64,
+    /// Per-texture inner list shells finished passes
+    /// returned empty, held for a later texture of
+    /// the same shape: its crops, its aspect views
+    /// and its patch and byte group lists beside
+    /// them, with the lists' allocation events,
+    /// allocated capacity bytes and takes a standing
+    /// capacity answered with no allocation beside
+    /// it. A shell returns only where the finish
+    /// fence, the idle or the unsubmitted abort
+    /// proved nothing submitted names its contents,
+    /// as the object list shells beside them spell.
+    guest_crop_shells: Vec<Vec<(vk::Image, GuestTextureCrop)>>,
+    guest_view_shells: Vec<Vec<vk::ImageView>>,
+    guest_patch_group_shells: Vec<Vec<guest_record::GuestPatchGroup>>,
+    guest_byte_group_shells: Vec<Vec<guest_record::GuestByteGroup>>,
+    guest_inner_list_allocs: u64,
+    guest_inner_list_bytes: u64,
+    guest_inner_list_reused: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1316,6 +1334,13 @@ impl Recorder {
             guest_patch_entry_allocs: 0,
             guest_patch_entry_bytes: 0,
             guest_patch_entry_reused: 0,
+            guest_crop_shells: Vec::new(),
+            guest_view_shells: Vec::new(),
+            guest_patch_group_shells: Vec::new(),
+            guest_byte_group_shells: Vec::new(),
+            guest_inner_list_allocs: 0,
+            guest_inner_list_bytes: 0,
+            guest_inner_list_reused: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,
