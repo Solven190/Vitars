@@ -93,6 +93,7 @@ use std::sync::Arc;
 
 use ash::vk;
 
+use super::super::facts::{DestAnswer, LinkedJudgement};
 use super::super::guest_depth::GuestDepthWriteback;
 use super::super::input::{PassSpelling, reader_barrier};
 use super::super::msaa::sample_flag_word;
@@ -977,6 +978,8 @@ const GUEST_SERVING_SOURCE_SHELL_CAPACITY: usize = 128;
 /// their draw or pass. The shell stands empty: it
 /// returned only where nothing submitted names its
 /// contents.
+const GUEST_SCENE_LIST_SHELL_CAP: usize = 4;
+const GUEST_SCENE_LIST_SHELL_CAPACITY: usize = 8192;
 const GUEST_TEXEL_SHELL_CAP: usize = 64;
 const GUEST_TEXEL_SHELL_CAPACITY: usize = 8 * 1024 * 1024;
 
@@ -1493,6 +1496,137 @@ impl Recorder {
         self.guest_row_cover_bytes += bytes;
         self.guest_row_cover_reused += reused;
     }
+
+    pub(crate) fn guest_scene_list_summary(&self) -> (u64, u64, u64) {
+        (
+            self.guest_scene_list_allocs,
+            self.guest_scene_list_bytes,
+            self.guest_scene_list_reused,
+        )
+    }
+
+    /// One empty judgement list shell whole at
+    /// `needed` draws, as
+    /// [`Self::take_attribute_shell`] spells; a pass
+    /// rasterising nothing stands in no shell
+    /// beside it.
+    pub(crate) fn take_judgement_list_shell(
+        &mut self,
+        needed: usize,
+    ) -> Vec<Option<LinkedJudgement>> {
+        if needed == 0 {
+            return Vec::new();
+        }
+        take_shell(
+            &mut self.guest_judgement_shells,
+            needed,
+            &mut self.guest_scene_list_allocs,
+            &mut self.guest_scene_list_bytes,
+            &mut self.guest_scene_list_reused,
+        )
+    }
+
+    /// Return one spent judgement list shell whole,
+    /// under its caps.
+    pub(crate) fn return_judgement_list_shell(
+        &mut self,
+        shell: Vec<Option<LinkedJudgement>>,
+    ) {
+        return_shell(
+            &mut self.guest_judgement_shells,
+            shell,
+            GUEST_SCENE_LIST_SHELL_CAP,
+            GUEST_SCENE_LIST_SHELL_CAPACITY,
+        );
+    }
+
+    /// One empty answer list shell whole at
+    /// `needed` draws, as
+    /// [`Self::take_judgement_list_shell`] spells.
+    pub(crate) fn take_answer_list_shell(
+        &mut self,
+        needed: usize,
+    ) -> Vec<Option<DestAnswer>> {
+        if needed == 0 {
+            return Vec::new();
+        }
+        take_shell(
+            &mut self.guest_answer_shells,
+            needed,
+            &mut self.guest_scene_list_allocs,
+            &mut self.guest_scene_list_bytes,
+            &mut self.guest_scene_list_reused,
+        )
+    }
+
+    /// Return one spent answer list shell whole,
+    /// under its caps.
+    pub(crate) fn return_answer_list_shell(&mut self, shell: Vec<Option<DestAnswer>>) {
+        return_shell(
+            &mut self.guest_answer_shells,
+            shell,
+            GUEST_SCENE_LIST_SHELL_CAP,
+            GUEST_SCENE_LIST_SHELL_CAPACITY,
+        );
+    }
+
+    /// One empty dual list shell whole at `needed`
+    /// draws, as [`Self::take_judgement_list_shell`]
+    /// spells.
+    pub(crate) fn take_dual_list_shell(&mut self, needed: usize) -> Vec<bool> {
+        if needed == 0 {
+            return Vec::new();
+        }
+        take_shell(
+            &mut self.guest_dual_shells,
+            needed,
+            &mut self.guest_scene_list_allocs,
+            &mut self.guest_scene_list_bytes,
+            &mut self.guest_scene_list_reused,
+        )
+    }
+
+    /// Return one spent dual list shell whole,
+    /// under its caps.
+    pub(crate) fn return_dual_list_shell(&mut self, shell: Vec<bool>) {
+        return_shell(
+            &mut self.guest_dual_shells,
+            shell,
+            GUEST_SCENE_LIST_SHELL_CAP,
+            GUEST_SCENE_LIST_SHELL_CAPACITY,
+        );
+    }
+
+    /// One empty written list shell whole at
+    /// `needed` draws, as
+    /// [`Self::take_judgement_list_shell`] spells.
+    pub(crate) fn take_written_list_shell(
+        &mut self,
+        needed: usize,
+    ) -> Vec<(f32, f32, f32, f32)> {
+        if needed == 0 {
+            return Vec::new();
+        }
+        take_shell(
+            &mut self.guest_written_shells,
+            needed,
+            &mut self.guest_scene_list_allocs,
+            &mut self.guest_scene_list_bytes,
+            &mut self.guest_scene_list_reused,
+        )
+    }
+
+    /// Return one spent written list shell whole,
+    /// under its caps.
+    pub(crate) fn return_written_list_shell(&mut self, shell: Vec<(f32, f32, f32, f32)>) {
+        return_shell(
+            &mut self.guest_written_shells,
+            shell,
+            GUEST_SCENE_LIST_SHELL_CAP,
+            GUEST_SCENE_LIST_SHELL_CAPACITY,
+        );
+    }
+
 
     pub(crate) fn guest_texel_summary(&self) -> (u64, u64, u64) {
         (

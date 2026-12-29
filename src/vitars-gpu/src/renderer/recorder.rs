@@ -822,6 +822,30 @@ pub struct Recorder {
     guest_texel_allocs: u64,
     guest_texel_bytes: u64,
     guest_texel_reused: u64,
+    /// Scene list shells planning returned whole,
+    /// held for a later pass of the same shape: the
+    /// linked judgement and destination answer each
+    /// rasterising draw stands under, the dual-source
+    /// verdict beside them and the written rectangles
+    /// the reader judgement walks, with the lists'
+    /// allocation events, allocated capacity bytes
+    /// and takes a standing capacity answered with
+    /// no allocation beside it. A shell returns
+    /// where planning spent it whole, nothing
+    /// submitted naming its contents; a plan a
+    /// refusal dropped in planning returns nothing
+    /// and its next take allocates counted whole,
+    /// as the draw plan shells beside them spell.
+    /// The rasterising and feed lists beside them
+    /// borrow the scene's draws, so no standing
+    /// shell holds them as they stand.
+    guest_judgement_shells: Vec<Vec<Option<super::facts::LinkedJudgement>>>,
+    guest_answer_shells: Vec<Vec<Option<super::facts::DestAnswer>>>,
+    guest_dual_shells: Vec<Vec<bool>>,
+    guest_written_shells: Vec<Vec<(f32, f32, f32, f32)>>,
+    guest_scene_list_allocs: u64,
+    guest_scene_list_bytes: u64,
+    guest_scene_list_reused: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1430,6 +1454,13 @@ impl Recorder {
             guest_texel_allocs: 0,
             guest_texel_bytes: 0,
             guest_texel_reused: 0,
+            guest_judgement_shells: Vec::new(),
+            guest_answer_shells: Vec::new(),
+            guest_dual_shells: Vec::new(),
+            guest_written_shells: Vec::new(),
+            guest_scene_list_allocs: 0,
+            guest_scene_list_bytes: 0,
+            guest_scene_list_reused: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,

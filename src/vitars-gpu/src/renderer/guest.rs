@@ -1974,6 +1974,8 @@ impl GuestRecorder {
         let (row_cover_allocs, row_cover_bytes, row_cover_reused) =
             self.recorder.guest_row_cover_summary();
         let (texel_allocs, texel_bytes, texel_reused) = self.recorder.guest_texel_summary();
+        let (scene_list_allocs, scene_list_bytes, scene_list_reused) =
+            self.recorder.guest_scene_list_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} \
@@ -1993,6 +1995,7 @@ impl GuestRecorder {
              link_judgements={} link_shared={} dest_answers={} dest_shared={} \
              window_answers={} window_shared={} \
              linked_attribute_allocs={} linked_attribute_bytes={} \
+             scene_list_allocs={} scene_list_bytes={} scene_list_reused={} \
              guest_attr_allocs={} guest_attr_bytes={} guest_attr_shared={} \
              overlay_allocs={} overlay_bytes={} overlay_shared={} overlay_reused={} \
              mixed_list_allocs={} mixed_list_bytes={} mixed_list_reused={} \
@@ -2081,6 +2084,9 @@ impl GuestRecorder {
             self.window_shared,
             self.linked_attribute_allocs,
             self.linked_attribute_bytes,
+            scene_list_allocs,
+            scene_list_bytes,
+            scene_list_reused,
             self.guest_attr_allocs,
             self.guest_attr_bytes,
             self.guest_attr_shared,
@@ -3487,24 +3493,36 @@ impl GuestRecorder {
         // themselves: planning asks it whole where its
         // own link spelling matches, and judges its own
         // link where a spelling differs.
-        let judgements: Vec<Option<LinkedJudgement>> = std::mem::take(&mut extracted.linked)
-            .into_iter()
-            .enumerate()
-            .filter(|(index, _)| draw_rasterises(&scene.draws[*index], extent))
-            .map(|(_, judgement)| judgement)
-            .collect();
+        // The scene lists stand in pooled shells
+        // whole, as the reference shape holds its
+        // per-draw state across passes: planning
+        // gathered each list afresh a pass and dropped
+        // it spent, however many passes spelled the
+        // same draws.
+        let mut judgements = self
+            .recorder
+            .take_judgement_list_shell(rasterising.len());
+        judgements.extend(
+            std::mem::take(&mut extracted.linked)
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| draw_rasterises(&scene.draws[*index], extent))
+                .map(|(_, judgement)| judgement),
+        );
         debug_assert_eq!(judgements.len(), rasterising.len());
         // The destination answer each rasterising draw
         // stands under, in rasterising order beside the
         // judgements: planning's reader scan, clip feed
         // and draw plan answer from it whole where its
         // emission epoch still stands.
-        let answers: Vec<Option<DestAnswer>> = std::mem::take(&mut extracted.dest)
-            .into_iter()
-            .enumerate()
-            .filter(|(index, _)| draw_rasterises(&scene.draws[*index], extent))
-            .map(|(_, answer)| answer)
-            .collect();
+        let mut answers = self.recorder.take_answer_list_shell(rasterising.len());
+        answers.extend(
+            std::mem::take(&mut extracted.dest)
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| draw_rasterises(&scene.draws[*index], extent))
+                .map(|(_, answer)| answer),
+        );
         debug_assert_eq!(answers.len(), rasterising.len());
         let target = scene.target.as_ref();
         let depth_only = target.is_none();
@@ -4118,15 +4136,12 @@ impl GuestRecorder {
         };
         // The clip verdict over the whole pass, measured
         // before any draw plans, as the feed judges it.
-        let duals: Vec<bool> = rasterising
-            .iter()
-            .zip(&answers)
-            .map(|(draw, answer)| {
-                draw.gxp
-                    .as_ref()
-                    .is_some_and(|gxp| device_dual && self.dest_dual(*answer, gxp))
-            })
-            .collect();
+        let mut duals = self.recorder.take_dual_list_shell(rasterising.len());
+        duals.extend(rasterising.iter().zip(&answers).map(|(draw, answer)| {
+            draw.gxp
+                .as_ref()
+                .is_some_and(|gxp| device_dual && self.dest_dual(*answer, gxp))
+        }));
         let feed: Vec<FeedDraw<'_>> = rasterising
             .iter()
             .zip(&duals)
@@ -4136,6 +4151,7 @@ impl GuestRecorder {
             })
             .collect();
         let decision = self.clip.decide(Some((target_addr, width, height)), &feed);
+        self.recorder.return_dual_list_shell(duals);
 
         let context = SceneTransform {
             orientation: Orientation::Identity,
@@ -4193,8 +4209,12 @@ impl GuestRecorder {
         // for each reader's self-window judgement in
         // turn: a draw a region clip scissors away whole
         // marks nothing, as the proven loop marks it.
-        let mut written: Vec<(f32, f32, f32, f32)> = Vec::new();
-        for ((draw, judgement), answer) in rasterising.into_iter().zip(judgements).zip(answers) {
+        let mut written = self.recorder.take_written_list_shell(rasterising.len());
+        for ((draw, judgement), answer) in rasterising
+            .into_iter()
+            .zip(judgements.iter_mut().map(Option::take))
+            .zip(answers.iter().copied())
+        {
             let planned = self.plan_draw(
                 draw,
                 context,
@@ -4224,6 +4244,9 @@ impl GuestRecorder {
             }
             draws.push(planned);
         }
+        self.recorder.return_judgement_list_shell(judgements);
+        self.recorder.return_answer_list_shell(answers);
+        self.recorder.return_written_list_shell(written);
         // The gate judged a reader standing; where the
         // link lowered every reader to a blend in the
         // unit, no draw reads in place and the pass

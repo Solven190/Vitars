@@ -7748,3 +7748,92 @@ fn resident_miss_texels_stand_in_pooled_shells_across_passes() {
             if detail == "mip descriptor over retained colour without a guest chain"
     ));
 }
+
+/// One pass's scene lists stand in pooled shells
+/// whole: the linked judgement and destination
+/// answer each rasterising draw stands under, the
+/// dual-source verdict beside them and the written
+/// rectangles the reader judgement walks return
+/// where planning spent them, so the same shape
+/// again reserves nothing beside the shells it
+/// reuses, as the reference shape holds its
+/// per-draw state across passes instead of
+/// gathering a heap list a pass afresh. Changed
+/// texture coordinates over the reused shells
+/// spell no stale judgement whole, pixels stand
+/// exact against the proven chain either way, and
+/// a mip descriptor no guest chain spells refuses
+/// by the same name beside them.
+#[test]
+fn scene_lists_stand_in_pooled_shells_across_passes() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let shape = |u: f32, v: f32| {
+        let sample = eligible(textured_draw(2, u, v));
+        vec![scene((0..64).map(|_| sample.clone()).collect())]
+    };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    for (chain, what) in [
+        (shape(0.25, 0.75), "scene list shells first"),
+        (shape(0.75, 0.25), "scene list shells reused"),
+    ] {
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        assert_same_targets(&ours, &proven, what);
+    }
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "scene_list_allocs="),
+        4,
+        "scene lists reserve once a pass shape: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "scene_list_bytes="),
+        64 * (std::mem::size_of::<Option<LinkedJudgement>>()
+            + std::mem::size_of::<Option<DestAnswer>>()
+            + std::mem::size_of::<(f32, f32, f32, f32)>()
+            + std::mem::size_of::<bool>()) as u64,
+        "scene list capacity bytes exact: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "scene_list_reused="),
+        4,
+        "the second pass reuses every scene list shell: {summary}"
+    );
+
+    // A mip descriptor over a retained window no
+    // guest chain spells refuses by the same name
+    // over the standing shells.
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    let tex = &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x4000;
+    tex.width = 4;
+    tex.height = 5;
+    tex.row_bytes = 32;
+    tex.base_format = 0x0c;
+    tex.levels = 3;
+    tex.mip_filter = 1;
+    tex.guest_bytes_unwritten = true;
+    tex.rgba = Texels::ready([0, 0, 255, 255].repeat(20));
+    let refusing = vec![
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+        at_addr(scene(vec![sample]), 0x8000),
+    ];
+    assert!(matches!(
+        guest.execute_chain(&refusing, clear, 64),
+        Err(GuestError::Refused { detail, .. })
+            if detail == "mip descriptor over retained colour without a guest chain"
+    ));
+}
