@@ -595,11 +595,36 @@ struct GuestObjects {
     /// one stands: the destination a retained-surface
     /// fill copies into.
     window_buffers: [Option<vk::Buffer>; 2],
+    /// The pass body arena and this draw's geometry
+    /// placement in it: packed vertices at the offset,
+    /// clamped indices whole after them.
     geometry: vk::Buffer,
+    geometry_offset: u64,
     /// The bound textures in pair order: every fragment
     /// pair first, then every vertex pair.
     textures: Vec<GuestTextureObjects>,
 }
+
+/// One draw's placements in its pass body arena: the
+/// SA banks and clip block the descriptor sets bind,
+/// each at the uniform alignment planning states, and
+/// the geometry the vertex and index binds name. An
+/// empty SA bank places nothing and binds nothing, as
+/// its own buffer stood empty before.
+#[derive(Clone, Copy)]
+struct DrawBodyPlacement {
+    vert_sa: Option<(vk::Buffer, u64)>,
+    frag_sa: Option<(vk::Buffer, u64)>,
+    clip: (vk::Buffer, u64),
+    geometry: (vk::Buffer, u64),
+}
+
+/// The most bytes one body arena chunk carries: a
+/// pass past it stands in further chunks whole, each
+/// draw's pieces together in one, so no single host
+/// allocation grows past what a device allocation
+/// limit spells where the per-draw buffers stood.
+const BODY_ARENA_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 
 struct GuestTextureObjects {
     /// The uploaded image whole, where the texture
@@ -892,6 +917,10 @@ struct GuestPassFlight {
     plan: GuestScenePlan,
     attachments: GuestAttachments,
     objects: Vec<GuestObjects>,
+    /// The pass body arenas every draw's SA banks,
+    /// clip block and geometry stand in, held whole
+    /// until the fence that names them drains.
+    arenas: Vec<super::HostBuffer>,
     seed_patch: Option<GuestBytePatch>,
     pool: GuestDescriptorPool,
     /// This pass's draw sets whole, held for a later
@@ -4636,13 +4665,38 @@ impl Recorder {
         // and every later draw binds that image, where
         // each draw, and then each pass, rebuilt the
         // whole serving before.
+        // The pass body whole in its arenas before any
+        // draw object stands: every SA bank, clip block
+        // and geometry placement written under one map a
+        // chunk, where every draw took, mapped and
+        // unmapped three uniform buffers and a geometry
+        // buffer of its own. The arenas die with the
+        // pass past its fence, as the per-draw buffers
+        // did, and a failed build releases what it took.
+        let mut arenas: Vec<super::HostBuffer> = Vec::new();
+        let mut placements: Vec<DrawBodyPlacement> = Vec::new();
+        if built.is_ok() {
+            match self.build_body_arena(&plan) {
+                Ok((taken, placed)) => {
+                    arenas = taken;
+                    placements = placed;
+                }
+                Err(why) => built = Err(why),
+            }
+        }
         let mut writes = GuestDescriptorWrites::default();
         if built.is_ok() {
             let held_sets: &[[vk::DescriptorSet; 4]] = match &draw_sets {
                 Some(held) => &held.sets,
                 None => &[],
             };
-            for ((draw, pipeline), &sets) in plan.draws.iter().zip(pipelines).zip(held_sets) {
+            for (((draw, pipeline), &sets), placement) in plan
+                .draws
+                .iter()
+                .zip(pipelines)
+                .zip(held_sets)
+                .zip(&placements)
+            {
                 match self.guest_objects(
                     pool.pool,
                     &plan,
@@ -4651,6 +4705,7 @@ impl Recorder {
                     servings,
                     pipeline,
                     sets,
+                    *placement,
                     &mut writes,
                 ) {
                     Ok(built_draw) => objects.push(built_draw),
@@ -4687,6 +4742,9 @@ impl Recorder {
             self.retire_servings(servings);
             self.fail_guest_surfaces(&plan);
             self.destroy_guest_objects(objects);
+            for arena in arenas {
+                self.release_host_buffer(arena);
+            }
             if let Some(seed_patch) = seed_patch {
                 self.destroy_byte_patch(seed_patch);
             }
@@ -4721,6 +4779,7 @@ impl Recorder {
             plan,
             attachments,
             objects,
+            arenas,
             seed_patch,
             pool,
             sets: draw_sets,
@@ -4792,6 +4851,9 @@ impl Recorder {
     fn destroy_guest_passes(&mut self, passes: Vec<GuestPassFlight>) {
         for pass in passes {
             self.destroy_guest_objects(pass.objects);
+            for arena in pass.arenas {
+                self.release_host_buffer(arena);
+            }
             if let Some(seed_patch) = pass.seed_patch {
                 self.destroy_byte_patch(seed_patch);
             }
@@ -5025,6 +5087,156 @@ impl Recorder {
     /// One draw's objects whole on the sets the pass
     /// allocated for it, its descriptor writes gathered
     /// into the pass's one update.
+    /// The pass body in its host arenas whole: every
+    /// draw's SA banks and clip block at the uniform
+    /// alignment planning states (256, the most a
+    /// device spells), its geometry sixteen-aligned
+    /// beside them, chunked between draws at the chunk
+    /// cap so one draw's pieces never split. Each chunk
+    /// maps once and every placement writes under that
+    /// map, indices spelled straight into it, where
+    /// every draw cloned its geometry whole and took,
+    /// mapped and unmapped four buffers of its own. A
+    /// drawless pass takes no arena. A failure releases
+    /// every chunk taken, so nothing stands held by a
+    /// pass that never records.
+    fn build_body_arena(
+        &mut self,
+        plan: &GuestScenePlan,
+    ) -> Result<(Vec<super::HostBuffer>, Vec<DrawBodyPlacement>), RecorderError> {
+        // Layout first whole: per draw, its chunk and
+        // the offset each piece stands at in it.
+        struct Layout {
+            chunk: usize,
+            vert_sa: Option<u64>,
+            frag_sa: Option<u64>,
+            clip: u64,
+            geometry: u64,
+        }
+        let align = |at: u64, to: u64| at.div_ceil(to) * to;
+        let mut layouts: Vec<Layout> = Vec::with_capacity(plan.draws.len());
+        let mut chunk_bytes: Vec<u64> = Vec::new();
+        let mut at = 0u64;
+        for draw in &plan.draws {
+            let geometry_bytes = (draw.vertices.len() + draw.indices.len() * 4) as u64;
+            let piece = |at: u64, len: usize| -> (Option<u64>, u64) {
+                if len == 0 {
+                    (None, at)
+                } else {
+                    let placed = align(at, 256);
+                    (Some(placed), placed + len as u64)
+                }
+            };
+            let (vert_sa, after) = piece(at, draw.vert_sa.len());
+            let (frag_sa, after) = piece(after, draw.frag_sa.len());
+            let clip = align(after, 256);
+            let geometry = align(clip + draw.clip_block.len() as u64, 16);
+            let end = geometry + geometry_bytes;
+            if at > 0 && end > BODY_ARENA_CHUNK_BYTES {
+                chunk_bytes.push(at);
+                at = 0;
+                let (vert_sa, after) = piece(at, draw.vert_sa.len());
+                let (frag_sa, after) = piece(after, draw.frag_sa.len());
+                let clip = align(after, 256);
+                let geometry = align(clip + draw.clip_block.len() as u64, 16);
+                at = geometry + geometry_bytes;
+                layouts.push(Layout {
+                    chunk: chunk_bytes.len(),
+                    vert_sa,
+                    frag_sa,
+                    clip,
+                    geometry,
+                });
+            } else {
+                layouts.push(Layout {
+                    chunk: chunk_bytes.len(),
+                    vert_sa,
+                    frag_sa,
+                    clip,
+                    geometry,
+                });
+                at = end;
+            }
+        }
+        if !plan.draws.is_empty() {
+            chunk_bytes.push(at);
+        }
+        let usage = vk::BufferUsageFlags::UNIFORM_BUFFER
+            | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER;
+        let mut arenas: Vec<super::HostBuffer> = Vec::with_capacity(chunk_bytes.len());
+        let taken = (|| -> Result<Vec<DrawBodyPlacement>, RecorderError> {
+            for &bytes in &chunk_bytes {
+                arenas.push(self.take_host_buffer(bytes.max(1), usage)?);
+            }
+            // One map a chunk, every placement of its
+            // draws written under it whole.
+            for (chunk, arena) in arenas.iter().enumerate() {
+                let mapped = unsafe {
+                    self.device.map_memory(
+                        arena.memory,
+                        0,
+                        arena.size,
+                        vk::MemoryMapFlags::empty(),
+                    )?
+                };
+                let base = mapped.cast::<u8>();
+                for (draw, layout) in plan.draws.iter().zip(&layouts) {
+                    if layout.chunk != chunk {
+                        continue;
+                    }
+                    let write = |offset: u64, bytes: &[u8]| unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            base.add(offset as usize),
+                            bytes.len(),
+                        );
+                    };
+                    if let Some(offset) = layout.vert_sa {
+                        write(offset, &draw.vert_sa);
+                    }
+                    if let Some(offset) = layout.frag_sa {
+                        write(offset, &draw.frag_sa);
+                    }
+                    write(layout.clip, &draw.clip_block);
+                    write(layout.geometry, &draw.vertices);
+                    let indices_at = layout.geometry as usize + draw.vertices.len();
+                    for (at, index) in draw.indices.iter().enumerate() {
+                        write((indices_at + at * 4) as u64, &index.to_le_bytes());
+                    }
+                }
+                unsafe {
+                    self.device.unmap_memory(arena.memory);
+                }
+            }
+            Ok(layouts
+                .iter()
+                .map(|layout| {
+                    let buffer = arenas[layout.chunk].buffer;
+                    DrawBodyPlacement {
+                        vert_sa: layout.vert_sa.map(|offset| (buffer, offset)),
+                        frag_sa: layout.frag_sa.map(|offset| (buffer, offset)),
+                        clip: (buffer, layout.clip),
+                        geometry: (buffer, layout.geometry),
+                    }
+                })
+                .collect())
+        })();
+        match taken {
+            Ok(placements) => {
+                self.guest_body_arenas += arenas.len() as u64;
+                self.guest_body_arena_bytes += chunk_bytes.iter().sum::<u64>();
+                Ok((arenas, placements))
+            }
+            Err(why) => {
+                for arena in arenas {
+                    self.release_host_buffer(arena);
+                }
+                Err(why)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn guest_objects(
         &mut self,
@@ -5035,25 +5247,22 @@ impl Recorder {
         servings: &mut Vec<GuestServing>,
         pipeline: usize,
         sets: [vk::DescriptorSet; 4],
+        placement: DrawBodyPlacement,
         writes: &mut GuestDescriptorWrites,
     ) -> Result<GuestObjects, RecorderError> {
         let mut buffers = Vec::new();
-        for (set, bytes) in [
-            (sets[0], draw.vert_sa.as_slice()),
-            (sets[1], draw.frag_sa.as_slice()),
-            (sets[3], draw.clip_block.as_slice()),
+        for (set, bytes, placed) in [
+            (sets[0], draw.vert_sa.as_slice(), placement.vert_sa),
+            (sets[1], draw.frag_sa.as_slice(), placement.frag_sa),
+            (sets[3], draw.clip_block.as_slice(), Some(placement.clip)),
         ] {
-            if bytes.is_empty() {
+            let Some((buffer, offset)) = placed else {
                 continue;
-            }
-            let held =
-                self.take_host_buffer(bytes.len() as u64, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-            self.write_host(held.memory, bytes)?;
+            };
             let info = vk::DescriptorBufferInfo::default()
-                .buffer(held.buffer)
-                .offset(0)
+                .buffer(buffer)
+                .offset(offset)
                 .range(bytes.len() as u64);
-            buffers.push(held);
             writes.buffer(set, 0, vk::DescriptorType::UNIFORM_BUFFER, info);
         }
         // The memory window beside each SA bank, at
@@ -5120,20 +5329,12 @@ impl Recorder {
                 .image_layout(layout);
             writes.image(sets[3], 1, kind, image_info);
         }
-        // Geometry: packed vertices then indices in one host
-        // buffer; the index offset is the vertex byte count,
-        // four-aligned by the row stride judgement.
-        let mut geometry = draw.vertices.clone();
-        for index in &draw.indices {
-            geometry.extend_from_slice(&index.to_le_bytes());
-        }
-        let held = self.take_host_buffer(
-            geometry.len() as u64,
-            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER,
-        )?;
-        self.write_host(held.memory, &geometry)?;
-        let geometry = held.buffer;
-        buffers.push(held);
+        // Geometry stands in the pass body arena whole:
+        // packed vertices at the placement, clamped
+        // indices after them, the index offset the
+        // vertex byte count from there, four-aligned by
+        // the row stride judgement.
+        let (geometry, geometry_offset) = placement.geometry;
 
         // The sampler pairs in binding order, every
         // fragment pair first and every vertex pair after
@@ -5260,6 +5461,7 @@ impl Recorder {
             buffers,
             window_buffers,
             geometry,
+            geometry_offset,
             textures,
         })
     }
@@ -7097,6 +7299,7 @@ impl Recorder {
                 }
                 let entry = &self.guest_pipelines[object.pipeline];
                 let geometry = object.geometry;
+                let geometry_offset = object.geometry_offset;
                 unsafe {
                     self.device.cmd_set_viewport(
                         self.render,
@@ -7149,12 +7352,16 @@ impl Recorder {
                         &object.sets,
                         &[],
                     );
-                    self.device
-                        .cmd_bind_vertex_buffers(self.render, 0, &[geometry], &[0]);
+                    self.device.cmd_bind_vertex_buffers(
+                        self.render,
+                        0,
+                        &[geometry],
+                        &[geometry_offset],
+                    );
                     self.device.cmd_bind_index_buffer(
                         self.render,
                         geometry,
-                        draw.vertices.len() as u64,
+                        geometry_offset + draw.vertices.len() as u64,
                         vk::IndexType::UINT32,
                     );
                     self.device.cmd_draw_indexed(

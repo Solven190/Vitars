@@ -4582,3 +4582,61 @@ pin and Boost setup. Organisation: no new file, no
 file deleted; the old tree and wgpu deletion stay
 gated on phone proof, Dynarmic untouched. Swap
 gate: 0 pass, 8 partial, 2 blocked.
+
+A fresh split of the three families the sample slice
+left standing, probed whole first with section timers
+on the same two workloads, lavapipe only, host load
+high and timings spread wide, ranked bodies first on
+both shapes. On the four passes of 64 textured draws
+(21 chains) bodies stood pipelines 4.4 ms whole,
+objects 45.8 and recording 7.3 beside vertex 27.8
+(layout 14.1, pack 6.0, index 7.7) and words 15.3
+with the identity hits standing whole; inside the
+objects the SA and clip buffers stood 26.7 and the
+geometry staging 11.0. On the heavier 960x544
+six-pass chain bodies stood objects 48.2 beside
+words 23.9 and vertex 20.2, the SA buffers 30.1 and
+geometry 11.6 of the objects. Every draw took,
+mapped and unmapped three uniform buffers and a
+geometry buffer of its own, and cloned its geometry
+whole to stage it, where the proven chain stages a
+pass body in its arena.
+
+One pass body now stands in its host arenas whole.
+Every draw's SA banks and clip block place at the
+uniform alignment planning states, its geometry
+sixteen-aligned beside them, chunked between draws
+at 64 MiB so one draw's pieces never split and no
+single allocation grows past a device limit where
+the per-draw buffers stood; each chunk maps once and
+every placement writes under that map, indices
+spelled straight into it. The descriptor writes and
+the vertex and index binds name the arena and the
+placement offset, window blocks keep their own
+buffers whole for their retained fills, and the
+arenas die with the pass past its fence, released on
+every failure path a taken chunk stands on. The
+summary counts body_arenas and body_arena_bytes.
+Fail-before: no count stood and the bench's 21 chains
+took 1025 host buffers created and 20480 reused, four
+a draw. After: 84 arenas, four a chain, 5 created
+and 80 reused beside them, 66 arenas over the heavy
+bench's eleven chains, pixels exact against the
+proven chain on lavapipe and a varied pass of 32
+distinct strips and colours exact whole, so no
+placement aliases its neighbour. Bench, lavapipe
+only, host load high: the counts are the proof, the
+objects section falling 45.8 to 13.6-13.8 ms whole
+over the steady bench's 21 chains with the arena
+build itself 7.2 beside it, and 48.2 to 10.5 over
+the heavy chain with the build 4.3, the proven chain
+spreading 5.0-29.8 ms a chain across those same load
+windows; the phone decides the felt gain. Full
+vitars-gpu suite 919 passed, 93 ignored, baseline 918
+and 93 at the texture-plan slice; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and Boost
+setup. Organisation: no new file, no file deleted;
+the old tree and wgpu deletion stay gated on phone
+proof, Dynarmic untouched. Swap gate: 0 pass, 8
+partial, 2 blocked.

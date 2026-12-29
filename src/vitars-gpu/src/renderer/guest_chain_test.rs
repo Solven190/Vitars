@@ -1972,10 +1972,10 @@ fn the_summary_names_refused_chains_by_reason_with_counts() {
 }
 
 /// A steady chain allocates no host buffer twice: the
-/// second run of the same many-draw chain reuses every
-/// uniform, window and geometry buffer the first created,
-/// pixel for pixel, instead of recreating all but a
-/// pool-cap handful a chain.
+/// many-draw pass body stands in one arena whole, and
+/// the second run of the same chain reuses that arena,
+/// pixel for pixel, instead of recreating a uniform
+/// and geometry buffer a draw.
 #[test]
 fn a_steady_chain_reuses_every_host_buffer_it_created() {
     let _knob = knob_read_lock();
@@ -2003,9 +2003,9 @@ fn a_steady_chain_reuses_every_host_buffer_it_created() {
     let after_second = guest.summary();
     assert_eq!(first[0].rgba, second[0].rgba, "steady chain pixels");
     let created_first = count(&after_first, "host_created=");
-    assert!(
-        created_first > 64,
-        "many-draw chain creates past the old pool cap: {after_first}"
+    assert_eq!(
+        created_first, 1,
+        "many-draw chain creates its one body arena: {after_first}"
     );
     assert_eq!(
         count(&after_second, "host_created="),
@@ -2386,6 +2386,90 @@ fn descriptor_pools_and_draw_sets_stand_pooled_whole() {
     let mut renderer = GxmSceneRenderer::new(&device);
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
     assert_same_targets(&targets_again, &proven, "pooled descriptor sets");
+}
+
+/// One pass body stands in one host arena whole: a
+/// steady four-pass chain of 64 textured draws a pass
+/// takes one arena a pass for every draw's SA banks,
+/// clip block and geometry together, where every draw
+/// took three uniform buffers and a geometry buffer of
+/// its own, and a varied pass of distinct strips and
+/// colours still draws pixel-exact against the proven
+/// chain, so no placement aliases its neighbour.
+#[test]
+fn a_pass_body_stands_in_one_host_arena_whole() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let sample = eligible(textured_draw(2, 0.25, 0.75));
+    let chain = (0..4)
+        .map(|pass| {
+            at_addr(
+                scene((0..64).map(|_| sample.clone()).collect()),
+                0x4000 + pass * 0x4000,
+            )
+        })
+        .collect::<Vec<_>>();
+    guest
+        .execute_chain(&chain, clear, 16)
+        .expect("warmup chain");
+    let steady = guest.summary();
+    let targets = guest
+        .execute_chain(&chain, clear, 16)
+        .expect("steady chain");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "body_arenas=") - count(&steady, "body_arenas="),
+        4,
+        "one body arena a pass: {summary}"
+    );
+    let taken = count(&summary, "host_created=") - count(&steady, "host_created=")
+        + count(&summary, "host_reused=")
+        - count(&steady, "host_reused=");
+    assert!(
+        taken <= 8,
+        "a steady chain takes its arenas alone, not a buffer a draw: {summary}"
+    );
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    assert_same_targets(&targets, &proven, "one arena a pass");
+    // Distinct geometry and SA a draw: 32 strips at
+    // their own places in their own colours, so a
+    // placement reading its neighbour's bytes paints
+    // the wrong strip whole.
+    let strips = (0..32)
+        .map(|at| {
+            let left = -1.0 + at as f32 / 16.0;
+            let colour = [at as f32 / 31.0, 1.0 - at as f32 / 31.0, 0.5, 1.0];
+            let mut strip = eligible(draw(colour));
+            strip.gxp.as_mut().expect("gxp").vertices = vertices_at(
+                [
+                    [left, -1.0, 0.0, 1.0],
+                    [left + 0.0625, -1.0, 0.0, 1.0],
+                    [left + 0.0625, 1.0, 0.0, 1.0],
+                    [left, 1.0, 0.0, 1.0],
+                ],
+                colour,
+            )
+            .into();
+            strip
+        })
+        .collect::<Vec<_>>();
+    let varied = vec![at_addr(scene(strips), 0x20000)];
+    let proven = drawn(proven_chain(&mut renderer, &device, &varied, clear, 16));
+    let ours = guest
+        .execute_chain(&varied, clear, 16)
+        .expect("varied chain");
+    assert_same_targets(&ours, &proven, "varied strips in one arena");
 }
 
 /// Descriptor-pool speed shape, run explicitly. Four

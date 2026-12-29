@@ -691,6 +691,12 @@ pub struct Recorder {
     host_pool_large_bytes: u64,
     host_pool_created: u64,
     host_pool_reused: u64,
+    /// Pass body arenas taken whole, and their bytes:
+    /// one a pass a chain in the steady shape, where
+    /// every draw took its own uniform and geometry
+    /// buffers before.
+    guest_body_arenas: u64,
+    guest_body_arena_bytes: u64,
     scenes_executed: u64,
     draws_executed: u64,
 }
@@ -1236,6 +1242,8 @@ impl Recorder {
             host_pool_large_bytes: 0,
             host_pool_created: 0,
             host_pool_reused: 0,
+            guest_body_arenas: 0,
+            guest_body_arena_bytes: 0,
             scenes_executed: 0,
             draws_executed: 0,
         })
@@ -1616,6 +1624,12 @@ impl Recorder {
             self.host_pool_created,
             self.host_pool_reused,
         )
+    }
+
+    /// Pass body arenas taken and their bytes whole,
+    /// for the summary line.
+    pub(super) fn guest_body_arena_summary(&self) -> (u64, u64) {
+        (self.guest_body_arenas, self.guest_body_arena_bytes)
     }
 
     fn write_host(&self, memory: vk::DeviceMemory, bytes: &[u8]) -> Result<(), RecorderError> {
