@@ -1338,6 +1338,60 @@ pub struct MixedPlan {
     pub injections: Vec<PlaneInjection>,
 }
 
+/// One planning fill's list pricing whole: the
+/// allocation events and allocated capacity bytes
+/// its pushes and reserves stood, and the lists a
+/// standing shell answered with no growth beside
+/// them, as the recorder's summary counts them.
+/// The extraction judgement fills its overlay
+/// lists under the same pricing whole, counted
+/// beside it in the summary's overlay counts, and
+/// the mixed judgement's inner lists under it in
+/// the summary's mixed list counts; the row and
+/// cover temporaries beside them stand outside
+/// both counts and stay owed their own.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PlanListPricing {
+    pub(super) allocs: u64,
+    pub(super) bytes: u64,
+    pub(super) reused: u64,
+}
+
+impl PlanListPricing {
+    /// Push one entry whole, pricing the allocation
+    /// where the list grows past its standing
+    /// capacity.
+    pub(super) fn push<T>(&mut self, list: &mut Vec<T>, entry: T) {
+        let stood = list.capacity();
+        list.push(entry);
+        if list.capacity() != stood {
+            self.allocs += 1;
+            self.bytes += (list.capacity() * std::mem::size_of::<T>()) as u64;
+        }
+    }
+
+    /// Reserve `needed` entries whole, pricing the
+    /// one exact allocation where the standing
+    /// capacity falls short.
+    pub(super) fn reserve<T>(&mut self, list: &mut Vec<T>, needed: usize) {
+        if list.capacity() < needed {
+            list.reserve_exact(needed - list.len());
+            self.allocs += 1;
+            self.bytes += (list.capacity() * std::mem::size_of::<T>()) as u64;
+        }
+    }
+
+    /// Count one list a standing shell answered
+    /// whole: it stood at capacity before the fill
+    /// and stands there after it, no allocation
+    /// between them.
+    pub(super) fn stood<T>(&mut self, list: &Vec<T>, before: usize) {
+        if before > 0 && list.capacity() == before {
+            self.reused += 1;
+        }
+    }
+}
+
 /// One writer's bytes clipped to the descriptor's tight
 /// rows: guest interval, offset in the descriptor's
 /// guest rows, offset in the writer's tight rows.
@@ -1350,25 +1404,38 @@ pub struct WriterSegment {
 }
 
 /// Clip sorted writer row intervals `(start, end, row)`
-/// of tight width `tight` to the descriptor's rows.
-pub fn clip_to_rows(
+/// of tight width `tight` to the descriptor's rows,
+/// into the caller's empty shell whole.
+pub(super) fn clip_to_rows(
     intervals: &[(u128, u128, u32)],
     tight: u128,
     rows: &[(u128, u128, u32)],
     desc_tight: usize,
-) -> Option<Vec<WriterSegment>> {
-    let mut segments = Vec::new();
+    segments: &mut Vec<WriterSegment>,
+    pricing: &mut PlanListPricing,
+) -> Option<()> {
+    debug_assert!(segments.is_empty());
+    // The meeting segments stand at the smaller row
+    // count whole where the shell falls short of it:
+    // one exact reserve instead of growth doublings
+    // beside it, and a diagonal spelling past it
+    // grows counted whole.
+    pricing.reserve(segments, intervals.len().min(rows.len()));
     let (mut i, mut j) = (0, 0);
     while i < intervals.len() && j < rows.len() {
         let (start, end) = (intervals[i].0.max(rows[j].0), intervals[i].1.min(rows[j].1));
         if start < end {
-            segments.push(WriterSegment {
-                start,
-                end,
-                dst: rows[j].2 as usize * desc_tight + usize::try_from(start - rows[j].0).ok()?,
-                src: intervals[i].2 as usize * usize::try_from(tight).ok()?
-                    + usize::try_from(start - intervals[i].0).ok()?,
-            });
+            pricing.push(
+                segments,
+                WriterSegment {
+                    start,
+                    end,
+                    dst: rows[j].2 as usize * desc_tight
+                        + usize::try_from(start - rows[j].0).ok()?,
+                    src: intervals[i].2 as usize * usize::try_from(tight).ok()?
+                        + usize::try_from(start - intervals[i].0).ok()?,
+                },
+            );
         }
         if intervals[i].1 <= rows[j].1 {
             i += 1;
@@ -1376,7 +1443,189 @@ pub fn clip_to_rows(
             j += 1;
         }
     }
-    Some(segments)
+    Some(())
+}
+
+/// What one writer's clipped segments answer in the
+/// reverse walk: colour cover, plane bytes to inject,
+/// or a span nothing spells.
+enum MixedKind {
+    Colour,
+    Inject(PlaneWriter, bool),
+    Blocked,
+}
+
+/// The mixed judgement's inner list shells standing
+/// across scenes whole: the ordered writer list and
+/// the segment shell inside each entry, the claimed
+/// and injected interval lists the reverse walk
+/// spells, and the plan's injection list with the
+/// segment shell inside each injection beside it, as
+/// the reference shape holds its surface state in its
+/// cache instead of gathering it afresh. Every shell
+/// stands empty between judgements; a plan's
+/// injections return here once planning copied their
+/// segments out whole, and a shell past its cap drops
+/// instead of standing.
+#[derive(Default)]
+pub(super) struct MixedScratch {
+    ordered: Vec<(MixedKind, Vec<WriterSegment>)>,
+    segment_shells: Vec<Vec<WriterSegment>>,
+    claimed: Vec<(u128, u128)>,
+    injected: Vec<(u128, u128)>,
+    injections: Vec<PlaneInjection>,
+    injection_segments: Vec<Vec<(usize, usize, usize)>>,
+    /// The standing capacity each injection's segment
+    /// shell was taken at, beside the injections it
+    /// prices whole.
+    injection_caps: Vec<usize>,
+}
+
+impl MixedScratch {
+    /// The widest standing writer segment shell whole,
+    /// empty, or a fresh list where none stands.
+    fn take_segment(&mut self) -> Vec<WriterSegment> {
+        let widest = self
+            .segment_shells
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, shell)| shell.capacity())
+            .map(|(at, _)| at);
+        widest
+            .map(|at| self.segment_shells.swap_remove(at))
+            .unwrap_or_default()
+    }
+
+    /// Return one writer segment shell empty whole,
+    /// under its caps.
+    fn return_segment(&mut self, mut shell: Vec<WriterSegment>) {
+        shell.clear();
+        if shell.capacity() <= 4096 && self.segment_shells.len() < 64 {
+            self.segment_shells.push(shell);
+        }
+    }
+
+    /// The widest standing injection segment shell
+    /// whole, empty, or a fresh list where none stands.
+    fn take_injection_segment(&mut self) -> Vec<(usize, usize, usize)> {
+        let widest = self
+            .injection_segments
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, shell)| shell.capacity())
+            .map(|(at, _)| at);
+        widest
+            .map(|at| self.injection_segments.swap_remove(at))
+            .unwrap_or_default()
+    }
+
+    /// Return a plan's injections empty whole once
+    /// planning copied their segments out: each
+    /// segment shell stands in its pool under its caps
+    /// and the injection shell stands beside them.
+    pub(super) fn return_injections(&mut self, mut injections: Vec<PlaneInjection>) {
+        for injection in injections.drain(..) {
+            let mut shell = injection.segments;
+            shell.clear();
+            if shell.capacity() <= 4096 && self.injection_segments.len() < 64 {
+                self.injection_segments.push(shell);
+            }
+        }
+        if injections.capacity() <= 64
+            && injections.capacity() >= self.injections.capacity()
+        {
+            self.injections = injections;
+        }
+    }
+
+    /// Stand every list one judgement filled empty
+    /// again whole, whatever it answered: the ordered
+    /// entries' segment shells return to their pool,
+    /// and the ordered, claimed and injected shells
+    /// stand under their caps beside them. Injections
+    /// a plan took stand outside here and return
+    /// through [`Self::return_injections`]; injections
+    /// a refused judgement left return the same way.
+    fn recycle(&mut self, work: &mut MixedWork) {
+        for (_, segments) in work.ordered.drain(..) {
+            self.return_segment(segments);
+        }
+        if work.ordered.capacity() > 512 {
+            work.ordered = Vec::new();
+        }
+        self.ordered = std::mem::take(&mut work.ordered);
+        work.claimed.clear();
+        if work.claimed.capacity() > 16384 {
+            work.claimed = Vec::new();
+        }
+        self.claimed = std::mem::take(&mut work.claimed);
+        work.injected.clear();
+        if work.injected.capacity() > 16384 {
+            work.injected = Vec::new();
+        }
+        self.injected = std::mem::take(&mut work.injected);
+        let injections = std::mem::take(&mut work.injections);
+        self.return_injections(injections);
+        work.injection_caps.clear();
+        self.injection_caps = std::mem::take(&mut work.injection_caps);
+    }
+}
+
+/// One mixed judgement's inner lists whole, taken
+/// from the standing shells and recycled into them
+/// whatever the judgement answers.
+#[derive(Default)]
+struct MixedWork {
+    ordered: Vec<(MixedKind, Vec<WriterSegment>)>,
+    claimed: Vec<(u128, u128)>,
+    injected: Vec<(u128, u128)>,
+    injections: Vec<PlaneInjection>,
+    injection_caps: Vec<usize>,
+}
+
+/// Whether any byte of `segment` stands outside the
+/// sorted merged `claimed` intervals whole: the byte
+/// a blocked writer wrote last, judged in place with
+/// no piece list beside it.
+fn segment_unclaimed(segment: &WriterSegment, claimed: &[(u128, u128)]) -> bool {
+    let mut at = segment.start;
+    for &(start, end) in claimed {
+        if end <= at {
+            continue;
+        }
+        if start >= segment.end {
+            break;
+        }
+        if start > at {
+            return true;
+        }
+        at = at.max(end);
+        if at >= segment.end {
+            return false;
+        }
+    }
+    at < segment.end
+}
+
+/// Sort `claimed` and merge its intervals in place
+/// whole, the merged list standing in the same shell
+/// with no second list beside it.
+fn merge_claimed(claimed: &mut Vec<(u128, u128)>) {
+    claimed.sort_unstable();
+    if claimed.is_empty() {
+        return;
+    }
+    let mut write = 0;
+    for read in 1..claimed.len() {
+        let interval = claimed[read];
+        if interval.0 <= claimed[write].1 {
+            claimed[write].1 = claimed[write].1.max(interval.1);
+        } else {
+            write += 1;
+            claimed[write] = interval;
+        }
+    }
+    claimed.truncate(write + 1);
 }
 
 /// Judge `descriptor` against the mixed byte space
@@ -1399,18 +1648,64 @@ pub fn mixed_overlay_plan(
     surfaces: &[ColourKey],
     writers: &[ByteWriter],
 ) -> Option<(MixedPlan, OverlayShape)> {
+    mixed_overlay_plan_scratch(
+        descriptor,
+        surfaces,
+        writers,
+        &mut MixedScratch::default(),
+        &mut PlanListPricing::default(),
+    )
+}
+
+/// [`mixed_overlay_plan`] spelling its inner lists
+/// into the standing `scratch` shells whole and
+/// pricing them into `pricing`: the ordered writers
+/// and their segment shells, the claimed and injected
+/// intervals and the plan's injections beside them
+/// answer a later judgement of the same shape with
+/// no allocation, and the unclaimed pieces a segment
+/// stands in are judged in place with no piece list
+/// a segment beside them.
+pub(super) fn mixed_overlay_plan_scratch(
+    descriptor: &SampleDescriptor,
+    surfaces: &[ColourKey],
+    writers: &[ByteWriter],
+    scratch: &mut MixedScratch,
+    pricing: &mut PlanListPricing,
+) -> Option<(MixedPlan, OverlayShape)> {
+    let mut work = MixedWork {
+        ordered: std::mem::take(&mut scratch.ordered),
+        claimed: std::mem::take(&mut scratch.claimed),
+        injected: std::mem::take(&mut scratch.injected),
+        injections: std::mem::take(&mut scratch.injections),
+        injection_caps: std::mem::take(&mut scratch.injection_caps),
+    };
+    let judged = mixed_judgement(descriptor, surfaces, writers, scratch, &mut work, pricing);
+    scratch.recycle(&mut work);
+    judged
+}
+
+/// The mixed judgement whole over `work`'s lists, as
+/// [`mixed_overlay_plan_scratch`] spells it.
+fn mixed_judgement(
+    descriptor: &SampleDescriptor,
+    surfaces: &[ColourKey],
+    writers: &[ByteWriter],
+    scratch: &mut MixedScratch,
+    work: &mut MixedWork,
+    pricing: &mut PlanListPricing,
+) -> Option<(MixedPlan, OverlayShape)> {
     let shape = overlay_shape(descriptor, surfaces)?;
     let desc_tight = descriptor.width as usize * shape.desc_bpp;
     let lo = shape.rows.first().map_or(0, |row| row.0);
     let hi = shape.rows.last().map_or(0, |row| row.1);
     let mut budget = MAX_INTERVALS - shape.rows.len();
-    enum Kind {
-        Colour,
-        Inject(PlaneWriter, bool),
-        Blocked,
-    }
-    let mut ordered: Vec<(Kind, Vec<WriterSegment>)> = Vec::new();
+    let ordered_stood = work.ordered.capacity();
+    let claimed_stood = work.claimed.capacity();
+    let injected_stood = work.injected.capacity();
+    let injections_stood = work.injections.capacity();
     let mut colour_touches = false;
+    pricing.reserve(&mut work.ordered, writers.len());
     for writer in writers {
         match writer {
             ByteWriter::Colour(index) => {
@@ -1424,9 +1719,26 @@ pub fn mixed_overlay_plan(
                     continue;
                 }
                 let geometry = geometry.as_ref().expect("checked");
-                let segments = clip_to_rows(&tight, geometry.tight, &shape.rows, desc_tight)?;
+                let mut segments = scratch.take_segment();
+                let stood = segments.capacity();
+                if clip_to_rows(
+                    &tight,
+                    geometry.tight,
+                    &shape.rows,
+                    desc_tight,
+                    &mut segments,
+                    pricing,
+                )
+                .is_none()
+                {
+                    scratch.return_segment(segments);
+                    return None;
+                }
+                if !segments.is_empty() {
+                    pricing.stood(&segments, stood);
+                }
                 colour_touches |= !segments.is_empty();
-                ordered.push((Kind::Colour, segments));
+                pricing.push(&mut work.ordered, (MixedKind::Colour, segments));
             }
             ByteWriter::Plane {
                 writer: Some(plane),
@@ -1447,16 +1759,55 @@ pub fn mixed_overlay_plan(
                         let base = addr as u128;
                         let span = plane.ranges()[usize::from(stencil)].1 as u128;
                         let inject = [(base, base + origin as u128, 0)];
-                        let segments =
-                            clip_to_rows(&inject, origin as u128, &shape.rows, desc_tight)?;
-                        if !segments.is_empty() {
-                            ordered.push((Kind::Inject(*plane, stencil), segments));
+                        let mut segments = scratch.take_segment();
+                        let stood = segments.capacity();
+                        if clip_to_rows(
+                            &inject,
+                            origin as u128,
+                            &shape.rows,
+                            desc_tight,
+                            &mut segments,
+                            pricing,
+                        )
+                        .is_none()
+                        {
+                            scratch.return_segment(segments);
+                            return None;
+                        }
+                        if segments.is_empty() {
+                            scratch.return_segment(segments);
+                        } else {
+                            pricing.stood(&segments, stood);
+                            pricing.push(
+                                &mut work.ordered,
+                                (MixedKind::Inject(*plane, stencil), segments),
+                            );
                         }
                         if span > origin as u128 {
                             let blocked = [(base + origin as u128, base + span, 0)];
-                            let segments = clip_to_rows(&blocked, 0, &shape.rows, desc_tight)?;
-                            if !segments.is_empty() {
-                                ordered.push((Kind::Blocked, segments));
+                            let mut segments = scratch.take_segment();
+                            let stood = segments.capacity();
+                            if clip_to_rows(
+                                &blocked,
+                                0,
+                                &shape.rows,
+                                desc_tight,
+                                &mut segments,
+                                pricing,
+                            )
+                            .is_none()
+                            {
+                                scratch.return_segment(segments);
+                                return None;
+                            }
+                            if segments.is_empty() {
+                                scratch.return_segment(segments);
+                            } else {
+                                pricing.stood(&segments, stood);
+                                pricing.push(
+                                    &mut work.ordered,
+                                    (MixedKind::Blocked, segments),
+                                );
                             }
                         }
                         continue;
@@ -1471,9 +1822,29 @@ pub fn mixed_overlay_plan(
                         hi,
                         &mut budget,
                     )?;
-                    let segments = clip_to_rows(&intervals, tight, &shape.rows, desc_tight)?;
-                    if !segments.is_empty() {
-                        ordered.push((Kind::Inject(*plane, stencil), segments));
+                    let mut segments = scratch.take_segment();
+                    let stood = segments.capacity();
+                    if clip_to_rows(
+                        &intervals,
+                        tight,
+                        &shape.rows,
+                        desc_tight,
+                        &mut segments,
+                        pricing,
+                    )
+                    .is_none()
+                    {
+                        scratch.return_segment(segments);
+                        return None;
+                    }
+                    if segments.is_empty() {
+                        scratch.return_segment(segments);
+                    } else {
+                        pricing.stood(&segments, stood);
+                        pricing.push(
+                            &mut work.ordered,
+                            (MixedKind::Inject(*plane, stencil), segments),
+                        );
                     }
                 }
             }
@@ -1483,16 +1854,37 @@ pub fn mixed_overlay_plan(
             } => {
                 // No guest form or no retained surface: the
                 // whole span stands as the writer, padding
-                // and all.
-                let mut spans: Vec<(u128, u128, u32)> = ranges
-                    .iter()
-                    .filter(|&&(addr, bytes)| addr != 0 && bytes > 0)
-                    .map(|&(addr, bytes)| (addr as u128, addr as u128 + bytes as u128, 0))
-                    .collect();
-                spans.sort_unstable();
-                let segments = clip_to_rows(&spans, 0, &shape.rows, desc_tight)?;
-                if !segments.is_empty() {
-                    ordered.push((Kind::Blocked, segments));
+                // and all, its two spans in a standing
+                // array on the stack.
+                let mut spans = [(0u128, 0u128, 0u32); 2];
+                let mut span_count = 0;
+                for &(addr, bytes) in ranges {
+                    if addr != 0 && bytes > 0 {
+                        spans[span_count] = (addr as u128, addr as u128 + bytes as u128, 0);
+                        span_count += 1;
+                    }
+                }
+                spans[..span_count].sort_unstable();
+                let mut segments = scratch.take_segment();
+                let stood = segments.capacity();
+                if clip_to_rows(
+                    &spans[..span_count],
+                    0,
+                    &shape.rows,
+                    desc_tight,
+                    &mut segments,
+                    pricing,
+                )
+                .is_none()
+                {
+                    scratch.return_segment(segments);
+                    return None;
+                }
+                if segments.is_empty() {
+                    scratch.return_segment(segments);
+                } else {
+                    pricing.stood(&segments, stood);
+                    pricing.push(&mut work.ordered, (MixedKind::Blocked, segments));
                 }
             }
         }
@@ -1500,45 +1892,77 @@ pub fn mixed_overlay_plan(
     if !colour_touches {
         return None;
     }
+    if !work.ordered.is_empty() {
+        pricing.stood(&work.ordered, ordered_stood);
+    }
+    // The claimed intervals stand at the ordered
+    // segments whole and the injections at the inject
+    // entries beside them, reserved exact once where
+    // the standing shells fall short.
+    let claimed_needed: usize = work.ordered.iter().map(|(_, segments)| segments.len()).sum();
+    pricing.reserve(&mut work.claimed, claimed_needed);
+    let injections_needed = work
+        .ordered
+        .iter()
+        .filter(|(kind, _)| matches!(kind, MixedKind::Inject(..)))
+        .count();
+    pricing.reserve(&mut work.injections, injections_needed);
     // Latest writer wins, walked in reverse: a writer's
     // segments minus the bytes a later writer already
-    // claimed are the bytes it wrote last.
-    let mut claimed: Vec<(u128, u128)> = Vec::new();
-    let mut injections: Vec<PlaneInjection> = Vec::new();
-    let mut injected: Vec<(u128, u128)> = Vec::new();
+    // claimed are the bytes it wrote last, judged piece
+    // by piece in place where they stand.
     let mut total = 0usize;
     let mut segment_count = 0usize;
-    for (kind, segments) in ordered.iter().rev() {
-        for segment in segments {
-            let mut pieces: Vec<(u128, u128)> = Vec::new();
-            let mut at = segment.start;
-            for &(start, end) in &claimed {
-                if end <= at {
-                    continue;
-                }
-                if start >= segment.end {
-                    break;
-                }
-                if start > at {
-                    pieces.push((at, start.min(segment.end)));
-                }
-                at = at.max(end);
-                if at >= segment.end {
-                    break;
+    for at in (0..work.ordered.len()).rev() {
+        match &work.ordered[at].0 {
+            MixedKind::Colour => {}
+            MixedKind::Blocked => {
+                if work.ordered[at]
+                    .1
+                    .iter()
+                    .any(|segment| segment_unclaimed(segment, &work.claimed))
+                {
+                    return None;
                 }
             }
-            if at < segment.end {
-                pieces.push((at, segment.end));
-            }
-            match kind {
-                Kind::Colour => {}
-                Kind::Blocked => {
-                    if !pieces.is_empty() {
-                        return None;
-                    }
-                }
-                Kind::Inject(plane, stencil) => {
-                    for (start, end) in pieces {
+            MixedKind::Inject(plane, stencil) => {
+                let (plane, stencil) = (*plane, *stencil);
+                for index in 0..work.ordered[at].1.len() {
+                    let segment = work.ordered[at].1[index];
+                    let mut from = segment.start;
+                    let mut claimed_at = 0;
+                    loop {
+                        // The next unclaimed piece of the
+                        // segment past `from`, in claimed
+                        // order whole.
+                        let mut piece = None;
+                        while claimed_at < work.claimed.len() {
+                            let (start, end) = work.claimed[claimed_at];
+                            if end <= from {
+                                claimed_at += 1;
+                                continue;
+                            }
+                            if start >= segment.end {
+                                break;
+                            }
+                            if start > from {
+                                piece = Some((from, start.min(segment.end)));
+                                from = end;
+                                break;
+                            }
+                            from = from.max(end);
+                            claimed_at += 1;
+                            if from >= segment.end {
+                                break;
+                            }
+                        }
+                        if piece.is_none() && from < segment.end {
+                            piece = Some((from, segment.end));
+                            from = segment.end;
+                        }
+                        let Some((start, end)) = piece else {
+                            break;
+                        };
                         let len = usize::try_from(end - start).ok()?;
                         total = total.checked_add(len)?;
                         segment_count += 1;
@@ -1547,42 +1971,62 @@ pub fn mixed_overlay_plan(
                             return None;
                         }
                         let offset = usize::try_from(start - segment.start).ok()?;
-                        injected.push((start, end));
-                        let entry = match injections
-                            .iter_mut()
-                            .find(|held| held.writer == *plane && held.stencil == *stencil)
+                        pricing.push(&mut work.injected, (start, end));
+                        let entry_at = match work
+                            .injections
+                            .iter()
+                            .position(|held| held.writer == plane && held.stencil == stencil)
                         {
-                            Some(entry) => entry,
+                            Some(entry_at) => entry_at,
                             None => {
-                                injections.push(PlaneInjection {
-                                    writer: *plane,
-                                    stencil: *stencil,
-                                    segments: Vec::new(),
-                                });
-                                injections.last_mut().expect("pushed")
+                                let segments = scratch.take_injection_segment();
+                                work.injection_caps.push(segments.capacity());
+                                pricing.push(
+                                    &mut work.injections,
+                                    PlaneInjection {
+                                        writer: plane,
+                                        stencil,
+                                        segments,
+                                    },
+                                );
+                                work.injections.len() - 1
                             }
                         };
-                        entry
-                            .segments
-                            .push((segment.dst + offset, segment.src + offset, len));
+                        pricing.push(
+                            &mut work.injections[entry_at].segments,
+                            (segment.dst + offset, segment.src + offset, len),
+                        );
                     }
                 }
             }
         }
-        for segment in segments {
-            claimed.push((segment.start, segment.end));
+        for index in 0..work.ordered[at].1.len() {
+            let segment = work.ordered[at].1[index];
+            pricing.push(&mut work.claimed, (segment.start, segment.end));
         }
-        claimed.sort_unstable();
-        let mut merged: Vec<(u128, u128)> = Vec::with_capacity(claimed.len());
-        for interval in claimed.drain(..) {
-            match merged.last_mut() {
-                Some(last) if interval.0 <= last.1 => last.1 = last.1.max(interval.1),
-                _ => merged.push(interval),
-            }
-        }
-        claimed = merged;
+        merge_claimed(&mut work.claimed);
     }
-    overlay_covers(&shape, surfaces, &injected).then_some((MixedPlan { injections }, shape))
+    if !work.claimed.is_empty() {
+        pricing.stood(&work.claimed, claimed_stood);
+    }
+    if !work.injected.is_empty() {
+        pricing.stood(&work.injected, injected_stood);
+    }
+    if !work.injections.is_empty() {
+        pricing.stood(&work.injections, injections_stood);
+        for (injection, &stood) in work.injections.iter().zip(&work.injection_caps) {
+            pricing.stood(&injection.segments, stood);
+        }
+    }
+    if !overlay_covers(&shape, surfaces, &work.injected) {
+        return None;
+    }
+    Some((
+        MixedPlan {
+            injections: std::mem::take(&mut work.injections),
+        },
+        shape,
+    ))
 }
 
 /// Whether an earlier plane's bytes intersect the

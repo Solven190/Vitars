@@ -226,11 +226,13 @@ use super::recorder::{
     GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS,
     Recorder, RecorderError, byte_segments_cover, crops_cover,
 };
+pub(super) use super::retained::PlanListPricing;
 use super::retained::{
-    ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, PlaneWriter, SampleDescriptor,
+    ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, MixedScratch, PlaneWriter,
+    SampleDescriptor,
     Seam, SeedNeed, SelfDecision, SelfWindowSource, SurfaceGeometry, TargetFacts,
     classify_self_window, descriptor_bytes, descriptor_tight_intersects_range,
-    guest_bytes_per_pixel, intervals_intersect, mixed_overlay_plan, overlay_covers, overlay_shape,
+    guest_bytes_per_pixel, intervals_intersect, mixed_overlay_plan_scratch, overlay_covers, overlay_shape,
     plane_intersects, rect_covers_window, resolve_depth, seed_need, self_window_may_convert,
     self_window_rect, self_window_wins, surface_tight_intersects_descriptor, tight_intervals,
 };
@@ -1021,59 +1023,6 @@ fn painted_region_small(scenes: &[RenderScene], data_addr: u32, cap_texels: u32)
     small(span(xo, xs), span(yo, ys))
 }
 
-/// One planning fill's list pricing whole: the
-/// allocation events and allocated capacity bytes
-/// its pushes and reserves stood, and the lists a
-/// standing shell answered with no growth beside
-/// them, as the recorder's summary counts them.
-/// The extraction judgement fills its overlay
-/// lists under the same pricing whole, counted
-/// beside it in the summary's overlay counts; the
-/// mixed judgement's inner lists and the row and
-/// cover temporaries beside them stand outside
-/// both counts and stay owed their own.
-#[derive(Clone, Copy, Default)]
-pub(super) struct PlanListPricing {
-    pub(super) allocs: u64,
-    pub(super) bytes: u64,
-    pub(super) reused: u64,
-}
-
-impl PlanListPricing {
-    /// Push one entry whole, pricing the allocation
-    /// where the list grows past its standing
-    /// capacity.
-    pub(super) fn push<T>(&mut self, list: &mut Vec<T>, entry: T) {
-        let stood = list.capacity();
-        list.push(entry);
-        if list.capacity() != stood {
-            self.allocs += 1;
-            self.bytes += (list.capacity() * std::mem::size_of::<T>()) as u64;
-        }
-    }
-
-    /// Reserve `needed` entries whole, pricing the
-    /// one exact allocation where the standing
-    /// capacity falls short.
-    pub(super) fn reserve<T>(&mut self, list: &mut Vec<T>, needed: usize) {
-        if list.capacity() < needed {
-            list.reserve_exact(needed - list.len());
-            self.allocs += 1;
-            self.bytes += (list.capacity() * std::mem::size_of::<T>()) as u64;
-        }
-    }
-
-    /// Count one list a standing shell answered
-    /// whole: it stood at capacity before the fill
-    /// and stands there after it, no allocation
-    /// between them.
-    pub(super) fn stood<T>(&mut self, list: &Vec<T>, before: usize) {
-        if before > 0 && list.capacity() == before {
-            self.reused += 1;
-        }
-    }
-}
-
 /// The overlay crops over `keys` in record order for
 /// one descriptor spelling - a sampled window, or the
 /// seed a composing pass starts from: where every
@@ -1736,6 +1685,17 @@ pub struct GuestRecorder {
     overlay_bytes: u64,
     overlay_shared: u64,
     overlay_reused: u64,
+    /// Mixed judgement inner list allocations, bytes
+    /// and standing-shell reuses beside them.
+    mixed_list_allocs: u64,
+    mixed_list_bytes: u64,
+    mixed_list_reused: u64,
+    /// The mixed judgement's inner list shells
+    /// standing across scenes whole, lent to each
+    /// judgement and returned empty beside it, the
+    /// plan's injection shells included once planning
+    /// copied their segments out whole.
+    mixed_scratch: MixedScratch,
     /// The overlay judgements extraction stood for
     /// the scene now planning, by descriptor and
     /// meeting identity: planning takes a standing
@@ -1884,6 +1844,10 @@ impl GuestRecorder {
             overlay_bytes: 0,
             overlay_shared: 0,
             overlay_reused: 0,
+            mixed_list_allocs: 0,
+            mixed_list_bytes: 0,
+            mixed_list_reused: 0,
+            mixed_scratch: MixedScratch::default(),
             bound_overlays: Vec::new(),
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
@@ -2077,6 +2041,7 @@ impl GuestRecorder {
              linked_attribute_allocs={} linked_attribute_bytes={} \
              guest_attr_allocs={} guest_attr_bytes={} guest_attr_shared={} \
              overlay_allocs={} overlay_bytes={} overlay_shared={} overlay_reused={} \
+             mixed_list_allocs={} mixed_list_bytes={} mixed_list_reused={} \
              pipeline_attr_allocs={} pipeline_attr_bytes={} pipeline_attr_shared={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
@@ -2165,6 +2130,9 @@ impl GuestRecorder {
             self.overlay_bytes,
             self.overlay_shared,
             self.overlay_reused,
+            self.mixed_list_allocs,
+            self.mixed_list_bytes,
+            self.mixed_list_reused,
             pipeline_attr_allocs,
             pipeline_attr_bytes,
             pipeline_attr_shared,
@@ -5264,9 +5232,20 @@ impl GuestRecorder {
                         "texture samples a retained depth plane away from a colour base",
                     ));
                 }
-                let Some((plan, _shape)) =
-                    mixed_overlay_plan(&overlay_descriptor, &standing, &writers)
-                else {
+                let mut mixed_pricing = PlanListPricing::default();
+                let mut mixed_scratch = std::mem::take(&mut self.mixed_scratch);
+                let mixed = mixed_overlay_plan_scratch(
+                    &overlay_descriptor,
+                    &standing,
+                    &writers,
+                    &mut mixed_scratch,
+                    &mut mixed_pricing,
+                );
+                self.mixed_list_allocs += mixed_pricing.allocs;
+                self.mixed_list_bytes += mixed_pricing.bytes;
+                self.mixed_list_reused += mixed_pricing.reused;
+                let Some((mut plan, _shape)) = mixed else {
+                    self.mixed_scratch = mixed_scratch;
                     return Err(plane_refusal(
                         IneligibleReason::Texture,
                         "texture samples a retained depth plane in a crossing no mixed plan spells",
@@ -5284,7 +5263,7 @@ impl GuestRecorder {
                     pricing.reserve(&mut injections, plan.injections.len());
                     stood
                 };
-                for injection in plan.injections {
+                for injection in &plan.injections {
                     let writer = injection.writer;
                     let Some((key, sample_only, sampleable)) = self
                         .recorder
@@ -5295,6 +5274,7 @@ impl GuestRecorder {
                             pricing.bytes,
                             pricing.reused,
                         );
+                        self.mixed_scratch = mixed_scratch;
                         return Err(plane_refusal(
                             IneligibleReason::Texture,
                             "texture samples a retained depth plane with no standing source",
@@ -5309,6 +5289,7 @@ impl GuestRecorder {
                             pricing.bytes,
                             pricing.reused,
                         );
+                        self.mixed_scratch = mixed_scratch;
                         return Err(plane_refusal(
                             IneligibleReason::DepthLoad,
                             "texture samples a retained depth plane that cannot sample per-sample",
@@ -5320,6 +5301,7 @@ impl GuestRecorder {
                             pricing.bytes,
                             pricing.reused,
                         );
+                        self.mixed_scratch = mixed_scratch;
                         return Err(plane_refusal(
                             IneligibleReason::StencilState,
                             "texture samples a retained depth plane whose stencil byte no surface carries",
@@ -5335,13 +5317,14 @@ impl GuestRecorder {
                     let mut segments = self.recorder.take_plan_segment_shell();
                     let segments_stood = segments.capacity();
                     pricing.reserve(&mut segments, injection.segments.len());
-                    for (dst, src, len) in injection.segments {
+                    for &(dst, src, len) in &injection.segments {
                         if desc_tight == 0 {
                             self.recorder.note_plan_list_pricing(
                                 pricing.allocs,
                                 pricing.bytes,
                                 pricing.reused,
                             );
+                            self.mixed_scratch = mixed_scratch;
                             return Err(plane_refusal(
                                 IneligibleReason::Texture,
                                 "texture samples a retained depth plane in a crossing no mixed plan spells",
@@ -5356,6 +5339,7 @@ impl GuestRecorder {
                                 pricing.bytes,
                                 pricing.reused,
                             );
+                            self.mixed_scratch = mixed_scratch;
                             return Err(plane_refusal(
                                 IneligibleReason::Texture,
                                 "texture samples a retained depth plane in a crossing no mixed plan spells",
@@ -5382,6 +5366,8 @@ impl GuestRecorder {
                     );
                 }
                 pricing.stood(&injections, injections_stood);
+                mixed_scratch.return_injections(std::mem::take(&mut plan.injections));
+                self.mixed_scratch = mixed_scratch;
             }
         }
         self.recorder

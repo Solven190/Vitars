@@ -7001,6 +7001,31 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
         2,
         "two plan lists reuse standing shells: {summary}"
     );
+    // The mixed judgement's inner lists a round
+    // whole: the ordered writers and their segment
+    // shells, the claimed and injected intervals and
+    // the plan's injections and their segments beside
+    // them stand in shells reserving their spelled
+    // counts once, and the unclaimed pieces, the
+    // claimed merge and the blocked spans spell no
+    // list a segment or writer beside them, where
+    // twenty-six allocations and 4,000 bytes stood
+    // fresh beside them.
+    assert_eq!(
+        count(&summary, "mixed_list_allocs="),
+        7,
+        "mixed inner list allocations first round: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "mixed_list_bytes="),
+        1240,
+        "mixed inner list bytes first round: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "mixed_list_reused="),
+        0,
+        "no mixed shell stands whole first round: {summary}"
+    );
 
     // The same shapes at fresh addresses build their
     // inner lists whole again and answer from the
@@ -7067,5 +7092,27 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
         count(&summary, "plan_list_reused="),
         6,
         "all four later plan lists reuse the shells whole: {summary}"
+    );
+    // The same mixed shape at fresh addresses spells
+    // its inner lists into the standing shells whole:
+    // three allocations where a shell fell short of
+    // the later judgement beside four lists a
+    // standing capacity answered whole, where
+    // sixty-three allocations and 10,112 bytes stood
+    // fresh across both rounds beside them.
+    assert_eq!(
+        count(&summary, "mixed_list_allocs="),
+        10,
+        "the mixed shells stand across scenes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "mixed_list_bytes="),
+        2600,
+        "mixed inner list bytes across both rounds: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "mixed_list_reused="),
+        4,
+        "four later mixed lists reuse the shells whole: {summary}"
     );
 }

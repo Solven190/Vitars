@@ -5648,3 +5648,52 @@ Clippy vitars-gpu --all-targets clean with
 tree and wgpu deletion stay gated on phone proof,
 Dynarmic untouched. Swap gate 0 pass, 8 partial,
 2 blocked.
+
+Mixed judgement inner lists stand in pooled shells
+whole. The mixed judgement spelled its ordered
+writers and the segment list inside each, the
+claimed and injected intervals and the plan's
+injections and their segment lists fresh and
+dropped them with the judgement, a piece list a
+segment and a merged list a writer beside them,
+each list allocating however many scenes spelled
+the same crossing, as the reference shape holds
+its surface state in its cache instead of
+gathering it afresh. The lists now stand in shells
+the planner lends whole across scenes, reserving
+their spelled counts once - the writers, the
+smaller row count a clip meets, the ordered
+segments claimed and the inject entries beside
+them - and return empty whatever the judgement
+answers, the plan's injection shells returning
+once planning copied their segments out whole;
+the unclaimed pieces are judged in place where
+they stand, the claimed intervals merge in their
+own shell and a blocked writer's spans stand in
+a standing array on the stack, so no piece,
+merged or span list allocates beside them.
+Shells cap whole: 512 ordered entries, 16,384
+claimed and injected intervals, 64 injections,
+and 64 segment shells a list at capacity 4096,
+past which a returned shell drops. The row and
+cover temporaries, a repeated planning binding
+past the first take and the serving and staged
+plan clones beside this slice stay owed their
+own. The summary counts mixed_list_allocs,
+mixed_list_bytes and mixed_list_reused.
+Fail-before, one round of a depth conversion, a
+window over two surfaces, a diagonal byte group
+and a mixed descriptor: 26 mixed list allocations
+and 4,000 allocated capacity bytes, 63 and 10,112
+across the same shapes at fresh addresses beside
+them. After: 7 allocations and 1,240 bytes, and
+10 allocations and 2,600 bytes across both rounds
+with four later lists reusing standing shells
+whole, pixels and refusals exact against the
+proven chain on lavapipe. Full vitars-gpu suite
+932 passed, 93 ignored, baseline 932 and 93;
+Clippy vitars-gpu --all-targets clean with
+-D warnings. No new file, none deleted; the old
+tree and wgpu deletion stay gated on phone proof,
+Dynarmic untouched. Swap gate 0 pass, 8 partial,
+2 blocked.
