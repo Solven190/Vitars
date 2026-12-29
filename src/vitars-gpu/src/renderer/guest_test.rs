@@ -928,3 +928,72 @@ fn one_draw_plans_one_linked_attribute_allocation() {
         "linked attribute bytes in one allocation: {summary}"
     );
 }
+
+/// Extraction and planning spell the guest attributes
+/// once whole: the spelling is a pure function of the
+/// draw's shared attribute list, so one allocation
+/// answers every draw over that list at extraction and
+/// the standing judgement answers planning beside it,
+/// instead of each site collecting the list a draw and
+/// the judgement cloning it beside them. Pixels stand
+/// exact against the proven chain either way.
+#[test]
+fn guest_attributes_spell_once_across_extraction_and_planning() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let sample = eligible(textured_draw(2, 0.0, 1.0));
+    let shape = scene((0..64).map(|_| sample.clone()).collect());
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain");
+    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "guest_attr_allocs="),
+        1,
+        "one guest attribute spelling for 64 draws: {summary}"
+    );
+    // Two guest attributes, position and colour, in the
+    // one spelling allocation whole.
+    assert_eq!(
+        count(&summary, "guest_attr_bytes="),
+        2 * std::mem::size_of::<(u32, u8, u8)>() as u64,
+        "guest attribute bytes in one spelling: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "guest_attr_shared="),
+        1,
+        "planning shares the judgement, identical draws the front: {summary}"
+    );
+
+    // The same attribute list in a later scene answers
+    // from the standing spelling whole: no second
+    // allocation stands beside it.
+    let shape = at_addr(shape, 0x20_0000);
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain again");
+    assert_eq!(ours[0].rgba, proven, "textured pixels again");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "guest_attr_allocs="),
+        1,
+        "the spelling stands across scenes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "guest_attr_shared="),
+        2,
+        "the later scene shares whole: {summary}"
+    );
+}

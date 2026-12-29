@@ -313,9 +313,9 @@ pub const MAX_VARYINGS: u32 = 16;
 /// strict, no-guess contract as [`recompile_vertex`] / [`recompile_fragment`]; the linkage
 /// itself additionally validates the vertex output layout and every sampled varying lane.
 /// How a pair is to be linked beyond what its two programs say.
-// NOT `Copy`: `guest_attrs` is a list whose length is the guest's, and a fixed-size array with
-// a sentinel would be a worse answer than one clone per pipeline BUILD - a path that already
-// decodes two USSE programs and emits ~27 KB of WGSL text.
+// NOT `Copy`: `guest_attrs` is a list whose length is the guest's, held shared so cloning
+// the options - the memo's store, a judgement beside its link - clones a handle, never the
+// list whole a draw.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkOptions {
     /// Emit the fragment stage as a DUAL-SOURCE blend (see `module::dual_source_plan`). The
@@ -359,7 +359,7 @@ pub struct LinkOptions {
     /// link can decide [`crate::module::VertexAttribute::int_fetch`] - and it MUST be folded
     /// into the module cache key by any caller that varies it, because two guest layouts over
     /// one program pair are two different modules.
-    pub guest_attrs: Vec<(u32, u8, u8)>,
+    pub guest_attrs: std::sync::Arc<[(u32, u8, u8)]>,
     /// THE CALLER ASSERTS THAT THIS DRAW'S COLOUR OUTPUT CANNOT REACH A PIXEL: its guest
     /// colour MASK is zero, or the pass it is issued into has no colour attachment.
     ///
@@ -418,9 +418,18 @@ pub struct LinkOptions {
 /// clamped to 1..=4)`, SORTED by lane so it is a function of the layout and not of the order the
 /// guest declared it in. The renderer's draw path and the patcher-time [`prelink`] both build it
 /// here, which is what makes their [`LinkOptions`] - and so their memo keys - agree.
-pub fn guest_attr_spec(attrs: impl IntoIterator<Item = (u32, u8, u8)>) -> Vec<(u32, u8, u8)> {
-    let mut v: Vec<(u32, u8, u8)> = attrs.into_iter().map(|(r, f, c)| (r, f, c.clamp(1, 4))).collect();
-    v.sort_unstable();
+pub fn guest_attr_spec(
+    attrs: impl IntoIterator<Item = (u32, u8, u8)>,
+) -> std::sync::Arc<[(u32, u8, u8)]> {
+    let attrs = attrs.into_iter();
+    if attrs.size_hint() == (0, Some(0)) {
+        return std::sync::Arc::default();
+    }
+    let mut v: std::sync::Arc<[(u32, u8, u8)]> =
+        attrs.map(|(r, f, c)| (r, f, c.clamp(1, 4))).collect();
+    if let Some(slice) = std::sync::Arc::get_mut(&mut v) {
+        slice.sort_unstable();
+    }
     v
 }
 
@@ -432,7 +441,7 @@ pub fn guest_attr_spec(attrs: impl IntoIterator<Item = (u32, u8, u8)>) -> Vec<(u
 pub struct PatcherPair {
     pub vprog: std::sync::Arc<[u8]>,
     pub fprog: std::sync::Arc<[u8]>,
-    pub attrs: Vec<(u32, u8, u8)>,
+    pub attrs: std::sync::Arc<[(u32, u8, u8)]>,
 }
 
 /// The last key field is the emission epoch the module was
@@ -489,7 +498,8 @@ pub(super) fn opts_scalars_eq(a: &LinkOptions, b: &LinkOptions) -> bool {
         && a.colour_output_masked_off == b.colour_output_masked_off
         && a.alpha_to_red == b.alpha_to_red
         && a.zero_bias_units == b.zero_bias_units
-        && a.guest_attrs == b.guest_attrs
+        && (std::sync::Arc::ptr_eq(&a.guest_attrs, &b.guest_attrs)
+            || a.guest_attrs == b.guest_attrs)
 }
 
 pub(super) fn memo_find(v: &[u8], f: &[u8], opts: &LinkOptions) -> Option<Result<std::sync::Arc<LinkedProgram>, LinkError>> {

@@ -207,8 +207,8 @@ use super::chain_finish::{
 use super::clip::{ClipFeed, FeedDraw};
 use super::facts::{
     DestAnswer, ExtractionContext, LinkedJudgement, PassDisposition, chain_pass_disposition,
-    colour_read_flags, draw_effective, draw_rasterises, extract, linked_judgement,
-    trailing_names_other,
+    colour_read_flags, draw_effective, draw_rasterises, extract, guest_attr_spelling,
+    linked_judgement, trailing_names_other,
 };
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
 pub use super::guest_depth::GuestDepthWriteback;
@@ -1599,6 +1599,16 @@ pub struct GuestRecorder {
     /// them.
     linked_attribute_allocs: u64,
     linked_attribute_bytes: u64,
+    /// Guest-attribute spelling allocations across
+    /// extraction and planning, the payload bytes they
+    /// hold whole, and the asks a standing spelling
+    /// answered: one spelling a distinct shared
+    /// attribute list is the shape, extraction and
+    /// planning answering from it whole instead of
+    /// spelling the list a draw at each site.
+    guest_attr_allocs: u64,
+    guest_attr_bytes: u64,
+    guest_attr_shared: u64,
     /// Whether the device fetches each attribute format
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
@@ -1732,6 +1742,9 @@ impl GuestRecorder {
             window_shared: 0,
             linked_attribute_allocs: 0,
             linked_attribute_bytes: 0,
+            guest_attr_allocs: 0,
+            guest_attr_bytes: 0,
+            guest_attr_shared: 0,
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
@@ -1901,6 +1914,7 @@ impl GuestRecorder {
              link_judgements={} link_shared={} dest_answers={} dest_shared={} \
              window_answers={} window_shared={} \
              linked_attribute_allocs={} linked_attribute_bytes={} \
+             guest_attr_allocs={} guest_attr_bytes={} guest_attr_shared={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
@@ -1979,6 +1993,9 @@ impl GuestRecorder {
             self.window_shared,
             self.linked_attribute_allocs,
             self.linked_attribute_bytes,
+            self.guest_attr_allocs,
+            self.guest_attr_bytes,
+            self.guest_attr_shared,
             self.modules.len(),
             self.modules.hits(),
             self.modules.identity_hits(),
@@ -3301,6 +3318,9 @@ impl GuestRecorder {
         self.link_shared += extracted.link_shared;
         self.dest_answers += extracted.dest_answers;
         self.dest_shared += extracted.dest_shared;
+        self.guest_attr_allocs += extracted.guest_attr_allocs;
+        self.guest_attr_bytes += extracted.guest_attr_bytes;
+        self.guest_attr_shared += extracted.guest_attr_shared;
         if let Some(refusal) = &extracted.verdict {
             return Err(GuestError::Refused {
                 reason: refusal.reason,
@@ -6174,11 +6194,35 @@ impl GuestRecorder {
             None => {
                 self.link_front_misses += 1;
                 let asked = self.dest_dual(answer, gxp);
-                let guest_attrs: Vec<(u32, u8, u8)> = gxp
-                    .attributes
-                    .iter()
-                    .map(|attr| (u32::from(attr.reg_index), attr.gxm_format, attr.components))
-                    .collect();
+                // Extraction's judgement carries the
+                // spelling it linked under whole where
+                // it spells this draw's attributes; a
+                // draw extraction never judged, or a
+                // judgement over another layout, asks
+                // the one spelling memo beside it
+                // instead of collecting the list a draw
+                // to compare it.
+                let guest_attrs = match judgement
+                    .as_ref()
+                    .and_then(|judgement| judgement.guest_attrs_for(gxp))
+                {
+                    Some(spelled) => {
+                        self.guest_attr_shared += 1;
+                        spelled
+                    }
+                    None => {
+                        let (spelled, shared) = guest_attr_spelling(gxp);
+                        if shared {
+                            self.guest_attr_shared += 1;
+                        } else if !spelled.is_empty() {
+                            self.guest_attr_allocs += 1;
+                            self.guest_attr_bytes += (spelled.len()
+                                * std::mem::size_of::<(u32, u8, u8)>())
+                                as u64;
+                        }
+                        spelled
+                    }
+                };
                 let options = vitars_shader::LinkOptions {
                     // A linear destination read blends from
                     // the second source in the unit, with no

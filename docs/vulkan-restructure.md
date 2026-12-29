@@ -5261,3 +5261,39 @@ ignored, baseline 924 and 93; Clippy vitars-gpu
 none deleted; the old tree and wgpu deletion stay
 gated on phone proof, Dynarmic untouched. Swap gate
 0 pass, 8 partial, 2 blocked.
+
+Extraction and planning spell the guest attributes
+once whole. The link options' guest-attribute list is
+a pure function of the shared attribute list the vertex
+program was created with, yet extraction collected it a
+draw, the judgement cloned it beside its link, and
+planning collected it again a draw only to compare its
+spelling against the judgement's. The list now stands
+shared in the link options whole, so cloning the
+options clones a handle, and one memo by attribute-list
+identity spells it once in the declared order the
+renderer has always spelled it, holding the list weakly
+and clearing whole at its cap as the destination and
+window memos beside it do. Planning answers from the
+standing judgement's spelling where it spells the
+draw's attributes whole, and asks the one memo beside
+it where extraction never judged the draw or judged
+another layout, so the refusal sites and their order
+stand as they stood and a draw declaring no attribute
+allocates nothing. The proven spelling beside it
+collects its sorted spec into the shared list in one
+allocation where it collected and cloned two. The
+summary counts guest_attr_allocs, guest_attr_bytes and
+guest_attr_shared. Fail-before: one scene of 64
+textured draws stood at 192 guest-attribute allocations
+and 3,072 bytes, no shared ask. After: 1 allocation
+and 16 bytes, 127 shared, and the same list in a later
+scene 128 shared more with no second allocation,
+pixels exact against the proven chain on lavapipe
+throughout. Full vitars-gpu suite 926 passed, 93
+ignored, baseline 925 and 93; Clippy vitars-gpu
+--all-targets clean with -D warnings, and vitars-shader
+and vitars-core beside it. No new file, none deleted;
+the old tree and wgpu deletion stay gated on phone
+proof, Dynarmic untouched. Swap gate 0 pass, 8
+partial, 2 blocked.

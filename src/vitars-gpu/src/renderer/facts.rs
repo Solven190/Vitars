@@ -64,8 +64,8 @@
 //! judge the scene around it, as the proven renderer does.
 
 use vitars_platform::gpu::{
-    DrawSpace, GxmDraw, GxpRecompile, MAX_SURFACE_EXTENT, RegionClip, RenderScene, TexelSeam,
-    float_color_format, raw64_color_format,
+    DrawSpace, GxmDraw, GxpAttr, GxpRecompile, MAX_SURFACE_EXTENT, RegionClip, RenderScene,
+    TexelSeam, float_color_format, raw64_color_format,
 };
 use vitars_platform::knobs::MsaaMode;
 
@@ -729,6 +729,15 @@ pub struct ExtractedFacts {
     /// answer a draw, never ask the memo twice.
     pub dest_answers: u64,
     pub dest_shared: u64,
+    /// Guest-attribute spelling allocations extraction
+    /// stands, the payload bytes they hold whole, and
+    /// the asks a standing spelling answered: the list
+    /// is a pure function of the draw's shared attribute
+    /// list, so spellings grow with distinct attribute
+    /// lists, never with draws or the sites asking.
+    pub guest_attr_allocs: u64,
+    pub guest_attr_bytes: u64,
+    pub guest_attr_shared: u64,
     /// The linked-program judgement each scene draw
     /// stands under, by scene draw index, where
     /// extraction asked it: planning asks the same
@@ -877,7 +886,8 @@ impl LinkedJudgement {
             && held.raw_units == options.raw_units
             && held.raw64_output == options.raw64_output
             && held.dest_multisampled == options.dest_multisampled
-            && held.guest_attrs == options.guest_attrs
+            && (std::sync::Arc::ptr_eq(&held.guest_attrs, &options.guest_attrs)
+                || held.guest_attrs == options.guest_attrs)
             && held.colour_output_masked_off == options.colour_output_masked_off
             && held.alpha_to_red == options.alpha_to_red
             && held.zero_bias_units == options.zero_bias_units
@@ -886,6 +896,30 @@ impl LinkedJudgement {
                 (Some(held), Some(asked)) => std::sync::Arc::ptr_eq(held, asked),
                 _ => false,
             }
+    }
+
+    /// The guest-attribute spelling this judgement
+    /// stands under, where it spells `gxp`'s attributes
+    /// whole in declared order: planning answers from
+    /// the standing spelling instead of collecting the
+    /// list again to compare it, and a judgement stood
+    /// over another layout answers nothing here, so the
+    /// plan spells its own draw's list beside it and
+    /// pixels and refusals stand exact either way.
+    pub(crate) fn guest_attrs_for(
+        &self,
+        gxp: &GxpRecompile,
+    ) -> Option<std::sync::Arc<[(u32, u8, u8)]>> {
+        let held = &self.options.guest_attrs;
+        (held.len() == gxp.attributes.len()
+            && held.iter().zip(gxp.attributes.iter()).all(
+                |(&(lane, format, components), attr)| {
+                    lane == u32::from(attr.reg_index)
+                        && format == attr.gxm_format
+                        && components == attr.components
+                },
+            ))
+        .then(|| held.clone())
     }
 
     pub(crate) fn linked(&self) -> Option<&std::sync::Arc<vitars_shader::LinkedProgram>> {
@@ -2692,6 +2726,78 @@ pub(crate) fn reads_window_position(fprog: &std::sync::Arc<[u8]>) -> (bool, bool
     (reads, false)
 }
 
+/// One shared attribute list's guest-attribute
+/// spelling for the link, spelled once: the list is a
+/// pure function of the guest attributes the vertex
+/// program was created with, shared by every draw over
+/// that program, so extraction spelling it a draw and
+/// planning collecting it again beside the judgement
+/// priced a constant list at every site. One memo by
+/// attribute-list identity now answers every draw over
+/// the list, in the declared order the renderer has
+/// always spelled it. The memo holds the list weakly,
+/// so a pointer answer stands only while that
+/// allocation lives, and clears whole at its cap
+/// rather than growing with every program a run meets,
+/// as the destination and window memos beside it do.
+struct GuestAttrSpelling {
+    attributes: std::sync::Weak<[GxpAttr]>,
+    spelled: std::sync::Arc<[(u32, u8, u8)]>,
+}
+
+const GUEST_ATTR_SPELLINGS_CAP: usize = 256;
+
+static GUEST_ATTR_SPELLINGS: std::sync::Mutex<
+    Option<std::collections::HashMap<usize, GuestAttrSpelling>>,
+> = std::sync::Mutex::new(None);
+
+/// The guest-attribute spelling `gxp` links under, and
+/// whether a standing spelling answered it whole
+/// beside a fresh spelling: a draw declaring no
+/// attribute spells the empty list and allocates
+/// nothing, as it stood.
+pub(crate) fn guest_attr_spelling(
+    gxp: &GxpRecompile,
+) -> (std::sync::Arc<[(u32, u8, u8)]>, bool) {
+    if gxp.attributes.is_empty() {
+        return (std::sync::Arc::default(), false);
+    }
+    let key = std::sync::Arc::as_ptr(&gxp.attributes) as *const GxpAttr as usize;
+    {
+        let held = GUEST_ATTR_SPELLINGS
+            .lock()
+            .unwrap_or_else(|why| why.into_inner());
+        if let Some(entry) = held.as_ref().and_then(|held| held.get(&key)).filter(|entry| {
+            entry
+                .attributes
+                .upgrade()
+                .is_some_and(|attributes| std::sync::Arc::ptr_eq(&attributes, &gxp.attributes))
+        }) {
+            return (entry.spelled.clone(), true);
+        }
+    }
+    let spelled: std::sync::Arc<[(u32, u8, u8)]> = gxp
+        .attributes
+        .iter()
+        .map(|attr| (u32::from(attr.reg_index), attr.gxm_format, attr.components))
+        .collect();
+    let mut held = GUEST_ATTR_SPELLINGS
+        .lock()
+        .unwrap_or_else(|why| why.into_inner());
+    let held = held.get_or_insert_with(Default::default);
+    if held.len() >= GUEST_ATTR_SPELLINGS_CAP {
+        held.clear();
+    }
+    held.insert(
+        key,
+        GuestAttrSpelling {
+            attributes: std::sync::Arc::downgrade(&gxp.attributes),
+            spelled: spelled.clone(),
+        },
+    );
+    (spelled, false)
+}
+
 /// The destination answer one draw stands under, stood
 /// whole where it first asks and answered whole beside
 /// it: the resource pricing asks a window draw first,
@@ -2827,7 +2933,7 @@ fn judgement_at<'a>(
             // asked the memo beside the dual ask before.
             out.dest_shared += 1;
         }
-        linked[index] = Some(link_draw(scene, context, depth_only, samples, gxp, answer));
+        linked[index] = Some(link_draw(scene, context, depth_only, samples, gxp, answer, out));
     } else {
         out.link_shared += 1;
     }
@@ -2846,16 +2952,20 @@ fn link_draw(
     samples: u32,
     gxp: &GxpRecompile,
     answer: DestAnswer,
+    out: &mut ExtractedFacts,
 ) -> LinkedJudgement {
     let device = context.device();
     let target = scene.target.as_ref();
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
     let alpha_single = target.is_some_and(|target| alpha_single_candidate(target.format));
-    let guest_attrs: Vec<(u32, u8, u8)> = gxp
-        .attributes
-        .iter()
-        .map(|attr| (u32::from(attr.reg_index), attr.gxm_format, attr.components))
-        .collect();
+    let (guest_attrs, shared) = guest_attr_spelling(gxp);
+    if shared {
+        out.guest_attr_shared += 1;
+    } else if !guest_attrs.is_empty() {
+        out.guest_attr_allocs += 1;
+        out.guest_attr_bytes +=
+            (guest_attrs.len() * std::mem::size_of::<(u32, u8, u8)>()) as u64;
+    }
     let colour_masked_off = if gxp.fragment_program_enabled {
         colour_write_mask(gxp.blend_state[0], true) == 0
     } else {

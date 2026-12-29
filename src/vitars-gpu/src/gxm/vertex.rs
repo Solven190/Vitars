@@ -536,7 +536,7 @@ pub(super) fn note_vertex_plan(outcome: &str, why: Option<&str>) {
 ///
 /// Sorted because the list is folded into the module cache key: the same layout declared in
 /// a different order must produce the same key, or one program pair compiles twice.
-pub(crate) fn gxp_guest_attr_spec(gxp: &GxpRecompile) -> Vec<(u32, u8, u8)> {
+pub(crate) fn gxp_guest_attr_spec(gxp: &GxpRecompile) -> std::sync::Arc<[(u32, u8, u8)]> {
     // THE TWO ARMS THAT MEAN "CONVERT ON THE CPU" TURN THIS OFF TOO, or they would stop
     // being the arms they are named for.
     //
@@ -545,7 +545,7 @@ pub(crate) fn gxp_guest_attr_spec(gxp: &GxpRecompile) -> Vec<(u32, u8, u8)> {
     // only possible in a row this code writes as floats. An integer fetch under either would
     // leave the OFF arm quietly doing half of the ON arm's work.
     if !vitars_platform::knobs::gxp_guest_attrs_in_link() {
-        return Vec::new();
+        return std::sync::Arc::default();
     }
     // EVERY attribute, not only the plain-integer ones: the COMPONENT COUNT is what lets
     // the module bake a surplus lane's constant (`VertexAttribute::guest_components`), and

@@ -141,7 +141,7 @@ impl VitaState {
         // layout, since one program can be patched against several - as the renderer's link
         // will see it (`vitars_shader::guest_attr_spec`, gated exactly as the draw path
         // gates it). This is what lets the ahead-of-draw translation carry the draw's options.
-        let mut layouts: Vec<Vec<(u32, u8, u8)>> = Vec::new();
+        let mut layouts: Vec<std::sync::Arc<[(u32, u8, u8)]>> = Vec::new();
         if vitars_platform::knobs::gxp_guest_attrs_in_link() {
             for info in self
                 .shader_patcher
@@ -159,7 +159,7 @@ impl VitaState {
             }
         }
         if layouts.is_empty() {
-            layouts.push(Vec::new());
+            layouts.push(std::sync::Arc::default());
         }
         self.precompile
             .push(layouts.into_iter().map(|attrs| vitars_shader::PatcherPair {

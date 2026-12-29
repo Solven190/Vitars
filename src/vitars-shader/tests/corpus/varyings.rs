@@ -891,7 +891,7 @@ fn every_pair_links_and_validates_with_integer_attributes() {
             // Every GXM plain-integer format in turn, so the signed and 16-bit arms are covered
             // as well as the U8 one a baseball title actually binds.
             for fmt in [0u8, 1, 2, 3] {
-                let guest_attrs: Vec<(u32, u8, u8)> = plain
+                let guest_attrs: std::sync::Arc<[(u32, u8, u8)]> = plain
                     .vertex_bindings
                     .attributes
                     .iter()
@@ -977,7 +977,7 @@ fn every_pair_links_and_validates_with_a_baked_surplus_lane() {
                 continue;
             }
             for bound in 1..=4u8 {
-                let guest_attrs: Vec<(u32, u8, u8)> = plain
+                let guest_attrs: std::sync::Arc<[(u32, u8, u8)]> = plain
                     .vertex_bindings
                     .attributes
                     .iter()

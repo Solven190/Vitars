@@ -2818,7 +2818,7 @@ fn pipeline_variants_share_one_spirv_translation() {
             raw_units: 0,
             raw64_output: false,
             dest_multisampled: false,
-            guest_attrs: Vec::new(),
+            guest_attrs: std::sync::Arc::default(),
             colour_output_masked_off: false,
             alpha_to_red: false,
             zero_bias_units: 0,
