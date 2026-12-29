@@ -723,6 +723,12 @@ pub struct ExtractedFacts {
     /// judgement a draw, never link it twice.
     pub link_judgements: u64,
     pub link_shared: u64,
+    /// Destination answers extraction stood whole and
+    /// the asks a standing answer answered: the resource
+    /// pricing, the draw facts and the link share one
+    /// answer a draw, never ask the memo twice.
+    pub dest_answers: u64,
+    pub dest_shared: u64,
     /// The linked-program judgement each scene draw
     /// stands under, by scene draw index, where
     /// extraction asked it: planning asks the same
@@ -731,6 +737,59 @@ pub struct ExtractedFacts {
     /// and scanning the linked words again. A draw
     /// extraction never asked about stands `None`.
     pub linked: Vec<Option<LinkedJudgement>>,
+    /// The destination answer each scene draw stands
+    /// under, by scene draw index, where extraction
+    /// asked it: planning's reader scan, clip feed and
+    /// draw plan answer from it whole where its
+    /// emission epoch still stands, instead of asking a
+    /// second memo of their own. A draw extraction
+    /// never asked about stands `None`.
+    pub dest: Vec<Option<DestAnswer>>,
+}
+
+/// One draw's destination answer judged whole: whether
+/// its fragment reads the destination colour and
+/// whether the dual-source lowering fires on this
+/// draw's own gate data, under the emission epoch the
+/// blob's answers decoded under. Both answers decode
+/// the whole fragment program behind the shared memo,
+/// and every asker - the resource pricing, the draw
+/// facts, the link, planning's reader scan, clip feed
+/// and draw plan - reads this one standing answer
+/// instead of asking a memo of its own per site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DestAnswer {
+    epoch: u64,
+    pub(crate) reads_dest: bool,
+    pub(crate) dual_asked: bool,
+}
+
+impl DestAnswer {
+    fn of(gxp: &GxpRecompile) -> Self {
+        let epoch = vitars_shader::emission_epoch();
+        let (reads_dest, gates) = dest_answers(&gxp.fprog);
+        Self {
+            epoch,
+            reads_dest,
+            dual_asked: gates_zero(gxp, gates.as_deref()),
+        }
+    }
+
+    /// The reads-destination answer where the emission
+    /// arms it decoded under still stand: an arm flip
+    /// since extraction judges its own answer beside
+    /// it rather than planning under a spelling the
+    /// link no longer spells, so pixels and refusals
+    /// stand exact either way.
+    pub(crate) fn standing_reads_dest(&self) -> Option<bool> {
+        (self.epoch == vitars_shader::emission_epoch()).then_some(self.reads_dest)
+    }
+
+    /// The dual-source answer under the same standing
+    /// epoch judgement as [`Self::standing_reads_dest`].
+    pub(crate) fn standing_dual_asked(&self) -> Option<bool> {
+        (self.epoch == vitars_shader::emission_epoch()).then_some(self.dual_asked)
+    }
 }
 
 /// The facts beside the judgement cache: two
@@ -1659,6 +1718,7 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
     // sites beside it: the refusal sites and their
     // ranks stand as they stood, one link a draw.
     let mut linked: Vec<Option<LinkedJudgement>> = vec![None; scene.draws.len()];
+    let mut dest: Vec<Option<DestAnswer>> = vec![None; scene.draws.len()];
     extract_resource_bound(
         scene,
         context,
@@ -1666,6 +1726,7 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
         draws_anything,
         samples,
         &mut linked,
+        &mut dest,
         &mut out,
     );
 
@@ -1695,6 +1756,9 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
                     if linked[index].is_none() {
                         linked[index] = linked[*first].clone();
                     }
+                    if dest[index].is_none() {
+                        dest[index] = dest[*first];
+                    }
                     for event in events {
                         event.apply(&mut out, base);
                     }
@@ -1712,6 +1776,7 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
                         index,
                         draw,
                         &mut linked,
+                        &mut dest,
                         &mut out,
                         &mut events,
                         &dedup,
@@ -1722,6 +1787,7 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
         }
     }
     out.linked = linked;
+    out.dest = dest;
     // A positive fact decides its family, whatever else
     // extraction could not settle about it.
     for reason in IneligibleReason::ALL {
@@ -1925,6 +1991,7 @@ fn extract_resource_bound(
     draws_anything: bool,
     samples: u32,
     linked: &mut [Option<LinkedJudgement>],
+    dest: &mut [Option<DestAnswer>],
     out: &mut ExtractedFacts,
 ) {
     if scene.target.is_none() && !draws_anything {
@@ -1985,7 +2052,7 @@ fn extract_resource_bound(
             // beside the priced pieces, generously.
             .saturating_add(4096);
         if !gxp.mem_windows.is_empty() || !gxp.frag_mem_windows.is_empty() {
-            let asked = dual_asked(gxp);
+            let answer = dest_answer_at(dest, out, index, gxp);
             let judgement = judgement_at(
                 linked,
                 out,
@@ -1995,7 +2062,7 @@ fn extract_resource_bound(
                 scene.target.is_none(),
                 samples,
                 gxp,
-                asked,
+                answer,
             );
             let Some(linked) = judgement.linked() else {
                 undecided(out);
@@ -2438,19 +2505,21 @@ fn extract_target_msaa(
 /// the dual-source gates its lowering names. Both are
 /// functions of the blob and the emission epoch alone,
 /// where the gates' zero test reads the draw's own
-/// data beside them. Extraction asked both per draw -
-/// the dual plan recompiles the fragment whole, twice
-/// a draw between the unknown-device judgement and
-/// the link options - where planning memoises the
-/// same answers by blob identity. The memo holds the
-/// blob weakly, so a pointer answer stands only while
-/// that allocation lives, and clears whole at its cap
-/// rather than growing with every program a run meets.
+/// data beside them. The dual plan recompiles the
+/// fragment whole, so extraction and planning share
+/// this one memo by blob identity and stand one
+/// destination answer a draw from it, instead of each
+/// decoding the same blob behind a memo of its own.
+/// The memo holds the blob weakly, so a pointer answer
+/// stands only while that allocation lives, and clears
+/// whole at its cap rather than growing with every
+/// program a run meets. The gates stand shared, so an
+/// ask clones a handle, never the gate list whole.
 struct DestAnswers {
     blob: std::sync::Weak<[u8]>,
     epoch: u64,
     reads_dest: bool,
-    dual_gates: Option<Vec<(u32, u32, u8)>>,
+    dual_gates: Option<std::sync::Arc<[(u32, u32, u8)]>>,
 }
 
 const DEST_ANSWERS_CAP: usize = 256;
@@ -2469,7 +2538,9 @@ pub(crate) fn dest_answers_counts() -> (u64, u64) {
     )
 }
 
-fn dest_answers(fprog: &std::sync::Arc<[u8]>) -> (bool, Option<Vec<(u32, u32, u8)>>) {
+fn dest_answers(
+    fprog: &std::sync::Arc<[u8]>,
+) -> (bool, Option<std::sync::Arc<[(u32, u32, u8)]>>) {
     let epoch = vitars_shader::emission_epoch();
     let key = std::sync::Arc::as_ptr(fprog) as *const u8 as usize;
     {
@@ -2488,7 +2559,9 @@ fn dest_answers(fprog: &std::sync::Arc<[u8]>) -> (bool, Option<Vec<(u32, u32, u8
     DEST_ANSWERS_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let answers = (
         vitars_shader::fragment_reads_dest_color(fprog),
-        vitars_shader::fragment_dual_source_plan(fprog).ok(),
+        vitars_shader::fragment_dual_source_plan(fprog)
+            .ok()
+            .map(std::sync::Arc::from),
     );
     // An arm flip under the decode mixes spellings: the
     // answers stand for this draw alone, unmemoised.
@@ -2511,11 +2584,12 @@ fn dest_answers(fprog: &std::sync::Arc<[u8]>) -> (bool, Option<Vec<(u32, u32, u8
     answers
 }
 
-/// Whether this draw's fragment takes the dual-source
-/// lowering: the blob has a plan and every gate it names
-/// stands zero in the draw's own data.
-fn dual_asked(gxp: &GxpRecompile) -> bool {
-    let (_, gates) = dest_answers(&gxp.fprog);
+/// Whether every gate a dual-source plan names stands
+/// zero in this draw's own data (its SA bank, or the
+/// memory window the gate indexes): a gate whose bytes
+/// the capture does not carry is not zero, so the
+/// lowering does not fire on a guess.
+fn gates_zero(gxp: &GxpRecompile, gates: Option<&[(u32, u32, u8)]>) -> bool {
     let Some(gates) = gates else {
         return false;
     };
@@ -2530,6 +2604,45 @@ fn dual_asked(gxp: &GxpRecompile) -> bool {
         };
         bytes.is_some_and(|bytes| bytes.iter().all(|value| *value == 0))
     })
+}
+
+/// Whether this draw's fragment reads the destination
+/// colour, from the shared memo whole: planning's
+/// fallback where no standing answer answers it.
+pub(crate) fn reads_dest(fprog: &std::sync::Arc<[u8]>) -> bool {
+    dest_answers(fprog).0
+}
+
+/// Whether this draw's fragment takes the dual-source
+/// lowering, from the shared memo whole: planning's
+/// fallback where no standing answer answers it.
+pub(crate) fn dual_asked(gxp: &GxpRecompile) -> bool {
+    let (_, gates) = dest_answers(&gxp.fprog);
+    gates_zero(gxp, gates.as_deref())
+}
+
+/// The destination answer one draw stands under, stood
+/// whole where it first asks and answered whole beside
+/// it: the resource pricing asks a window draw first,
+/// the draw's own sites ask beside it, and the count
+/// names each shape so a log splits answers from asks.
+/// The ask stands at the site that first needs it, so
+/// the refusal sites and their ranks stand as they
+/// stood.
+fn dest_answer_at(
+    dest: &mut [Option<DestAnswer>],
+    out: &mut ExtractedFacts,
+    index: usize,
+    gxp: &GxpRecompile,
+) -> DestAnswer {
+    if let Some(answer) = dest[index] {
+        out.dest_shared += 1;
+        return answer;
+    }
+    out.dest_answers += 1;
+    let answer = DestAnswer::of(gxp);
+    dest[index] = Some(answer);
+    answer
 }
 
 /// The units bound at exactly zero LOD bias alone, as
@@ -2633,11 +2746,17 @@ fn judgement_at<'a>(
     depth_only: bool,
     samples: u32,
     gxp: &GxpRecompile,
-    dual_asked: bool,
+    answer: DestAnswer,
 ) -> &'a LinkedJudgement {
     if linked[index].is_none() {
         out.link_judgements += 1;
-        linked[index] = Some(link_draw(scene, context, depth_only, samples, gxp, dual_asked));
+        if samples > 1 {
+            // The link's multisampled-destination arm
+            // reads the standing answer whole, where it
+            // asked the memo beside the dual ask before.
+            out.dest_shared += 1;
+        }
+        linked[index] = Some(link_draw(scene, context, depth_only, samples, gxp, answer));
     } else {
         out.link_shared += 1;
     }
@@ -2655,7 +2774,7 @@ fn link_draw(
     depth_only: bool,
     samples: u32,
     gxp: &GxpRecompile,
-    dual_asked: bool,
+    answer: DestAnswer,
 ) -> LinkedJudgement {
     let device = context.device();
     let target = scene.target.as_ref();
@@ -2675,10 +2794,10 @@ fn link_draw(
         &gxp.vprog,
         &gxp.fprog,
         vitars_shader::LinkOptions {
-            dual_source: device.dual_source_blend == Some(true) && !raw64 && dual_asked,
+            dual_source: device.dual_source_blend == Some(true) && !raw64 && answer.dual_asked,
             raw_units: 0,
             raw64_output: raw64 && !depth_only,
-            dest_multisampled: samples > 1 && dest_answers(&gxp.fprog).0,
+            dest_multisampled: samples > 1 && answer.reads_dest,
             guest_attrs,
             colour_output_masked_off: colour_masked_off,
             alpha_to_red: alpha_single && !depth_only,
@@ -2937,6 +3056,7 @@ fn extract_draw(
     index: usize,
     draw: &GxmDraw,
     linked: &mut [Option<LinkedJudgement>],
+    dest: &mut [Option<DestAnswer>],
     out: &mut ExtractedFacts,
     events: &mut Vec<DrawEvent>,
     dedup: &DedupCounts,
@@ -2983,8 +3103,8 @@ fn extract_draw(
 
     let target = scene.target.as_ref();
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
-    let asked = dual_asked(gxp);
-    let dual_unknown = asked && device.dual_source_blend.is_none() && !raw64;
+    let answer = dest_answer_at(dest, out, index, gxp);
+    let dual_unknown = answer.dual_asked && device.dual_source_blend.is_none() && !raw64;
     let judgement = judgement_at(
         linked,
         out,
@@ -2994,7 +3114,7 @@ fn extract_draw(
         depth_only,
         samples,
         gxp,
-        asked,
+        answer,
     );
     match judgement.error() {
         Some(error) => {

@@ -5154,3 +5154,45 @@ and Clippy are verified at the integrated head. No new file, none
 deleted; the old tree and wgpu deletion stay gated on
 phone proof, Dynarmic untouched. Swap gate 0 pass, 8
 partial, 2 blocked.
+
+Extraction and planning share one destination answer a
+draw whole. Extraction asked its memo per draw -
+whether the fragment reads the destination colour and
+whether the dual-source lowering fires on the draw's
+own gate data, a window draw asking in the resource
+pricing and again at its draw facts, the link asking
+beside them at a multisample count - and planning
+decoded the same blob behind a memo of its own,
+asking it at the reader scan, the clip feed and every
+draw plan, each ask paying a lock and hash or a linear
+scan, a gate-list clone and the gate test beside the
+answer itself. One answer now stands a draw whole -
+the reads-destination and dual-source answers under
+the emission epoch they decoded under, stood at the
+site that first asks so the refusal sites and their
+ranks stand as they stood, answered whole at the
+draw's own sites and the link beside it, and carried
+to planning beside the rasterising draws, where the
+reader scan, the scale gate, the clip feed and the
+draw plan answer from it whole. Planning answers from
+the standing answer only where its epoch still stands;
+an arm flip since extraction asks the one shared memo
+extraction itself asks, the planning memo deleted
+whole, so pixels and refusals stand exact either way.
+The shared memo's gates stand behind a shared handle,
+so an ask clones the handle, never the gate list. The
+summary counts dest_answers and dest_shared.
+Fail-before: one scene of 64 textured draws stood at
+64 extraction memo asks (63 hits, 1 miss) and 192
+planning asks of its own memo, the one blob decoded
+twice, once behind each memo. After: 64 answers and
+192 shared, and 64 window draws beside them 64 answers
+and 256 shared more, the resource pricing, the draw
+facts and planning answering from the one answer,
+pixels exact against the proven chain on lavapipe
+throughout. Full vitars-gpu suite 922 passed, 93
+ignored, baseline 921 and 93; Clippy vitars-gpu
+--all-targets clean with -D warnings. No new file,
+none deleted; the old tree and wgpu deletion stay
+gated on phone proof, Dynarmic untouched. Swap gate
+0 pass, 8 partial, 2 blocked.

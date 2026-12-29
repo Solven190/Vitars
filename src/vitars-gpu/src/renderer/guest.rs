@@ -206,7 +206,7 @@ use super::chain_finish::{
 };
 use super::clip::{ClipFeed, FeedDraw};
 use super::facts::{
-    ExtractionContext, LinkedJudgement, PassDisposition, chain_pass_disposition,
+    DestAnswer, ExtractionContext, LinkedJudgement, PassDisposition, chain_pass_disposition,
     colour_read_flags, draw_effective, draw_rasterises, extract, linked_judgement,
     trailing_names_other,
 };
@@ -681,22 +681,6 @@ fn plane_refusal(reason: IneligibleReason, detail: &'static str) -> GuestError {
         reason,
         detail: detail.to_string(),
     }
-}
-
-/// What one fragment blob spells about the destination,
-/// memoised per blob allocation: whether it reads the
-/// destination colour, and the dual-source plan's gates
-/// where it has one. Both answers decode the whole
-/// program, and planning asks them per draw, so a scene
-/// of one program repeated must not decode it per draw.
-/// The weak handle keeps a freed allocation from
-/// answering for its reuse, and the emission epoch
-/// stamps the arm the answers were decoded under.
-struct DestMemo {
-    blob: std::sync::Weak<[u8]>,
-    epoch: u64,
-    reads_dest: bool,
-    dual_gates: Option<Vec<(u32, u32, u8)>>,
 }
 
 /// The recovered destination blend the linker named, in
@@ -1549,7 +1533,6 @@ pub struct GuestRecorder {
     staging: StagingRing,
     uniforms: UniformRing,
     clip: ClipFeed,
-    dest_memo: Vec<DestMemo>,
     /// Extraction draw judgements standing when this
     /// recorder opened, so its summary counts its own.
     extract_at_open: (u64, u64),
@@ -1591,6 +1574,15 @@ pub struct GuestRecorder {
     /// never with the sites asking about them.
     link_judgements: u64,
     link_shared: u64,
+    /// Destination answers stood whole across extraction
+    /// and planning, and the asks a standing answer
+    /// answered whole: one answer a draw serves the
+    /// resource pricing, the draw facts, the link and
+    /// planning's reader scan, clip feed and draw plan,
+    /// so answers grow with draws planned, never with
+    /// the sites asking about them.
+    dest_answers: u64,
+    dest_shared: u64,
     /// Whether the device fetches each attribute format
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
@@ -1708,7 +1700,6 @@ impl GuestRecorder {
             staging: StagingRing::default(),
             uniforms: UniformRing::default(),
             clip: ClipFeed::default(),
-            dest_memo: Vec::new(),
             extract_at_open: super::facts::extract_draw_counts(),
             staged_servings: Vec::new(),
             serving_stage_next: 1,
@@ -1719,6 +1710,8 @@ impl GuestRecorder {
             geometry_bytes: 0,
             link_judgements: 0,
             link_shared: 0,
+            dest_answers: 0,
+            dest_shared: 0,
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
@@ -1885,7 +1878,7 @@ impl GuestRecorder {
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
              tex_staged={} tex_serving_staged={} tex_serving_staged_dedup={} knob_reads={} \
              geometry_allocs={} geometry_bytes={} \
-             link_judgements={} link_shared={} \
+             link_judgements={} link_shared={} dest_answers={} dest_shared={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
@@ -1958,6 +1951,8 @@ impl GuestRecorder {
             self.geometry_bytes,
             self.link_judgements,
             self.link_shared,
+            self.dest_answers,
+            self.dest_shared,
             self.modules.len(),
             self.modules.hits(),
             self.modules.identity_hits(),
@@ -3083,61 +3078,38 @@ impl GuestRecorder {
             .invalidate_guest_ranges(meta.colour, &meta.depth);
     }
 
-    /// One blob's destination answers, decoded once and
-    /// memoised; the memo clears whole at its cap rather
-    /// than growing with every program a run meets.
-    fn dest_memo(&mut self, fprog: &std::sync::Arc<[u8]>) -> usize {
-        let epoch = vitars_shader::emission_epoch();
-        if let Some(at) = self.dest_memo.iter().position(|entry| {
-            entry.epoch == epoch
-                && entry
-                    .blob
-                    .upgrade()
-                    .is_some_and(|held| std::sync::Arc::ptr_eq(&held, fprog))
-        }) {
-            return at;
+    /// Whether this draw's fragment reads the destination
+    /// colour: extraction's standing answer whole where
+    /// its emission epoch still stands, else the shared
+    /// memo extraction itself asks, never a second memo
+    /// planning decodes the same blob behind.
+    fn dest_reads(
+        &mut self,
+        answer: Option<DestAnswer>,
+        gxp: &vitars_platform::gpu::GxpRecompile,
+    ) -> bool {
+        if let Some(reads) = answer.and_then(|answer| answer.standing_reads_dest()) {
+            self.dest_shared += 1;
+            return reads;
         }
-        if self.dest_memo.len() >= 64 {
-            self.dest_memo.clear();
-        }
-        self.dest_memo.push(DestMemo {
-            blob: std::sync::Arc::downgrade(fprog),
-            epoch,
-            reads_dest: vitars_shader::fragment_reads_dest_color(fprog),
-            dual_gates: vitars_shader::fragment_dual_source_plan(fprog).ok(),
-        });
-        self.dest_memo.len() - 1
-    }
-
-    fn reads_dest(&mut self, fprog: &std::sync::Arc<[u8]>) -> bool {
-        let at = self.dest_memo(fprog);
-        self.dest_memo[at].reads_dest
+        super::facts::reads_dest(&gxp.fprog)
     }
 
     /// Whether this draw takes the dual-source lowering
-    /// for its destination read: the fragment blob has a
-    /// plan and every gate the plan names stands zero in
-    /// this draw's own data (its SA bank, or the memory
-    /// window the gate indexes). Asked per draw, because
-    /// the gates are per-draw data; a gate whose bytes
-    /// the capture does not carry is not zero, so the
-    /// lowering does not fire on a guess.
-    fn dual_asked(&mut self, gxp: &vitars_platform::gpu::GxpRecompile) -> bool {
-        let at = self.dest_memo(&gxp.fprog);
-        let Some(gates) = &self.dest_memo[at].dual_gates else {
-            return false;
-        };
-        gates.iter().all(|&(source, byte, len)| {
-            let range = byte as usize..(byte + u32::from(len)) as usize;
-            let bytes = if source == vitars_shader::DUAL_GATE_UNIFORM {
-                gxp.frag_sa.get(range)
-            } else {
-                gxp.frag_mem_windows
-                    .get(source as usize)
-                    .and_then(|(_, window)| window.get(range))
-            };
-            bytes.is_some_and(|bytes| bytes.iter().all(|value| *value == 0))
-        })
+    /// for its destination read, answered as
+    /// [`Self::dest_reads`] answers: the standing answer
+    /// extraction judged on this draw's own gate data,
+    /// else the shared memo beside it.
+    fn dest_dual(
+        &mut self,
+        answer: Option<DestAnswer>,
+        gxp: &vitars_platform::gpu::GxpRecompile,
+    ) -> bool {
+        if let Some(asked) = answer.and_then(|answer| answer.standing_dual_asked()) {
+            self.dest_shared += 1;
+            return asked;
+        }
+        super::facts::dual_asked(gxp)
     }
 
     fn msaa_setting(&self) -> Setting {
@@ -3286,6 +3258,8 @@ impl GuestRecorder {
         );
         self.link_judgements += extracted.link_judgements;
         self.link_shared += extracted.link_shared;
+        self.dest_answers += extracted.dest_answers;
+        self.dest_shared += extracted.dest_shared;
         if let Some(refusal) = &extracted.verdict {
             return Err(GuestError::Refused {
                 reason: refusal.reason,
@@ -3304,6 +3278,18 @@ impl GuestRecorder {
             .map(|(_, judgement)| judgement)
             .collect();
         debug_assert_eq!(judgements.len(), rasterising.len());
+        // The destination answer each rasterising draw
+        // stands under, in rasterising order beside the
+        // judgements: planning's reader scan, clip feed
+        // and draw plan answer from it whole where its
+        // emission epoch still stands.
+        let answers: Vec<Option<DestAnswer>> = std::mem::take(&mut extracted.dest)
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| draw_rasterises(&scene.draws[*index], extent))
+            .map(|(_, answer)| answer)
+            .collect();
+        debug_assert_eq!(answers.len(), rasterising.len());
         let target = scene.target.as_ref();
         let depth_only = target.is_none();
         let Some((width, height)) = extent else {
@@ -3388,10 +3374,10 @@ impl GuestRecorder {
         }
         if dest_input {
             dest_input = false;
-            for draw in &rasterising {
+            for (draw, answer) in rasterising.iter().zip(&answers) {
                 if let Some(gxp) = draw.gxp.as_ref()
-                    && self.reads_dest(&gxp.fprog)
-                    && !(device_dual && self.dual_asked(gxp))
+                    && self.dest_reads(*answer, gxp)
+                    && !(device_dual && self.dest_dual(*answer, gxp))
                 {
                     dest_input = true;
                     break;
@@ -3842,9 +3828,9 @@ impl GuestRecorder {
                     .as_ref()
                     .is_some_and(|gxp| primitive_has_faces(gxp.primitive))
             })
-            && !rasterising.iter().any(|draw| {
+            && !rasterising.iter().zip(&answers).any(|(draw, answer)| {
                 draw.gxp.as_ref().is_some_and(|gxp| {
-                    self.reads_dest(&gxp.fprog)
+                    self.dest_reads(*answer, gxp)
                         || vitars_shader::fragment_reads_window_position_or_derivative(&gxp.fprog)
                         || gxp
                             .textures
@@ -3865,10 +3851,11 @@ impl GuestRecorder {
         // before any draw plans, as the feed judges it.
         let duals: Vec<bool> = rasterising
             .iter()
-            .map(|draw| {
+            .zip(&answers)
+            .map(|(draw, answer)| {
                 draw.gxp
                     .as_ref()
-                    .is_some_and(|gxp| device_dual && self.dual_asked(gxp))
+                    .is_some_and(|gxp| device_dual && self.dest_dual(*answer, gxp))
             })
             .collect();
         let feed: Vec<FeedDraw<'_>> = rasterising
@@ -3938,7 +3925,7 @@ impl GuestRecorder {
         // turn: a draw a region clip scissors away whole
         // marks nothing, as the proven loop marks it.
         let mut written: Vec<(f32, f32, f32, f32)> = Vec::new();
-        for (draw, judgement) in rasterising.into_iter().zip(judgements) {
+        for ((draw, judgement), answer) in rasterising.into_iter().zip(judgements).zip(answers) {
             let planned = self.plan_draw(
                 draw,
                 context,
@@ -3951,6 +3938,7 @@ impl GuestRecorder {
                 in_chain,
                 &written,
                 judgement,
+                answer,
             )?;
             if !draw
                 .region_clip
@@ -6061,6 +6049,7 @@ impl GuestRecorder {
         in_chain: bool,
         written: &[(f32, f32, f32, f32)],
         judgement: Option<LinkedJudgement>,
+        answer: Option<DestAnswer>,
     ) -> Result<GuestDrawPlan, GuestError> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return Err(unsupported("draw has no guest shader pair"));
@@ -6136,7 +6125,7 @@ impl GuestRecorder {
             }
             None => {
                 self.link_front_misses += 1;
-                let asked = self.dual_asked(gxp);
+                let asked = self.dest_dual(answer, gxp);
                 let guest_attrs: Vec<(u32, u8, u8)> = gxp
                     .attributes
                     .iter()
@@ -6149,7 +6138,7 @@ impl GuestRecorder {
                     // multisampled read names its sample.
                     dual_source: dual_source_asked(asked, device_dual, raw64)
                         && !ranges.depth_only,
-                    dest_multisampled: samples > 1 && self.reads_dest(&gxp.fprog),
+                    dest_multisampled: samples > 1 && self.dest_reads(answer, gxp),
                     guest_attrs,
                     colour_output_masked_off: ranges.depth_only || written_mask == 0,
                     raw64_output: raw64 && !ranges.depth_only,

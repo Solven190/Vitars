@@ -738,3 +738,87 @@ fn extraction_and_planning_share_one_linked_judgement_a_draw() {
         "resource, facts and planning share whole: {summary}"
     );
 }
+
+/// One distinct draw stands one destination answer whole:
+/// extraction asks whether its fragment reads the
+/// destination and whether the dual-source lowering
+/// fires on its own data (a window draw's resource
+/// pricing asking first), and planning's reader scan,
+/// clip feed and draw plan answer from that standing
+/// answer instead of asking a second memo of their
+/// own, so answers grow with distinct draws and the
+/// shared asks name every site the one answer
+/// answered, identical draws replaying its facts and
+/// the front link beside them.
+/// Pixels stand exact against the proven chain
+/// either way.
+#[test]
+fn extraction_and_planning_share_one_destination_answer_a_draw() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let sample = eligible(textured_draw(2, 0.0, 1.0));
+    let shape = scene((0..64).map(|_| sample.clone()).collect());
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain");
+    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "dest_answers="),
+        1,
+        "one destination answer a distinct draw: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "dest_shared="),
+        129,
+        "reader scan, clip feed and first plan share whole: {summary}"
+    );
+
+    // A window draw asks in the resource pricing first,
+    // one answer a draw there; the first draw's facts
+    // and plan ask it beside it, and identical draws
+    // replay the front link.
+    let mut bytes = vec![0u8; 64];
+    for (at, value) in [0.0f32, 1.0, 0.0, 1.0].into_iter().enumerate() {
+        bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let window: std::sync::Arc<[u8]> = bytes.into();
+    let mut window_draw = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    {
+        let gxp = window_draw.gxp.as_mut().expect("gxp");
+        gxp.vprog = mem_vertex_program().into();
+        gxp.fprog = mem_fragment_program().into();
+        gxp.mem_windows = vec![(0x8000, window.clone())];
+        gxp.frag_mem_windows = vec![(0x9000, window)];
+    }
+    let shape = at_addr(
+        scene((0..64).map(|_| window_draw.clone()).collect()),
+        0x20_0000,
+    );
+    let proven = proven_pixels(&device, &shape, [0.0; 4]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0; 4], 64)
+        .expect("window chain");
+    assert_eq!(ours[0].rgba, proven, "window pixels");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "dest_answers="),
+        1 + 64,
+        "window pricing answers once a draw beside the textured: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "dest_shared="),
+        129 + 130,
+        "resource, facts and planning share whole: {summary}"
+    );
+}
