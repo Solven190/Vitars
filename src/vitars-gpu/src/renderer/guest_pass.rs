@@ -1818,7 +1818,25 @@ pub(super) struct GuestPass {
     pub(super) segment_split: bool,
     pub(super) continuation: bool,
     pub(super) seeded: bool,
+    pub(super) store_colour: bool,
+    pub(super) layouts: GuestPassLayouts,
     pub(super) pass: vk::RenderPass,
+}
+
+/// The layouts one guest pass transitions its
+/// attachments between whole: the resting layout a
+/// load stands in, undefined where a clear discards,
+/// and the reader layout a retained picture rests in
+/// after the pass, so the pass itself spells every
+/// attachment transition and no explicit barrier
+/// stands either side of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct GuestPassLayouts {
+    pub(super) colour_initial: vk::ImageLayout,
+    pub(super) colour_final: vk::ImageLayout,
+    pub(super) resolve_final: vk::ImageLayout,
+    pub(super) depth_initial: vk::ImageLayout,
+    pub(super) depth_final: vk::ImageLayout,
 }
 
 fn load_op(op: LoadOp) -> vk::AttachmentLoadOp {
@@ -2085,6 +2103,8 @@ impl Recorder {
         &mut self,
         plan: &GuestScenePlan,
         continuation: bool,
+        readback: bool,
+        layouts: GuestPassLayouts,
     ) -> Result<vk::RenderPass, RecorderError> {
         let depth_format = plan.depth.map(|depth| depth.format);
         // A continuation segment loads colour and depth
@@ -2105,6 +2125,13 @@ impl Recorder {
             || plan.depth.is_some_and(|depth| depth.load_served);
         let store_depth = (plan.segment_split() && depth_format.is_some())
             || plan.depth.is_some_and(|depth| depth.store.is_some());
+        // Colour stores only where a reader touches
+        // the stored picture whole: a retained surface,
+        // a readback copy, a split copy, the raw
+        // expansion or the scaled resolve. A transient
+        // picture nobody reads discards in tile memory.
+        let store_colour =
+            plan.retain_colour || readback || plan.segment_split() || plan.raw || plan.scale > 1;
         if let Some(held) = self.guest_passes.iter().find(|held| {
             held.samples == plan.samples
                 && held.depth_only == plan.depth_only
@@ -2118,13 +2145,15 @@ impl Recorder {
                 && held.segment_split == plan.segment_split()
                 && held.continuation == continuation
                 && held.seeded == seeded
+                && held.store_colour == store_colour
+                && held.layouts == layouts
         }) {
             return Ok(held.pass);
         }
         let mut colour = colour_attachments(
             plan.samples,
             load_colour,
-            true,
+            store_colour,
             plan.raw || plan.segment_split(),
             plan.depth_only,
             depth_format.is_none(),
@@ -2151,12 +2180,8 @@ impl Recorder {
                     .store_op(store_op(colour.colour.store))
                     .stencil_load_op(load_op(colour.colour.stencil_load))
                     .stencil_store_op(store_op(colour.colour.stencil_store))
-                    .initial_layout(if colour.colour.initial_attachment_layout {
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-                    } else {
-                        vk::ImageLayout::UNDEFINED
-                    })
-                    .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+                    .initial_layout(layouts.colour_initial)
+                    .final_layout(layouts.colour_final),
             );
         }
         if let (Some(format), Some(ops)) = (depth_format, depth_ops) {
@@ -2168,12 +2193,8 @@ impl Recorder {
                     .store_op(store_op(ops.store))
                     .stencil_load_op(load_op(ops.stencil_load))
                     .stencil_store_op(store_op(ops.stencil_store))
-                    .initial_layout(if ops.initial_attachment_layout {
-                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                    } else {
-                        vk::ImageLayout::UNDEFINED
-                    })
-                    .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                    .initial_layout(layouts.depth_initial)
+                    .final_layout(layouts.depth_final),
             );
         }
         let resolve = if plan.raw {
@@ -2192,7 +2213,7 @@ impl Recorder {
                     .stencil_load_op(load_op(resolve.ops.stencil_load))
                     .stencil_store_op(store_op(resolve.ops.stencil_store))
                     .initial_layout(vk::ImageLayout::UNDEFINED)
-                    .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+                    .final_layout(layouts.resolve_final),
             );
         }
         // The destination spelling whole from `input`:
@@ -2238,31 +2259,100 @@ impl Recorder {
         }
         let stages = judged_stages;
         let accesses = judged_accesses;
-        let dependencies: Vec<vk::SubpassDependency> = spelling
-            .self_dependency
-            .map(|dependency| {
-                vk::SubpassDependency::default()
-                    .src_subpass(dependency.src_subpass)
-                    .dst_subpass(dependency.dst_subpass)
-                    .src_stage_mask(stages(dependency.src_stages))
-                    .dst_stage_mask(stages(dependency.dst_stages))
-                    .src_access_mask(accesses(dependency.src_accesses))
-                    .dst_access_mask(accesses(dependency.dst_accesses))
-                    .dependency_flags(if dependency.by_region {
-                        vk::DependencyFlags::BY_REGION
-                    } else {
-                        vk::DependencyFlags::empty()
-                    })
-            })
-            .into_iter()
-            .collect();
-        // The expansion and copy work around the pass
-        // is ordered by explicit barriers in the
-        // prerender and render halves, and a seeded
-        // pass's first draw reads the retained picture
-        // behind the prerender barrier that names it;
-        // the pass itself needs no external dependency
-        // beyond them.
+        // The external dependencies whole: the entry
+        // orders every earlier use of the attachments -
+        // a retained surface's last reader, a pooled
+        // transient's last scene, the prerender copies
+        // and conversions - before the load, clear and
+        // seed draw, and the exit makes the stored
+        // picture available to its resting readers, the
+        // sampled, present, copy and next-load uses
+        // alike. The layout transitions ride them, so
+        // no explicit barrier stands around the pass.
+        let mut dependencies: Vec<vk::SubpassDependency> = vec![
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(
+                    vk::PipelineStageFlags::TRANSFER
+                        | vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::VERTEX_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                )
+                .dst_stage_mask(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                )
+                .src_access_mask(
+                    vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE
+                        | vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                        | vk::AccessFlags::INPUT_ATTACHMENT_READ,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                        | vk::AccessFlags::INPUT_ATTACHMENT_READ
+                        | vk::AccessFlags::SHADER_READ,
+                ),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                )
+                .dst_stage_mask(
+                    vk::PipelineStageFlags::TRANSFER
+                        | vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::VERTEX_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                )
+                .src_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::INPUT_ATTACHMENT_READ,
+                ),
+        ];
+        dependencies.extend(spelling.self_dependency.map(|dependency| {
+            vk::SubpassDependency::default()
+                .src_subpass(dependency.src_subpass)
+                .dst_subpass(dependency.dst_subpass)
+                .src_stage_mask(stages(dependency.src_stages))
+                .dst_stage_mask(stages(dependency.dst_stages))
+                .src_access_mask(accesses(dependency.src_accesses))
+                .dst_access_mask(accesses(dependency.dst_accesses))
+                .dependency_flags(if dependency.by_region {
+                    vk::DependencyFlags::BY_REGION
+                } else {
+                    vk::DependencyFlags::empty()
+                })
+        }));
         let pass = unsafe {
             self.device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
@@ -2285,6 +2375,8 @@ impl Recorder {
             segment_split: plan.segment_split(),
             continuation,
             seeded,
+            store_colour,
+            layouts,
             pass,
         });
         Ok(pass)

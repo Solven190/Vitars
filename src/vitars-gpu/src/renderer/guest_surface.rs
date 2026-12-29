@@ -31,7 +31,7 @@ use super::super::retained::{
 };
 use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
-use super::guest_pass::GuestScenePlan;
+use super::guest_pass::{GuestPassLayouts, GuestScenePlan};
 use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline, PatchPipeline};
 use super::{HostBuffer, Recorder, RecorderError, colour_format};
 
@@ -202,6 +202,12 @@ pub(super) struct GuestSurfaceStore {
 /// the scene; retained images stand in the store.
 pub(super) struct GuestAttachments {
     pub(super) pass: vk::RenderPass,
+    /// The layouts the pass transitions between whole;
+    /// recording spells an explicit attachment barrier
+    /// only where an initial layout stands at the
+    /// attachment layout itself, the one shape the pass
+    /// cannot spell from the surface's resting layout.
+    pub(super) layouts: GuestPassLayouts,
     /// The continuation pass a copy-split reader resumes
     /// in, loading colour and depth; `None` where no
     /// reader splits.
@@ -216,7 +222,6 @@ pub(super) struct GuestAttachments {
     pub(super) colour_image: Option<vk::Image>,
     pub(super) colour_view: Option<vk::ImageView>,
     pub(super) colour_layout: vk::ImageLayout,
-    pub(super) resolve_image: Option<vk::Image>,
     pub(super) depth_image: Option<vk::Image>,
     pub(super) depth_layout: vk::ImageLayout,
     pub(super) picture_image: Option<vk::Image>,
@@ -1149,10 +1154,9 @@ impl Recorder {
         plan: &GuestScenePlan,
         readback: bool,
     ) -> Result<GuestAttachments, RecorderError> {
-        let pass = self.guest_pass(plan, false)?;
         let colour_before = self.guest_surfaces.colour.len();
         let depth_before = self.guest_surfaces.depth.len();
-        match self.prepare_guest_attachments_inner(plan, pass, readback) {
+        match self.prepare_guest_attachments_inner(plan, readback) {
             Ok(attachments) => Ok(attachments),
             Err(why) => {
                 if self.guest_surfaces.colour.len() > colour_before {
@@ -1171,7 +1175,6 @@ impl Recorder {
     fn prepare_guest_attachments_inner(
         &mut self,
         plan: &GuestScenePlan,
-        pass: vk::RenderPass,
         readback: bool,
     ) -> Result<GuestAttachments, RecorderError> {
         let mut transient: Vec<GuestImage> = Vec::new();
@@ -1303,6 +1306,76 @@ impl Recorder {
                 _ => (None, vk::ImageLayout::UNDEFINED),
             };
 
+            // The pass layouts whole, from the surfaces
+            // as they stand: a load starts in the resting
+            // layout its last reader left, a clear or seed
+            // undefined, a depth hand-off copy in the
+            // transfer layout it lands in; the picture
+            // ends in its next reader's layout - resting
+            // shader-read, transfer-source before a
+            // readback copy, the expansion's or scaled
+            // resolve's sampled layout - and adopted depth
+            // depth read-only, so the pass transitions
+            // every attachment and no barrier stands
+            // either side. A split scene keeps the
+            // attachment layouts its copy and continuation
+            // spell, and a load resting outside the reader
+            // layout keeps its explicit transition whole.
+            let layouts = GuestPassLayouts {
+                colour_initial: if plan.load_colour
+                    && !plan.seeds_in_pass()
+                    && colour_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                } else if plan.load_colour && !plan.seeds_in_pass() {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                },
+                colour_final: if plan.segment_split() {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                } else if plan.raw || plan.scale > 1 {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                } else if plan.samples > 1 {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                } else if plan.retain_colour || readback {
+                    if readback {
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    }
+                } else {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                },
+                resolve_final: if plan.segment_split() {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                } else if readback {
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                } else {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                },
+                depth_initial: if depth_load_source.is_some() {
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL
+                } else if plan.depth.is_some_and(|depth| depth.load_served)
+                    && depth_layout == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                {
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                } else if plan.depth.is_some_and(|depth| depth.load_served) {
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                },
+                depth_final: if plan.segment_split()
+                    || depth_store_image.is_some()
+                    || plan.depth_writeback.is_some()
+                    || !plan.depth.is_some_and(|depth| depth.store.is_some())
+                {
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                } else {
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                },
+            };
+            let pass = self.guest_pass(plan, false, readback, layouts)?;
             let mut views = Vec::new();
             if let Some(view) = colour_view {
                 views.push(view);
@@ -1327,7 +1400,18 @@ impl Recorder {
             framebuffers.push(framebuffer);
 
             let continuation_pass = if plan.segment_split() {
-                Some(self.guest_pass(plan, true)?)
+                Some(self.guest_pass(
+                    plan,
+                    true,
+                    readback,
+                    GuestPassLayouts {
+                        colour_initial: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        colour_final: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        resolve_final: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        depth_initial: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        depth_final: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    },
+                )?)
             } else {
                 None
             };
@@ -1545,6 +1629,7 @@ impl Recorder {
             };
             Ok(GuestAttachments {
                 pass,
+                layouts,
                 continuation_pass,
                 dest_copy_image,
                 dest_copy_view,
@@ -1552,7 +1637,6 @@ impl Recorder {
                 colour_image,
                 colour_view,
                 colour_layout,
-                resolve_image: resolve.map(|(image, _)| image),
                 depth_image,
                 depth_layout,
                 picture_image: picture.0,

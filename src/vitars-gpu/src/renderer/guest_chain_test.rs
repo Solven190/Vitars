@@ -1133,7 +1133,10 @@ fn resting_reader_layout_presents_without_flip_flop() {
     );
     let depth_barriers = summary_count(&guest.summary(), "barriers") - before;
     eprintln!("resting depth chain plus present barriers: {depth_barriers}");
-    assert_eq!(depth_barriers, 3, "resting depth barrier count");
+    // The pass transitions its attachments whole, so
+    // the steady chain and its present stand no
+    // explicit barrier at all.
+    assert_eq!(depth_barriers, 0, "resting depth barrier count");
 
     // A raw final grid: the expansion leaves it
     // shader-read whole, the present resolve averages
@@ -1171,7 +1174,6 @@ fn resting_reader_layout_presents_without_flip_flop() {
     eprintln!("resting raw chain plus present barriers: {raw_barriers}");
     assert_eq!(raw_barriers, 3, "resting raw barrier count");
 }
-
 
 #[test]
 fn final_image_presents_in_place_and_refuses_stale() {
