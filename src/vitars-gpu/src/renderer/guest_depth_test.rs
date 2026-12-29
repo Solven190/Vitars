@@ -358,7 +358,7 @@ fn aux_tail_stands_no_barrier_before_its_reader() {
     );
     let raw_barriers = summary_count(&guest.summary(), "barriers") - before;
     eprintln!("raw aux tail barriers a chain: {raw_barriers}");
-    assert_eq!(raw_barriers, 8, "raw aux tail barrier count");
+    assert_eq!(raw_barriers, 3, "raw aux tail barrier count");
 
     // Split depth load and store, both planes named:
     // the readback copies stand before the hand-off
@@ -384,7 +384,7 @@ fn aux_tail_stands_no_barrier_before_its_reader() {
     assert_same_depth(&ours, &proven, "split aux tail steady");
     let split_barriers = summary_count(&guest.summary(), "barriers") - before;
     eprintln!("split aux tail barriers a chain: {split_barriers}");
-    assert_eq!(split_barriers, 11, "split aux tail barrier count");
+    assert_eq!(split_barriers, 8, "split aux tail barrier count");
 }
 
 /// Speed shape, run explicitly: one chain owing a
