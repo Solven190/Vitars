@@ -1616,7 +1616,7 @@ impl GuestRecorder {
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
              tex_staged={} \
-             modules={} module_hits={} module_identity_hits={} pipelines={} pipe_hits={} pipe_misses={} \
+             modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
@@ -1684,6 +1684,7 @@ impl GuestRecorder {
             self.modules.len(),
             self.modules.hits(),
             self.modules.identity_hits(),
+            self.modules.front_hits(),
             pipelines,
             pipe_hits,
             pipe_misses,

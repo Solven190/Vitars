@@ -795,6 +795,29 @@ struct IdentityKey {
     device: ShaderDevice,
 }
 
+/// The last linked allocation the words answered for,
+/// standing in front of the identity index: a scene of
+/// one program repeated asks the same allocation, under
+/// the same spelling and device, draw after draw, and
+/// the front entry answers it by pointer alone where
+/// the index hashed the identity key and upgraded a
+/// weak handle a draw. The strong handle pins the
+/// allocation, so its address can never be reused by
+/// another program while the entry stands, and the
+/// program hashes, spelling and device stand in the
+/// key whole: anything else falls through to the
+/// identity index and the text path unchanged. One
+/// entry only, replaced whole by the next proven
+/// allocation; a zero cap stands none.
+struct FrontWords {
+    linked: Arc<vitars_shader::LinkedProgram>,
+    program: ProgramIdentity,
+    spelling: Spelling,
+    device: ShaderDevice,
+    place: usize,
+    words: Arc<[u32]>,
+}
+
 /// The module-words cache: one translation per program
 /// spelling, shared by every pipeline-state variant.
 /// Counters name hits, misses, refusals and evictions so
@@ -804,10 +827,12 @@ pub struct ModuleCache {
     entries: Vec<CacheEntry>,
     index: HashMap<CacheKey, Vec<usize>>,
     by_identity: HashMap<IdentityKey, usize>,
+    front: Option<FrontWords>,
     cap: usize,
     tick: u64,
     hits: u64,
     identity_hits: u64,
+    front_hits: u64,
     misses: u64,
     refusals: u64,
     evictions: u64,
@@ -843,10 +868,12 @@ impl ModuleCache {
             entries: Vec::new(),
             index: HashMap::new(),
             by_identity: HashMap::new(),
+            front: None,
             cap,
             tick: 0,
             hits: 0,
             identity_hits: 0,
+            front_hits: 0,
             misses: 0,
             refusals: 0,
             evictions: 0,
@@ -869,6 +896,13 @@ impl ModuleCache {
     /// whole, with no source scan, hash or compare.
     pub fn identity_hits(&self) -> u64 {
         self.identity_hits
+    }
+
+    /// Identity hits the front entry answered by
+    /// pointer alone, with no identity-index hash or
+    /// weak upgrade standing the draw.
+    pub fn front_hits(&self) -> u64 {
+        self.front_hits
     }
 
     pub fn misses(&self) -> u64 {
@@ -907,7 +941,10 @@ impl ModuleCache {
     /// compare stands a draw. Anything else - a first
     /// draw, another spelling or device, an evicted or
     /// dead identity - takes the text path whole and
-    /// stands the identity on the entry it proves.
+    /// stands the identity on the entry it proves. The
+    /// front entry answers first where the draw names
+    /// the allocation it already proved, under the same
+    /// program, spelling and device whole.
     pub fn words_linked(
         &mut self,
         program: ProgramIdentity,
@@ -915,6 +952,24 @@ impl ModuleCache {
         spelling: Spelling,
         device: ShaderDevice,
     ) -> Result<Arc<[u32]>, ShaderRefusal> {
+        if let Some(front) = &self.front
+            && Arc::ptr_eq(&front.linked, linked)
+            && front.program == program
+            && front.spelling == spelling
+            && front.device == device
+        {
+            self.tick += 1;
+            let tick = self.tick;
+            if let Some(entry) = self.entries.get_mut(front.place)
+                && Arc::ptr_eq(&entry.words, &front.words)
+            {
+                entry.last_used = tick;
+            }
+            self.hits += 1;
+            self.identity_hits += 1;
+            self.front_hits += 1;
+            return Ok(front.words.clone());
+        }
         let key = IdentityKey {
             linked: Arc::as_ptr(linked) as usize,
             spelling,
@@ -933,7 +988,9 @@ impl ModuleCache {
                 self.entries[place].last_used = self.tick;
                 self.hits += 1;
                 self.identity_hits += 1;
-                return Ok(self.entries[place].words.clone());
+                let words = self.entries[place].words.clone();
+                self.stand_front(place, program, linked, spelling, device, &words);
+                return Ok(words);
             }
         }
         self.words_inner(program, &linked.wgsl, spelling, device, Some(linked))
@@ -965,10 +1022,12 @@ impl ModuleCache {
                     self.tick += 1;
                     self.entries[place].last_used = self.tick;
                     self.hits += 1;
+                    let words = self.entries[place].words.clone();
                     if let Some(linked) = linked {
                         self.stand_identity(place, linked, spelling, device);
+                        self.stand_front(place, program, linked, spelling, device, &words);
                     }
-                    return Ok(self.entries[place].words.clone());
+                    return Ok(words);
                 }
             }
         }
@@ -997,8 +1056,34 @@ impl ModuleCache {
         if let Some(linked) = linked {
             let place = self.entries.len() - 1;
             self.stand_identity(place, linked, spelling, device);
+            self.stand_front(place, program, linked, spelling, device, &words);
         }
         Ok(words)
+    }
+
+    /// Stand the front entry on one proven allocation,
+    /// replacing the last whole. A zero cap holds
+    /// nothing, front included.
+    fn stand_front(
+        &mut self,
+        place: usize,
+        program: ProgramIdentity,
+        linked: &Arc<vitars_shader::LinkedProgram>,
+        spelling: Spelling,
+        device: ShaderDevice,
+        words: &Arc<[u32]>,
+    ) {
+        if self.cap == 0 {
+            return;
+        }
+        self.front = Some(FrontWords {
+            linked: linked.clone(),
+            program,
+            spelling,
+            device,
+            place,
+            words: words.clone(),
+        });
     }
 
     /// Stand one entry under its linked allocation's
@@ -1625,6 +1710,86 @@ mod tests {
             )
             .expect("survivor identity words");
         assert_eq!(small.identity_hits(), hits + 1, "survivor keeps its identity");
+    }
+
+    #[test]
+    fn the_front_entry_answers_one_allocation_by_pointer_whole() {
+        let vprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::vertex_program().into();
+        let fprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::colour_fragment().into();
+        let linked = vitars_shader::link_programs_memo_arc(
+            &vprog,
+            &fprog,
+            vitars_shader::LinkOptions::default(),
+        )
+        .expect("fixture links");
+        let program = ProgramIdentity {
+            vertex_hash: linked.vertex_hash,
+            fragment_hash: linked.fragment_hash,
+        };
+        let mut cache = ModuleCache::new();
+        let first = cache
+            .words_linked(program, &linked, spelling(), device())
+            .expect("first words");
+        assert_eq!(cache.front_hits(), 0, "the first draw proves, not fronts");
+        // The steady draw names the same allocation under
+        // the same program, spelling and device: the
+        // front entry answers by pointer alone, the
+        // identity index standing unread.
+        for _ in 0..3 {
+            let again = cache
+                .words_linked(program, &linked, spelling(), device())
+                .expect("front words");
+            assert!(Arc::ptr_eq(&first, &again));
+        }
+        assert_eq!(cache.front_hits(), 3);
+        assert_eq!(cache.identity_hits(), 3, "front hits are identity hits");
+        // Another spelling never rides the front: it
+        // proves its own entry and stands the front
+        // there, so the first spelling fronts no more
+        // until it proves again.
+        cache
+            .words_linked(
+                program,
+                &linked,
+                Spelling {
+                    depth_clamp: DepthClamp::ShaderVertex,
+                    ..spelling()
+                },
+                device(),
+            )
+            .expect("fallback words");
+        assert_eq!(cache.front_hits(), 3, "another spelling never fronts");
+        cache
+            .words_linked(program, &linked, spelling(), device())
+            .expect("first spelling again");
+        assert_eq!(cache.front_hits(), 3, "the front stood elsewhere");
+        cache
+            .words_linked(program, &linked, spelling(), device())
+            .expect("front again");
+        assert_eq!(cache.front_hits(), 4);
+        // Another program identity over the same
+        // allocation never fronts either: the hashes
+        // stand in the key whole.
+        let other = ProgramIdentity {
+            vertex_hash: program.vertex_hash ^ 1,
+            fragment_hash: program.fragment_hash,
+        };
+        cache
+            .words_linked(other, &linked, spelling(), device())
+            .expect("other program words");
+        assert_eq!(cache.front_hits(), 4, "another program never fronts");
+        // A zero cap holds nothing, front included:
+        // every draw translates and none fronts.
+        let mut uncached = ModuleCache::with_cap(0);
+        for _ in 0..2 {
+            uncached
+                .words_linked(program, &linked, spelling(), device())
+                .expect("uncached words");
+        }
+        assert_eq!(
+            (uncached.len(), uncached.front_hits(), uncached.misses()),
+            (0, 0, 2)
+        );
     }
 
     #[test]

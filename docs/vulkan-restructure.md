@@ -4640,3 +4640,52 @@ setup. Organisation: no new file, no file deleted;
 the old tree and wgpu deletion stay gated on phone
 proof, Dynarmic untouched. Swap gate: 0 pass, 8
 partial, 2 blocked.
+
+A fresh split of the families the arena slice left
+standing, probed whole first with section timers on
+the same two workloads, lavapipe only, host load high
+and timings spread wide, ranked the module words
+first on both shapes. On the four passes of 64
+textured draws (21 chains) the words stood 13.2-13.4
+ms whole with the identity hits standing whole,
+beside textures 9.5-9.6, uniforms 8.2-8.6, the link
+7.4 and the vertex family 27.0 whole (linked
+attributes 4.0, layout judgement 4.5, index judgement
+3.6, pack 6.4, index copy 7.1); on the heavier
+960x544 six-pass chain the words stood heaviest
+again. Every steady draw hashed the identity key and
+upgraded a weak handle to prove the allocation it
+had just proved, where the synthetic shape prices
+that identity hit at 673 ns against the text hit's
+4.6 us.
+
+One front entry now stands in front of the identity
+index: the last proven linked allocation, held
+strong so its address can never be reused by another
+program while the entry stands, beside the program
+hashes, spelling and device whole. A draw naming
+that allocation under the same program, spelling and
+device answers by pointer alone; anything else - a
+first draw, another allocation, spelling, device or
+program - falls through to the identity index and
+the text path unchanged and stands the front there,
+and a zero cap stands none. The summary counts
+module_front_hits beside module_identity_hits.
+Fail-before: no count stood and every one of the
+bench's 5375 hits hashed the identity key. After:
+module_front_hits=5375 of 5375 identity hits over
+the steady bench's 21 chains and 4180 of 4222 over
+the heavy chain's eleven, pixels exact against the
+proven chain on lavapipe. Bench, lavapipe only, host
+load high: the counts are the proof, the words
+section falling 12.6-14.4 to 9.1-9.7 ms whole over
+the steady bench's 21 chains in one load window and
+the synthetic identity hit 673 to 125 ns; the phone
+decides the felt gain. Full vitars-gpu suite 920
+passed, 93 ignored, baseline 919 and 93 at the arena
+slice; Clippy vitars-gpu --all-targets clean with
+-D warnings, workspace Clippy blocked locally by the
+Dynarmic pin and Boost setup. Organisation: no new
+file, no file deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate: 0 pass, 8 partial, 2 blocked.
