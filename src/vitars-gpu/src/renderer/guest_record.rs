@@ -3432,6 +3432,81 @@ impl Recorder {
         }
     }
 
+    /// The view format one direct conversion spelling
+    /// binds a retained surface through, with the
+    /// component mapping its selector routes: signed
+    /// bytes whole, and the two-lane signed and float
+    /// halves under the two-lane routing. `None`
+    /// beside every spelling that still converts.
+    fn direct_view(
+        base_format: u32,
+        selector: u32,
+    ) -> Option<(vk::Format, Option<vk::ComponentMapping>)> {
+        use vk::ComponentSwizzle as Lane;
+        let two_lane = |r: Lane, g: Lane, b: Lane, a: Lane| {
+            Some(vk::ComponentMapping { r, g, b, a })
+        };
+        match base_format {
+            0x0d => Some((
+                vk::Format::R8G8B8A8_SNORM,
+                Self::routed_components(selector),
+            )),
+            0x10 | 0x11 => Some((
+                if base_format == 0x10 {
+                    vk::Format::R16G16_SNORM
+                } else {
+                    vk::Format::R16G16_SFLOAT
+                },
+                match selector {
+                    1 => two_lane(Lane::R, Lane::G, Lane::ZERO, Lane::ZERO),
+                    2 => two_lane(Lane::R, Lane::R, Lane::R, Lane::G),
+                    3 => two_lane(Lane::G, Lane::G, Lane::G, Lane::R),
+                    4 => two_lane(Lane::R, Lane::G, Lane::R, Lane::G),
+                    5 => two_lane(Lane::G, Lane::R, Lane::ZERO, Lane::ZERO),
+                    _ => None,
+                },
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether this device samples one direct
+    /// conversion's view format, and filters it
+    /// linearly where it does; planning binds direct
+    /// only where the format samples whole and spells
+    /// the sampler's linear ask against it.
+    pub(crate) fn direct_filter_linear(&self, base_format: u32) -> Option<bool> {
+        let (format, _) = Self::direct_view(base_format, 0)?;
+        let features = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, format)
+        }
+        .optimal_tiling_features;
+        features
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+            .then(|| {
+                features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+            })
+    }
+
+    /// Whether this device filters one retained depth
+    /// format linearly sampled; planning binds a float
+    /// depth lane direct only where it filters as the
+    /// descriptor asks.
+    pub(crate) fn depth_filter_linear(&self, format_word: i32) -> bool {
+        unsafe {
+            self.instance.get_physical_device_format_properties(
+                self.physical,
+                vk::Format::from_raw(format_word),
+            )
+        }
+        .optimal_tiling_features
+        .contains(
+            vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        )
+    }
+
     /// One texture image whole - created, bound and
     /// viewed, routed where a selector stands, cube
     /// compatible and viewed as a cube where six layers
@@ -3755,6 +3830,60 @@ impl Recorder {
                 super::super::state::DepthFormat::from_word(sample.key.format_word as u32)
                     .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.depth_sample_format;format_word={}", sample.key.format_word))))?;
             let sampler = self.guest_sampler(plan.sampler)?;
+            // A float depth lane binds the depth aspect
+            // direct: the sampled depth stands in the
+            // red lane whole and the selector routes
+            // the view's components over it, the same
+            // routing the conversion shader spelled,
+            // with no image, copy or decode pass
+            // rebuilding the serving a frame.
+            if sample.direct {
+                use vk::ComponentSwizzle as Lane;
+                let components = match sample.spelling.selector {
+                    1 => (Lane::R, Lane::ZERO, Lane::ZERO, Lane::ZERO),
+                    2 => (Lane::R, Lane::ONE, Lane::ONE, Lane::ONE),
+                    3 => (Lane::R, Lane::R, Lane::R, Lane::R),
+                    4 => (Lane::R, Lane::R, Lane::R, Lane::ZERO),
+                    5 => (Lane::R, Lane::R, Lane::R, Lane::ONE),
+                    6 => (Lane::ZERO, Lane::ZERO, Lane::ZERO, Lane::R),
+                    7 => (Lane::ONE, Lane::ONE, Lane::ONE, Lane::R),
+                    _ => (Lane::R, Lane::ZERO, Lane::ZERO, Lane::ONE),
+                };
+                let view = unsafe {
+                    self.device.create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(source)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(vk::Format::from_raw(sample.key.format_word))
+                            .components(vk::ComponentMapping {
+                                r: components.0,
+                                g: components.1,
+                                b: components.2,
+                                a: components.3,
+                            })
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            }),
+                        None,
+                    )
+                }?;
+                return Ok(GuestTextureObjects {
+                    owned: None,
+                    crops: Vec::new(),
+                    owned_view: Some(view),
+                    convert: None,
+                    depth_convert: None,
+                    patch: None,
+                    overlay_patch: None,
+                    view,
+                    sampler,
+                    resident: false,
+                });
+            }
             let built = (|| -> Result<GuestTextureObjects, RecorderError> {
                 let (image, image_memory, view) = self.guest_texture_image(
                     plan.width,
@@ -3904,9 +4033,25 @@ impl Recorder {
             // lanes, and a gamma descriptor reads the
             // same texels through the sRGB view: the
             // surface stands, only the sample's spelling
-            // moves.
-            let components = Self::routed_components(selector);
-            let format = vk_upload_format(plan.format);
+            // moves. A direct conversion reinterprets
+            // the same texels through its own view
+            // format and routing instead, no copy or
+            // decode pass standing between the surface
+            // and the draw.
+            let (format, components) = match plan.retained {
+                Some(RetainedSpelling::Convert {
+                    base_format,
+                    selector,
+                }) => Self::direct_view(base_format, selector).ok_or_else(|| {
+                    RecorderError::Refused(PlanRefusal::GuestShape(format!(
+                        "record.direct_spelling;base_format={base_format:#x}"
+                    )))
+                })?,
+                _ => (
+                    vk_upload_format(plan.format),
+                    Self::routed_components(selector),
+                ),
+            };
             let (view, owned_view) = if components.is_none() && format == colour_format(key.kind())
             {
                 (view, None)
@@ -7037,7 +7182,11 @@ impl Recorder {
             };
             let image_info = vk::DescriptorImageInfo::default()
                 .image_view(objects.view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                .image_layout(if plan.depth.is_some_and(|sample| sample.direct) {
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                } else {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                });
             let sampler_info = vk::DescriptorImageInfo::default().sampler(objects.sampler);
             writes.image(
                 sets[2],
@@ -8083,6 +8232,46 @@ impl Recorder {
                             // the split before its reader;
                             // nothing stands in the
                             // prerender half for it.
+                            continue;
+                        }
+                        // A direct depth bind transitions
+                        // its plane to the read-only layout
+                        // the descriptor names, once a pass
+                        // however many draws sample it, and
+                        // no conversion pass stands beside
+                        // the barrier.
+                        if let Some(sample) = texture_plan.depth.filter(|sample| sample.direct)
+                        {
+                            let (source, from) = self
+                                .guest_depth_image(sample.key, sample.sample_only)
+                                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.depth_direct_source_gone;key={:?};sample_only={}", sample.key, sample.sample_only))))?;
+                            if !converted_depth.contains(&source) {
+                                self.guest_barriers.set(self.guest_barriers.get() + 1);
+                                self.device.cmd_pipeline_barrier(
+                                    self.prerender,
+                                    layout_sync(from).0,
+                                    vk::PipelineStageFlags::VERTEX_SHADER
+                                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                    vk::DependencyFlags::empty(),
+                                    &[],
+                                    &[],
+                                    &[barrier(
+                                        source,
+                                        from,
+                                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                                        vk::ImageAspectFlags::from_raw(
+                                            super::super::state::DepthFormat::from_word(
+                                                sample.key.format_word as u32,
+                                            )
+                                            .map_or(2, |format| format.aspect_word()),
+                                        ),
+                                    )
+                                    .src_access_mask(layout_sync(from).1)
+                                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                                );
+                                converted_depth.push(source);
+                                self.scene.note_prerender_op()?;
+                            }
                             continue;
                         }
                         let Some((image, _, _, ref staging)) = texture.owned else {

@@ -38,8 +38,8 @@ use super::super::state::{
     ColourKind, DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
 };
 use super::super::texture::{
-    Copy, DepthSpelling, RetainedSpelling, SamplerState, UploadFormat, depth_spelling,
-    retained_spelling,
+    Copy, DepthSpelling, RetainedSpelling, SamplerState, UploadFormat, convert_binds_direct,
+    depth_spelling, retained_spelling,
 };
 use super::super::vertex::{FetchFormat, FetchKind, IndexWidth, PackedAttribute};
 use super::guest_surface::{GuestImage, ImageShape};
@@ -102,6 +102,10 @@ pub const MAX_SEED_SEGMENTS: usize = 1 << 20;
 /// per sample) rather than the raster extent, and the
 /// converted image's format word - float whole for a
 /// depth lane, the byte format for a stencil byte.
+/// A float depth lane over a single-sample surface
+/// this scene does not also attach binds the depth
+/// aspect direct, its selector routing the view's
+/// components, and no conversion image stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestDepthSample {
     pub key: DepthKey,
@@ -109,6 +113,7 @@ pub struct GuestDepthSample {
     pub spelling: DepthSpelling,
     pub expand: bool,
     pub format_word: u32,
+    pub direct: bool,
 }
 
 /// One retained plane's bytes injected over a mixed
@@ -1581,6 +1586,10 @@ pub(crate) fn judge_guest_plan(
                         }
                         || !matches!(depth.format_word, 37 | 97 | 109)
                         || (depth.spelling.stencil_plane && depth.format_word != 37)
+                        || (depth.direct
+                            && (!matches!(depth.spelling.base_format, 0x12 | 0x13)
+                                || depth.key.samples != 1
+                                || depth.expand))
                 })
                 || texture.crops.len() > MAX_TEXTURE_CROPS
                 // The retained spelling stands normalised
@@ -1588,8 +1597,9 @@ pub(crate) fn judge_guest_plan(
                 // routed selector names one of the four
                 // routings, and a conversion names a
                 // packed spelling over reconstructed
-                // bytes, never an exact source bound in
-                // place.
+                // bytes, beside an exact source bound in
+                // place only where its view format decodes
+                // the surface whole.
                 || match texture.retained {
                     None => false,
                     Some(RetainedSpelling::Routed(selector)) => selector > 3,
@@ -1600,8 +1610,9 @@ pub(crate) fn judge_guest_plan(
                         },
                     ) => {
                         retained_spelling(base_format, selector << 12) != Some(spelling)
-                            || texture.source.is_some()
-                            || (texture.crops.is_empty()
+                            || (texture.source.is_some() && !convert_binds_direct(base_format))
+                            || (texture.source.is_none()
+                                && texture.crops.is_empty()
                                 && texture.overlay_bytes.is_empty()
                                 && texture.texels.is_empty()
                                 && !texture.zero_base
@@ -1612,7 +1623,7 @@ pub(crate) fn judge_guest_plan(
                     key.format != 0
                         || key.width != texture.width
                         || key.height != texture.height
-                        || key.stride_px != texture.width
+                        || key.stride_px < texture.width
                 })
                 // Every crop stands whole inside its
                 // source's tight extent and the texture,

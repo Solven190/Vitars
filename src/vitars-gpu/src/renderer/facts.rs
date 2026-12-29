@@ -4868,7 +4868,6 @@ fn judge_bound_texture(
             key.addr == tex.data_addr
                 && key.width == tex.width
                 && key.height == tex.height
-                && key.stride_px == tex.width
                 && tex.row_bytes == key.stride_px * 4
                 && key.format == 0
         });

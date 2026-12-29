@@ -2163,6 +2163,135 @@ fn a_retained_serving_copies_once_for_every_draw_in_a_pass() {
 
 }
 
+/// An exact retained surface binds direct at its own
+/// stride, however wide the stride pads past the
+/// width, and in every spelling a view decodes whole
+/// - routed bytes, signed bytes and the two-lane
+/// signed and float halves under their selectors -
+/// with no copy, conversion or patch pass rebuilding
+/// the serving a frame, pixel-exact against the
+/// proven chain. The writer rewrites the surface
+/// before every reader, so no pooled serving can
+/// answer in the direct bind's place.
+#[test]
+fn an_exact_retained_surface_binds_direct_at_its_stride() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    for (base, selector) in [
+        (0x0cu32, 0u32),
+        (0x0c, 1),
+        (0x0d, 0),
+        (0x0d, 2),
+        (0x10, 0),
+        (0x10, 3),
+        (0x11, 0),
+        (0x11, 5),
+    ] {
+        let mut writer = at_addr(
+            scene(vec![eligible(textured_draw(2, 0.0, 1.0))]),
+            0x4000,
+        );
+        writer.target.as_mut().expect("target").stride_px = 16;
+        let mut sample = eligible(textured_draw(2, 0.0, 1.0));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 64;
+        tex.base_format = base;
+        tex.swizzle = selector << 12;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; 8 * 4 * 4]);
+        let chain = vec![writer, at_addr(scene(vec![sample]), 0x8000)];
+        let targets = guest
+            .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+            .expect("direct exact chain");
+        let proven = drawn(proven_chain(
+            &mut renderer,
+            &device,
+            &chain,
+            [0.0, 0.0, 0.0, 1.0],
+            16,
+        ));
+        assert_eq!(
+            targets[1].rgba, &*proven[1].rgba,
+            "direct {base:#x}/{selector} pixels"
+        );
+    }
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "aux_convert="), 0, "{summary}");
+    assert_eq!(count(&summary, "aux_patch="), 0, "{summary}");
+}
+
+/// A float depth lane binds the retained depth aspect
+/// direct under its selectors, linear filtering
+/// included, with no conversion pass rebuilding the
+/// serving a frame, pixel-exact against the proven
+/// chain. The writer rewrites the plane before every
+/// reader, so no pooled serving answers instead.
+#[test]
+fn a_float_depth_lane_binds_the_retained_plane_direct() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    for (selector, linear) in [(0u32, false), (3, false), (6, false), (0, true)] {
+        let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
+        strip.region_clip = vitars_platform::gpu::RegionClip {
+            mode: vitars_platform::gpu::RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        let mut writer = at_addr(scene(vec![strip]), 0x1000);
+        writer.depth_addr = 0x4000;
+        writer.stencil_addr = 0x5000;
+        writer.zls_control = 0x0006_6000 | 0x4;
+        let mut sample = eligible(textured_draw(2, 0.0625, 0.9375));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x12;
+        tex.swizzle = selector << 12;
+        tex.min_filter_linear = linear;
+        tex.mag_filter_linear = linear;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(32));
+        let chain = vec![writer, at_addr(scene(vec![sample]), 0x8000)];
+        let targets = guest
+            .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+            .expect("direct depth chain");
+        let proven = drawn(proven_chain(
+            &mut renderer,
+            &device,
+            &chain,
+            [0.0, 0.0, 0.0, 1.0],
+            16,
+        ));
+        assert_eq!(
+            targets[1].rgba, &*proven[1].rgba,
+            "direct depth {selector}/{linear} pixels"
+        );
+    }
+    let summary = guest.summary();
+    assert!(
+        summary.contains("aux_depth_convert=0"),
+        "no depth conversion rebuilt: {summary}"
+    );
+}
+
 /// One retained serving a chain: the same window plan
 /// named in a later pass binds the first pass's image
 /// where no intervening pass wrote its source, and

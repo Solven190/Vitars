@@ -248,8 +248,9 @@ use super::state::{
 use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
     Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing, UploadFormat, anisotropy_cap,
-    convert_is_wide, depth_spelling, filter_linear, guest_span, judge_descriptor, judge_format,
-    judge_mips, judge_sampler, plan_upload, retained_spelling, stage_into,
+    convert_binds_direct, convert_is_wide, depth_spelling, filter_linear, guest_span,
+    judge_descriptor, judge_format, judge_mips, judge_sampler, plan_upload, retained_spelling,
+    stage_into,
 };
 use super::transform::{GuestGeometry, Orientation, SceneTransform, judge as judge_transform};
 use super::uniforms::{SaStage, UniformLimits, UniformRing, judge_sa, sa_range};
@@ -5453,11 +5454,37 @@ impl GuestRecorder {
                         ),
                     });
                 };
+                // A float depth lane binds the retained
+                // depth aspect direct where the surface
+                // stands single-sample at the raster
+                // extent, this scene attaches neither
+                // plane of it - a conversion snapshots a
+                // surface the scene also loads or stores,
+                // a direct bind would read it live under
+                // its own attachment layout - and the
+                // depth format filters as the descriptor
+                // asks, anisotropy standing at one. The
+                // quantised and stencil spellings keep
+                // converting whole.
+                let expand = key.samples > 1
+                    && (tex.width != key.width || tex.height != key.height);
+                let depth_filter = self.recorder.depth_filter_linear(key.format_word);
+                let direct = matches!(spelling.base_format, 0x12 | 0x13)
+                    && key.samples == 1
+                    && !expand
+                    && anisotropy <= 1
+                    && (!linear || depth_filter)
+                    && ranges.depth.iter().all(|&(addr, _)| addr != tex.data_addr);
                 return Ok(judged(GuestTexturePlan {
                     width: tex.width,
                     height: tex.height,
                     texels: Vec::new(),
-                    sampler: judge_sampler(&descriptor, 1, linear_supported, anisotropy),
+                    sampler: judge_sampler(
+                        &descriptor,
+                        1,
+                        if direct { depth_filter } else { linear_supported },
+                        anisotropy,
+                    ),
                     source: None,
                     crops: Vec::new(),
                     overlay_bytes: Vec::new(),
@@ -5477,9 +5504,9 @@ impl GuestRecorder {
                         key,
                         sample_only,
                         spelling,
-                        expand: key.samples > 1
-                            && (tex.width != key.width || tex.height != key.height),
+                        expand,
                         format_word,
+                        direct,
                     }),
                     resident: None,
                     serving_stage: 0,
@@ -5544,8 +5571,9 @@ impl GuestRecorder {
         // spelling refuses whole however whole the
         // earlier answer under it stands.
         // In a chain, a texture naming an earlier
-        // retained colour surface exact - address, extent,
-        // tight pitch, four byte lanes - samples that
+        // retained colour surface exact - address, extent
+        // and pitch the surface's own, in a spelling a
+        // view decodes whole - samples that
         // surface's image, and one naming a window over
         // retained surfaces at their row pitch copies the
         // overlay of their rectangles out of them in
@@ -5621,16 +5649,31 @@ impl GuestRecorder {
         // A descriptor at the surface's own texel width
         // reads the retained bytes whole: the four-byte
         // spellings bind or copy the texels with their
-        // selector routing the view's components, and
-        // the packed spellings copy the reconstruction
-        // and decode it per texel, an exact surface
-        // included, since no view binds packed lanes.
-        // A wider descriptor texel reconstructs from
-        // the surface's guest bytes whole below.
+        // selector routing the view's components, the
+        // wide spellings a view format decodes whole
+        // bind through that view, and the packed
+        // spellings copy the reconstruction and decode
+        // it per texel, an exact surface included,
+        // since no view binds packed lanes. A wider
+        // descriptor texel reconstructs from the
+        // surface's guest bytes whole below.
         let routed = matches!(spelling, Some(RetainedSpelling::Routed(_)));
+        let direct = routed
+            || matches!(
+                spelling,
+                Some(RetainedSpelling::Convert { base_format, .. })
+                    if convert_binds_direct(base_format)
+                        && self.recorder.direct_filter_linear(base_format).is_some()
+            );
         // An exact surface binds in place only at one
         // level, through the sRGB view where gamma
-        // stands; a mip descriptor copies the overlay
+        // stands: address and extent the surface's own
+        // and the descriptor's pitch the surface's
+        // stride whole, so every descriptor texel
+        // names the surface texel at its own place
+        // however wide the stride pads past the width,
+        // the retained image standing at the width
+        // alone. A mip descriptor copies the overlay
         // out under the guest's own levels where it
         // authored them, and refuses whole under
         // Texture where it did not, as the proven chain
@@ -5642,7 +5685,6 @@ impl GuestRecorder {
                 key.addr == tex.data_addr
                     && key.width == tex.width
                     && key.height == tex.height
-                    && key.stride_px == tex.width
                     && tex.row_bytes == key.stride_px * 4
                     && key.format == 0
             });
@@ -5653,12 +5695,11 @@ impl GuestRecorder {
             ));
         }
         let exact = meeting.iter().copied().find(|key| {
-            routed
+            direct
                 && shape.levels == 1
                 && key.addr == tex.data_addr
                 && key.width == tex.width
                 && key.height == tex.height
-                && key.stride_px == tex.width
                 && tex.row_bytes == key.stride_px * 4
                 && key.format == 0
         });
@@ -6364,7 +6405,20 @@ impl GuestRecorder {
             _ => shape.format,
         };
         let levels = if source.is_some() { 1 } else { shape.levels };
-        let features = self.recorder.upload_format_features(format);
+        let mut features = self.recorder.upload_format_features(format);
+        // A direct conversion samples the retained
+        // image through its reinterpreted view, so the
+        // sampler's linear ask answers to that view
+        // format's filtering, not the float image the
+        // conversion would have written.
+        if source.is_some()
+            && let Some(RetainedSpelling::Convert { base_format, .. }) = spelling
+        {
+            features.filter_linear = self
+                .recorder
+                .direct_filter_linear(base_format)
+                .unwrap_or(false);
+        }
         let guest_chain = levels > 1 && verdict.guest_chain && !wide_convert;
         let generate_mips = levels > 1 && !guest_chain && convert;
         if levels > 1 && !guest_chain && !generate_mips {
