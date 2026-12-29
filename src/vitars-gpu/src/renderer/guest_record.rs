@@ -977,6 +977,20 @@ const GUEST_SERVING_SOURCE_SHELL_CAPACITY: usize = 128;
 /// their draw or pass. The shell stands empty: it
 /// returned only where nothing submitted names its
 /// contents.
+const GUEST_TEXEL_SHELL_CAP: usize = 64;
+const GUEST_TEXEL_SHELL_CAPACITY: usize = 8 * 1024 * 1024;
+
+fn return_byte_shell(
+    pool: &mut Vec<Vec<u8>>,
+    shell: Vec<u8>,
+    max_shells: usize,
+    max_capacity: usize,
+) {
+    if shell.capacity() > 0 && shell.capacity() <= max_capacity && pool.len() < max_shells {
+        pool.push(shell);
+    }
+}
+
 fn take_shell<T>(
     pool: &mut Vec<Vec<T>>,
     needed: usize,
@@ -1480,6 +1494,46 @@ impl Recorder {
         self.guest_row_cover_reused += reused;
     }
 
+    pub(crate) fn guest_texel_summary(&self) -> (u64, u64, u64) {
+        (
+            self.guest_texel_allocs,
+            self.guest_texel_bytes,
+            self.guest_texel_reused,
+        )
+    }
+
+    pub(crate) fn take_texel_shell(&mut self, needed: usize) -> Vec<u8> {
+        if needed == 0 {
+            return Vec::new();
+        }
+        let fit = self
+            .guest_texel_shells
+            .iter()
+            .enumerate()
+            .filter(|(_, shell)| shell.capacity() >= needed)
+            .min_by_key(|(_, shell)| shell.capacity())
+            .map(|(at, _)| at);
+        let mut shell = match fit {
+            Some(at) => {
+                self.guest_texel_reused += 1;
+                self.guest_texel_shells.swap_remove(at)
+            }
+            None => {
+                let mut shell = Self::take_widest_shell(&mut self.guest_texel_shells);
+                shell.clear();
+                reserve_priced(
+                    &mut shell,
+                    needed,
+                    &mut self.guest_texel_allocs,
+                    &mut self.guest_texel_bytes,
+                );
+                shell
+            }
+        };
+        shell.resize(needed, 0);
+        shell
+    }
+
     /// The standing covered-interval shell whole,
     /// lent to one coverage judgement and returned
     /// empty beside it.
@@ -1883,7 +1937,8 @@ impl Recorder {
     /// carries whole: its seed crops and byte
     /// groups, and each draw texture's crops,
     /// overlay groups and injections with their
-    /// segment lists beside them. The caller proved
+    /// segment lists and staged texels beside
+    /// them. The caller proved
     /// nothing submitted names the plan: its finish
     /// fence completed, the device idled, its build
     /// failed, or it never submitted.
@@ -1900,6 +1955,12 @@ impl Recorder {
                 self.return_plan_group_shell(std::mem::take(&mut texture.overlay_bytes));
                 self.return_plan_injection_shell(std::mem::take(&mut texture.injections));
                 self.return_plan_copy_shell(std::mem::take(&mut texture.upload_copies));
+                return_byte_shell(
+                    &mut self.guest_texel_shells,
+                    std::mem::take(&mut texture.texels),
+                    GUEST_TEXEL_SHELL_CAP,
+                    GUEST_TEXEL_SHELL_CAPACITY,
+                );
             }
         }
     }

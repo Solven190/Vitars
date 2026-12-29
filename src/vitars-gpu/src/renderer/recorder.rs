@@ -818,6 +818,10 @@ pub struct Recorder {
     guest_row_cover_allocs: u64,
     guest_row_cover_bytes: u64,
     guest_row_cover_reused: u64,
+    guest_texel_shells: Vec<Vec<u8>>,
+    guest_texel_allocs: u64,
+    guest_texel_bytes: u64,
+    guest_texel_reused: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1422,6 +1426,10 @@ impl Recorder {
             guest_row_cover_allocs: 0,
             guest_row_cover_bytes: 0,
             guest_row_cover_reused: 0,
+            guest_texel_shells: Vec::new(),
+            guest_texel_allocs: 0,
+            guest_texel_bytes: 0,
+            guest_texel_reused: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,

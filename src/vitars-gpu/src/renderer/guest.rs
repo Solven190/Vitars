@@ -1973,6 +1973,7 @@ impl GuestRecorder {
             self.recorder.guest_serving_plan_summary();
         let (row_cover_allocs, row_cover_bytes, row_cover_reused) =
             self.recorder.guest_row_cover_summary();
+        let (texel_allocs, texel_bytes, texel_reused) = self.recorder.guest_texel_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} \
@@ -1987,6 +1988,7 @@ impl GuestRecorder {
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
              tex_staged={} tex_serving_staged={} tex_serving_staged_dedup={} knob_reads={} \
+             texel_allocs={} texel_bytes={} texel_reused={} \
              geometry_allocs={} geometry_bytes={} \
              link_judgements={} link_shared={} dest_answers={} dest_shared={} \
              window_answers={} window_shared={} \
@@ -2066,6 +2068,9 @@ impl GuestRecorder {
             self.serving_staged,
             self.serving_staged_dedup,
             self.knob_reads,
+            texel_allocs,
+            texel_bytes,
+            texel_reused,
             self.geometry_allocs,
             self.geometry_bytes,
             self.link_judgements,
@@ -4404,6 +4409,13 @@ impl GuestRecorder {
         // The pieces stand in the ring at its head; the
         // plan's texels carry them from zero, copies and
         // pieces shifted whole by the first placement.
+        // The texels stand in one pooled shell whole,
+        // as the reference shape stages its uploads
+        // through standing staging: the pieces tile
+        // the shell and the staging below overwrites
+        // every byte, so no texel a returned shell
+        // carried stands beside them and no standing
+        // byte zeroes afresh.
         let base = upload.pieces.first().map_or(0, |piece| piece.offset);
         let end = upload
             .pieces
@@ -4411,7 +4423,7 @@ impl GuestRecorder {
             .map(|piece| piece.offset + piece.len as u64)
             .max()
             .unwrap_or(base);
-        let mut texels = vec![0; (end - base) as usize];
+        let mut texels = self.recorder.take_texel_shell((end - base) as usize);
         let shifted = super::texture::UploadPlan {
             pieces: upload
                 .pieces

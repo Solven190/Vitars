@@ -7631,3 +7631,120 @@ fn serving_and_staged_plan_clones_stand_in_pooled_shells() {
         "the refusing binding clones no list beside it: {summary}"
     );
 }
+
+/// One resident miss's staged texels stand in a
+/// pooled shell whole: sixteen distinct textures
+/// whose decode identity changes every pass miss
+/// the resident cache every pass, as a dynamic
+/// texture or one a small cache evicted does, and
+/// their texel blocks return where the finish
+/// proved nothing submitted names them, so the
+/// second pass stages the same shape into the
+/// standing shells instead of allocating and
+/// zeroing a whole texture a miss afresh and
+/// dropping it at the finish, as the reference
+/// shape stages its uploads through standing
+/// staging instead of gathering a heap block a
+/// miss afresh. Changed colours over the reused
+/// shells spell no stale texel whole, pixels stand
+/// exact against the proven chain either way, and
+/// a mip descriptor no guest chain spells refuses
+/// by the same name beside them.
+#[test]
+fn resident_miss_texels_stand_in_pooled_shells_across_passes() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let shape = |base: u8| {
+        let draws = (0..16u32)
+            .map(|at| {
+                let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+                let tex =
+                    &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)
+                        [0]
+                    .tex;
+                tex.key = 0x5eed + u64::from(at);
+                tex.data_addr = 0x2_0000 + at * 0x1_0000;
+                tex.width = 64;
+                tex.height = 64;
+                tex.row_bytes = 256;
+                tex.rgba = Texels::ready(
+                    [
+                        base.wrapping_add((at * 8) as u8),
+                        base.wrapping_add(40).wrapping_add((at * 4) as u8),
+                        base.wrapping_add(80),
+                        255,
+                    ]
+                    .repeat(64 * 64),
+                );
+                sample
+            })
+            .collect();
+        vec![scene(draws)]
+    };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    for (chain, what) in [
+        (shape(10), "texel shells first"),
+        (shape(160), "texel shells reused"),
+    ] {
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        assert_same_targets(&ours, &proven, what);
+    }
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "tex_staged="),
+        2 * 16 * 64 * 64 * 4,
+        "every pass misses and stages whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "texel_allocs="),
+        16,
+        "texels reserve once a miss shape: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "texel_bytes="),
+        16 * 64 * 64 * 4,
+        "texel capacity bytes exact: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "texel_reused="),
+        16,
+        "the second pass reuses every texel shell: {summary}"
+    );
+
+    // A mip descriptor over a retained window no
+    // guest chain spells refuses by the same name
+    // over the standing shells.
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    let tex = &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x4000;
+    tex.width = 4;
+    tex.height = 5;
+    tex.row_bytes = 32;
+    tex.base_format = 0x0c;
+    tex.levels = 3;
+    tex.mip_filter = 1;
+    tex.guest_bytes_unwritten = true;
+    tex.rgba = Texels::ready([0, 0, 255, 255].repeat(20));
+    let refusing = vec![
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+        at_addr(scene(vec![sample]), 0x8000),
+    ];
+    assert!(matches!(
+        guest.execute_chain(&refusing, clear, 64),
+        Err(GuestError::Refused { detail, .. })
+            if detail == "mip descriptor over retained colour without a guest chain"
+    ));
+}
