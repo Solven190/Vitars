@@ -206,9 +206,9 @@ use super::chain_finish::{
 };
 use super::clip::{ClipFeed, FeedDraw};
 use super::facts::{
-    DestAnswer, ExtractionContext, LinkedJudgement, PassDisposition, chain_pass_disposition,
-    colour_read_flags, draw_effective, draw_rasterises, extract, guest_attr_spelling,
-    linked_judgement, trailing_names_other,
+    DestAnswer, ExtractionContext, LinkedJudgement, OverlayJudgement, PassDisposition,
+    chain_pass_disposition, colour_read_flags, draw_effective, draw_rasterises,
+    extract_with_overlay_shells, guest_attr_spelling, linked_judgement, trailing_names_other,
 };
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
 pub use super::guest_depth::GuestDepthWriteback;
@@ -1026,10 +1026,12 @@ fn painted_region_small(scenes: &[RenderScene], data_addr: u32, cap_texels: u32)
 /// its pushes and reserves stood, and the lists a
 /// standing shell answered with no growth beside
 /// them, as the recorder's summary counts them.
-/// The extraction judgement fills its own lists
-/// under a pricing it drops whole; those lists
-/// stand outside the summary count and stay owed
-/// their own.
+/// The extraction judgement fills its overlay
+/// lists under the same pricing whole, counted
+/// beside it in the summary's overlay counts; the
+/// mixed judgement's inner lists and the row and
+/// cover temporaries beside them stand outside
+/// both counts and stay owed their own.
 #[derive(Clone, Copy, Default)]
 pub(super) struct PlanListPricing {
     pub(super) allocs: u64,
@@ -1724,6 +1726,24 @@ pub struct GuestRecorder {
     guest_attr_allocs: u64,
     guest_attr_bytes: u64,
     guest_attr_shared: u64,
+    /// Overlay list allocations across extraction and
+    /// planning, the allocated capacity bytes they
+    /// hold whole, and the asks a standing overlay
+    /// answered: extraction's crops and byte groups
+    /// stand for planning beside them, never rebuilt
+    /// at the second site whole.
+    overlay_allocs: u64,
+    overlay_bytes: u64,
+    overlay_shared: u64,
+    overlay_reused: u64,
+    /// The overlay judgements extraction stood for
+    /// the scene now planning, by descriptor and
+    /// meeting identity: planning takes a standing
+    /// judgement's crops or byte groups whole where
+    /// its descriptor matches, and what no binding
+    /// took returns its shells to the plan pools
+    /// when the next scene plans beside it.
+    bound_overlays: Vec<OverlayJudgement>,
     /// Whether the device fetches each attribute format
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
@@ -1860,6 +1880,11 @@ impl GuestRecorder {
             guest_attr_allocs: 0,
             guest_attr_bytes: 0,
             guest_attr_shared: 0,
+            overlay_allocs: 0,
+            overlay_bytes: 0,
+            overlay_shared: 0,
+            overlay_reused: 0,
+            bound_overlays: Vec::new(),
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
@@ -2051,6 +2076,7 @@ impl GuestRecorder {
              window_answers={} window_shared={} \
              linked_attribute_allocs={} linked_attribute_bytes={} \
              guest_attr_allocs={} guest_attr_bytes={} guest_attr_shared={} \
+             overlay_allocs={} overlay_bytes={} overlay_shared={} overlay_reused={} \
              pipeline_attr_allocs={} pipeline_attr_bytes={} pipeline_attr_shared={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
@@ -2135,6 +2161,10 @@ impl GuestRecorder {
             self.guest_attr_allocs,
             self.guest_attr_bytes,
             self.guest_attr_shared,
+            self.overlay_allocs,
+            self.overlay_bytes,
+            self.overlay_shared,
+            self.overlay_reused,
             pipeline_attr_allocs,
             pipeline_attr_bytes,
             pipeline_attr_shared,
@@ -3371,6 +3401,19 @@ impl GuestRecorder {
         // and its servings stand pooled at record, the
         // first binding here staging whole beside them.
         self.staged_servings.clear();
+        // Overlay judgements no binding of the last
+        // scene took return their shells to the plan
+        // pools whole, so extraction below fills from
+        // the standing capacities instead of growing
+        // its lists afresh beside them.
+        for judgement in std::mem::take(&mut self.bound_overlays) {
+            if let Some(crops) = judgement.crops {
+                self.recorder.return_plan_crop_shell(crops);
+            }
+            if let Some(groups) = judgement.byte_groups {
+                self.recorder.return_plan_group_shell(groups);
+            }
+        }
         let extent = scene_extent(scene);
         let rasterising: Vec<&GxmDraw> = scene
             .draws
@@ -3445,7 +3488,7 @@ impl GuestRecorder {
                 })
             })
         });
-        let mut extracted = extract(
+        let mut extracted = extract_with_overlay_shells(
             scene,
             &ExtractionContext {
                 msaa_mode,
@@ -3473,7 +3516,11 @@ impl GuestRecorder {
                 disposition,
                 store_complete: true,
             },
+            self.recorder.take_overlay_shells(),
         );
+        self.bound_overlays = std::mem::take(&mut extracted.overlays);
+        self.recorder
+            .return_overlay_shells(std::mem::take(&mut extracted.overlay_shells));
         self.link_judgements += extracted.link_judgements;
         self.link_shared += extracted.link_shared;
         self.dest_answers += extracted.dest_answers;
@@ -3481,6 +3528,10 @@ impl GuestRecorder {
         self.guest_attr_allocs += extracted.guest_attr_allocs;
         self.guest_attr_bytes += extracted.guest_attr_bytes;
         self.guest_attr_shared += extracted.guest_attr_shared;
+        self.overlay_allocs += extracted.overlay_allocs;
+        self.overlay_bytes += extracted.overlay_bytes;
+        self.overlay_shared += extracted.overlay_shared;
+        self.overlay_reused += extracted.overlay_reused;
         if let Some(refusal) = &extracted.verdict {
             return Err(GuestError::Refused {
                 reason: refusal.reason,
@@ -5353,12 +5404,44 @@ impl GuestRecorder {
         // shells whole beside the injections; a shell
         // the overlay refused returns empty for the
         // next descriptor, its grown capacity standing
-        // for the same shape again.
+        // for the same shape again. Where extraction
+        // already spelled this descriptor's overlay
+        // over the same meeting set, its standing
+        // lists answer whole and planning walks no
+        // rows beside them; a descriptor extraction
+        // never judged, or judged over another meeting
+        // set, spells its own beside it.
         let mut pricing = PlanListPricing::default();
+        let exact_alone =
+            exact.is_some_and(|key| key != own) && meeting.len() == 1 && injections.is_empty();
+        let mut shared = if meeting.is_empty() || spelling.is_none() || exact_alone {
+            None
+        } else {
+            let desc_bpp = match spelling {
+                Some(RetainedSpelling::Convert { .. }) => desc_bpp,
+                _ => 4,
+            };
+            self.bound_overlays
+                .iter()
+                .position(|standing| {
+                    standing.matches(
+                        tex.data_addr,
+                        tex.width,
+                        tex.height,
+                        tex.row_bytes,
+                        raw_width,
+                        desc_bpp,
+                        &meeting,
+                    )
+                })
+                .map(|at| {
+                    self.overlay_shared += 1;
+                    self.bound_overlays.swap_remove(at)
+                })
+        };
         let crops = if meeting.is_empty() || spelling.is_none() {
             None
-        } else if exact.is_some_and(|key| key != own) && meeting.len() == 1 && injections.is_empty()
-        {
+        } else if exact_alone {
             // The exact surface alone: no neighbour
             // stands over it, so no overlay judgement. A
             // plane standing over its rows copies the
@@ -5368,6 +5451,8 @@ impl GuestRecorder {
             // likewise, never binding the attachment it
             // writes.
             Some(Vec::new())
+        } else if let Some(standing) = shared.as_mut() {
+            standing.crops.take()
         } else {
             let mut shell = self.recorder.take_plan_crop_shell();
             if overlay_crops(
@@ -5389,7 +5474,13 @@ impl GuestRecorder {
             Some(RetainedSpelling::Convert { .. }) => tex.width.saturating_mul(desc_bpp as u32),
             _ => tex.width.saturating_mul(4),
         };
-        let byte_groups = if crops.is_none() && !meeting.is_empty() && spelling.is_some() {
+        let byte_groups = if let Some(standing) = shared.as_mut() {
+            if crops.is_none() {
+                standing.byte_groups.take()
+            } else {
+                None
+            }
+        } else if crops.is_none() && !meeting.is_empty() && spelling.is_some() {
             let mut shell = self.recorder.take_plan_group_shell();
             let mut segment_shells = self.recorder.take_plan_segment_shells();
             let spell = overlay_segments(

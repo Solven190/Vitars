@@ -1410,10 +1410,12 @@ impl Recorder {
     /// allocation events, allocated capacity bytes
     /// and takes a standing capacity answered with
     /// no allocation beside it. The extraction
-    /// judgement's own overlay lists, the mixed
-    /// judgement's inner lists and the row and cover
-    /// temporaries beside them stand outside this
-    /// count whole and stay owed their own.
+    /// judgement's overlay lists stand in these same
+    /// shells, counted in the summary's overlay
+    /// counts beside them; the mixed judgement's
+    /// inner lists and the row and cover temporaries
+    /// beside them stand outside both counts whole
+    /// and stay owed their own.
     pub(crate) fn guest_plan_list_summary(&self) -> (u64, u64, u64) {
         (
             self.guest_plan_list_allocs,
@@ -1550,6 +1552,37 @@ impl Recorder {
         for shell in shells {
             self.return_plan_segment_shell(shell);
         }
+    }
+
+    /// The standing overlay shells whole, lent to
+    /// extraction for one scene: its crop, byte-group
+    /// and segment pools move out whole and what
+    /// extraction did not spend returns beside them,
+    /// so its overlay lists fill standing capacities
+    /// instead of growing afresh a scene, as the
+    /// reference shape holds its surface state in its
+    /// cache instead of gathering it afresh.
+    pub(crate) fn take_overlay_shells(&mut self) -> super::super::facts::OverlayShells {
+        super::super::facts::OverlayShells {
+            crops: std::mem::take(&mut self.guest_plan_crop_shells),
+            groups: std::mem::take(&mut self.guest_plan_group_shells),
+            segments: std::mem::take(&mut self.guest_plan_segment_shells),
+        }
+    }
+
+    /// Restore lent overlay shells whole, each under
+    /// its caps beside the shells standing.
+    pub(crate) fn return_overlay_shells(
+        &mut self,
+        shells: super::super::facts::OverlayShells,
+    ) {
+        for shell in shells.crops {
+            self.return_plan_crop_shell(shell);
+        }
+        for shell in shells.groups {
+            self.return_plan_group_shell(shell);
+        }
+        self.return_plan_segment_shells(shells.segments);
     }
 
     /// Return every planning-side list one plan

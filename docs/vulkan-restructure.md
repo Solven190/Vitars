@@ -5595,3 +5595,56 @@ file, none deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2
 blocked.
+
+Extraction overlay lists stand for planning whole.
+The extraction judgement spelled a bound texture's
+overlay crops and byte groups fresh and dropped
+them with the judgement, and planning then walked
+the same rows and surfaces and spelled the same
+lists again beside them, each site growing its
+lists from empty however many scenes spelled the
+same shape, as the reference shape holds its
+surface state in its cache instead of gathering
+it afresh. Extraction now fills its lists into
+the plan pools' shells lent whole for the scene,
+the widest standing shell first, a refused
+spelling returning its grown shell for the next
+attempt, and stands each judgement by descriptor
+and meeting identity beside the facts: a repeated
+binding answers from the standing judgement, and
+planning takes its crops or byte groups whole
+where its descriptor and meeting set match arm
+for arm, spelling its own only where extraction
+never judged the descriptor or judged it over
+another meeting set, the mixed plane crossing
+included. What no binding took returns its shells
+to the pools when the next scene plans, and a
+taken list returns empty where the finish proved
+nothing submitted names it, as the plan lists
+beside it spell; refusals and pixels stand exact
+either way. The mixed judgement's inner lists,
+the row and cover temporaries, a repeated
+planning binding past the first take and the
+serving and staged plan clones beside this slice
+stay owed their own. The summary counts
+overlay_allocs, overlay_bytes, overlay_shared and
+overlay_reused. Fail-before, one round of a depth
+conversion, a window over two surfaces, a
+diagonal byte group and a mixed descriptor:
+extraction stood 13 overlay allocations and
+15,456 allocated capacity bytes with no ask
+shared, beside planning's rebuild in its 14 plan
+list allocations and 15,520 bytes. After: 12
+overlay allocations and 15,264 bytes, planning
+taking both standing judgements whole, plan
+lists down to 2 allocations and 256 bytes beside
+them, and the same shapes at fresh addresses
+reusing all four later overlay lists with no
+second allocation, pixels exact against the
+proven chain on lavapipe. Full vitars-gpu suite
+932 passed, 93 ignored, baseline 932 and 93;
+Clippy vitars-gpu --all-targets clean with
+-D warnings. No new file, none deleted; the old
+tree and wgpu deletion stay gated on phone proof,
+Dynarmic untouched. Swap gate 0 pass, 8 partial,
+2 blocked.

@@ -6694,9 +6694,13 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
     );
 }
 
-/// A texture's inner lists and the plan's own crop,
-/// injection and segment lists stand in pooled shells
-/// whole: the inner crops, aspect views and patch
+/// A texture's inner lists, the extraction
+/// judgement's overlay lists and the plan's own
+/// crop, injection and segment lists stand in
+/// pooled shells whole, extraction's overlay
+/// standing for planning beside it instead of
+/// planning rebuilding the lists extraction already
+/// spelled: the inner crops, aspect views and patch
 /// and byte group lists reserve exact once, the plan
 /// crops, overlay groups, injections and their
 /// segments spell into shells planning takes and the
@@ -6945,24 +6949,51 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
         2,
         "the mixed crop and views reuse standing shells: {summary}"
     );
-    // The plan lists a round whole: the window's
-    // crops, the diagonal's refused crop attempt and
-    // its byte group and segments, and the mixed
-    // descriptor's crops, injection and segments,
-    // with the seed and window lists the chains'
+    // The overlay lists a round whole: the window's
+    // crops and the diagonal's refused crop attempt
+    // and byte group and segments spell in extraction
+    // into lent shells, twelve allocations where
+    // thirteen stood fresh beside planning's own
+    // rebuild of the same lists, and planning takes
+    // both standing judgements whole instead of
+    // walking the rows again beside them.
+    assert_eq!(
+        count(&summary, "overlay_allocs="),
+        12,
+        "overlay list allocations first round: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "overlay_bytes="),
+        15264,
+        "overlay list bytes first round: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "overlay_shared="),
+        2,
+        "planning takes both standing overlays whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "overlay_reused="),
+        0,
+        "no overlay shell stands whole first round: {summary}"
+    );
+    // The plan lists beside them a round whole: the
+    // mixed descriptor's crops, injection and
+    // segments extraction left undecided over its
+    // plane, with the seed lists the chains'
     // composing passes spell beside them. Two lists
     // answer from shells an earlier chain in the
-    // round returned whole, so fourteen allocations
-    // stand where seventeen stood with no shell
-    // returning.
+    // round returned whole, so two allocations stand
+    // where fourteen stood with planning rebuilding
+    // every overlay extraction had spelled.
     assert_eq!(
         count(&summary, "plan_list_allocs="),
-        14,
+        2,
         "plan list allocations first round: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_bytes="),
-        15520,
+        256,
         "plan list bytes first round: {summary}"
     );
     assert_eq!(
@@ -6992,25 +7023,49 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
         8,
         "all six later lists reuse the shells whole: {summary}"
     );
+    // The same overlay shapes at fresh addresses
+    // spell into the shells the first round's plans
+    // returned whole, the diagonal's refused crop
+    // attempt included, and planning takes both
+    // standing judgements again: no second overlay
+    // allocation stands beside the first round's.
+    assert_eq!(
+        count(&summary, "overlay_allocs="),
+        12,
+        "the overlay shells stand across scenes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "overlay_bytes="),
+        15264,
+        "no second overlay list allocation bytes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "overlay_shared="),
+        4,
+        "planning takes both standing overlays again: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "overlay_reused="),
+        4,
+        "all four later overlay lists reuse the shells whole: {summary}"
+    );
     // The same plan shapes at fresh addresses spell
-    // every list into a standing shell whole, the
-    // diagonal's refused crop attempt included: no
+    // every list into a standing shell whole: no
     // second plan list allocation stands beside the
-    // first round's, and eight more lists answer
-    // from the shells.
+    // first round's.
     assert_eq!(
         count(&summary, "plan_list_allocs="),
-        14,
+        2,
         "the plan shells stand across scenes: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_bytes="),
-        15520,
+        256,
         "no second plan list allocation bytes: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_reused="),
-        10,
-        "all eight later plan lists reuse the shells whole: {summary}"
+        6,
+        "all four later plan lists reuse the shells whole: {summary}"
     );
 }

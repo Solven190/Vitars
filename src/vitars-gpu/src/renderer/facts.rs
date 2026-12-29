@@ -73,7 +73,7 @@ use super::eligibility::SceneFacts;
 use super::guest::{PlanListPricing, overlay_crops, overlay_segments};
 use super::guest_window::{FillSurface, judge_window_fill, window_meets};
 use super::msaa::{Setting, StoredGrid, TargetGrid, sample_count};
-use super::recorder::{byte_segments_cover, crops_cover};
+use super::recorder::{GuestSeedBytes, GuestTextureCrop, byte_segments_cover, crops_cover};
 use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, HeldDepth, MAX_INTERVALS, SampleDescriptor,
     Seam, SeedNeed, descriptor_bytes, guest_bytes_per_pixel, overlay_covers, overlay_shape,
@@ -754,6 +754,128 @@ pub struct ExtractedFacts {
     /// second memo of their own. A draw extraction
     /// never asked about stands `None`.
     pub dest: Vec<Option<DestAnswer>>,
+    /// Overlay list allocations extraction stands, the
+    /// allocated capacity bytes they hold whole, and
+    /// the asks a standing overlay answered: the
+    /// extraction judgement's crops and byte groups
+    /// are the lists planning spells beside them, so
+    /// one standing overlay serves both sites instead
+    /// of each rebuilding it whole.
+    pub overlay_allocs: u64,
+    pub overlay_bytes: u64,
+    pub overlay_shared: u64,
+    /// Overlay lists a standing shell answered whole
+    /// in extraction's fill, no allocation beside it.
+    pub overlay_reused: u64,
+    /// The overlay judgements extraction stood whole,
+    /// by descriptor and meeting identity: planning
+    /// takes the standing crops or byte groups whole
+    /// where its own descriptor and meeting match,
+    /// instead of rebuilding the lists extraction
+    /// already spelled beside them.
+    pub(crate) overlays: Vec<OverlayJudgement>,
+    /// The empty overlay shells extraction was lent
+    /// and did not spend, returned to the caller's
+    /// pools whole beside the judgements.
+    pub(crate) overlay_shells: OverlayShells,
+}
+
+/// One bound texture's overlay judged whole in
+/// extraction: the descriptor spelling and meeting
+/// surfaces the lists stand over, and the crops or
+/// byte groups spelled for them, a refused spelling
+/// standing `None` whole as planning judges it. The
+/// lists are a pure function of this identity, so a
+/// later binding or planning ask naming it answers
+/// from the standing lists instead of walking the
+/// rows and surfaces again, as the reference shape
+/// holds its surface state in its cache instead of
+/// gathering it afresh.
+#[derive(Clone, Debug)]
+pub(crate) struct OverlayJudgement {
+    addr: u32,
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    raw_width: u32,
+    desc_bpp: usize,
+    meeting: Vec<ColourKey>,
+    pub(crate) crops: Option<Vec<GuestTextureCrop>>,
+    pub(crate) byte_groups: Option<Vec<GuestSeedBytes>>,
+}
+
+impl OverlayJudgement {
+    /// Whether this standing overlay spells the
+    /// descriptor and meeting set an asker names
+    /// whole, arm for arm.
+    pub(crate) fn matches(
+        &self,
+        addr: u32,
+        width: u32,
+        height: u32,
+        row_bytes: u32,
+        raw_width: u32,
+        desc_bpp: usize,
+        meeting: &[ColourKey],
+    ) -> bool {
+        self.addr == addr
+            && self.width == width
+            && self.height == height
+            && self.row_bytes == row_bytes
+            && self.raw_width == raw_width
+            && self.desc_bpp == desc_bpp
+            && self.meeting == meeting
+    }
+}
+
+/// Empty overlay list shells lent to extraction
+/// whole: the crop, byte-group and segment shells
+/// finished plans returned, held for a later overlay
+/// of the same shape instead of every extraction
+/// growing its lists from empty and dropping them
+/// with the judgement. A refused spelling returns
+/// its grown shell here for the next attempt, its
+/// capacity standing whole.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OverlayShells {
+    pub(crate) crops: Vec<Vec<GuestTextureCrop>>,
+    pub(crate) groups: Vec<Vec<GuestSeedBytes>>,
+    pub(crate) segments: Vec<Vec<(usize, usize, usize)>>,
+}
+
+impl OverlayShells {
+    /// The widest standing crop shell whole, as the
+    /// plan pools beside it spell: a refused crop
+    /// attempt's grown shell answers its next
+    /// attempt instead of standing under the small
+    /// shells a window returned beside it.
+    fn take_crop(&mut self) -> Vec<GuestTextureCrop> {
+        let Some(at) = self
+            .crops
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, shell)| shell.capacity())
+            .map(|(at, _)| at)
+        else {
+            return Vec::new();
+        };
+        self.crops.swap_remove(at)
+    }
+
+    /// The widest standing byte-group shell whole,
+    /// as [`Self::take_crop`] spells.
+    fn take_group(&mut self) -> Vec<GuestSeedBytes> {
+        let Some(at) = self
+            .groups
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, shell)| shell.capacity())
+            .map(|(at, _)| at)
+        else {
+            return Vec::new();
+        };
+        self.groups.swap_remove(at)
+    }
 }
 
 /// One draw's destination answer judged whole: whether
@@ -1537,7 +1659,24 @@ pub(crate) fn trailing_names_other(
 /// Extract every fact the descriptor proves, with the
 /// families it cannot decide named beside them.
 pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFacts {
-    let mut out = ExtractedFacts::default();
+    extract_with_overlay_shells(scene, context, OverlayShells::default())
+}
+
+/// Extract as [`extract`] spells, lent the caller's
+/// standing overlay shells whole: extraction fills
+/// its overlay lists into them and returns what it
+/// did not spend beside the judgements, so the lists
+/// planning then takes stand in shells a finished
+/// plan returned instead of growing afresh a scene.
+pub(crate) fn extract_with_overlay_shells(
+    scene: &RenderScene,
+    context: &ExtractionContext,
+    shells: OverlayShells,
+) -> ExtractedFacts {
+    let mut out = ExtractedFacts {
+        overlay_shells: shells,
+        ..ExtractedFacts::default()
+    };
     let depth_only = depth_only_extent(scene);
     let extent = match scene.target.as_ref() {
         Some(target) => Some((target.width, target.height)),
@@ -4305,6 +4444,7 @@ enum BoundJudgement {
 fn judge_bound_texture(
     scene: &RenderScene,
     context: &ExtractionContext,
+    out: &mut ExtractedFacts,
     cube_sampler: bool,
     vertex: bool,
     samples: u32,
@@ -4666,16 +4806,69 @@ fn judge_bound_texture(
         return BoundJudgement::Undecided;
     }
     let exact = exact_shape && tex.levels == 1;
-    // The extraction judgement's overlay lists stand
-    // fresh here and drop with the judgement whole;
-    // the plan lists guest planning stands in pooled
-    // shells beside them, and these stay owed their
-    // own.
+    let tight_row_bytes = match spelling {
+        Some(RetainedSpelling::Convert { .. }) => tex.width.saturating_mul(desc_bpp as u32),
+        _ => tex.width.saturating_mul(4),
+    };
+    let desc_bpp = match spelling {
+        Some(RetainedSpelling::Convert { .. }) => desc_bpp,
+        _ => 4,
+    };
+    let nonplain = meeting.iter().any(|key| key.format != 0);
+    // The verdict over one spelled overlay whole:
+    // covered, or grace completing a spelled overlay,
+    // decides; anything else refuses inexact named
+    // by the meeting surfaces' spelling, exactly as
+    // the fresh lists judged it beside them.
+    let verdict = |covered: bool, spelled: bool| {
+        if covered || (grace && spelled) {
+            BoundJudgement::Decided
+        } else if nonplain {
+            BoundJudgement::Refuses(
+                "texture meets a retained non-plain surface inexactly".to_string(),
+            )
+        } else {
+            BoundJudgement::Refuses("texture meets a retained surface inexactly".to_string())
+        }
+    };
+    if exact {
+        return verdict(true, true);
+    }
+    // A standing overlay over this descriptor and
+    // meeting set answers whole: a repeated binding
+    // walks no rows and grows no list beside the
+    // first binding's judgement.
+    if let Some(standing) = out.overlays.iter().find(|standing| {
+        standing.matches(
+            tex.data_addr,
+            tex.width,
+            tex.height,
+            tex.row_bytes,
+            raw_width,
+            desc_bpp,
+            &meeting,
+        )
+    }) {
+        let covered = standing
+            .crops
+            .as_ref()
+            .is_some_and(|crops| crops_cover(raw_width, tex.height, crops))
+            || standing.byte_groups.as_ref().is_some_and(|groups| {
+                byte_segments_cover(tight_row_bytes, raw_width * 4, tex.height, groups)
+            });
+        let spelled = standing.crops.is_some() || standing.byte_groups.is_some();
+        out.overlay_shared += 1;
+        return verdict(covered, spelled);
+    }
+    // The overlay lists spell into the lent shells
+    // whole and stand in the judgement for planning
+    // beside them; a refused spelling returns its
+    // grown shell for the next attempt instead of
+    // dropping it with the judgement, as the plan
+    // pools beside them spell.
     let mut pricing = PlanListPricing::default();
-    let mut crop_shell = Vec::new();
-    let crops = if exact {
-        Some(Vec::new())
-    } else if overlay_crops(
+    let mut crop_shell = out.overlay_shells.take_crop();
+    let crops = if overlay_crops(
         &meeting,
         tex.data_addr,
         raw_width,
@@ -4686,53 +4879,56 @@ fn judge_bound_texture(
     ) {
         Some(crop_shell)
     } else {
+        out.overlay_shells.crops.push(crop_shell);
         None
     };
-    let tight_row_bytes = match spelling {
-        Some(RetainedSpelling::Convert { .. }) => tex.width.saturating_mul(desc_bpp as u32),
-        _ => tex.width.saturating_mul(4),
-    };
-    let mut group_shell = Vec::new();
-    let mut segment_shells = Vec::new();
-    let byte_groups = if crops.is_none()
-        && overlay_segments(
+    let byte_groups = if crops.is_none() {
+        let mut group_shell = out.overlay_shells.take_group();
+        let mut segment_shells = std::mem::take(&mut out.overlay_shells.segments);
+        let spell = overlay_segments(
             &meeting,
             tex.data_addr,
             tex.width,
             tex.height,
             tex.row_bytes,
-            match spelling {
-                Some(RetainedSpelling::Convert { .. }) => desc_bpp,
-                _ => 4,
-            },
+            desc_bpp,
             raw_width * 4,
             &mut group_shell,
             &mut segment_shells,
             &mut pricing,
-        ) {
-        Some(group_shell)
+        );
+        out.overlay_shells.segments = segment_shells;
+        if spell {
+            Some(group_shell)
+        } else {
+            out.overlay_shells.groups.push(group_shell);
+            None
+        }
     } else {
         None
     };
-    let covered = exact
-        || crops
-            .as_ref()
-            .is_some_and(|crops| crops_cover(raw_width, tex.height, crops))
-        || byte_groups
-            .as_ref()
-            .is_some_and(|groups| byte_segments_cover(tight_row_bytes, raw_width * 4, tex.height, groups));
-    if covered {
-        return BoundJudgement::Decided;
-    }
-    if grace && (crops.is_some() || byte_groups.is_some()) {
-        return BoundJudgement::Decided;
-    }
-    if meeting.iter().any(|key| key.format != 0) {
-        return BoundJudgement::Refuses(
-            "texture meets a retained non-plain surface inexactly".to_string(),
-        );
-    }
-    BoundJudgement::Refuses("texture meets a retained surface inexactly".to_string())
+    out.overlay_allocs += pricing.allocs;
+    out.overlay_bytes += pricing.bytes;
+    out.overlay_reused += pricing.reused;
+    let covered = crops
+        .as_ref()
+        .is_some_and(|crops| crops_cover(raw_width, tex.height, crops))
+        || byte_groups.as_ref().is_some_and(|groups| {
+            byte_segments_cover(tight_row_bytes, raw_width * 4, tex.height, groups)
+        });
+    let spelled = crops.is_some() || byte_groups.is_some();
+    out.overlays.push(OverlayJudgement {
+        addr: tex.data_addr,
+        width: tex.width,
+        height: tex.height,
+        row_bytes: tex.row_bytes,
+        raw_width,
+        desc_bpp,
+        meeting,
+        crops,
+        byte_groups,
+    });
+    verdict(covered, spelled)
 }
 
 fn gate_refusal(
@@ -4925,7 +5121,7 @@ fn extract_bound_texture(
     // input the judgement reads stands unstated - the
     // pre-chain store, the plane writers, the knob -
     // the family stands undecided, never guessed.
-    match judge_bound_texture(scene, context, cube_sampler, vertex, samples, tex, span) {
+    match judge_bound_texture(scene, context, out, cube_sampler, vertex, samples, tex, span) {
         BoundJudgement::Refuses(word) => {
             draw_fact(out, events, base,
                 base + 22,
