@@ -2037,26 +2037,33 @@ impl Recorder {
         kept
     }
 
-    /// The standing overlay shells whole, lent to
-    /// extraction for one scene: its crop, byte-group
-    /// and segment pools move out whole and what
+    /// The standing shells whole, lent to extraction
+    /// for one scene: the overlay crop, byte-group
+    /// and segment pools and the scene judgement and
+    /// answer pools move out whole and what
     /// extraction did not spend returns beside them,
-    /// so its overlay lists fill standing capacities
-    /// instead of growing afresh a scene, as the
-    /// reference shape holds its surface state in its
-    /// cache instead of gathering it afresh.
-    pub(crate) fn take_overlay_shells(&mut self) -> super::super::facts::OverlayShells {
-        super::super::facts::OverlayShells {
+    /// so its lists fill standing capacities instead
+    /// of growing afresh a scene, as the reference
+    /// shape holds its per-draw state across passes
+    /// instead of gathering it afresh. Extraction
+    /// spends one judgement and one answer shell
+    /// whole and planning takes the next standing
+    /// shell beside it, so the two sites share the
+    /// pools instead of standing shells of their own.
+    pub(crate) fn take_extraction_shells(&mut self) -> super::super::facts::ExtractionShells {
+        super::super::facts::ExtractionShells {
             crops: std::mem::take(&mut self.guest_plan_crop_shells),
             groups: std::mem::take(&mut self.guest_plan_group_shells),
             segments: std::mem::take(&mut self.guest_plan_segment_shells),
             row_cover: std::mem::take(&mut self.guest_row_cover_scratch),
+            linked: std::mem::take(&mut self.guest_judgement_shells),
+            dest: std::mem::take(&mut self.guest_answer_shells),
         }
     }
 
-    /// Restore lent overlay shells whole, each under
-    /// its caps beside the shells standing.
-    pub(crate) fn return_overlay_shells(&mut self, shells: super::super::facts::OverlayShells) {
+    /// Restore lent shells whole, each under its
+    /// caps beside the shells standing.
+    pub(crate) fn return_extraction_shells(&mut self, shells: super::super::facts::ExtractionShells) {
         for shell in shells.crops {
             self.return_plan_crop_shell(shell);
         }
@@ -2065,6 +2072,12 @@ impl Recorder {
         }
         self.return_plan_segment_shells(shells.segments);
         self.return_row_cover_scratch(shells.row_cover);
+        for shell in shells.linked {
+            self.return_judgement_list_shell(shell);
+        }
+        for shell in shells.dest {
+            self.return_answer_list_shell(shell);
+        }
     }
 
     /// Return every planning-side list one plan

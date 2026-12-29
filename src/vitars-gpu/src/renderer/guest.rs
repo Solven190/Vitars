@@ -208,7 +208,7 @@ use super::clip::{ClipFeed, FeedDraw};
 use super::facts::{
     DestAnswer, ExtractionContext, LinkedJudgement, OverlayJudgement, PassDisposition,
     chain_pass_disposition, colour_read_flags, draw_effective, draw_rasterises,
-    extract_with_overlay_shells, guest_attr_spelling, linked_judgement, trailing_names_other,
+    extract_with_shells, guest_attr_spelling, linked_judgement, trailing_names_other,
 };
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
 pub use super::guest_depth::GuestDepthWriteback;
@@ -1631,6 +1631,16 @@ pub struct GuestRecorder {
     overlay_bytes: u64,
     overlay_shared: u64,
     overlay_reused: u64,
+    /// Extraction list allocations, the allocated
+    /// capacity bytes they hold whole, and the takes
+    /// a standing shell answered: extraction's linked
+    /// judgement and destination answer lists stand
+    /// in shells planning returns where it spent
+    /// them, sharing the scene lists' pools beside
+    /// them, never gathered afresh a pass.
+    extraction_list_allocs: u64,
+    extraction_list_bytes: u64,
+    extraction_list_reused: u64,
     /// Mixed judgement inner list allocations, bytes
     /// and standing-shell reuses beside them.
     mixed_list_allocs: u64,
@@ -1792,6 +1802,9 @@ impl GuestRecorder {
             overlay_bytes: 0,
             overlay_shared: 0,
             overlay_reused: 0,
+            extraction_list_allocs: 0,
+            extraction_list_bytes: 0,
+            extraction_list_reused: 0,
             mixed_list_allocs: 0,
             mixed_list_bytes: 0,
             mixed_list_reused: 0,
@@ -1996,6 +2009,8 @@ impl GuestRecorder {
              window_answers={} window_shared={} \
              linked_attribute_allocs={} linked_attribute_bytes={} \
              scene_list_allocs={} scene_list_bytes={} scene_list_reused={} \
+             extraction_list_allocs={} extraction_list_bytes={} \
+             extraction_list_reused={} \
              guest_attr_allocs={} guest_attr_bytes={} guest_attr_shared={} \
              overlay_allocs={} overlay_bytes={} overlay_shared={} overlay_reused={} \
              mixed_list_allocs={} mixed_list_bytes={} mixed_list_reused={} \
@@ -2087,6 +2102,9 @@ impl GuestRecorder {
             scene_list_allocs,
             scene_list_bytes,
             scene_list_reused,
+            self.extraction_list_allocs,
+            self.extraction_list_bytes,
+            self.extraction_list_reused,
             self.guest_attr_allocs,
             self.guest_attr_bytes,
             self.guest_attr_shared,
@@ -3433,7 +3451,7 @@ impl GuestRecorder {
                 })
             })
         });
-        let mut extracted = extract_with_overlay_shells(
+        let mut extracted = extract_with_shells(
             scene,
             &ExtractionContext {
                 msaa_mode,
@@ -3461,11 +3479,11 @@ impl GuestRecorder {
                 disposition,
                 store_complete: true,
             },
-            self.recorder.take_overlay_shells(),
+            self.recorder.take_extraction_shells(),
         );
         self.bound_overlays = std::mem::take(&mut extracted.overlays);
         self.recorder
-            .return_overlay_shells(std::mem::take(&mut extracted.overlay_shells));
+            .return_extraction_shells(std::mem::take(&mut extracted.extraction_shells));
         self.link_judgements += extracted.link_judgements;
         self.link_shared += extracted.link_shared;
         self.dest_answers += extracted.dest_answers;
@@ -3477,16 +3495,28 @@ impl GuestRecorder {
         self.overlay_bytes += extracted.overlay_bytes;
         self.overlay_shared += extracted.overlay_shared;
         self.overlay_reused += extracted.overlay_reused;
+        self.extraction_list_allocs += extracted.extraction_list_allocs;
+        self.extraction_list_bytes += extracted.extraction_list_bytes;
+        self.extraction_list_reused += extracted.extraction_list_reused;
         self.recorder.note_row_cover_pricing(
             extracted.row_cover_allocs,
             extracted.row_cover_bytes,
             extracted.row_cover_reused,
         );
         if let Some(refusal) = &extracted.verdict {
-            return Err(GuestError::Refused {
+            // The extraction lists return whole beside
+            // the refusal, nothing submitted naming
+            // them, so the next scene fills the standing
+            // shells instead of allocating beside them.
+            let refusal = GuestError::Refused {
                 reason: refusal.reason,
                 detail: refusal.word.clone(),
-            });
+            };
+            self.recorder
+                .return_judgement_list_shell(std::mem::take(&mut extracted.linked));
+            self.recorder
+                .return_answer_list_shell(std::mem::take(&mut extracted.dest));
+            return Err(refusal);
         }
         // The judgement each rasterising draw stands
         // under, in rasterising order beside the draws
@@ -3502,13 +3532,15 @@ impl GuestRecorder {
         let mut judgements = self
             .recorder
             .take_judgement_list_shell(rasterising.len());
+        let mut extracted_linked = std::mem::take(&mut extracted.linked);
         judgements.extend(
-            std::mem::take(&mut extracted.linked)
-                .into_iter()
+            extracted_linked
+                .iter_mut()
                 .enumerate()
                 .filter(|(index, _)| draw_rasterises(&scene.draws[*index], extent))
-                .map(|(_, judgement)| judgement),
+                .map(|(_, judgement)| judgement.take()),
         );
+        self.recorder.return_judgement_list_shell(extracted_linked);
         debug_assert_eq!(judgements.len(), rasterising.len());
         // The destination answer each rasterising draw
         // stands under, in rasterising order beside the
@@ -3516,13 +3548,15 @@ impl GuestRecorder {
         // and draw plan answer from it whole where its
         // emission epoch still stands.
         let mut answers = self.recorder.take_answer_list_shell(rasterising.len());
+        let extracted_dest = std::mem::take(&mut extracted.dest);
         answers.extend(
-            std::mem::take(&mut extracted.dest)
-                .into_iter()
+            extracted_dest
+                .iter()
                 .enumerate()
                 .filter(|(index, _)| draw_rasterises(&scene.draws[*index], extent))
-                .map(|(_, answer)| answer),
+                .map(|(_, answer)| *answer),
         );
+        self.recorder.return_answer_list_shell(extracted_dest);
         debug_assert_eq!(answers.len(), rasterising.len());
         let target = scene.target.as_ref();
         let depth_only = target.is_none();

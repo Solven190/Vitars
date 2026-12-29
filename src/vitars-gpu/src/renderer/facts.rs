@@ -776,6 +776,17 @@ pub struct ExtractedFacts {
     pub row_cover_allocs: u64,
     pub row_cover_bytes: u64,
     pub row_cover_reused: u64,
+    /// Extraction list allocations extraction stands,
+    /// the allocated capacity bytes they hold whole,
+    /// and the takes a standing shell answered: the
+    /// linked judgement and destination answer lists
+    /// below stand in shells planning returns where
+    /// it spent them, sharing the scene lists' pools
+    /// beside them, instead of gathering a heap list
+    /// a pass afresh.
+    pub extraction_list_allocs: u64,
+    pub extraction_list_bytes: u64,
+    pub extraction_list_reused: u64,
     /// The overlay judgements extraction stood whole,
     /// by descriptor and meeting identity: planning
     /// takes the standing crops or byte groups whole
@@ -783,10 +794,10 @@ pub struct ExtractedFacts {
     /// instead of rebuilding the lists extraction
     /// already spelled beside them.
     pub(crate) overlays: Vec<OverlayJudgement>,
-    /// The empty overlay shells extraction was lent
-    /// and did not spend, returned to the caller's
-    /// pools whole beside the judgements.
-    pub(crate) overlay_shells: OverlayShells,
+    /// The empty shells extraction was lent and did
+    /// not spend, returned to the caller's pools
+    /// whole beside the judgements.
+    pub(crate) extraction_shells: ExtractionShells,
 }
 
 /// One bound texture's overlay judged whole in
@@ -848,24 +859,27 @@ impl OverlayJudgement {
     }
 }
 
-/// Empty overlay list shells lent to extraction
-/// whole: the crop, byte-group and segment shells
-/// and the covered-interval shell beside them,
-/// finished plans returned, held for a later overlay
-/// of the same shape instead of every extraction
-/// growing its lists from empty and dropping them
-/// with the judgement. A refused spelling returns
-/// its grown shell here for the next attempt, its
-/// capacity standing whole.
+/// Empty list shells lent to extraction whole: the
+/// overlay crop, byte-group and segment shells and
+/// the covered-interval shell beside them, and the
+/// linked judgement and destination answer shells
+/// planning returned where it spent them, held for
+/// a later extraction of the same shape instead of
+/// every extraction growing its lists from empty
+/// and dropping them with the judgement. A refused
+/// spelling returns its grown shell here for the
+/// next attempt, its capacity standing whole.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct OverlayShells {
+pub(crate) struct ExtractionShells {
     pub(crate) crops: Vec<Vec<GuestTextureCrop>>,
     pub(crate) groups: Vec<Vec<GuestSeedBytes>>,
     pub(crate) segments: Vec<Vec<(usize, usize, usize)>>,
     pub(crate) row_cover: RowCoverScratch,
+    pub(crate) linked: Vec<Vec<Option<LinkedJudgement>>>,
+    pub(crate) dest: Vec<Vec<Option<DestAnswer>>>,
 }
 
-impl OverlayShells {
+impl ExtractionShells {
     /// The widest standing crop shell whole, as the
     /// plan pools beside it spell: a refused crop
     /// attempt's grown shell answers its next
@@ -1429,7 +1443,7 @@ fn seed_verdict(
             &shape,
             &earlier,
             &[],
-            &mut out.overlay_shells.row_cover,
+            &mut out.extraction_shells.row_cover,
             &mut pricing,
         )
     });
@@ -1693,22 +1707,23 @@ pub(crate) fn trailing_names_other(
 /// Extract every fact the descriptor proves, with the
 /// families it cannot decide named beside them.
 pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFacts {
-    extract_with_overlay_shells(scene, context, OverlayShells::default())
+    extract_with_shells(scene, context, ExtractionShells::default())
 }
 
 /// Extract as [`extract`] spells, lent the caller's
-/// standing overlay shells whole: extraction fills
-/// its overlay lists into them and returns what it
-/// did not spend beside the judgements, so the lists
-/// planning then takes stand in shells a finished
-/// plan returned instead of growing afresh a scene.
-pub(crate) fn extract_with_overlay_shells(
+/// standing shells whole: extraction fills its
+/// overlay, linked judgement and destination answer
+/// lists into them and returns what it did not spend
+/// beside the judgements, so the lists planning
+/// then takes stand in shells a finished plan
+/// returned instead of growing afresh a scene.
+pub(crate) fn extract_with_shells(
     scene: &RenderScene,
     context: &ExtractionContext,
-    shells: OverlayShells,
+    shells: ExtractionShells,
 ) -> ExtractedFacts {
     let mut out = ExtractedFacts {
-        overlay_shells: shells,
+        extraction_shells: shells,
         ..ExtractedFacts::default()
     };
     let depth_only = depth_only_extent(scene);
@@ -1924,8 +1939,28 @@ pub(crate) fn extract_with_overlay_shells(
     // window draw and answered whole at the draw's own
     // sites beside it: the refusal sites and their
     // ranks stand as they stood, one link a draw.
-    let mut linked: Vec<Option<LinkedJudgement>> = vec![None; scene.draws.len()];
-    let mut dest: Vec<Option<DestAnswer>> = vec![None; scene.draws.len()];
+    // The lists stand in lent shells whole, priced
+    // as they stand: a standing capacity answers
+    // with no allocation beside it, a short shell
+    // reserves the scene's draw count exact once,
+    // and every slot stands `None` whole before a
+    // site asks it, as the fresh lists spelled.
+    let mut pricing = PlanListPricing::default();
+    let mut linked = out.extraction_shells.linked.pop().unwrap_or_default();
+    debug_assert!(linked.is_empty());
+    let stood = linked.capacity();
+    pricing.reserve(&mut linked, scene.draws.len());
+    pricing.stood(&linked, stood);
+    linked.resize_with(scene.draws.len(), || None);
+    let mut dest = out.extraction_shells.dest.pop().unwrap_or_default();
+    debug_assert!(dest.is_empty());
+    let stood = dest.capacity();
+    pricing.reserve(&mut dest, scene.draws.len());
+    pricing.stood(&dest, stood);
+    dest.resize(scene.draws.len(), None);
+    out.extraction_list_allocs += pricing.allocs;
+    out.extraction_list_bytes += pricing.bytes;
+    out.extraction_list_reused += pricing.reused;
     extract_resource_bound(
         scene,
         context,
@@ -4782,7 +4817,7 @@ fn judge_bound_texture(
                         &shape,
                         &standing,
                         &[],
-                        &mut out.overlay_shells.row_cover,
+                        &mut out.extraction_shells.row_cover,
                         &mut pricing,
                     )
                 });
@@ -4926,7 +4961,7 @@ fn judge_bound_texture(
     // dropping it with the judgement, as the plan
     // pools beside them spell.
     let mut pricing = PlanListPricing::default();
-    let mut crop_shell = out.overlay_shells.take_crop();
+    let mut crop_shell = out.extraction_shells.take_crop();
     let crops = if overlay_crops(
         &meeting,
         tex.data_addr,
@@ -4938,12 +4973,12 @@ fn judge_bound_texture(
     ) {
         Some(crop_shell)
     } else {
-        out.overlay_shells.crops.push(crop_shell);
+        out.extraction_shells.crops.push(crop_shell);
         None
     };
     let byte_groups = if crops.is_none() {
-        let mut group_shell = out.overlay_shells.take_group();
-        let mut segment_shells = std::mem::take(&mut out.overlay_shells.segments);
+        let mut group_shell = out.extraction_shells.take_group();
+        let mut segment_shells = std::mem::take(&mut out.extraction_shells.segments);
         let spell = overlay_segments(
             &meeting,
             tex.data_addr,
@@ -4956,11 +4991,11 @@ fn judge_bound_texture(
             &mut segment_shells,
             &mut pricing,
         );
-        out.overlay_shells.segments = segment_shells;
+        out.extraction_shells.segments = segment_shells;
         if spell {
             Some(group_shell)
         } else {
-            out.overlay_shells.groups.push(group_shell);
+            out.extraction_shells.groups.push(group_shell);
             None
         }
     } else {
