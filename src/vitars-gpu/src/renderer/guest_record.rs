@@ -5357,6 +5357,7 @@ impl Recorder {
         width: u32,
         height: u32,
         converted_depth: &mut Vec<vk::Image>,
+        patch_synced: &mut Vec<vk::Image>,
     ) -> Result<(), RecorderError> {
         let layers = vk::ImageSubresourceLayers {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -5429,6 +5430,30 @@ impl Recorder {
                 &[],
             );
             for group in &patch.groups {
+                // A plane an earlier patch this pass
+                // already synced for the compute stage
+                // reads again with no barrier whole; a
+                // plane only a fragment conversion read
+                // still transitions, ordering that
+                // pass's access before this read.
+                if patch_synced.contains(&group.source) {
+                    self.record_patch(self.prerender, &group.draw);
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
+                    self.device.cmd_pipeline_barrier(
+                        self.prerender,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(
+                                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                            )],
+                        &[],
+                        &[],
+                    );
+                    continue;
+                }
                 let from = if converted_depth.contains(&group.source) {
                     vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                 } else {
@@ -5456,6 +5481,7 @@ impl Recorder {
                 if !converted_depth.contains(&group.source) {
                     converted_depth.push(group.source);
                 }
+                patch_synced.push(group.source);
                 self.record_patch(self.prerender, &group.draw);
                 self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
@@ -8329,6 +8355,9 @@ impl Recorder {
             // recording began in, where this scene also
             // loads or stores the sampled surface.
             let mut converted_depth: Vec<vk::Image> = Vec::new();
+            // Retained planes a patch already synced for
+            // the compute stage this pass whole.
+            let mut patch_synced: Vec<vk::Image> = Vec::new();
             unsafe {
                 for (draw, object) in plan.draws.iter().zip(objects) {
                     for (texture_plan, texture) in draw
@@ -8662,6 +8691,7 @@ impl Recorder {
                                     texture_plan.raw_width(),
                                     texture_plan.height,
                                     &mut converted_depth,
+                                    &mut patch_synced,
                                 )?;
                                 self.scene.note_prerender_op()?;
                             }
@@ -8893,7 +8923,10 @@ impl Recorder {
                     // shader-read behind an earlier pass
                     // still transitions, ordering that
                     // pass's access before the seed read.
-                    if plan.seed_crops.is_empty() && plan.seed_bytes.is_empty() {
+                    if plan.seed_crops.is_empty()
+                        && plan.seed_bytes.is_empty()
+                        && !shader_read.contains(&source)
+                    {
                         self.guest_barriers.set(self.guest_barriers.get() + 1);
                         self.device.cmd_pipeline_barrier(
                             self.prerender,
