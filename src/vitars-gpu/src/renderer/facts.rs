@@ -709,7 +709,7 @@ pub struct ExtractedRefusal {
 /// left undecided, and the earliest refusing site judged
 /// whole: the facts alone never prove eligibility while
 /// a family stands undecided ahead of the verdict.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct ExtractedFacts {
     pub facts: SceneFacts,
     pub undecided: UndecidedFacts,
@@ -717,6 +717,145 @@ pub struct ExtractedFacts {
     /// The detail word of the first site proving each
     /// family, in the order extraction proved them.
     pub detail_words: Vec<(IneligibleReason, String)>,
+    /// Linked-program judgements extraction stood whole
+    /// and the asks a standing judgement answered: the
+    /// resource pricing and the draw facts share one
+    /// judgement a draw, never link it twice.
+    pub link_judgements: u64,
+    pub link_shared: u64,
+    /// The linked-program judgement each scene draw
+    /// stands under, by scene draw index, where
+    /// extraction asked it: planning asks the same
+    /// judgement whole where its own link spelling
+    /// matches, instead of linking through the memo
+    /// and scanning the linked words again. A draw
+    /// extraction never asked about stands `None`.
+    pub linked: Vec<Option<LinkedJudgement>>,
+}
+
+/// The facts beside the judgement cache: two
+/// extractions of one descriptor stand equal on their
+/// facts, verdict and words whole, whatever linked
+/// programs the cache beside them holds.
+impl PartialEq for ExtractedFacts {
+    fn eq(&self, other: &Self) -> bool {
+        self.facts == other.facts
+            && self.undecided == other.undecided
+            && self.verdict == other.verdict
+            && self.detail_words == other.detail_words
+    }
+}
+
+impl Eq for ExtractedFacts {}
+
+/// One draw's linked program judged whole: the link
+/// options it stands under, the emission epoch those
+/// arms spelled, the linked program or the link's
+/// refusal, and the linked words' scans every asker
+/// reads - the f16 enable, the fragment-elision
+/// blockers and the clip assignment's spelling - taken
+/// once where the judgement stands, never per asker.
+#[derive(Clone, Debug)]
+pub struct LinkedJudgement {
+    options: vitars_shader::LinkOptions,
+    epoch: u64,
+    result: Result<std::sync::Arc<vitars_shader::LinkedProgram>, vitars_shader::LinkError>,
+    f16: bool,
+    elision_blocked: bool,
+    clip_wrapped: bool,
+    clip_assignments: usize,
+}
+
+impl LinkedJudgement {
+    fn of(
+        options: vitars_shader::LinkOptions,
+        epoch: u64,
+        result: Result<std::sync::Arc<vitars_shader::LinkedProgram>, vitars_shader::LinkError>,
+    ) -> Self {
+        let (f16, elision_blocked, clip_wrapped, clip_assignments) = match &result {
+            Ok(linked) => {
+                let clip_wrapped = linked.wgsl.contains("\n  out.position = ");
+                (
+                    linked.wgsl.contains("enable f16"),
+                    linked.wgsl.contains("discard")
+                        || linked.wgsl.contains("frag_depth")
+                        || linked.wgsl.contains("gxp_store_word")
+                        || linked.wgsl.contains("gxp_fst"),
+                    clip_wrapped,
+                    if clip_wrapped {
+                        0
+                    } else {
+                        linked.wgsl.matches("out.position =").count()
+                    },
+                )
+            }
+            Err(_) => (false, false, false, 0),
+        };
+        Self {
+            options,
+            epoch,
+            result,
+            f16,
+            elision_blocked,
+            clip_wrapped,
+            clip_assignments,
+        }
+    }
+
+    /// Whether this judgement answers a link spelled
+    /// `options` whole: the same emission arms standing
+    /// and every option equal, the patched-against
+    /// program by allocation identity beside them - a
+    /// spelling that differs in any arm (a depth-only
+    /// pass masking its colour whole, an alpha target
+    /// writing no stored channel) judges its own link
+    /// rather than answering from another spelling's
+    /// program, so pixels and refusals stand exact.
+    pub(crate) fn matches(&self, options: &vitars_shader::LinkOptions) -> bool {
+        let held = &self.options;
+        self.epoch == vitars_shader::emission_epoch()
+            && held.dual_source == options.dual_source
+            && held.raw_units == options.raw_units
+            && held.raw64_output == options.raw64_output
+            && held.dest_multisampled == options.dest_multisampled
+            && held.guest_attrs == options.guest_attrs
+            && held.colour_output_masked_off == options.colour_output_masked_off
+            && held.alpha_to_red == options.alpha_to_red
+            && held.zero_bias_units == options.zero_bias_units
+            && match (&held.patched_against, &options.patched_against) {
+                (None, None) => true,
+                (Some(held), Some(asked)) => std::sync::Arc::ptr_eq(held, asked),
+                _ => false,
+            }
+    }
+
+    pub(crate) fn linked(&self) -> Option<&std::sync::Arc<vitars_shader::LinkedProgram>> {
+        self.result.as_ref().ok()
+    }
+
+    pub(crate) fn error(&self) -> Option<&vitars_shader::LinkError> {
+        self.result.as_ref().err()
+    }
+
+    /// Whether the fragment stage elides whole: no
+    /// colour attachment or no written channel, and no
+    /// discard, depth write or store in the linked
+    /// words beside it.
+    pub(crate) fn fragment_elided(&self, depth_only: bool, written: u32) -> bool {
+        (depth_only || written == 0) && !self.elision_blocked
+    }
+}
+
+/// One draw linked through the memo and judged whole
+/// under `options`, the scans beside it taken once.
+pub(crate) fn linked_judgement(
+    vprog: &std::sync::Arc<[u8]>,
+    fprog: &std::sync::Arc<[u8]>,
+    options: vitars_shader::LinkOptions,
+) -> LinkedJudgement {
+    let epoch = vitars_shader::emission_epoch();
+    let result = vitars_shader::link_programs_memo_arc(vprog, fprog, options.clone());
+    LinkedJudgement::of(options, epoch, result)
 }
 
 impl ExtractedFacts {
@@ -1514,7 +1653,21 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
         extract_colour_features(context, kind, kind_name, colour_facts, samples, &mut out);
     }
     extract_depth_handoff(scene, context, &device, depth_choice, samples, &mut out);
-    extract_resource_bound(scene, context, extent, draws_anything, samples, &mut out);
+    // The linked judgement each draw stands under,
+    // asked first where the resource pricing prices a
+    // window draw and answered whole at the draw's own
+    // sites beside it: the refusal sites and their
+    // ranks stand as they stood, one link a draw.
+    let mut linked: Vec<Option<LinkedJudgement>> = vec![None; scene.draws.len()];
+    extract_resource_bound(
+        scene,
+        context,
+        extent,
+        draws_anything,
+        samples,
+        &mut linked,
+        &mut out,
+    );
 
     // One distinct draw shape judges once a scene: the
     // scene, context and device stand fixed across its
@@ -1526,14 +1679,22 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
     // reads stand counted once beside it, where every
     // bound texture scanned every draw's bindings.
     let dedup = dedup_counts(scene);
-    let mut judged: Vec<(DrawKey, Vec<DrawEvent>)> = Vec::new();
+    let mut judged: Vec<(DrawKey, usize, Vec<DrawEvent>)> = Vec::new();
     for (index, draw) in scene.draws.iter().enumerate() {
         if draw_rasterises(draw, extent) {
             let base = site::DRAW_BASE + index as u32 * 100;
             let key = draw_key(draw);
-            match judged.iter().find(|(held, _)| *held == key) {
-                Some((_, events)) => {
+            match judged.iter().find(|(held, _, _)| *held == key) {
+                Some((_, first, events)) => {
                     EXTRACT_DRAW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // The distinct draw's linked judgement
+                    // stands for this draw whole beside
+                    // its facts, where the resource
+                    // pricing has not already stood one
+                    // for this draw itself.
+                    if linked[index].is_none() {
+                        linked[index] = linked[*first].clone();
+                    }
                     for event in events {
                         event.apply(&mut out, base);
                     }
@@ -1548,16 +1709,19 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
                         depth_has_stencil,
                         samples,
                         base,
+                        index,
                         draw,
+                        &mut linked,
                         &mut out,
                         &mut events,
                         &dedup,
                     );
-                    judged.push((key, events));
+                    judged.push((key, index, events));
                 }
             }
         }
     }
+    out.linked = linked;
     // A positive fact decides its family, whatever else
     // extraction could not settle about it.
     for reason in IneligibleReason::ALL {
@@ -1760,6 +1924,7 @@ fn extract_resource_bound(
     extent: Option<(u32, u32)>,
     draws_anything: bool,
     samples: u32,
+    linked: &mut [Option<LinkedJudgement>],
     out: &mut ExtractedFacts,
 ) {
     if scene.target.is_none() && !draws_anything {
@@ -1787,10 +1952,11 @@ fn extract_resource_bound(
     let mut draws = 0usize;
     let mut bound_textures = 0usize;
     let mut priced_textures: Vec<(u64, u32, u32, u32)> = Vec::new();
-    for draw in scene
+    for (index, draw) in scene
         .draws
         .iter()
-        .filter(|draw| draw_rasterises(draw, extent))
+        .enumerate()
+        .filter(|(_, draw)| draw_rasterises(draw, extent))
     {
         draws += 1;
         let Some(gxp) = draw.gxp.as_ref() else {
@@ -1820,9 +1986,18 @@ fn extract_resource_bound(
             .saturating_add(4096);
         if !gxp.mem_windows.is_empty() || !gxp.frag_mem_windows.is_empty() {
             let asked = dual_asked(gxp);
-            let Ok(linked) =
-                link_draw(scene, context, scene.target.is_none(), samples, gxp, asked)
-            else {
+            let judgement = judgement_at(
+                linked,
+                out,
+                index,
+                scene,
+                context,
+                scene.target.is_none(),
+                samples,
+                gxp,
+                asked,
+            );
+            let Some(linked) = judgement.linked() else {
                 undecided(out);
                 return;
             };
@@ -2443,9 +2618,37 @@ fn store_window_word(
 }
 
 
+/// The judgement one draw stands under, stood whole
+/// where it first asks and answered whole beside it:
+/// the resource pricing asks a window draw first, the
+/// draw's own sites ask beside it, and the count names
+/// each shape so a log splits judgements from asks.
+#[allow(clippy::too_many_arguments)]
+fn judgement_at<'a>(
+    linked: &'a mut [Option<LinkedJudgement>],
+    out: &mut ExtractedFacts,
+    index: usize,
+    scene: &RenderScene,
+    context: &ExtractionContext,
+    depth_only: bool,
+    samples: u32,
+    gxp: &GxpRecompile,
+    dual_asked: bool,
+) -> &'a LinkedJudgement {
+    if linked[index].is_none() {
+        out.link_judgements += 1;
+        linked[index] = Some(link_draw(scene, context, depth_only, samples, gxp, dual_asked));
+    } else {
+        out.link_shared += 1;
+    }
+    linked[index].as_ref().expect("judgement stands")
+}
+
 /// One draw linked under the options the proven planner
-/// spells for its scene, memoised: extraction's link
-/// site and the resource pricing read the same module.
+/// spells for its scene, memoised and judged whole:
+/// extraction's link site and the resource pricing read
+/// the same judgement, and planning asks it beside them
+/// where its own spelling matches whole.
 fn link_draw(
     scene: &RenderScene,
     context: &ExtractionContext,
@@ -2453,7 +2656,7 @@ fn link_draw(
     samples: u32,
     gxp: &GxpRecompile,
     dual_asked: bool,
-) -> Result<std::sync::Arc<vitars_shader::LinkedProgram>, vitars_shader::LinkError> {
+) -> LinkedJudgement {
     let device = context.device();
     let target = scene.target.as_ref();
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
@@ -2468,7 +2671,7 @@ fn link_draw(
     } else {
         true
     };
-    vitars_shader::link_programs_memo_arc(
+    linked_judgement(
         &gxp.vprog,
         &gxp.fprog,
         vitars_shader::LinkOptions {
@@ -2731,7 +2934,9 @@ fn extract_draw(
     depth_has_stencil: Option<bool>,
     samples: u32,
     base: u32,
+    index: usize,
     draw: &GxmDraw,
+    linked: &mut [Option<LinkedJudgement>],
     out: &mut ExtractedFacts,
     events: &mut Vec<DrawEvent>,
     dedup: &DedupCounts,
@@ -2780,9 +2985,19 @@ fn extract_draw(
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
     let asked = dual_asked(gxp);
     let dual_unknown = asked && device.dual_source_blend.is_none() && !raw64;
-    let linked = link_draw(scene, context, depth_only, samples, gxp, asked);
-    match linked {
-        Err(error) => {
+    let judgement = judgement_at(
+        linked,
+        out,
+        index,
+        scene,
+        context,
+        depth_only,
+        samples,
+        gxp,
+        asked,
+    );
+    match judgement.error() {
+        Some(error) => {
             draw_fact(out, events, base,
                 base + 5,
                 IneligibleReason::LinkFailed,
@@ -2811,7 +3026,7 @@ fn extract_draw(
                 draw_undecided(out, events, base, base + 23, IneligibleReason::SamplerState);
             }
         }
-        Ok(linked) => extract_linked(
+        None => extract_linked(
             scene,
             context,
             depth_only,
@@ -2819,7 +3034,8 @@ fn extract_draw(
             base,
             draw,
             gxp,
-            &linked,
+            judgement,
+            judgement.linked().expect("linked stands"),
             dual_unknown,
             out,
             events,
@@ -2878,6 +3094,7 @@ fn extract_linked(
     base: u32,
     draw: &GxmDraw,
     gxp: &GxpRecompile,
+    judgement: &LinkedJudgement,
     linked: &vitars_shader::LinkedProgram,
     dual_unknown: bool,
     out: &mut ExtractedFacts,
@@ -2888,7 +3105,7 @@ fn extract_linked(
     let target = scene.target.as_ref();
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
     let alpha_single = target.is_some_and(|target| alpha_single_candidate(target.format));
-    if linked.wgsl.contains("enable f16") {
+    if judgement.f16 {
         match device.shader_float16 {
             Some(false) => draw_fact(out, events, base,
                 base + 5,
@@ -2929,11 +3146,7 @@ fn extract_linked(
     } else {
         colour_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
     };
-    let fragment_elided = (depth_only || written == 0)
-        && !linked.wgsl.contains("discard")
-        && !linked.wgsl.contains("frag_depth")
-        && !linked.wgsl.contains("gxp_store_word")
-        && !linked.wgsl.contains("gxp_fst");
+    let fragment_elided = judgement.fragment_elided(depth_only, written);
     if depth_only && linked.reads_dest_color && !fragment_elided {
         if dual_unknown {
             draw_undecided(out, events, base, base + 7, IneligibleReason::DestinationBlend);
@@ -3136,8 +3349,8 @@ fn extract_linked(
     // The clip assignment the linker spells: the proven
     // fixup wraps the first and leaves a repeated one as
     // written, so only a missing assignment refuses.
-    if !linked.wgsl.contains("\n  out.position = ") {
-        let count = linked.wgsl.matches("out.position =").count();
+    if !judgement.clip_wrapped {
+        let count = judgement.clip_assignments;
         draw_fact(out, events, base,
             base + 15,
             IneligibleReason::ClipFixup,

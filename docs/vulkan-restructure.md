@@ -5107,3 +5107,50 @@ and Clippy are verified at the integrated head. No new file, none
 deleted; the old tree and wgpu deletion stay gated
 on phone proof, Dynarmic untouched. Swap gate 0
 pass, 8 partial, 2 blocked.
+
+Extraction and planning share one linked-program
+judgement a draw whole. Extraction linked every draw
+through the memo and scanned the linked words for its
+facts - the f16 enable, the fragment-elision blockers,
+the clip assignment - planning linked through the same
+memo and scanned again for elision, and a window draw
+linked a third time where the resource pricing priced
+its windows, each ask paying the memo's locks, option
+compares and word scans beside the judgement itself.
+One judgement now stands a draw whole - its link
+options, the emission epoch, the linked program or its
+refusal, and the scans taken once - asked first where
+the resource pricing prices a window draw, answered
+whole at the draw's own sites beside it, and carried
+to planning beside the rasterising draws, where the
+plan asks it whole. The refusal sites and their ranks
+stand as they stood: the resource bound still asks
+before the draw facts, a link refusal still names its
+site behind the primitive, store-window, cull and
+stencil facts, and the verdict keeps the earliest site
+whole. Planning answers from the judgement only where
+its own spelling matches arm for arm under the same
+emission epoch, patched-against program by identity
+beside them; a spelling that differs - a depth-only
+pass masking its colour whole and asking no dual
+lowering, an alpha target writing no stored channel -
+judges its own link beside it rather than planning
+another spelling's program, so pixels and refusals
+stand exact either way. The lowering knobs push before
+extraction links, as the proven path pushes them
+before its link, so the first scene judges under the
+arms planning asks under. The summary counts
+link_judgements and link_shared. Fail-before: one
+scene of 64 textured draws stood at 128 judgements and
+no shared ask, extraction and planning linking every
+draw apart. After: 64 judgements and 64 shared, and 64
+window draws beside them 64 judgements and 128 shared
+more, the resource pricing, the draw facts and the
+plan answering from the one judgement, pixels exact
+against the proven chain on lavapipe throughout.
+Reconciled onto the ledger stack; the named lavapipe tests
+pass in the reconciled tree and the full vitars-gpu suite
+and Clippy are verified at the integrated head. No new file, none
+deleted; the old tree and wgpu deletion stay gated on
+phone proof, Dynarmic untouched. Swap gate 0 pass, 8
+partial, 2 blocked.

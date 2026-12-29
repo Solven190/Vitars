@@ -206,8 +206,9 @@ use super::chain_finish::{
 };
 use super::clip::{ClipFeed, FeedDraw};
 use super::facts::{
-    ExtractionContext, PassDisposition, chain_pass_disposition, colour_read_flags, draw_effective,
-    draw_rasterises, extract, trailing_names_other,
+    ExtractionContext, LinkedJudgement, PassDisposition, chain_pass_disposition,
+    colour_read_flags, draw_effective, draw_rasterises, extract, linked_judgement,
+    trailing_names_other,
 };
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
 pub use super::guest_depth::GuestDepthWriteback;
@@ -662,6 +663,7 @@ struct LinkFront {
     samples: u32,
     epoch: u64,
     asked: bool,
+    fragment_elided: bool,
     linked: std::sync::Arc<vitars_shader::LinkedProgram>,
 }
 
@@ -1581,6 +1583,14 @@ pub struct GuestRecorder {
     /// index list beside the packed rows.
     geometry_allocs: u64,
     geometry_bytes: u64,
+    /// Linked-program judgements stood whole across
+    /// extraction and planning, and the asks a standing
+    /// judgement answered whole: one judgement a draw
+    /// serves the resource pricing, the draw facts and
+    /// the plan, so judgements grow with draws planned,
+    /// never with the sites asking about them.
+    link_judgements: u64,
+    link_shared: u64,
     /// Whether the device fetches each attribute format
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
@@ -1707,6 +1717,8 @@ impl GuestRecorder {
             knob_reads: 0,
             geometry_allocs: 0,
             geometry_bytes: 0,
+            link_judgements: 0,
+            link_shared: 0,
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
@@ -1873,6 +1885,7 @@ impl GuestRecorder {
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
              tex_staged={} tex_serving_staged={} tex_serving_staged_dedup={} knob_reads={} \
              geometry_allocs={} geometry_bytes={} \
+             link_judgements={} link_shared={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
@@ -1943,6 +1956,8 @@ impl GuestRecorder {
             self.knob_reads,
             self.geometry_allocs,
             self.geometry_bytes,
+            self.link_judgements,
+            self.link_shared,
             self.modules.len(),
             self.modules.hits(),
             self.modules.identity_hits(),
@@ -3207,6 +3222,15 @@ impl GuestRecorder {
         // depth hand-off derive from the stated store;
         // the self window scan prices the target at its
         // widest guest range, as extraction bounds it.
+        // The lowering knobs push into the shader crate
+        // before extraction links, as the proven path
+        // pushes them before its link: the judgement
+        // extraction stands is the judgement planning
+        // asks beside it, under the same emission arms
+        // whole, never a first scene spelled under arms
+        // the push then moves.
+        let _ = crate::gpu_state::gxp_dest_blend_lowering();
+        let _ = crate::gpu_state::gxp_dest_enabled();
         let store = self.recorder.extraction_store();
         let resources = self.recorder.extraction_resources();
         let self_window_possible = scene.target.as_ref().is_some_and(|target| {
@@ -3231,7 +3255,7 @@ impl GuestRecorder {
                 })
             })
         });
-        let extracted = extract(
+        let mut extracted = extract(
             scene,
             &ExtractionContext {
                 msaa_mode,
@@ -3260,12 +3284,26 @@ impl GuestRecorder {
                 store_complete: true,
             },
         );
+        self.link_judgements += extracted.link_judgements;
+        self.link_shared += extracted.link_shared;
         if let Some(refusal) = &extracted.verdict {
             return Err(GuestError::Refused {
                 reason: refusal.reason,
                 detail: refusal.word.clone(),
             });
         }
+        // The judgement each rasterising draw stands
+        // under, in rasterising order beside the draws
+        // themselves: planning asks it whole where its
+        // own link spelling matches, and judges its own
+        // link where a spelling differs.
+        let judgements: Vec<Option<LinkedJudgement>> = std::mem::take(&mut extracted.linked)
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| draw_rasterises(&scene.draws[*index], extent))
+            .map(|(_, judgement)| judgement)
+            .collect();
+        debug_assert_eq!(judgements.len(), rasterising.len());
         let target = scene.target.as_ref();
         let depth_only = target.is_none();
         let Some((width, height)) = extent else {
@@ -3900,7 +3938,7 @@ impl GuestRecorder {
         // turn: a draw a region clip scissors away whole
         // marks nothing, as the proven loop marks it.
         let mut written: Vec<(f32, f32, f32, f32)> = Vec::new();
-        for draw in rasterising {
+        for (draw, judgement) in rasterising.into_iter().zip(judgements) {
             let planned = self.plan_draw(
                 draw,
                 context,
@@ -3912,6 +3950,7 @@ impl GuestRecorder {
                 ranges,
                 in_chain,
                 &written,
+                judgement,
             )?;
             if !draw
                 .region_clip
@@ -6021,6 +6060,7 @@ impl GuestRecorder {
         ranges: WindowRanges,
         in_chain: bool,
         written: &[(f32, f32, f32, f32)],
+        judgement: Option<LinkedJudgement>,
     ) -> Result<GuestDrawPlan, GuestError> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return Err(unsupported("draw has no guest shader pair"));
@@ -6060,8 +6100,9 @@ impl GuestRecorder {
         // A draw naming the front link's allocations
         // whole, under the same pass and state words
         // and emission epoch, replays its linked
-        // program and dual-source ask; anything else
-        // prepares and links fresh whole below.
+        // program, dual-source ask and elision whole;
+        // anything else prepares its options and asks
+        // extraction's judgement beside it below.
         let epoch = vitars_shader::emission_epoch();
         let front = self.link_front.as_ref().and_then(|front| {
             (std::sync::Arc::ptr_eq(&front.vprog, &gxp.vprog)
@@ -6086,9 +6127,9 @@ impl GuestRecorder {
                 && front.fragment_enabled == gxp.fragment_program_enabled
                 && front.samples == samples
                 && front.epoch == epoch)
-                .then(|| (front.linked.clone(), front.asked))
+                .then(|| (front.linked.clone(), front.asked, front.fragment_elided))
         });
-        let (linked, asked) = match front {
+        let (linked, asked, fragment_elided) = match front {
             Some(body) => {
                 self.link_front_hits += 1;
                 body
@@ -6101,31 +6142,55 @@ impl GuestRecorder {
                     .iter()
                     .map(|attr| (u32::from(attr.reg_index), attr.gxm_format, attr.components))
                     .collect();
-                let linked = vitars_shader::link_programs_memo_arc(
-                    &gxp.vprog,
-                    &gxp.fprog,
-                    vitars_shader::LinkOptions {
-                        // A linear destination read blends from
-                        // the second source in the unit, with no
-                        // pass split or attachment read; a
-                        // multisampled read names its sample.
-                        dual_source: dual_source_asked(asked, device_dual, raw64)
-                            && !ranges.depth_only,
-                        dest_multisampled: samples > 1 && self.reads_dest(&gxp.fprog),
-                        guest_attrs,
-                        colour_output_masked_off: ranges.depth_only || written_mask == 0,
-                        raw64_output: raw64 && !ranges.depth_only,
-                        alpha_to_red: ranges.alpha_single && !ranges.depth_only,
-                        zero_bias_units: super::facts::zero_bias_units(gxp),
-                        patched_against: (!gxp.fprog_patched_vprog.is_empty())
-                            .then(|| gxp.fprog_patched_vprog.clone()),
-                        ..Default::default()
-                    },
-                )
-                .map_err(|why| GuestError::Refused {
-                    reason: IneligibleReason::LinkFailed,
-                    detail: format!("{why:?}"),
-                })?;
+                let options = vitars_shader::LinkOptions {
+                    // A linear destination read blends from
+                    // the second source in the unit, with no
+                    // pass split or attachment read; a
+                    // multisampled read names its sample.
+                    dual_source: dual_source_asked(asked, device_dual, raw64)
+                        && !ranges.depth_only,
+                    dest_multisampled: samples > 1 && self.reads_dest(&gxp.fprog),
+                    guest_attrs,
+                    colour_output_masked_off: ranges.depth_only || written_mask == 0,
+                    raw64_output: raw64 && !ranges.depth_only,
+                    alpha_to_red: ranges.alpha_single && !ranges.depth_only,
+                    zero_bias_units: super::facts::zero_bias_units(gxp),
+                    patched_against: (!gxp.fprog_patched_vprog.is_empty())
+                        .then(|| gxp.fprog_patched_vprog.clone()),
+                    ..Default::default()
+                };
+                // Extraction's judgement answers whole
+                // where this draw's spelling matches it
+                // arm for arm; a spelling that differs
+                // (a depth-only pass, an alpha target
+                // writing no stored channel) judges its
+                // own link beside it, so the program
+                // planned is the program this spelling
+                // always linked.
+                let judgement = match judgement {
+                    Some(judgement)
+                        if judgement.matches(&options) && judgement.linked().is_some() =>
+                    {
+                        self.link_shared += 1;
+                        judgement
+                    }
+                    _ => {
+                        self.link_judgements += 1;
+                        linked_judgement(&gxp.vprog, &gxp.fprog, options)
+                    }
+                };
+                let linked = judgement
+                    .linked()
+                    .ok_or_else(|| GuestError::Refused {
+                        reason: IneligibleReason::LinkFailed,
+                        detail: format!(
+                            "{:?}",
+                            judgement.error().expect("link refusal stands")
+                        ),
+                    })?
+                    .clone();
+                let fragment_elided =
+                    judgement.fragment_elided(ranges.depth_only, written_mask);
                 // An arm flipping under the link stands
                 // the entry nowhere: the spelling it
                 // produced names neither epoch whole.
@@ -6147,10 +6212,11 @@ impl GuestRecorder {
                         samples,
                         epoch,
                         asked,
+                        fragment_elided,
                         linked: linked.clone(),
                     });
                 }
-                (linked, asked)
+                (linked, asked, fragment_elided)
             }
         };
         // Sampler counts against the device's descriptor
@@ -6189,11 +6255,6 @@ impl GuestRecorder {
         // the copy whole at this sample count; where it
         // cannot, the destination family refuses by name
         // rather than reading a guessed surface.
-        let fragment_elided = (ranges.depth_only || written_mask == 0)
-            && !linked.wgsl.contains("discard")
-            && !linked.wgsl.contains("frag_depth")
-            && !linked.wgsl.contains("gxp_store_word")
-            && !linked.wgsl.contains("gxp_fst");
         let needs_dest = linked.reads_dest_color && !fragment_elided;
         judge_destination(&DestVerdict {
             depth_only: ranges.depth_only,
