@@ -668,7 +668,7 @@ impl Recorder {
         height: u32,
     ) -> Result<AuxDraw, RecorderError> {
         let AuxKind::DepthConvert { format_word, .. } = kind else {
-            return Err(RecorderError::Refused(super::PlanRefusal::GuestShape));
+            return Err(RecorderError::Refused(super::PlanRefusal::GuestShape(format!("aux.depth_convert_kind;kind={kind:?}"))));
         };
         let pass = self.depth_aux_pass(format_word, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
         let at = self.aux_pipeline(kind, 1, false, pass, false)?;
@@ -850,7 +850,7 @@ impl Recorder {
             Some(at) => at,
             None => {
                 if self.guest_surfaces.patch_pipelines.len() >= 96 {
-                    return Err(RecorderError::Refused(super::PlanRefusal::GuestShape));
+                    return Err(RecorderError::Refused(super::PlanRefusal::GuestShape(format!("aux.patch_pipeline_cap;held={}", self.guest_surfaces.patch_pipelines.len()))));
                 }
                 let built = self.build_patch_pipeline(kind)?;
                 self.guest_surfaces.patch_pipelines.push(built);

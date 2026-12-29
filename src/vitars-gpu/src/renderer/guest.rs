@@ -224,7 +224,7 @@ use super::recorder::{
     GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
     GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop,
     GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS,
-    Recorder, RecorderError, ServingProof, byte_segments_cover, crops_cover,
+    PlanRefusal, Recorder, RecorderError, ServingProof, byte_segments_cover, crops_cover,
 };
 pub(super) use super::retained::PlanListPricing;
 use super::retained::{
@@ -667,6 +667,253 @@ struct LinkFront {
     asked: bool,
     fragment_elided: bool,
     linked: std::sync::Arc<vitars_shader::LinkedProgram>,
+}
+
+/// The last chain the recorder refused whole under
+/// `GuestShape`, standing for an early refusal of the
+/// same chain shape: a gameplay scene the plan judge
+/// refuses refused again every frame after planning
+/// and staging every draw, then the software picture
+/// drew anyway, so the whole plan was waste. The
+/// signature is exact words, never a hash: scene and
+/// target fields, every draw's scalar state, texture
+/// identities, and the shared allocations planning
+/// reads by pointer and length. Those allocations
+/// stand held strong beside the signature, so no
+/// address in it can be recycled by different bytes
+/// while the memo stands, as the fronts above hold
+/// theirs. One entry only, the last refused shape.
+/// Every sixteenth matching chain plans whole again,
+/// so a shape retained state or a setting later makes
+/// eligible recovers within sixteen frames instead of
+/// standing refused for the run; the other fifteen
+/// refuse before any draw plans or stages, under the
+/// same named detail the full refusal carried.
+struct RefusalMemo {
+    signature: Vec<u64>,
+    _held_bytes: Vec<std::sync::Arc<[u8]>>,
+    _held_attrs: Vec<std::sync::Arc<[vitars_platform::gpu::GxpAttr]>>,
+    _held_textures: Vec<std::sync::Arc<[vitars_platform::gpu::GxpTex]>>,
+    detail: String,
+    repeats: u64,
+}
+
+/// Matching chains between full retries of a memoised
+/// refusal; see [`RefusalMemo`].
+const REFUSAL_MEMO_RETRY: u64 = 16;
+
+/// The exact signature words one chain plans under,
+/// and - where `hold` stands - the shared allocations
+/// those words name by pointer, held so the pointers
+/// keep naming the same bytes. Fixed-function vertex
+/// and index bytes stand by length alone beside the
+/// guest allocations: a chain whose draws carry no
+/// guest payload plans from those bytes, so it earns
+/// no memo and `None` answers, rather than a signature
+/// a recycled buffer could counterfeit.
+fn chain_signature(
+    scenes: &[RenderScene],
+    clear: [f32; 4],
+    writeback_texels: u32,
+    settings: (u64, u64),
+    hold: bool,
+) -> Option<(
+    Vec<u64>,
+    Vec<std::sync::Arc<[u8]>>,
+    Vec<std::sync::Arc<[vitars_platform::gpu::GxpAttr]>>,
+    Vec<std::sync::Arc<[vitars_platform::gpu::GxpTex]>>,
+)> {
+    let mut words: Vec<u64> = Vec::new();
+    let mut held_bytes = Vec::new();
+    let mut held_attrs = Vec::new();
+    let mut held_textures = Vec::new();
+    let push = |words: &mut Vec<u64>, word: u64| words.push(word);
+    push(&mut words, u64::from(writeback_texels));
+    push(&mut words, settings.0);
+    push(&mut words, settings.1);
+    for lane in clear {
+        push(&mut words, u64::from(lane.to_bits()));
+    }
+    push(&mut words, scenes.len() as u64);
+    for scene in scenes {
+        match &scene.target {
+            None => push(&mut words, 0),
+            Some(target) => {
+                push(&mut words, 1);
+                for word in [
+                    target.data_addr,
+                    target.width,
+                    target.height,
+                    target.format,
+                    u32::from(target.gamma),
+                    u32::from(target.msaa_downscale),
+                    target.multisample,
+                    target.stride_px,
+                ] {
+                    push(&mut words, u64::from(word));
+                }
+            }
+        }
+        for word in [
+            u64::from(scene.depth_min.to_bits()),
+            u64::from(scene.depth_scale.to_bits()),
+            u64::from(scene.depth_addr),
+            u64::from(scene.stencil_addr),
+            u64::from(scene.depth_load_addr),
+            u64::from(scene.stencil_clear),
+            u64::from(scene.depth_clear.to_bits()),
+            scene.depth_extent.map_or(0, |(w, _)| u64::from(w) + 1),
+            scene.depth_extent.map_or(0, |(_, h)| u64::from(h)),
+            u64::from(scene.depth_extent_ambiguous),
+            u64::from(scene.zls_control),
+            scene.draws.len() as u64,
+        ] {
+            push(&mut words, word);
+        }
+        for draw in &scene.draws {
+            let Some(gxp) = &draw.gxp else {
+                return None;
+            };
+            match &draw.space {
+                DrawSpace::Mvp(mvp) => {
+                    push(&mut words, 1);
+                    for lane in mvp {
+                        push(&mut words, u64::from(lane.to_bits()));
+                    }
+                }
+                DrawSpace::Ndc => push(&mut words, 2),
+                DrawSpace::Pixel => push(&mut words, 3),
+            }
+            for word in [
+                draw.vertices.len() as u64,
+                draw.indices.len() as u64,
+                u64::from(draw.index_count),
+                u64::from(draw.opaque),
+                u64::from(draw.exposure.to_bits()),
+                u64::from(draw.shader_only),
+                u64::from(draw.region_clip.mode),
+                u64::from(draw.viewport_enable),
+                u64::from(draw.two_sided),
+            ] {
+                push(&mut words, word);
+            }
+            for word in draw.region_clip.rect {
+                push(&mut words, u64::from(word));
+            }
+            for lane in draw.viewport {
+                push(&mut words, u64::from(lane.to_bits()));
+            }
+            for word in draw.stencil {
+                push(&mut words, u64::from(word));
+            }
+            for lane in draw
+                .material
+                .tint
+                .iter()
+                .chain(&draw.material.light_dir)
+                .chain(&draw.material.light_col)
+                .chain(&draw.material.ambient)
+            {
+                push(&mut words, u64::from(lane.to_bits()));
+            }
+            match &draw.texture {
+                None => push(&mut words, 0),
+                Some(tex) => {
+                    push(&mut words, 1);
+                    for word in [
+                        tex.key,
+                        tex.rgba.decode_id(),
+                        tex.guest_mips
+                            .as_ref()
+                            .map_or(0, |mips| mips.texels.decode_id()),
+                        u64::from(tex.data_addr),
+                        u64::from(tex.width),
+                        u64::from(tex.height),
+                        u64::from(tex.faces),
+                        u64::from(tex.row_bytes),
+                        u64::from(tex.base_format),
+                        u64::from(tex.swizzle),
+                        u64::from(tex.levels),
+                        u64::from(tex.mip_filter),
+                        u64::from(tex.lod_min),
+                        u64::from(tex.gamma),
+                        u64::from(tex.guest_bytes_unwritten),
+                        u64::from(tex.compressed.is_some()),
+                        u64::from(tex.planar_yuv.is_some()),
+                        u64::from(tex.raw.is_some()),
+                    ] {
+                        push(&mut words, word);
+                    }
+                }
+            }
+            for alloc in [
+                &gxp.vprog,
+                &gxp.fprog,
+                &gxp.fprog_patched_vprog,
+                &gxp.vert_sa,
+                &gxp.frag_sa,
+                &gxp.vertices,
+                &gxp.indices,
+            ] {
+                push(&mut words, alloc.as_ptr() as u64);
+                push(&mut words, alloc.len() as u64);
+                if hold {
+                    held_bytes.push(alloc.clone());
+                }
+            }
+            for windows in [&gxp.mem_windows, &gxp.frag_mem_windows, &gxp.frag_store_windows] {
+                push(&mut words, windows.len() as u64);
+                for (addr, bytes) in windows {
+                    push(&mut words, u64::from(*addr));
+                    push(&mut words, bytes.as_ptr() as u64);
+                    push(&mut words, bytes.len() as u64);
+                    if hold {
+                        held_bytes.push(bytes.clone());
+                    }
+                }
+            }
+            push(&mut words, gxp.attributes.as_ptr() as u64);
+            push(&mut words, gxp.attributes.len() as u64);
+            push(&mut words, gxp.textures.as_ptr() as u64);
+            push(&mut words, gxp.textures.len() as u64);
+            push(&mut words, gxp.vertex_textures.as_ptr() as u64);
+            push(&mut words, gxp.vertex_textures.len() as u64);
+            if hold {
+                held_attrs.push(gxp.attributes.clone());
+                held_textures.push(gxp.textures.clone());
+                held_textures.push(gxp.vertex_textures.clone());
+            }
+            for word in [
+                u64::from(gxp.frag_sa_addr),
+                u64::from(gxp.vertex_stride),
+                u64::from(gxp.index_count),
+                u64::from(gxp.index_u32),
+                u64::from(gxp.primitive),
+                u64::from(gxp.depth_write),
+                u64::from(gxp.depth_func),
+                gxp.depth_bias.0 as i64 as u64,
+                gxp.depth_bias.1 as i64 as u64,
+                u64::from(gxp.cull_mode),
+                u64::from(gxp.fragment_program_enabled),
+                u64::from(gxp.fprog_header),
+                u64::from(gxp.blend),
+                u64::from(gxp.viewport_enable),
+                u64::from(gxp.two_sided),
+            ] {
+                push(&mut words, word);
+            }
+            for word in gxp.blend_state {
+                push(&mut words, u64::from(word));
+            }
+            for lane in gxp.viewport {
+                push(&mut words, u64::from(lane.to_bits()));
+            }
+            for word in gxp.stencil {
+                push(&mut words, u64::from(word));
+            }
+        }
+    }
+    Some((words, held_bytes, held_attrs, held_textures))
 }
 
 fn unsupported(what: &'static str) -> GuestError {
@@ -1715,6 +1962,16 @@ pub struct GuestRecorder {
     refusals_unsupported: u64,
     refusals_unsupported_by: Vec<(&'static str, u64)>,
     refusals_recorder: u64,
+    /// Recorder refusals by named site, and the last
+    /// refusal's whole site-and-values detail: the
+    /// summary names the exact condition a phone log
+    /// must identify, not one recorder total.
+    refusals_recorder_by: Vec<(String, u64)>,
+    refusals_last_detail: String,
+    /// The last `GuestShape`-refused chain shape, for
+    /// its early refusal; see [`RefusalMemo`].
+    refusal_memo: Option<RefusalMemo>,
+    refusal_memo_hits: u64,
     /// Chains submitted whole, the surface diagnostic's
     /// sampling count: every thirtieth under its knob
     /// forces its passes to read back.
@@ -1834,6 +2091,10 @@ impl GuestRecorder {
             refusals_unsupported: 0,
             refusals_unsupported_by: Vec::new(),
             refusals_recorder: 0,
+            refusals_recorder_by: Vec::new(),
+            refusals_last_detail: String::new(),
+            refusal_memo: None,
+            refusal_memo_hits: 0,
             chains_submitted: 0,
             dummy_binds: 0,
             pending_chain: false,
@@ -1887,7 +2148,49 @@ impl GuestRecorder {
                     None => self.refusals_unsupported_by.push((what, 1)),
                 }
             }
-            GuestError::Recorder(_) | GuestError::NotSelected => {
+            GuestError::Recorder(why) => {
+                self.refusals_recorder += 1;
+                let detail = match why {
+                    RecorderError::Refused(PlanRefusal::GuestShape(detail)) => detail.clone(),
+                    RecorderError::Refused(refusal) => format!("plan.{refusal:?}"),
+                    RecorderError::NotSelected => "recorder.not_selected".to_string(),
+                    RecorderError::NoDevice => "recorder.no_device".to_string(),
+                    RecorderError::Scene(refusal) => format!("recorder.scene;{refusal:?}"),
+                    RecorderError::Vulkan(result) => format!("recorder.vulkan;{result:?}"),
+                    RecorderError::SurfaceLost => "recorder.surface_lost".to_string(),
+                    RecorderError::Shader(why) => format!("recorder.shader;{why}"),
+                    RecorderError::PresentRefused(refusal) => {
+                        format!("recorder.present_refused;{refusal:?}")
+                    }
+                    RecorderError::Present(why) => format!("recorder.present;{why}"),
+                    RecorderError::ChainPending => "recorder.chain_pending".to_string(),
+                };
+                let site = detail
+                    .split(';')
+                    .next()
+                    .unwrap_or("recorder")
+                    .to_string();
+                let site = if self.refusals_recorder_by.len() >= 32
+                    && !self
+                        .refusals_recorder_by
+                        .iter()
+                        .any(|(name, _)| *name == site)
+                {
+                    "other".to_string()
+                } else {
+                    site
+                };
+                match self
+                    .refusals_recorder_by
+                    .iter_mut()
+                    .find(|(name, _)| *name == site)
+                {
+                    Some((_, count)) => *count += 1,
+                    None => self.refusals_recorder_by.push((site, 1)),
+                }
+                self.refusals_last_detail = detail;
+            }
+            GuestError::NotSelected => {
                 self.refusals_recorder += 1;
             }
         }
@@ -1992,7 +2295,7 @@ impl GuestRecorder {
             self.recorder.guest_window_list_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
-             refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} \
+             refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} refused_recorder_by=[{}] refused_detail=[{}] refused_memo_hits={} \
              pending={} deferred={} finished_deferred={} deferred_readback={} \
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
              graveyard={} pool={} pool_created={} pool_reused={} \
@@ -2041,6 +2344,13 @@ impl GuestRecorder {
                 .collect::<Vec<_>>()
                 .join(","),
             self.refusals_recorder,
+            self.refusals_recorder_by
+                .iter()
+                .map(|(name, count)| format!("{name}:{count}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            self.refusals_last_detail,
+            self.refusal_memo_hits,
             u8::from(self.pending_chain),
             self.chains_deferred,
             self.chains_finished_deferred,
@@ -2439,6 +2749,50 @@ impl GuestRecorder {
         // invalidates: its fence waits before any of
         // that, as the proven loop waits before submit.
         self.wait_presented()?;
+        // The refused-shape memo whole before any pass
+        // plans: the same exact chain shape the recorder
+        // refused under `GuestShape` refuses here, under
+        // its named detail, instead of planning and
+        // staging every draw to refuse at the same site
+        // again. Every sixteenth match plans whole as
+        // the retry a changed retained state earns.
+        let memo_settings = || {
+            (
+                match vitars_platform::knobs::msaa_mode() {
+                    MsaaMode::Native => 0,
+                    MsaaMode::Off => 1,
+                    MsaaMode::Force2 => 2,
+                    MsaaMode::Force4 => 3,
+                },
+                u64::from(vitars_platform::knobs::internal_resolution()),
+            )
+        };
+        let mut memo_matched = false;
+        let mut memo_early: Option<String> = None;
+        if self.refusal_memo.is_some()
+            && let Some((signature, _, _, _)) =
+                chain_signature(scenes, clear, writeback_texels, memo_settings(), false)
+            && let Some(memo) = &mut self.refusal_memo
+            && memo.signature == signature
+        {
+            memo_matched = true;
+            memo.repeats += 1;
+            if !memo.repeats.is_multiple_of(REFUSAL_MEMO_RETRY) {
+                memo_early = Some(format!("{};memo=1", memo.detail));
+            }
+        }
+        if let Some(detail) = memo_early {
+            self.refusal_memo_hits += 1;
+            for scene in scenes {
+                self.invalidate_scene(scene);
+            }
+            self.scenes_refused += 1;
+            let why = GuestError::Recorder(RecorderError::Refused(PlanRefusal::GuestShape(
+                detail,
+            )));
+            self.note_chain_refused(&why);
+            return Err(why);
+        }
         // Every pass's disposition whole before any
         // records, as the proven chain judges it: the
         // depth-sample and colour-read verdicts scan the
@@ -2808,6 +3162,25 @@ impl GuestRecorder {
                     .map_err(GuestError::from)
             });
             if let Err(why) = planned {
+                // A recorder `GuestShape` refusal stands
+                // in the memo whole, signature and held
+                // allocations together, so the same shape
+                // next frame refuses before planning.
+                if let GuestError::Recorder(RecorderError::Refused(
+                    PlanRefusal::GuestShape(detail),
+                )) = &why
+                    && let Some((signature, held_bytes, held_attrs, held_textures)) =
+                        chain_signature(scenes, clear, writeback_texels, memo_settings(), true)
+                {
+                    self.refusal_memo = Some(RefusalMemo {
+                        signature,
+                        _held_bytes: held_bytes,
+                        _held_attrs: held_attrs,
+                        _held_textures: held_textures,
+                        detail: detail.clone(),
+                        repeats: 0,
+                    });
+                }
                 // The chain is strict: recorded passes
                 // abort unsubmitted and leave nothing
                 // standing, because the fallback writer
@@ -2908,6 +3281,11 @@ impl GuestRecorder {
                 return Err(why);
             }
         };
+        if memo_matched {
+            // The retry planned and recorded whole: the
+            // shape stands eligible and the memo dies.
+            self.refusal_memo = None;
+        }
         self.chain_record_total += submitted.elapsed();
         let fence = self.frames.submit(slot).expect("recording slot submits");
         let metas: Vec<ChainSceneMeta> = scenes.iter().map(Self::scene_meta).collect();

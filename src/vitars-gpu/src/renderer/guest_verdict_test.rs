@@ -688,3 +688,44 @@ fn plane_refusals_name_the_texture_family_whole() {
         );
     }
 }
+
+/// The refused-shape memo's signature stands exact:
+/// the same chain shape signs the same words whole, a
+/// changed state word or a rebuilt allocation signs
+/// differently, and a draw with no guest payload earns
+/// no memo at all rather than a signature a recycled
+/// fixed-function buffer could counterfeit.
+#[test]
+fn a_refusal_memo_signature_names_the_chain_shape_exact() {
+    let chain = vec![scene(vec![eligible(textured_draw(2, 0.25, 0.75))])];
+    let sign = |chain: &[RenderScene]| {
+        chain_signature(chain, [0.0, 0.0, 0.0, 1.0], 64, (0, 1), false)
+            .map(|(words, _, _, _)| words)
+    };
+    let first = sign(&chain).expect("guest payload signs");
+    assert_eq!(sign(&chain).expect("same shape signs"), first);
+    let mut changed = chain.clone();
+    changed[0].draws[0]
+        .gxp
+        .as_mut()
+        .expect("gxp")
+        .blend_state[0] ^= 1;
+    assert_ne!(
+        sign(&changed).expect("changed state signs"),
+        first,
+        "a changed state word signs differently"
+    );
+    let mut rebuilt = chain.clone();
+    {
+        let gxp = rebuilt[0].draws[0].gxp.as_mut().expect("gxp");
+        gxp.vertices = std::sync::Arc::from(gxp.vertices.as_ref());
+    }
+    assert_ne!(
+        sign(&rebuilt).expect("rebuilt allocation signs"),
+        first,
+        "a rebuilt allocation signs differently"
+    );
+    let mut bare = chain.clone();
+    bare[0].draws[0].gxp = None;
+    assert!(sign(&bare).is_none(), "no guest payload, no memo");
+}

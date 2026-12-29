@@ -1061,7 +1061,7 @@ pub(crate) fn judge_guest_plan(
         return Err(PlanRefusal::NonFinite);
     }
     if !matches!(plan.samples, 1 | 2 | 4) {
-        return Err(PlanRefusal::GuestShape);
+        return Err(PlanRefusal::GuestShape(format!("plan.samples;samples={};draws={}", plan.samples, plan.draws.len())));
     }
     let (scale_x, scale_y) = grid_scale(plan.samples);
     // The guest raster extent under the resolution scale:
@@ -1208,11 +1208,11 @@ pub(crate) fn judge_guest_plan(
                 })
                 || plan.depth_writeback.is_some()))
     {
-        return Err(PlanRefusal::GuestShape);
+        return Err(PlanRefusal::GuestShape(format!("plan.shape;extent={}x{};scale={};samples={};raw={};depth_only={};retain={};load={};dest_input={};kind={:?};alpha_single={};alpha_fix={};colour={:#x},{}x{},stride={},format={:#x},gamma={};stored={:?};seed_crops={};seed_groups={};seed_segments={};seed_zero={};seed_decode={:?};segment_split={};draws={}", plan.width, plan.height, plan.scale, plan.samples, plan.raw, plan.depth_only, plan.retain_colour, plan.load_colour, plan.dest_input, plan.colour_kind, plan.alpha_single, plan.alpha_fix, plan.colour_key.addr, plan.colour_key.width, plan.colour_key.height, plan.colour_key.stride_px, plan.colour_key.format, plan.colour_key.gamma, stored, plan.seed_crops.len(), plan.seed_bytes.len(), plan.seed_bytes.iter().map(|group| group.segments.len()).sum::<usize>(), plan.seed_zero, plan.seed_decode, plan.segment_split(), plan.draws.len())));
     }
     if let Some(depth) = &plan.depth {
         if !depth.clear_depth.is_finite() || !(0.0..=1.0).contains(&depth.clear_depth) {
-            return Err(PlanRefusal::GuestShape);
+            return Err(PlanRefusal::GuestShape(format!("plan.depth_clear;clear_depth={}", depth.clear_depth)));
         }
         let key_spells = |key: DepthKey| {
             key.addr != 0
@@ -1226,7 +1226,7 @@ pub(crate) fn judge_guest_plan(
             || (depth.load_served && depth.load.is_none())
             || (depth.sample_store && depth.store.is_none())
         {
-            return Err(PlanRefusal::GuestShape);
+            return Err(PlanRefusal::GuestShape(format!("plan.depth_keys;load={:?};store={:?};load_served={};sample_store={};format={:?};extent={}x{};scale={};samples={}", depth.load, depth.store, depth.load_served, depth.sample_store, depth.format, plan.width, plan.height, plan.scale, plan.samples)));
         }
         // A named writeback stands on the store it reads:
         // the stored extent is the raster extent at the
@@ -1243,12 +1243,12 @@ pub(crate) fn judge_guest_plan(
                 || writeback.stride_samples < writeback.width
                 || (!writeback.write_depth && !writeback.write_stencil)
             {
-                return Err(PlanRefusal::GuestShape);
+                return Err(PlanRefusal::GuestShape(format!("plan.depth_writeback;addr={:#x};samples={};extent={}x{};stride={};write_depth={};write_stencil={};store={:?};plan_samples={}", writeback.depth_addr, writeback.samples, writeback.width, writeback.height, writeback.stride_samples, writeback.write_depth, writeback.write_stencil, depth.store, plan.samples)));
             }
         }
     }
     if plan.depth_writeback.is_some() && plan.depth.is_none() {
-        return Err(PlanRefusal::GuestShape);
+        return Err(PlanRefusal::GuestShape(format!("plan.depth_writeback_without_depth;draws={}", plan.draws.len())));
     }
     for draw in &plan.draws {
         let state = &draw.state;
@@ -1263,7 +1263,7 @@ pub(crate) fn judge_guest_plan(
             || (draw.fragment_elided && draw.needs_dest)
             || (plan.depth_only && draw.needs_dest)
         {
-            return Err(PlanRefusal::GuestShape);
+            return Err(PlanRefusal::GuestShape(format!("plan.draw_state;depth_only={};depth_plan={};blend={};fragment_elided={};needs_dest={};depth_test={};depth_write={};stencil_test={}", plan.depth_only, plan.depth.is_some(), state.blend.is_some(), draw.fragment_elided, draw.needs_dest, state.depth.test_enable, state.depth.write_enable, state.stencil.test_enable)));
         }
         if draw.words.is_empty()
             || draw.stride == 0
@@ -1286,7 +1286,7 @@ pub(crate) fn judge_guest_plan(
             || draw.scissor[2] < 0
             || draw.scissor[3] < 0
         {
-            return Err(PlanRefusal::GuestShape);
+            return Err(PlanRefusal::GuestShape(format!("plan.draw_geometry;stride={};vertex_bytes={};index_count={};index_width={:?};attributes={};textures={}+{};viewport={:?};scissor={:?}", draw.stride, draw.vertex_bytes, draw.index_count, draw.index_width, draw.attributes.len(), draw.fragment_textures.len(), draw.vertex_textures.len(), draw.viewport, draw.scissor)));
         }
         // A window block stands whole vec4s or not at
         // all: headers and placements are vec4-spelled,
@@ -1296,7 +1296,7 @@ pub(crate) fn judge_guest_plan(
                 .as_ref()
                 .is_some_and(|block| block.bytes.is_empty() || block.bytes.len() % 16 != 0)
             {
-                return Err(PlanRefusal::GuestShape);
+                return Err(PlanRefusal::GuestShape(format!("plan.window_block;bytes={}", window.as_ref().map_or(0, |block| block.bytes.len()))));
             }
         }
         // A window fill names a standing block and a
@@ -1306,7 +1306,7 @@ pub(crate) fn judge_guest_plan(
             let block = match fill.stage {
                 0 => &draw.vert_window,
                 1 => &draw.frag_window,
-                _ => return Err(PlanRefusal::GuestShape),
+                _ => return Err(PlanRefusal::GuestShape(format!("plan.window_fill_stage;stage={}", fill.stage))),
             };
             let guest_bpp =
                 super::super::retained::guest_bytes_per_pixel(fill.key.format).unwrap_or(4) as u64;
@@ -1331,7 +1331,7 @@ pub(crate) fn judge_guest_plan(
                         .is_none_or(|end| end > block.bytes.len() as u64)
                 })
             {
-                return Err(PlanRefusal::GuestShape);
+                return Err(PlanRefusal::GuestShape(format!("plan.window_fill;stage={};key={:?};rect={},{},{}x{};row_pitch={};dst={};span={:?};block={}", fill.stage, fill.key, fill.x, fill.y, fill.width, fill.rows, fill.row_pitch_px, fill.dst, span, block.as_ref().map_or(0, |block| block.bytes.len()))));
             }
         }
         for texture in draw.fragment_textures.iter().chain(&draw.vertex_textures) {
@@ -1709,7 +1709,7 @@ pub(crate) fn judge_guest_plan(
                                 })
                         })))
             {
-                return Err(PlanRefusal::TexelCount);
+                return Err(PlanRefusal::GuestShape(format!("plan.texture;unit={};extent={}x{};levels={};layers={};cube={};generate={};texels={};wanted={:?};copies={};source={:?};crops={};overlay={};retained={:?};depth={};injections={};self_live={};zero_base={};dummy={};resident={};serving_stage={};upload_spelled={};self_live_spelled={};resident_spelled={};serving_spelled={}", texture.unit, texture.width, texture.height, texture.levels, texture.layers, texture.cube, texture.generate_mips, texture.texels.len(), wanted, texture.upload_copies.len(), texture.source, texture.crops.len(), texture.overlay_bytes.len(), texture.retained, texture.depth.is_some(), texture.injections.len(), texture.self_live, texture.zero_base, texture.dummy, texture.resident.is_some(), texture.serving_stage, upload_spelled, self_live_spelled, resident_spelled, serving_spelled)));
             }
         }
     }

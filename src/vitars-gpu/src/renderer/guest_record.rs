@@ -2638,7 +2638,7 @@ impl Recorder {
                 Ok(words) => words,
                 Err(_) => {
                     unsafe { self.device.destroy_shader_module(module, None) };
-                    return Err(RecorderError::Refused(PlanRefusal::GuestShape));
+                    return Err(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.trivial_fragment_translate;fragment_elided={}", draw.fragment_elided))));
                 }
             };
             match unsafe {
@@ -3634,7 +3634,7 @@ impl Recorder {
                     .find(|entry| entry.key == key && !entry.invalidated && entry.proves(identity))
                     .map(|entry| entry.view)
                 else {
-                    return Err(RecorderError::Refused(PlanRefusal::GuestShape));
+                    return Err(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.resident_planned_hit_gone;identity={:#x};decode={:#x};mips_decode={:#x};addr={:#x};extent={}x{};levels={};layers={};spelling={};staged_len={};graveyard={}", identity.identity, identity.decode_id, identity.mips_decode_id, identity.addr, plan.width, plan.height, plan.levels, plan.layers, identity.spelling, identity.staged_len, self.guest_texture_graveyard.len()))));
                 };
                 let sampler = self.guest_sampler(plan.sampler)?;
                 self.guest_texture_hits += 1;
@@ -3741,10 +3741,10 @@ impl Recorder {
         if let Some(sample) = plan.depth {
             let (source, _) = self
                 .guest_depth_image(sample.key, sample.sample_only)
-                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.depth_sample_source_gone;key={:?};sample_only={}", sample.key, sample.sample_only))))?;
             let source_format =
                 super::super::state::DepthFormat::from_word(sample.key.format_word as u32)
-                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.depth_sample_format;format_word={}", sample.key.format_word))))?;
             let sampler = self.guest_sampler(plan.sampler)?;
             let built = (|| -> Result<GuestTextureObjects, RecorderError> {
                 let (image, image_memory, view) = self.guest_texture_image(
@@ -3889,7 +3889,7 @@ impl Recorder {
         {
             let (image, view, _) = self
                 .guest_sample_source(key)
-                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.retained_source_gone;key={:?}", key))))?;
             // The four-lane selector routes the view's
             // components whole, as the decode routes its
             // lanes, and a gamma descriptor reads the
@@ -3969,7 +3969,7 @@ impl Recorder {
                     GUEST_INNER_SHELL_CAP,
                     GUEST_CROP_SHELL_CAPACITY,
                 );
-                return Err(RecorderError::Refused(PlanRefusal::GuestShape));
+                return Err(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.crop_source_gone;key={:?};rect={},{},{}x{}", crop.key, crop.src_x, crop.src_y, crop.width, crop.height))));
             };
             crops.push((image, *crop));
         }
@@ -4257,11 +4257,11 @@ impl Recorder {
                 let group = (|| -> Result<GuestPatchGroup, RecorderError> {
                     let (source, _) = self
                         .guest_depth_image(injection.key, injection.sample_only)
-                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.injection_depth_gone;key={:?};sample_only={};stencil={}", injection.key, injection.sample_only, injection.stencil))))?;
                     let source_format = super::super::state::DepthFormat::from_word(
                         injection.key.format_word as u32,
                     )
-                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.injection_depth_format;format_word={}", injection.key.format_word))))?;
                     // The byte entries whole in the
                     // standing scratch, reserved exact at
                     // one entry a segment byte:
@@ -4499,7 +4499,7 @@ impl Recorder {
                 let built_group = (|| -> Result<GuestByteGroup, RecorderError> {
                     let (_, view, _) = self
                         .guest_plain_source(group.key)
-                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.byte_overlay_source_gone;key={:?};segments={}", group.key, group.segments.len()))))?;
                     // The segment entries bounded:
                     // destination byte, source byte,
                     // length, and the source tight row's
@@ -4735,7 +4735,7 @@ impl Recorder {
         for group in &patch.groups {
             let (image, _, layout) = self
                 .guest_sample_source(group.key)
-                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.byte_patch_source_gone;key={:?}", group.key))))?;
             let layout = if shader_read.contains(&image) {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
             } else {
@@ -4968,7 +4968,7 @@ impl Recorder {
         for group in &patch.groups {
             let (image, _, layout) = self
                 .guest_sample_source(group.key)
-                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.byte_patch_source_gone;key={:?}", group.key))))?;
             let layout = if shader_read.contains(&image) {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
             } else {
@@ -5248,7 +5248,7 @@ impl Recorder {
                     vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                 } else {
                     self.guest_depth_image(group.key, group.sample_only)
-                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?
+                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.byte_patch_depth_gone;key={:?};sample_only={}", group.key, group.sample_only))))?
                         .1
                 };
                 self.guest_barriers.set(self.guest_barriers.get() + 1);
@@ -6983,7 +6983,7 @@ impl Recorder {
                         // none standing it refuses whole
                         // rather than building from texels
                         // planning never staged.
-                        Err(RecorderError::Refused(PlanRefusal::GuestShape))
+                        Err(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.serving_deduped_without_stage;stage={};unit={}", plan.serving_stage, plan.unit))))
                     }
                     None => {
                         // The held key stands once a chain
@@ -7520,9 +7520,9 @@ impl Recorder {
             for fill in &draw.window_fills {
                 let (image, layout) = self
                     .guest_fill_source(fill.key)
-                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.window_fill_source_gone;key={:?};stage={}", fill.key, fill.stage))))?;
                 let buffer = object.window_buffers[fill.stage as usize]
-                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.window_fill_block_gone;stage={};dst={}", fill.stage, fill.dst))))?;
                 fills.push((*fill, image, layout, buffer));
             }
         }
@@ -7813,7 +7813,7 @@ impl Recorder {
                 let picture = attachments.picture_image.expect("seed stands colour");
                 let (_, _, picture_layout) = self
                     .guest_sample_source(plan.colour_key)
-                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.seed_picture_gone;key={:?}", plan.colour_key))))?;
                 let sources = if plan.seed_decode.is_some() {
                     self.record_seed_decode(
                         plan,
@@ -7841,12 +7841,12 @@ impl Recorder {
                 let picture = attachments.picture_image.expect("seed stands colour");
                 let (_, _, picture_layout) = self
                     .guest_sample_source(plan.colour_key)
-                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.seed_picture_gone;key={:?}", plan.colour_key))))?;
                 let mut sources: Vec<(vk::Image, vk::ImageLayout)> = Vec::new();
                 for crop in &plan.seed_crops {
                     let (image, _, layout) = self
                         .guest_sample_source(crop.key)
-                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.seed_crop_source_gone;key={:?}", crop.key))))?;
                     if !sources.iter().any(|&(held, _)| held == image) {
                         sources.push((image, layout));
                     }
@@ -7913,7 +7913,7 @@ impl Recorder {
                     for crop in &plan.seed_crops {
                         let (source, _, _) = self
                             .guest_sample_source(crop.key)
-                            .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                            .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.seed_crop_source_gone;key={:?}", crop.key))))?;
                         let rect = (
                             crop.dst_x,
                             crop.dst_y,
@@ -8015,7 +8015,7 @@ impl Recorder {
                         }) {
                             let (image, _, layout) = self
                                 .guest_sample_source(key)
-                                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
+                                .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.exact_source_gone;key={:?};unit={}", key, texture.unit))))?;
                             if !shader_read.contains(&image)
                                 && !sources.iter().any(|&(held, _)| held == image)
                             {
@@ -8090,7 +8090,7 @@ impl Recorder {
                             } else {
                                 let sample = texture_plan.depth.expect("plane sample judged");
                                 self.guest_depth_image(sample.key, sample.sample_only)
-                                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?
+                                    .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.depth_convert_source_gone;key={:?};sample_only={}", sample.key, sample.sample_only))))?
                                     .1
                             };
                             // A plane an earlier conversion
@@ -8168,7 +8168,7 @@ impl Recorder {
                                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                                 } else {
                                     self.guest_sample_source(crop.key)
-                                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?
+                                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.crop_source_gone;key={:?}", crop.key))))?
                                         .2
                                 };
                                 transitions.push(

@@ -108,7 +108,7 @@ pub struct RecordPlan {
 
 /// Why a plan refused before recording. Named so the log
 /// spells the condition; a refused plan records nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanRefusal {
     /// Zero extent, or past the judged device limit.
     Extent,
@@ -121,12 +121,27 @@ pub enum PlanRefusal {
     /// A guest plan the attachments cannot spell: depth
     /// or stencil state with no depth attachment standing,
     /// a sample count outside one, two and four, or counts
-    /// that do not assemble whole triangles.
-    GuestShape,
+    /// that do not assemble whole triangles. The detail
+    /// names the exact site and the values that refused,
+    /// `site;key=value;...`, so a phone log identifies
+    /// the condition instead of one family for every
+    /// site; it allocates only on the refusal path.
+    GuestShape(String),
     /// The guest pipeline cache stands at its hard cap
     /// and this draw's pipeline is not held: creation
     /// refuses whole instead of growing without bound.
     PipelineCacheFull,
+}
+
+impl PlanRefusal {
+    /// The site-and-values detail a `GuestShape`
+    /// refusal carries, where it carries one.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            PlanRefusal::GuestShape(detail) => Some(detail),
+            _ => None,
+        }
+    }
 }
 
 /// Why the recorder could not open or execute.
