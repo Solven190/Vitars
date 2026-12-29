@@ -2043,6 +2043,7 @@ impl Recorder {
             resident: plan.resident.clone(),
             serving_stage: plan.serving_stage,
             proof: plan.proof.clone(),
+            serving_builds: plan.serving_builds,
         }
     }
 
@@ -8234,21 +8235,13 @@ impl Recorder {
                                     &[colour_range()],
                                 );
                             }
-                            if texture_plan.zero_base
-                                && let Some(staging) = staging
-                            {
-                                self.device.cmd_copy_buffer_to_image(
+                            if texture_plan.zero_base {
+                                self.device.cmd_clear_color_image(
                                     self.prerender,
-                                    staging.buffer,
                                     copy_image,
                                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                    &[vk::BufferImageCopy::default()
-                                        .image_subresource(layers)
-                                        .image_extent(vk::Extent3D {
-                                            width: texture_plan.raw_width(),
-                                            height: texture_plan.height,
-                                            depth: 1,
-                                        })],
+                                    &vk::ClearColorValue { float32: [0.0; 4] },
+                                    &[colour_range()],
                                 );
                             }
                             let mut written: Vec<(u32, u32, u32, u32)> = if texture_plan.zero_base {
@@ -8403,10 +8396,10 @@ impl Recorder {
                             }
                             continue;
                         }
-                        let Some(staging) = staging else {
+                        if staging.is_none() && !texture_plan.zero_base {
                             continue;
-                        };
-                        let staging = staging.buffer;
+                        }
+                        let staging = staging.as_ref().map(|staging| staging.buffer);
                         // An upload's copies name every
                         // level staging carries; a zero
                         // base or a conversion's raw rows
@@ -8453,7 +8446,9 @@ impl Recorder {
                             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
                         );
                         let copies: Vec<vk::BufferImageCopy> =
-                            if texture.convert.is_some() || texture_plan.upload_copies.is_empty() {
+                            if texture_plan.zero_base {
+                                Vec::new()
+                            } else if texture.convert.is_some() || texture_plan.upload_copies.is_empty() {
                                 vec![
                                     vk::BufferImageCopy::default()
                                         .image_subresource(vk::ImageSubresourceLayers {
@@ -8470,22 +8465,6 @@ impl Recorder {
                                 ]
                             } else {
                                 let mut copies: Vec<vk::BufferImageCopy> = Vec::new();
-                                if texture_plan.zero_base {
-                                    copies.push(
-                                        vk::BufferImageCopy::default()
-                                            .image_subresource(vk::ImageSubresourceLayers {
-                                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                                mip_level: 0,
-                                                base_array_layer: 0,
-                                                layer_count: 1,
-                                            })
-                                            .image_extent(vk::Extent3D {
-                                                width: texture_plan.raw_width(),
-                                                height: texture_plan.height,
-                                                depth: 1,
-                                            }),
-                                    );
-                                }
                                 copies.extend(texture_plan.upload_copies.iter().map(|copy| {
                                     vk::BufferImageCopy::default()
                                         .buffer_offset(copy.offset)
@@ -8503,13 +8482,37 @@ impl Recorder {
                                 }));
                                 copies
                             };
-                        self.device.cmd_copy_buffer_to_image(
-                            self.prerender,
-                            staging,
-                            copy_image,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            &copies,
-                        );
+                        if texture_plan.zero_base {
+                            self.device.cmd_clear_color_image(
+                                self.prerender,
+                                copy_image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &vk::ClearColorValue { float32: [0.0; 4] },
+                                &[colour_range()],
+                            );
+                        }
+                        if let Some(staging) = staging
+                            && !copies.is_empty()
+                        {
+                            self.device.cmd_copy_buffer_to_image(
+                                self.prerender,
+                                staging,
+                                copy_image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &copies,
+                            );
+                        }
+                        if texture_plan.zero_base
+                            && texture.convert.is_none()
+                            && !texture_plan.upload_copies.is_empty()
+                            && let Some(staging) = staging
+                        {
+                            self.record_guest_levels(
+                                copy_image,
+                                staging,
+                                &texture_plan.upload_copies,
+                            );
+                        }
                         if texture_plan.generate_mips && texture.convert.is_none() {
                             self.record_mip_generation(
                                 copy_image,
@@ -8541,7 +8544,9 @@ impl Recorder {
                         if let Some(convert) = &texture.convert {
                             self.record_guest_convert(self.prerender, convert);
                             self.scene.note_prerender_op()?;
-                            if !texture_plan.upload_copies.is_empty() {
+                            if !texture_plan.upload_copies.is_empty()
+                                && let Some(staging) = staging
+                            {
                                 self.record_guest_levels(
                                     image,
                                     staging,

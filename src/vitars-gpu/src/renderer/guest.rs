@@ -4866,6 +4866,7 @@ impl GuestRecorder {
                 resident: Some(resident),
                 serving_stage: 0,
                 proof: None,
+                serving_builds: false,
             });
         }
         // Miss path only: the upload reads these bytes
@@ -4951,6 +4952,7 @@ impl GuestRecorder {
             resident: Some(resident),
             serving_stage: 0,
             proof: None,
+            serving_builds: false,
         })
     }
 
@@ -4996,6 +4998,7 @@ impl GuestRecorder {
                 reason: refusal.reason,
                 detail: format!("staging detail {}", refusal.detail),
             })?;
+        plan.serving_builds = true;
         plan.serving_stage = self.serving_stage_next;
         self.serving_stage_next += 1;
         self.serving_staged += staged_len as u64;
@@ -5481,6 +5484,7 @@ impl GuestRecorder {
                     resident: None,
                     serving_stage: 0,
                     proof: None,
+                    serving_builds: false,
                 }));
             }
             recycled_plane = true;
@@ -6418,7 +6422,7 @@ impl GuestRecorder {
                 let (width, height) = ((tex.width >> level).max(1), (tex.height >> level).max(1));
                 let bytes = width as usize * height as usize * format.staging_bytes();
                 upload_copies.push(super::texture::Copy {
-                    offset: (zero_len + at) as u64,
+                    offset: at as u64,
                     width,
                     height,
                     level,
@@ -6452,6 +6456,7 @@ impl GuestRecorder {
             resident: None,
             serving_stage: 0,
             proof: None,
+            serving_builds: false,
         };
         if zero_len == 0 && !guest_chain {
             return Ok(judged(plan));
@@ -6469,14 +6474,15 @@ impl GuestRecorder {
             ServingProof::Shape
         };
         let mips = tex.guest_mips.clone();
-        let staged_len = zero_len
-            + if guest_chain {
-                levels_len.min(mips.as_ref().map_or(0, |mips| mips.bytes))
-            } else {
-                0
-            };
+        // The zero base clears on the GPU at record;
+        // only the guest levels stage on the CPU.
+        let staged_len = if guest_chain {
+            levels_len.min(mips.as_ref().map_or(0, |mips| mips.bytes))
+        } else {
+            0
+        };
         self.stage_serving(plan, proof, staged_len, move || {
-            let mut texels = vec![0; zero_len];
+            let mut texels = Vec::new();
             if guest_chain {
                 let Some(mips) = mips.as_ref() else {
                     return Err(unsupported("guest mip chain stands without its texels"));
@@ -6672,6 +6678,7 @@ impl GuestRecorder {
             resident: None,
             serving_stage: 0,
             proof: None,
+            serving_builds: false,
         };
         let Some(proof) = clear_proof else {
             return Ok(plan);
@@ -6747,6 +6754,7 @@ impl GuestRecorder {
             resident: None,
             serving_stage: 0,
             proof: None,
+            serving_builds: false,
         }
     }
 

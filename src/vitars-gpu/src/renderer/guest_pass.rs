@@ -398,6 +398,12 @@ pub struct GuestTexturePlan {
     /// staging no serving texels, whose texels stand
     /// as they spell or not at all.
     pub proof: Option<ServingProof>,
+    /// This binding builds the serving its stage
+    /// names; a later binding of the same stage
+    /// stands deduped beside it. A synthetic zero
+    /// base builds from a GPU clear with no staged
+    /// texels, so emptiness alone cannot spell it.
+    pub serving_builds: bool,
 }
 
 impl GuestTexturePlan {
@@ -445,7 +451,7 @@ impl GuestTexturePlan {
     /// nothing to upload, the standing serving that
     /// stage answers binds instead.
     pub fn serving_deduped(&self) -> bool {
-        self.serving_stage != 0 && self.texels.is_empty()
+        self.serving_stage != 0 && self.texels.is_empty() && !self.serving_builds
     }
 
     /// Whether two texture plans spell one retained
@@ -1484,18 +1490,11 @@ pub(crate) fn judge_guest_plan(
                 || (retained
                     && !texture.texels.is_empty()
                     && (texture.source.is_some()
-                        || (texture.zero_base
-                            && wanted.is_none_or(|wanted| {
-                                wanted as usize > texture.texels.len()
-                                    || texture.texels[..wanted as usize]
-                                        .iter()
-                                        .any(|&byte| byte != 0)
-                            }))
                         || (!texture.zero_base
                             && texture.upload_copies.is_empty())
                         || (texture.zero_base
                             && texture.upload_copies.is_empty()
-                            && wanted != Some(texture.texels.len() as u64))))
+                            && !texture.texels.is_empty())))
                 || (texture.source.is_some()
                     && (!texture.crops.is_empty() || !texture.overlay_bytes.is_empty()))
                 // The byte overlay stands alone beside
@@ -1605,6 +1604,7 @@ pub(crate) fn judge_guest_plan(
                             || (texture.crops.is_empty()
                                 && texture.overlay_bytes.is_empty()
                                 && texture.texels.is_empty()
+                                && !texture.zero_base
                                 && !serving_deduped)
                     }
                 }
@@ -1642,6 +1642,7 @@ pub(crate) fn judge_guest_plan(
                 })
                 || (!texture.crops.is_empty()
                     && texture.texels.is_empty()
+                    && !texture.zero_base
                     && !serving_deduped
                     && !crops_cover(
                         texture.raw_width(),

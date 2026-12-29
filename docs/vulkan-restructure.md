@@ -5850,3 +5850,18 @@ are verified at the integrated head. Organisation: no
 new file, no file deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic untouched.
 Swap gate: 0 pass, 8 partial, 2 blocked.
+
+A retained serving's synthetic zero base clears on
+the GPU at record instead of staging a full surface
+of zeroes on the CPU every scene; only guest mip
+levels stage. Phone log at 427a2e3 staged
+1,015,234,560 serving bytes over 118 chains, one
+720x408x4 base a scene. Fail-before the grace
+reader staged 100 bytes a chain, 80 of them zero;
+after, 20 level bytes, pixels exact against the
+proven chain. Full vitars-gpu suite 948 passed, 93
+ignored on lavapipe; Clippy vitars-gpu
+--all-targets clean with -D warnings. No new file,
+none deleted; old tree and wgpu deletion stay gated
+on phone proof, Dynarmic untouched. Swap gate 0
+pass, 8 partial, 2 blocked.

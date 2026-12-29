@@ -2321,7 +2321,7 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
         .execute_chain(&shape, clear, 64)
         .expect("grace serving chain");
     let summary = guest.summary();
-    assert_eq!(count(&summary, "tex_serving_staged="), 100, "{summary}");
+    assert_eq!(count(&summary, "tex_serving_staged="), 20, "{summary}");
     assert_eq!(
         count(&summary, "tex_serving_staged_dedup="),
         63,
@@ -2341,7 +2341,7 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
         .execute_chain(&shape, clear, 64)
         .expect("pooled grace serving chain");
     let summary = guest.summary();
-    assert_eq!(count(&summary, "tex_serving_staged="), 200, "{summary}");
+    assert_eq!(count(&summary, "tex_serving_staged="), 40, "{summary}");
     assert_eq!(
         count(&summary, "tex_serving_staged_dedup="),
         126,
@@ -2360,7 +2360,7 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
         .execute_chain(&shape, clear, 64)
         .expect("changed levels serving chain");
     let summary = guest.summary();
-    assert_eq!(count(&summary, "tex_serving_staged="), 300, "{summary}");
+    assert_eq!(count(&summary, "tex_serving_staged="), 60, "{summary}");
     assert_eq!(
         count(&summary, "tex_serving_staged_dedup="),
         189,
