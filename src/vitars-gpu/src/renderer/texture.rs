@@ -1019,30 +1019,44 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool) -> String {
 /// instead of one thread walking megabytes serially.
 pub const BYTE_PATCH_CHUNK: usize = 64;
 
-/// Split byte segments into bounded patch entries:
-/// destination byte, source byte, length at most
+/// The bounded patch entries `segments` spell whole:
+/// one entry a `BYTE_PATCH_CHUNK` of a segment, the
+/// count the entry bytes reserve exact beside it.
+pub fn byte_patch_entry_count(segments: &[(usize, usize, usize)]) -> usize {
+    segments
+        .iter()
+        .map(|&(_, _, len)| len.div_ceil(BYTE_PATCH_CHUNK))
+        .sum()
+}
+
+/// Spell byte segments into bounded patch entries
+/// whole in `bytes`, which the caller reserved exact
+/// at `byte_patch_entry_count` entries: destination
+/// byte, source byte, length at most
 /// `BYTE_PATCH_CHUNK`, and the source tight row's
 /// bytes, covering every segment byte exactly once
-/// in guest order.
-pub fn byte_patch_entries(
+/// in guest order, no entry list standing beside the
+/// bytes the host buffer takes.
+pub fn spell_byte_patch_entries(
     segments: &[(usize, usize, usize)],
     src_row: u32,
-) -> Vec<[u32; 4]> {
-    let mut entries = Vec::new();
+    bytes: &mut Vec<u8>,
+) {
     for &(dst, src, len) in segments {
         let mut at = 0;
         while at < len {
             let take = BYTE_PATCH_CHUNK.min(len - at);
-            entries.push([
+            for word in [
                 (dst + at) as u32,
                 (src + at) as u32,
                 take as u32,
                 src_row,
-            ]);
+            ] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
             at += take;
         }
     }
-    entries
 }
 
 /// The ten-bit small-float word nearest each byte,
@@ -2891,9 +2905,27 @@ mod tests {
 
     #[test]
     fn byte_patch_entries_bound_every_thread_and_cover_whole() {
+        // The spelled bytes decode back to the entries
+        // whole, in the standing scratch's own shape.
+        let spelled = |segments: &[(usize, usize, usize)], src_row: u32| {
+            let mut bytes = Vec::with_capacity(byte_patch_entry_count(segments) * 16);
+            spell_byte_patch_entries(segments, src_row, &mut bytes);
+            assert_eq!(bytes.len(), bytes.capacity(), "reserved exact whole");
+            bytes
+                .chunks_exact(16)
+                .map(|entry| {
+                    [
+                        u32::from_le_bytes(entry[0..4].try_into().expect("word")),
+                        u32::from_le_bytes(entry[4..8].try_into().expect("word")),
+                        u32::from_le_bytes(entry[8..12].try_into().expect("word")),
+                        u32::from_le_bytes(entry[12..16].try_into().expect("word")),
+                    ]
+                })
+                .collect::<Vec<_>>()
+        };
         // One whole 720x408 surface segment, the logged
         // shape: bounded entries, every byte once.
-        let entries = byte_patch_entries(&[(0, 0, 720 * 408 * 4)], 720 * 4);
+        let entries = spelled(&[(0, 0, 720 * 408 * 4)], 720 * 4);
         assert!(entries.len() > 10_000, "dispatch stands wide");
         assert!(entries.iter().all(|entry| entry[2] as usize <= BYTE_PATCH_CHUNK));
         let covered: u32 = entries.iter().map(|entry| entry[2]).sum();
@@ -2902,7 +2934,7 @@ mod tests {
         let last = entries.last().expect("entries");
         assert_eq!(last[0] + last[2], 720 * 408 * 4);
         // Unaligned segments keep their offsets whole.
-        let entries = byte_patch_entries(&[(3, 5, 130), (200, 7, 1)], 64);
+        let entries = spelled(&[(3, 5, 130), (200, 7, 1)], 64);
         assert_eq!(entries.len(), 4);
         assert_eq!(entries[0], [3, 5, 64, 64]);
         assert_eq!(entries[2], [131, 133, 2, 64]);

@@ -101,7 +101,8 @@ use super::super::shader::{
     BindingShape, DescriptorKind, Stage, TRIVIAL_FRAGMENT_WGSL, guest_bindings, translate,
 };
 use super::super::texture::{
-    AddressMode, RetainedSpelling, UploadFormat, byte_patch_entries, convert_is_wide,
+    AddressMode, RetainedSpelling, UploadFormat, byte_patch_entry_count, convert_is_wide,
+    spell_byte_patch_entries,
 };
 use super::super::vertex::{FetchFormat, IndexWidth};
 use super::guest_pass::{
@@ -915,6 +916,15 @@ const GUEST_OBJECT_SHELL_CAPACITY: usize = 8;
 const GUEST_OBJECTS_SHELL_CAP: usize = 8;
 const GUEST_OBJECTS_SHELL_CAPACITY: usize = 2048;
 
+/// Patch entry byte capacity held between groups,
+/// past which the scratch drops whole at a group's
+/// end instead of standing, as the descriptor write
+/// scratch beside it caps whole: a whole surface's
+/// plane entries reserve exact once and die with
+/// their group, never standing megabytes between
+/// scenes.
+const GUEST_PATCH_ENTRY_SCRATCH_CAP_BYTES: usize = 2 * 1024 * 1024;
+
 /// Take one object list shell whole: a returned shell
 /// whose standing capacity answers `needed` with no
 /// allocation, or a shell reserving that exact count
@@ -1331,6 +1341,64 @@ impl Recorder {
             self.guest_pass_list_bytes,
             self.guest_pass_list_reused,
         )
+    }
+
+    /// Patch entry byte counts whole, for the summary
+    /// line: the plane and byte groups' entry bytes'
+    /// allocation events, allocated capacity bytes and
+    /// groups a standing capacity answered with no
+    /// allocation beside it.
+    pub(crate) fn guest_patch_entry_summary(&self) -> (u64, u64, u64) {
+        (
+            self.guest_patch_entry_allocs,
+            self.guest_patch_entry_bytes,
+            self.guest_patch_entry_reused,
+        )
+    }
+
+    /// The patch entry scratch standing empty at
+    /// `needed` bytes whole: the standing capacity
+    /// where it answers with no allocation, or one
+    /// exact reserve priced as it stands, where a
+    /// plane group's bytes grew from empty through
+    /// their doublings a group and a byte group
+    /// gathered its entries in a growing list beside
+    /// the exact bytes it copied them into. The
+    /// caller spells the entries whole, crosses them
+    /// into the group's host buffer and returns the
+    /// scratch before any other group stands, as the
+    /// reference shape spells its upload through
+    /// standing staging instead of gathering it
+    /// afresh.
+    fn take_guest_patch_entry_scratch(&mut self, needed: usize) -> Vec<u8> {
+        let mut scratch = std::mem::take(&mut self.guest_patch_entry_scratch);
+        debug_assert!(scratch.is_empty());
+        if needed > 0 {
+            if scratch.capacity() >= needed {
+                self.guest_patch_entry_reused += 1;
+            } else {
+                reserve_priced(
+                    &mut scratch,
+                    needed,
+                    &mut self.guest_patch_entry_allocs,
+                    &mut self.guest_patch_entry_bytes,
+                );
+            }
+        }
+        scratch
+    }
+
+    /// Return one emptied patch entry scratch to
+    /// stand between groups, where its capacity
+    /// stands under the cap; past it, or where it
+    /// never allocated, it drops whole.
+    fn return_guest_patch_entry_scratch(&mut self, mut scratch: Vec<u8>) {
+        scratch.clear();
+        if scratch.capacity() > 0
+            && scratch.capacity() <= GUEST_PATCH_ENTRY_SCRATCH_CAP_BYTES
+        {
+            self.guest_patch_entry_scratch = scratch;
+        }
     }
 
     /// The descriptor pool a pass of this exact shape
@@ -3221,10 +3289,15 @@ impl Recorder {
                         injection.key.format_word as u32,
                     )
                     .ok_or(RecorderError::Refused(PlanRefusal::GuestShape))?;
-                    // The byte entries whole: destination
-                    // byte in the tight rows, source sample
-                    // and lane in the plane.
-                    let mut bytes = Vec::new();
+                    // The byte entries whole in the
+                    // standing scratch, reserved exact at
+                    // one entry a segment byte:
+                    // destination byte in the tight rows,
+                    // source sample and lane in the plane.
+                    let entry_count: usize =
+                        injection.segments.iter().map(|&(_, _, len)| len).sum();
+                    let mut bytes =
+                        self.take_guest_patch_entry_scratch(entry_count * 16);
                     for &(dst, src, len) in &injection.segments {
                         for at in 0..len {
                             let sample = (src + at) / injection.sample_bytes;
@@ -3238,15 +3311,24 @@ impl Recorder {
                             }
                         }
                     }
-                    let entry_count = (bytes.len() / 16) as u32;
-                    let entries = self.take_host_buffer(
+                    debug_assert_eq!(bytes.len(), entry_count * 16);
+                    let entries = match self.take_host_buffer(
                         bytes.len() as u64,
                         vk::BufferUsageFlags::STORAGE_BUFFER,
-                    )?;
-                    if let Err(why) = self.write_host(entries.memory, &bytes) {
+                    ) {
+                        Ok(entries) => entries,
+                        Err(why) => {
+                            self.return_guest_patch_entry_scratch(bytes);
+                            return Err(why);
+                        }
+                    };
+                    let written = self.write_host(entries.memory, &bytes);
+                    self.return_guest_patch_entry_scratch(bytes);
+                    if let Err(why) = written {
                         self.release_host_buffer(entries);
                         return Err(why);
                     }
+                    let entry_count = entry_count as u32;
                     let aspects = [
                         (!injection.stencil, 2, vk::ImageAspectFlags::DEPTH),
                         (
@@ -3405,22 +3487,32 @@ impl Recorder {
                     // walking megabytes serially.
                     let src_row = group.key.width
                         * guest_bytes_per_pixel(group.key.format).unwrap_or(4) as u32;
-                    let patch_entries = byte_patch_entries(&group.segments, src_row);
-                    let mut bytes = Vec::with_capacity(patch_entries.len() * 16);
-                    for entry in patch_entries {
-                        for word in entry {
-                            bytes.extend_from_slice(&word.to_le_bytes());
-                        }
-                    }
-                    let entry_count = (bytes.len() / 16) as u32;
-                    let entries = self.take_host_buffer(
+                    // The entries spell whole into the
+                    // standing scratch reserved exact, no
+                    // entry list gathering beside the
+                    // bytes the host buffer takes.
+                    let entry_count = byte_patch_entry_count(&group.segments);
+                    let mut bytes =
+                        self.take_guest_patch_entry_scratch(entry_count * 16);
+                    spell_byte_patch_entries(&group.segments, src_row, &mut bytes);
+                    debug_assert_eq!(bytes.len(), entry_count * 16);
+                    let entries = match self.take_host_buffer(
                         bytes.len() as u64,
                         vk::BufferUsageFlags::STORAGE_BUFFER,
-                    )?;
-                    if let Err(why) = self.write_host(entries.memory, &bytes) {
+                    ) {
+                        Ok(entries) => entries,
+                        Err(why) => {
+                            self.return_guest_patch_entry_scratch(bytes);
+                            return Err(why);
+                        }
+                    };
+                    let written = self.write_host(entries.memory, &bytes);
+                    self.return_guest_patch_entry_scratch(bytes);
+                    if let Err(why) = written {
                         self.release_host_buffer(entries);
                         return Err(why);
                     }
+                    let entry_count = entry_count as u32;
                     let draw = match self.prepare_patch(
                         pool,
                         PatchKind::Colour {

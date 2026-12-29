@@ -5456,3 +5456,50 @@ baseline 929 and 93; Clippy vitars-gpu
 none deleted; the old tree and wgpu deletion stay
 gated on phone proof, Dynarmic untouched. Swap gate
 0 pass, 8 partial, 2 blocked.
+
+Patch entry bytes stand in one standing scratch
+whole. A texture's inner lists were audited whole:
+its crops reserve exact a serving, its aspect
+views and their source pairs grow from empty at
+one or two deep, and its patch and byte groups
+reserve exact a group, each list small beside the
+entry bytes the groups spell - a plane group's
+bytes grew from empty through their doublings at
+one sixteen-byte entry a guest byte, and a byte
+group gathered its bounded entries in a growing
+list beside the exact bytes it copied them into,
+so a whole surface's group allocated and copied
+megabytes through its growth however many groups
+spelled the same shape. Both spellings now stand
+in one cleared scratch in the recorder, reserved
+exact at the counted entries once - a segment
+byte a plane entry, a bounded chunk a byte entry
+spelled straight into the bytes with no entry
+list beside them - crossed into the group's host
+buffer and returned before any other group
+stands, as the reference shape spells its upload
+through standing staging instead of gathering it
+afresh. Past a 2 MiB capacity the scratch drops
+at the group's end instead of standing, as the
+descriptor write scratch beside it caps whole,
+and a group spelling no entry allocates nothing.
+The crops, views and group lists beside this
+slice stand small and stay owed their own. The
+summary counts patch_entry_allocs,
+patch_entry_bytes and patch_entry_reused.
+Fail-before: one diagonal byte group of 118
+entries and one plane group of 32 stood at 14
+entry allocations and 6,936 allocated capacity
+bytes, repeated whole in the next pair. After: 1
+allocation and 1,888 bytes reserved exact, the
+plane group reusing the scratch whole, and the
+same shapes at fresh addresses reusing it twice
+more with no second allocation, pixels exact
+against the proven chain on lavapipe throughout.
+Full vitars-gpu suite 931 passed, 93 ignored,
+baseline 930 and 93; Clippy vitars-gpu
+--all-targets clean with -D warnings. No new
+file, none deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2
+blocked.

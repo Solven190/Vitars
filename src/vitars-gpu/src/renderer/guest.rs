@@ -1911,6 +1911,8 @@ impl GuestRecorder {
             self.recorder.guest_object_summary();
         let (pass_list_allocs, pass_list_bytes, pass_list_reused) =
             self.recorder.guest_pass_list_summary();
+        let (patch_entry_allocs, patch_entry_bytes, patch_entry_reused) =
+            self.recorder.guest_patch_entry_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} \
@@ -1937,7 +1939,7 @@ impl GuestRecorder {
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
              desc_sets_allocated={} desc_write_allocs={} \
              desc_write_bytes={} desc_write_reused={} object_allocs={} \
-             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
+             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -2044,6 +2046,9 @@ impl GuestRecorder {
             pass_list_allocs,
             pass_list_bytes,
             pass_list_reused,
+            patch_entry_allocs,
+            patch_entry_bytes,
+            patch_entry_reused,
             dual_hits,
             dual_misses,
             super::facts::extract_draw_counts().0 - self.extract_at_open.0,

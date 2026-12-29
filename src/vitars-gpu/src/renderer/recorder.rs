@@ -729,6 +729,18 @@ pub struct Recorder {
     guest_pass_list_allocs: u64,
     guest_pass_list_bytes: u64,
     guest_pass_list_reused: u64,
+    /// The patch entry bytes standing cleared between
+    /// groups, their capacity reused whole: a plane
+    /// injection's and a byte group's entries alike
+    /// spell into it exact and cross into their host
+    /// buffer before the next group stands, with the
+    /// allocation events, allocated capacity bytes and
+    /// groups a standing capacity answered with no
+    /// allocation beside it.
+    guest_patch_entry_scratch: Vec<u8>,
+    guest_patch_entry_allocs: u64,
+    guest_patch_entry_bytes: u64,
+    guest_patch_entry_reused: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1300,6 +1312,10 @@ impl Recorder {
             guest_pass_list_allocs: 0,
             guest_pass_list_bytes: 0,
             guest_pass_list_reused: 0,
+            guest_patch_entry_scratch: Vec::new(),
+            guest_patch_entry_allocs: 0,
+            guest_patch_entry_bytes: 0,
+            guest_patch_entry_reused: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,
