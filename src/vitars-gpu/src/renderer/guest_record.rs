@@ -190,34 +190,6 @@ fn layouts_stages(
         })
 }
 
-/// Whether two texture plans spell one retained
-/// serving: every field whole, the unit and sampler
-/// aside - the sampler caches by state and binds
-/// beside the shared image - and the zero base aside
-/// where it stands alone, its texels spelled by the
-/// shape and dropped from the held key whole.
-fn same_serving(held: &GuestTexturePlan, plan: &GuestTexturePlan) -> bool {
-    held.width == plan.width
-        && held.height == plan.height
-        && held.source == plan.source
-        && held.crops == plan.crops
-        && held.overlay_bytes == plan.overlay_bytes
-        && held.retained == plan.retained
-        && held.depth == plan.depth
-        && held.injections == plan.injections
-        && held.self_live == plan.self_live
-        && held.format == plan.format
-        && held.levels == plan.levels
-        && held.generate_mips == plan.generate_mips
-        && held.upload_copies == plan.upload_copies
-        && held.zero_base == plan.zero_base
-        && held.layers == plan.layers
-        && held.cube == plan.cube
-        && held.dummy == plan.dummy
-        && held.resident == plan.resident
-        && ((held.zero_base && held.upload_copies.is_empty()) || held.texels == plan.texels)
-}
-
 /// One retained serving standing for its chain: the
 /// plan that built it, the image view every later draw
 /// naming that plan binds, and the retained sources it
@@ -1737,7 +1709,7 @@ impl Recorder {
                 if let Some(at) = self
                     .guest_serving_pool
                     .iter()
-                    .position(|held| same_serving(&held.plan, &serving.plan))
+                    .position(|held| held.plan.same_serving(&serving.plan))
                 {
                     let old = self.guest_serving_pool.remove(at);
                     old.destroy_owned(&self.device);
@@ -5388,7 +5360,7 @@ impl Recorder {
             let objects = if serving {
                 let held = servings
                     .iter()
-                    .position(|held| same_serving(&held.plan, plan));
+                    .position(|held| held.plan.same_serving(plan));
                 let hit = match held {
                     Some(at) if self.serving_stands(&servings[at], plan) => {
                         if servings[at].owned.is_some() {
@@ -5396,9 +5368,17 @@ impl Recorder {
                         }
                         self.guest_texture_clock += 1;
                         servings[at].last_used = self.guest_texture_clock;
+                        // A full binding proving a standing
+                        // serving adopts its stage onto it,
+                        // so the empty bindings planned
+                        // beside that stage answer from this
+                        // serving whole.
+                        if plan.serving_stage != 0 {
+                            servings[at].plan.serving_stage = plan.serving_stage;
+                        }
                         Some(servings[at].view)
                     }
-                    Some(at) => {
+                    Some(at) if !plan.serving_deduped() => {
                         // A source no longer stands as the
                         // serving read it: the serving
                         // retires and this draw rebuilds
@@ -5407,7 +5387,7 @@ impl Recorder {
                         self.guest_serving_graveyard.push(servings.remove(at));
                         None
                     }
-                    None => None,
+                    _ => None,
                 };
                 match hit {
                     Some(view) => match self.guest_sampler(plan.sampler) {
@@ -5428,6 +5408,15 @@ impl Recorder {
                         }
                         Err(why) => Err(why),
                     },
+                    None if plan.serving_deduped() => {
+                        // An empty binding stands only on
+                        // the serving its stage built or
+                        // proved earlier in this pass: with
+                        // none standing it refuses whole
+                        // rather than building from texels
+                        // planning never staged.
+                        Err(RecorderError::Refused(PlanRefusal::GuestShape))
+                    }
                     None => {
                         // The held key stands once a chain,
                         // its zero base dropped whole: the

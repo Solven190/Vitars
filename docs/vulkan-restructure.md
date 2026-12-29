@@ -4892,3 +4892,49 @@ proven chain on lavapipe. Organisation: no new
 file, no file deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate: 0 pass, 8 partial, 2 blocked.
+
+One retained serving stages once a scene. Recording
+already copied and decoded a serving once a chain,
+but planning staged its texels whole per draw: a
+grace zero base, the guest levels after it and a
+self-window clear each built their texels and placed
+them in the staging ring for every binding, the same
+explosion the plain upload staged before it, filling
+the 512 MB ring with copies of one serving until the
+cap refused the chain. The exact, crop, overlay and
+plane servings stage nothing and stand as they stood.
+A binding this scene already staged now plans empty
+beside its stage and records as the hit the first
+binding's serving answers, proven by the plan shape
+whole and the texel source beside it - the shape
+alone for a zero base, the guest levels' decode
+handle, the clear and its target spelling - so
+changed levels under one window never dedup onto the
+first binding's pixels, and a deduped binding forces
+no level decode. The stage never reuses: a full
+binding proving a pooled serving adopts its stage
+onto it, so an empty binding answers only from the
+serving its own scene staged or proved, and refuses
+whole where none stands rather than building from
+texels planning never staged. The first binding a
+scene still stages whole beside a pooled serving, as
+the plain staged memo stands for one scene alone.
+The summary counts tex_serving_staged and
+tex_serving_staged_dedup beside tex_staged, so the
+next phone log splits serving staged bytes by
+distinct servings against draws. Fail-before: 64
+draws sampling one grace serving with guest levels
+staged 6,400 bytes for one serving, and 64 self-clear
+readers staged 8,192. After: 100 and 128 staged, 63
+deduped bindings either way, one serving, the pooled
+reader staging once more and rebuilding none, changed
+levels staging and building their own serving whole,
+pixels exact against the proven chain on lavapipe
+throughout. Full vitars-gpu suite 917 passed, 93
+ignored, baseline 916 and 93; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and Boost
+setup. Organisation: no new file, no file deleted;
+the old tree and wgpu deletion stay gated on phone
+proof, Dynarmic untouched. Swap gate: 0 pass, 8
+partial, 2 blocked.

@@ -1453,6 +1453,80 @@ fn surface_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
     lines
 }
 
+/// What a retained serving's staged texels stand from,
+/// beyond the plan shape beside them: a zero base the
+/// shape spells whole, the guest levels after it proved
+/// by their decode handle, or a self-window clear proved
+/// by the clear and the target spelling it encodes
+/// through, so changed levels or another clear under one
+/// shape never dedup onto the first binding's pixels.
+enum ServingProof {
+    Shape,
+    Levels {
+        texels: vitars_platform::gpu::Texels,
+        levels: u32,
+        bytes: usize,
+    },
+    Clear {
+        clear: [u32; 4],
+        own_format: u32,
+        desc_bpp: usize,
+    },
+}
+
+impl ServingProof {
+    fn proves(&self, other: &ServingProof) -> bool {
+        match (self, other) {
+            (ServingProof::Shape, ServingProof::Shape) => true,
+            (
+                ServingProof::Levels {
+                    texels,
+                    levels,
+                    bytes,
+                },
+                ServingProof::Levels {
+                    texels: candidate,
+                    levels: candidate_levels,
+                    bytes: candidate_bytes,
+                },
+            ) => {
+                levels == candidate_levels
+                    && bytes == candidate_bytes
+                    && texels.same_decode(candidate)
+            }
+            (
+                ServingProof::Clear {
+                    clear,
+                    own_format,
+                    desc_bpp,
+                },
+                ServingProof::Clear {
+                    clear: candidate,
+                    own_format: candidate_format,
+                    desc_bpp: candidate_bpp,
+                },
+            ) => clear == candidate && own_format == candidate_format && desc_bpp == candidate_bpp,
+            _ => false,
+        }
+    }
+}
+
+/// One retained serving already staged by the scene now
+/// planning: its plan shape whole beside the stage it
+/// staged under, texels dropped, and the source those
+/// texels stood from, so a later binding of the same
+/// serving in the same scene plans empty beside that
+/// stage and records as the hit the first binding's
+/// serving answers - the first binding records first and
+/// builds or proves that serving - instead of staging
+/// the same zero base, guest levels or clear texels
+/// again per draw. Cleared at every scene's plan, where
+/// the standing serving itself answers at record.
+struct StagedServing {
+    plan: GuestTexturePlan,
+    proof: ServingProof,
+}
+
 /// The guest recorder: the device-owning recorder beside
 /// the frame slots and the governed plan state one scene
 /// plans against. Constructed where the default or
@@ -1469,6 +1543,23 @@ pub struct GuestRecorder {
     /// Extraction draw judgements standing when this
     /// recorder opened, so its summary counts its own.
     extract_at_open: (u64, u64),
+    /// Retained servings the scene now planning already
+    /// staged whole, by plan shape and texel source: a
+    /// later binding of one plans empty beside its stage
+    /// and records as its hit, so serving staged bytes
+    /// grow with the scene's distinct servings, never
+    /// its draws.
+    staged_servings: Vec<StagedServing>,
+    /// The next serving stage whole, never reused: a
+    /// pooled serving adopts the stage a full binding
+    /// proves it under, so an empty binding answers only
+    /// from the serving its own scene staged or proved.
+    serving_stage_next: u64,
+    /// Serving texels staged in planning, counted where
+    /// they stage whole beside the plain staged count.
+    serving_staged: u64,
+    /// Bindings the serving staged dedup answered whole.
+    serving_staged_dedup: u64,
     /// Whether the device fetches each attribute format
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
@@ -1588,6 +1679,10 @@ impl GuestRecorder {
             clip: ClipFeed::default(),
             dest_memo: Vec::new(),
             extract_at_open: super::facts::extract_draw_counts(),
+            staged_servings: Vec::new(),
+            serving_stage_next: 1,
+            serving_staged: 0,
+            serving_staged_dedup: 0,
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
@@ -1752,7 +1847,7 @@ impl GuestRecorder {
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
-             tex_staged={} \
+             tex_staged={} tex_serving_staged={} tex_serving_staged_dedup={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
@@ -1818,6 +1913,8 @@ impl GuestRecorder {
             self.recorder.guest_serving_summary().1,
             self.recorder.guest_serving_summary().2,
             tex_staged,
+            self.serving_staged,
+            self.serving_staged_dedup,
             self.modules.len(),
             self.modules.hits(),
             self.modules.identity_hits(),
@@ -3034,6 +3131,13 @@ impl GuestRecorder {
         disposition: Option<PassDisposition>,
     ) -> Result<GuestScenePlan, GuestError> {
         self.texture_plans.clear();
+        // The serving staged dedup stands for this scene's plan
+        // alone: an earlier scene recorded before this
+        // one plans, so its uploads answer from the
+        // resident cache whole, pending entries included,
+        // and its servings stand pooled at record, the
+        // first binding here staging whole beside them.
+        self.staged_servings.clear();
         let extent = scene_extent(scene);
         let rasterising: Vec<&GxmDraw> = scene
             .draws
@@ -3944,6 +4048,7 @@ impl GuestRecorder {
                 dummy: false,
                 depth: None,
                 resident: Some(resident),
+                serving_stage: 0,
             });
         }
         // Miss path only: the upload reads these bytes
@@ -4020,7 +4125,59 @@ impl GuestRecorder {
             dummy: false,
             depth: None,
             resident: Some(resident),
+            serving_stage: 0,
         })
+    }
+
+    /// One retained serving's staged texels judged whole
+    /// for this scene: the first binding of a serving
+    /// stages its texels whole under a fresh stage, and
+    /// a later binding the staged shape and texel source
+    /// prove the same plans empty beside that stage,
+    /// materialising and staging nothing, where every
+    /// draw staged the same zero base, guest levels or
+    /// clear texels whole and the ring filled with copies
+    /// of one serving until its cap refused the chain.
+    /// The plan stands as its skeleton here - texels
+    /// empty, upload copies whole - and the texels build
+    /// only on the staging miss, judged whole before the
+    /// ring places them, so a deduped binding forces no
+    /// decode and a refused miss stages nothing.
+    fn stage_serving(
+        &mut self,
+        mut plan: GuestTexturePlan,
+        proof: ServingProof,
+        staged_len: usize,
+        texels: impl FnOnce() -> Result<Vec<u8>, GuestError>,
+    ) -> Result<GuestTexturePlan, GuestError> {
+        debug_assert!(plan.texels.is_empty() && plan.serving_stage == 0);
+        if let Some(staged) = self
+            .staged_servings
+            .iter()
+            .find(|staged| staged.plan.same_serving(&plan) && staged.proof.proves(&proof))
+        {
+            plan.serving_stage = staged.plan.serving_stage;
+            plan.upload_copies = Vec::new();
+            self.serving_staged_dedup += 1;
+            return Ok(plan);
+        }
+        let texels = texels()?;
+        debug_assert_eq!(texels.len(), staged_len, "serving staged whole");
+        self.staging
+            .place(staged_len, 4)
+            .map_err(|refusal| GuestError::Refused {
+                reason: refusal.reason,
+                detail: format!("staging detail {}", refusal.detail),
+            })?;
+        plan.serving_stage = self.serving_stage_next;
+        self.serving_stage_next += 1;
+        self.serving_staged += staged_len as u64;
+        self.staged_servings.push(StagedServing {
+            plan: plan.clone(),
+            proof,
+        });
+        plan.texels = texels;
+        Ok(plan)
     }
 
     /// One bound texture judged whole for either stage:
@@ -4235,6 +4392,7 @@ impl GuestRecorder {
         let judged = |plan: GuestTexturePlan| {
             let replayable = !own_overlap
                 && !plan.self_live
+                && plan.serving_stage == 0
                 && (plan.texels.is_empty() || plan.resident.is_some());
             (plan, replayable)
         };
@@ -4504,6 +4662,7 @@ impl GuestRecorder {
                         format_word,
                     }),
                     resident: None,
+                    serving_stage: 0,
                 }));
             }
             recycled_plane = true;
@@ -5181,28 +5340,26 @@ impl GuestRecorder {
                 detail: format!("texture format detail {}", refusal.detail),
             })?;
         }
-        let mut texels = if zero_base {
-            vec![0; raw_width as usize * tex.height as usize * 4]
+        // The staged texels stand as a skeleton first:
+        // the zero base's length and the guest levels'
+        // copies priced from the shape and the chain's
+        // stated bytes alone, so a binding this scene
+        // already staged dedups before any texel builds
+        // or any level decode forces.
+        let zero_len = if zero_base {
+            raw_width as usize * tex.height as usize * 4
         } else {
-            Vec::new()
+            0
         };
         let mut upload_copies = Vec::new();
+        let mut levels_len = 0usize;
         if guest_chain {
-            let Some(mips) = tex.guest_mips.as_ref() else {
-                return Err(unsupported("guest mip chain stands without its texels"));
-            };
-            if mips.texels.len() != mips.bytes {
-                return Err(GuestError::Refused {
-                    reason: IneligibleReason::Texture,
-                    detail: format!("guest mip texels {} of {}", mips.texels.len(), mips.bytes),
-                });
-            }
             let mut at = 0usize;
             for level in 1..levels {
                 let (width, height) = ((tex.width >> level).max(1), (tex.height >> level).max(1));
                 let bytes = width as usize * height as usize * format.staging_bytes();
                 upload_copies.push(super::texture::Copy {
-                    offset: (texels.len() + at) as u64,
+                    offset: (zero_len + at) as u64,
                     width,
                     height,
                     level,
@@ -5210,20 +5367,12 @@ impl GuestRecorder {
                 });
                 at += bytes;
             }
-            texels.extend_from_slice(&mips.texels[..at.min(mips.texels.len())]);
+            levels_len = at;
         }
-        if !texels.is_empty() {
-            self.staging
-                .place(texels.len(), 4)
-                .map_err(|refusal| GuestError::Refused {
-                    reason: refusal.reason,
-                    detail: format!("staging detail {}", refusal.detail),
-                })?;
-        }
-        Ok(judged(GuestTexturePlan {
+        let plan = GuestTexturePlan {
             width: tex.width,
             height: tex.height,
-            texels,
+            texels: Vec::new(),
             sampler: judge_sampler(&descriptor, levels, features.filter_linear, anisotropy),
             source,
             crops,
@@ -5242,7 +5391,47 @@ impl GuestRecorder {
             dummy: false,
             depth: None,
             resident: None,
-        }))
+            serving_stage: 0,
+        };
+        if zero_len == 0 && !guest_chain {
+            return Ok(judged(plan));
+        }
+        let proof = if guest_chain {
+            let Some(mips) = tex.guest_mips.as_ref() else {
+                return Err(unsupported("guest mip chain stands without its texels"));
+            };
+            ServingProof::Levels {
+                texels: mips.texels.clone(),
+                levels: mips.levels,
+                bytes: mips.bytes,
+            }
+        } else {
+            ServingProof::Shape
+        };
+        let mips = tex.guest_mips.clone();
+        let staged_len = zero_len
+            + if guest_chain {
+                levels_len.min(mips.as_ref().map_or(0, |mips| mips.bytes))
+            } else {
+                0
+            };
+        self.stage_serving(plan, proof, staged_len, move || {
+            let mut texels = vec![0; zero_len];
+            if guest_chain {
+                let Some(mips) = mips.as_ref() else {
+                    return Err(unsupported("guest mip chain stands without its texels"));
+                };
+                if mips.texels.len() != mips.bytes {
+                    return Err(GuestError::Refused {
+                        reason: IneligibleReason::Texture,
+                        detail: format!("guest mip texels {} of {}", mips.texels.len(), mips.bytes),
+                    });
+                }
+                texels.extend_from_slice(&mips.texels[..levels_len.min(mips.texels.len())]);
+            }
+            Ok(texels)
+        })
+        .map(&judged)
     }
 
     /// One self-window binding as the plan spells it:
@@ -5289,50 +5478,37 @@ impl GuestRecorder {
             width: tex.width,
             height: tex.height,
         };
-        let overlay = vec![GuestSeedBytes {
-            key: own,
-            segments: (0..tex.height)
-                .map(|y| {
-                    (
-                        (y * raw_width * 4) as usize,
-                        ((rect.1 + y) * own.width + rect.0) as usize * guest_bpp,
-                        tex.width as usize * desc_bpp,
-                    )
-                })
-                .collect(),
-        }];
-        let (crops, overlay_bytes, texels, self_live) = match source {
-            SelfWindowSource::Live if own.format == 0 => (vec![crop], Vec::new(), Vec::new(), true),
-            SelfWindowSource::Live => (Vec::new(), overlay, Vec::new(), true),
+        let overlay = || {
+            vec![GuestSeedBytes {
+                key: own,
+                segments: (0..tex.height)
+                    .map(|y| {
+                        (
+                            (y * raw_width * 4) as usize,
+                            ((rect.1 + y) * own.width + rect.0) as usize * guest_bpp,
+                            tex.width as usize * desc_bpp,
+                        )
+                    })
+                    .collect(),
+            }]
+        };
+        let (crops, overlay_bytes, self_live, clear_proof) = match source {
+            SelfWindowSource::Live if own.format == 0 => (vec![crop], Vec::new(), true, None),
+            SelfWindowSource::Live => (Vec::new(), overlay(), true, None),
             SelfWindowSource::Start if ranges.load_colour && own.format == 0 => {
-                (vec![crop], Vec::new(), Vec::new(), false)
+                (vec![crop], Vec::new(), false, None)
             }
-            SelfWindowSource::Start if ranges.load_colour => {
-                (Vec::new(), overlay, Vec::new(), false)
-            }
-            SelfWindowSource::Start => {
-                // The clear stands as the target's own
-                // guest texel repeated over the window's
-                // tight rows, word padding zero: the
-                // spelling then routes or decodes those
-                // bytes whole, as the proven window
-                // converts the clear attachment.
-                let texel = encode_clear_texel(own.format, ranges.clear);
-                let mut bytes = vec![0u8; raw_width as usize * tex.height as usize * 4];
-                for y in 0..tex.height as usize {
-                    for x in 0..tex.width as usize {
-                        let at = y * raw_width as usize * 4 + x * desc_bpp;
-                        bytes[at..at + desc_bpp].copy_from_slice(&texel[..desc_bpp]);
-                    }
-                }
-                self.staging
-                    .place(bytes.len(), 4)
-                    .map_err(|refusal| GuestError::Refused {
-                        reason: refusal.reason,
-                        detail: format!("staging detail {}", refusal.detail),
-                    })?;
-                (Vec::new(), Vec::new(), bytes, false)
-            }
+            SelfWindowSource::Start if ranges.load_colour => (Vec::new(), overlay(), false, None),
+            SelfWindowSource::Start => (
+                Vec::new(),
+                Vec::new(),
+                false,
+                Some(ServingProof::Clear {
+                    clear: ranges.clear.map(f32::to_bits),
+                    own_format: own.format,
+                    desc_bpp,
+                }),
+            ),
         };
         // Gamma reads the window through the sRGB
         // spelling and a wide spelling decodes it into
@@ -5349,10 +5525,10 @@ impl GuestRecorder {
             _ if tex.gamma => UploadFormat::Rgba8Srgb,
             _ => UploadFormat::Rgba8Unorm,
         };
-        Ok(GuestTexturePlan {
+        let plan = GuestTexturePlan {
             width: tex.width,
             height: tex.height,
-            texels,
+            texels: Vec::new(),
             sampler: judge_sampler(
                 descriptor,
                 1,
@@ -5376,7 +5552,34 @@ impl GuestRecorder {
             dummy: false,
             depth: None,
             resident: None,
-        })
+            serving_stage: 0,
+        };
+        let Some(proof) = clear_proof else {
+            return Ok(plan);
+        };
+        // The clear stands as the target's own guest
+        // texel repeated over the window's tight rows,
+        // word padding zero: the spelling then routes or
+        // decodes those bytes whole, as the proven window
+        // converts the clear attachment, staged once a
+        // scene however many draws sample it.
+        let (width, height, clear) = (tex.width, tex.height, ranges.clear);
+        self.stage_serving(
+            plan,
+            proof,
+            raw_width as usize * height as usize * 4,
+            move || {
+                let texel = encode_clear_texel(own.format, clear);
+                let mut bytes = vec![0u8; raw_width as usize * height as usize * 4];
+                for y in 0..height as usize {
+                    for x in 0..width as usize {
+                        let at = y * raw_width as usize * 4 + x * desc_bpp;
+                        bytes[at..at + desc_bpp].copy_from_slice(&texel[..desc_bpp]);
+                    }
+                }
+                Ok(bytes)
+            },
+        )
     }
 
     /// The 1x1 zero texel an unbound declared unit
@@ -5423,6 +5626,7 @@ impl GuestRecorder {
             dummy: false,
             depth: None,
             resident: None,
+            serving_stage: 0,
         }
     }
 

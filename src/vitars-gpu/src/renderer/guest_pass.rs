@@ -306,6 +306,19 @@ pub struct GuestTexturePlan {
     /// copies stand empty whole: nothing staged, the
     /// resident image binds as it stands.
     pub resident: Option<GuestResidentIdentity>,
+    /// The scene staging this serving's texels stand
+    /// under, where planning staged them whole: a zero
+    /// base, the guest levels after it, or a self-window
+    /// clear, each staged once a scene however many
+    /// draws bind the serving. The first binding carries
+    /// its texels and upload copies whole under a fresh
+    /// stage; a later binding planning proved the same
+    /// serving and texel source carries the stage alone,
+    /// its texels and copies empty, and records only as
+    /// the hit the serving that stage built or proved
+    /// answers. Zero beside every plan staging no
+    /// serving texels.
+    pub serving_stage: u64,
 }
 
 impl GuestTexturePlan {
@@ -346,6 +359,52 @@ impl GuestTexturePlan {
             .into_iter()
             .chain(self.crops.iter().map(|crop| crop.key))
             .chain(self.overlay_bytes.iter().map(|group| group.key))
+    }
+
+    /// Whether this plan stands empty beside the stage
+    /// an earlier binding of its scene staged whole:
+    /// nothing to upload, the standing serving that
+    /// stage answers binds instead.
+    pub fn serving_deduped(&self) -> bool {
+        self.serving_stage != 0 && self.texels.is_empty()
+    }
+
+    /// Whether two texture plans spell one retained
+    /// serving: every field whole, the unit and sampler
+    /// aside - the sampler caches by state and binds
+    /// beside the shared image - and the zero base aside
+    /// where it stands alone, its texels spelled by the
+    /// shape and dropped from the held key whole. A
+    /// deduped plan stands on its stage alone beside
+    /// the shape: planning proved its texel source the
+    /// staged binding's own, so only the serving that
+    /// stage built or proved answers it, never another
+    /// serving of the same shape carrying other levels.
+    pub fn same_serving(&self, plan: &GuestTexturePlan) -> bool {
+        self.width == plan.width
+            && self.height == plan.height
+            && self.source == plan.source
+            && self.crops == plan.crops
+            && self.overlay_bytes == plan.overlay_bytes
+            && self.retained == plan.retained
+            && self.depth == plan.depth
+            && self.injections == plan.injections
+            && self.self_live == plan.self_live
+            && self.format == plan.format
+            && self.levels == plan.levels
+            && self.generate_mips == plan.generate_mips
+            && self.zero_base == plan.zero_base
+            && self.layers == plan.layers
+            && self.cube == plan.cube
+            && self.dummy == plan.dummy
+            && self.resident == plan.resident
+            && if plan.serving_deduped() {
+                self.serving_stage == plan.serving_stage
+            } else {
+                self.upload_copies == plan.upload_copies
+                    && ((self.zero_base && self.upload_copies.is_empty())
+                        || self.texels == plan.texels)
+            }
     }
 }
 
@@ -1164,10 +1223,28 @@ pub fn judge_guest_plan(
                     && !texture.self_live
                     && !texture.zero_base
                     && !texture.dummy
+                    && texture.serving_stage == 0
                     && (resident_hit
                         || (!texture.texels.is_empty() && !texture.upload_copies.is_empty())));
+            // A deduped serving stands empty whole beside
+            // its stage: the retained spelling its staged
+            // binding proved, no source, plane, resident
+            // identity or live window beside it, and no
+            // texels or copies of its own. A staged
+            // binding carries its texels whole instead.
+            let serving_deduped = texture.serving_deduped();
+            let serving_spelled = texture.serving_stage == 0
+                || (texture.source.is_none()
+                    && texture.depth.is_none()
+                    && texture.retained.is_some()
+                    && texture.resident.is_none()
+                    && !texture.self_live
+                    && !texture.dummy
+                    && !texture.cube
+                    && (!serving_deduped || texture.upload_copies.is_empty()));
             if !self_live_spelled
                 || !resident_spelled
+                || !serving_spelled
                 || !upload_spelled
                 || !matches!(texture.layers, 1 | 6)
                 || (texture.cube
@@ -1188,6 +1265,7 @@ pub fn judge_guest_plan(
                 || (texture.depth.is_some() && texture.levels != 1)
                 || (!retained
                     && !resident_hit
+                    && !serving_deduped
                     && texture.upload_copies.is_empty()
                     && wanted != Some(texture.texels.len() as u64))
                 // Beside crops the texels stand only as
@@ -1318,7 +1396,8 @@ pub fn judge_guest_plan(
                             || texture.source.is_some()
                             || (texture.crops.is_empty()
                                 && texture.overlay_bytes.is_empty()
-                                && texture.texels.is_empty())
+                                && texture.texels.is_empty()
+                                && !serving_deduped)
                     }
                 }
                 || texture.source.is_some_and(|key| {
@@ -1355,6 +1434,7 @@ pub fn judge_guest_plan(
                 })
                 || (!texture.crops.is_empty()
                     && texture.texels.is_empty()
+                    && !serving_deduped
                     && !crops_cover(texture.raw_width(), texture.height, &texture.crops))
                 // The injections stand over the crops'
                 // reconstruction alone, within the mixed

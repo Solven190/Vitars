@@ -2158,6 +2158,165 @@ fn a_retained_serving_stands_across_passes_until_its_source_is_written() {
     );
 }
 
+/// One retained serving stages once a scene, not once
+/// a draw: a grace reader carrying the guest's own
+/// levels stages its zero base and those levels whole
+/// for the first binding and plans empty for the rest,
+/// as a self-window clear reader stages its clear
+/// texels once, where planning staged both whole per
+/// draw and filled the staging ring with copies of one
+/// serving until the cap refused the chain. Changed
+/// guest levels under the same window never dedup onto
+/// the first binding's pixels.
+#[test]
+fn a_retained_serving_stages_once_per_scene_not_per_draw() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    // A 4x5 grace reader over the writer's 8x4 surface:
+    // four rows copy out, the fifth stands zero under
+    // them, and the guest levels below level 0 stage
+    // after that base - 80 zero bytes and 20 level
+    // bytes whole, the pinned sample reading the last
+    // level the guest authored.
+    let reader = |level: [u8; 4]| {
+        let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.key = 0x5eed_0000 + u64::from(level[0]);
+        tex.data_addr = 0x4000;
+        tex.width = 4;
+        tex.height = 5;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.swizzle = 0;
+        tex.levels = 3;
+        tex.mip_filter = 1;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.lod_min = 2;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([0, 0, 255, 255].repeat(20));
+        let mips = level.repeat(5);
+        tex.guest_mips = Some(vitars_platform::gpu::GuestMips {
+            levels: 3,
+            bytes: mips.len(),
+            texels: Texels::ready(mips),
+        });
+        sample
+    };
+    let chain = |level: [u8; 4]| {
+        let sample = reader(level);
+        vec![
+            at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+            at_addr(scene((0..64).map(|_| sample.clone()).collect()), 0x8000),
+        ]
+    };
+    let shape = chain([9, 99, 199, 255]);
+    let targets = guest
+        .execute_chain(&shape, clear, 64)
+        .expect("grace serving chain");
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "tex_serving_staged="), 100, "{summary}");
+    assert_eq!(
+        count(&summary, "tex_serving_staged_dedup="),
+        63,
+        "{summary}"
+    );
+    assert_eq!(count(&summary, "tex_servings="), 1, "{summary}");
+    assert_eq!(count(&summary, "tex_serving_dedup="), 63, "{summary}");
+    let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
+    assert_same_targets(&targets, &proven, "grace serving staged once");
+
+    // The reader alone again binds the pooled serving:
+    // planning stages the first binding whole and no
+    // other, that binding proves the pooled serving
+    // under its stage, and no serving rebuilds.
+    let shape = vec![shape[1].clone()];
+    let targets = guest
+        .execute_chain(&shape, clear, 64)
+        .expect("pooled grace serving chain");
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "tex_serving_staged="), 200, "{summary}");
+    assert_eq!(
+        count(&summary, "tex_serving_staged_dedup="),
+        126,
+        "{summary}"
+    );
+    assert_eq!(count(&summary, "tex_servings="), 1, "{summary}");
+    let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
+    assert_same_targets(&targets, &proven, "pooled grace serving");
+
+    // Changed guest levels under the same window stage
+    // and build their own serving whole: the empty
+    // bindings answer from that serving, never the
+    // pooled one's levels.
+    let shape = chain([200, 30, 60, 255]);
+    let targets = guest
+        .execute_chain(&shape, clear, 64)
+        .expect("changed levels serving chain");
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "tex_serving_staged="), 300, "{summary}");
+    assert_eq!(
+        count(&summary, "tex_serving_staged_dedup="),
+        189,
+        "{summary}"
+    );
+    assert_eq!(count(&summary, "tex_servings="), 2, "{summary}");
+    let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
+    assert_same_targets(&targets, &proven, "changed levels serving");
+
+    // A self-window clear reader stages its clear
+    // texels once for its scene however many draws
+    // sample the window the pass found cleared.
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(32));
+    }
+    let shape = vec![at_addr(
+        scene((0..64).map(|_| sample.clone()).collect()),
+        0x1000,
+    )];
+    let clear = [0.5, 0.25, 0.0, 0.5];
+    let targets = guest
+        .execute_chain(&shape, clear, 64)
+        .expect("self clear serving chain");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "tex_serving_staged="),
+        8 * 4 * 4,
+        "{summary}"
+    );
+    assert_eq!(
+        count(&summary, "tex_serving_staged_dedup="),
+        63,
+        "{summary}"
+    );
+    assert_eq!(count(&summary, "tex_servings="), 1, "{summary}");
+    assert_eq!(count(&summary, "tex_serving_dedup="), 63, "{summary}");
+    let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
+    assert_same_targets(&targets, &proven, "self clear serving staged once");
+}
+
 /// One depth scene whose draws differ only in depth
 /// bias, so each names its own guest pipeline under
 /// one binding shape.
