@@ -588,8 +588,10 @@ struct GeometryFront {
     stride: u32,
     packed_bytes: usize,
     upload_bytes: usize,
-    packed: std::sync::Arc<[u8]>,
-    clamped: std::sync::Arc<[u32]>,
+    geometry: std::sync::Arc<[u8]>,
+    vertex_bytes: usize,
+    whole_count: u32,
+    width: IndexWidth,
 }
 
 /// The last uniform body judged whole, standing at
@@ -1571,6 +1573,14 @@ pub struct GuestRecorder {
     /// scene, so the count grows with scenes planned,
     /// never with the draws or textures binding them.
     knob_reads: u64,
+    /// Geometry allocations planning stands per draw and
+    /// the bytes they hold whole: one allocation a draw
+    /// is the shape, its packed rows, zero vertex and
+    /// clamped indices in one block recording uploads
+    /// in place, never a clamped copy and a widened
+    /// index list beside the packed rows.
+    geometry_allocs: u64,
+    geometry_bytes: u64,
     /// Whether the device fetches each attribute format
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
@@ -1695,6 +1705,8 @@ impl GuestRecorder {
             serving_staged: 0,
             serving_staged_dedup: 0,
             knob_reads: 0,
+            geometry_allocs: 0,
+            geometry_bytes: 0,
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
@@ -1860,6 +1872,7 @@ impl GuestRecorder {
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
              tex_staged={} tex_serving_staged={} tex_serving_staged_dedup={} knob_reads={} \
+             geometry_allocs={} geometry_bytes={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
@@ -1928,6 +1941,8 @@ impl GuestRecorder {
             self.serving_staged,
             self.serving_staged_dedup,
             self.knob_reads,
+            self.geometry_allocs,
+            self.geometry_bytes,
             self.modules.len(),
             self.modules.hits(),
             self.modules.identity_hits(),
@@ -5827,7 +5842,9 @@ impl GuestRecorder {
             Vec<GuestAttributePlan>,
             u32,
             std::sync::Arc<[u8]>,
-            std::sync::Arc<[u32]>,
+            usize,
+            u32,
+            IndexWidth,
         ),
         GuestError,
     > {
@@ -5846,12 +5863,14 @@ impl GuestRecorder {
                         front.stride,
                         front.packed_bytes,
                         front.upload_bytes,
-                        front.packed.clone(),
-                        front.clamped.clone(),
+                        front.geometry.clone(),
+                        front.vertex_bytes,
+                        front.whole_count,
+                        front.width,
                     )
                 })
         });
-        if let Some((plan_attributes, stride, packed_bytes, upload_bytes, packed, clamped)) =
+        if let Some((plan_attributes, stride, packed_bytes, upload_bytes, geometry, vertex_bytes, whole_count, width)) =
             front
         {
             self.geometry_front_hits += 1;
@@ -5866,7 +5885,7 @@ impl GuestRecorder {
                     reason: refusal.reason,
                     detail: format!("geometry ring detail {}", refusal.detail),
                 })?;
-            return Ok((plan_attributes, stride, packed, clamped));
+            return Ok((plan_attributes, stride, geometry, vertex_bytes, whole_count, width));
         }
         self.geometry_front_misses += 1;
         let linked_attrs: Vec<LinkedAttribute> = linked
@@ -5927,32 +5946,31 @@ impl GuestRecorder {
                 reason: refusal.reason,
                 detail: format!("geometry ring detail {}", refusal.detail),
             })?;
-        // Packed rows plus the zero vertex a clamped index
-        // fetches, then clamped indices widened to u32.
-        let mut vertices = vec![0u8; geometry.packed_bytes + layout.stride as usize];
+        // One allocation whole: packed rows, the zero
+        // vertex a clamped index fetches, then the whole
+        // primitives' indices clamped in place at the
+        // guest's own width; recording writes this block
+        // into the pass body arena as it stands. A
+        // 16-bit spelling names the zero vertex wherever
+        // a clamp stands, as the index judgement already
+        // refused the count it cannot name.
+        let vertex_bytes = geometry.packed_bytes + layout.stride as usize;
+        let index_bytes = index_plan.whole_count as usize * index_plan.width.bytes();
+        let mut geometry_block = vec![0u8; vertex_bytes + index_bytes];
         pack_into(
-            &mut vertices[..geometry.packed_bytes],
+            &mut geometry_block[..geometry.packed_bytes],
             &gxp.vertices,
             gxp.vertex_stride as usize,
             &layout,
         );
-        let mut clamped = vec![0u8; index_plan.upload_bytes];
         clamp_into(
-            &mut clamped,
-            &gxp.indices,
+            &mut geometry_block[vertex_bytes..],
+            &gxp.indices[..index_bytes],
             index_plan.width,
             geometry.vertex_count,
         );
-        let indices: std::sync::Arc<[u32]> = clamped
-            .chunks_exact(index_plan.width.bytes())
-            .take(index_plan.whole_count as usize)
-            .map(|chunk| match index_plan.width {
-                IndexWidth::U32 => u32::from_le_bytes(chunk.try_into().expect("four bytes")),
-                IndexWidth::U16 => {
-                    u32::from(u16::from_le_bytes(chunk.try_into().expect("two bytes")))
-                }
-            })
-            .collect();
+        self.geometry_allocs += 1;
+        self.geometry_bytes += geometry_block.len() as u64;
         let plan_attributes: Vec<GuestAttributePlan> = layout
             .attributes
             .iter()
@@ -5962,7 +5980,7 @@ impl GuestRecorder {
                 format: attr.format,
             })
             .collect();
-        let packed: std::sync::Arc<[u8]> = vertices.into();
+        let geometry_block: std::sync::Arc<[u8]> = geometry_block.into();
         self.geometry_front = Some(GeometryFront {
             linked: linked.clone(),
             attributes: gxp.attributes.clone(),
@@ -5976,10 +5994,19 @@ impl GuestRecorder {
             stride: layout.stride,
             packed_bytes: geometry.packed_bytes,
             upload_bytes: index_plan.upload_bytes,
-            packed: packed.clone(),
-            clamped: indices.clone(),
+            geometry: geometry_block.clone(),
+            vertex_bytes,
+            whole_count: index_plan.whole_count,
+            width: index_plan.width,
         });
-        Ok((plan_attributes, layout.stride, packed, indices))
+        Ok((
+            plan_attributes,
+            layout.stride,
+            geometry_block,
+            vertex_bytes,
+            index_plan.whole_count,
+            index_plan.width,
+        ))
     }
 
     fn plan_draw(
@@ -6439,9 +6466,9 @@ impl GuestRecorder {
         // the fetch's; the fill and its observation are
         // the linker's, under the fill knob. A draw
         // naming the front geometry's allocations whole
-        // replays its packed rows and clamped indices;
-        // the ring placement still stands its own.
-        let (plan_attributes, stride, vertices, indices) =
+        // replays its one geometry block; the ring
+        // placement still stands its own.
+        let (plan_attributes, stride, geometry, vertex_bytes, index_count, index_width) =
             self.pack_geometry(&linked, gxp)?;
 
         // Textures, a stage at a time in pair order:
@@ -6642,8 +6669,10 @@ impl GuestRecorder {
             words,
             attributes: plan_attributes,
             stride,
-            vertices,
-            indices,
+            geometry,
+            vertex_bytes,
+            index_count,
+            index_width,
             vert_sa,
             frag_sa,
             vert_window,

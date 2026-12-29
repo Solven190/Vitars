@@ -5062,3 +5062,48 @@ and Clippy are verified at the integrated head. No new file, none deleted; the o
 tree and wgpu deletion stay gated on phone
 proof, Dynarmic untouched. Swap gate 0 pass, 8
 partial, 2 blocked.
+
+One draw plans one geometry allocation whole. The
+vertex ledger priced every draw's geometry four
+times over before its bytes reached the host buffer:
+the packed rows with the zero vertex, a clamped copy
+of the captured indices whole, that copy widened
+into a 32-bit index list, and recording cloning the
+rows and extending the list back into bytes beside
+them, a 16-bit draw's indices crossing at twice
+their guest width where the reference shape uploads
+indices at the width the guest spelled. The plan
+now stands one block whole - packed rows, the zero
+row, then the whole primitives' indices clamped in
+place at the guest's own width - and recording
+writes that block to the host buffer as it stands,
+binding UINT16 where the guest spelled 16 bits: a
+clamp there names the zero vertex wherever one
+stands, as the index judgement already refused the
+vertex count a 16-bit spelling cannot name, and the
+index offset stands a stride multiple, aligned for
+either width whole. The ring placement still prices
+the captured index bytes whole, trailing partial
+primitive included, so its refusal stands as it
+stood. The summary counts geometry_allocs and
+geometry_bytes. Fail-before: 64 draws of four packed
+rows and six clamped 16-bit indices stood at 192
+planning allocations and 12,544 bytes, the record
+clone beside them uncounted. After: 64 allocations
+and 11,008 bytes, pixels exact against the proven
+chain on lavapipe throughout, the clamped index
+fetching the zero vertex whole. The extraction
+judgement beside it was audited and stands as it
+stood: extraction links each draw through the memo
+and scans the linked words for its facts, planning
+links through the same memo and scans again for
+elision, and a window draw links a third time in
+the resource bound; sharing the linked program and
+its scans between extraction and planning crosses
+the refusal sites' ordering, so it is its own slice
+with its own proof, not this one. Reconciled onto the ledger stack; the named lavapipe tests
+pass in the reconciled tree and the full vitars-gpu suite
+and Clippy are verified at the integrated head. No new file, none
+deleted; the old tree and wgpu deletion stay gated
+on phone proof, Dynarmic untouched. Swap gate 0
+pass, 8 partial, 2 blocked.

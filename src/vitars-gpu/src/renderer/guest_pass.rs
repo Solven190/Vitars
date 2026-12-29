@@ -41,7 +41,7 @@ use super::super::texture::{
     Copy, DepthSpelling, RetainedSpelling, SamplerState, UploadFormat, depth_spelling,
     retained_spelling,
 };
-use super::super::vertex::{FetchFormat, FetchKind};
+use super::super::vertex::{FetchFormat, FetchKind, IndexWidth};
 use super::guest_surface::{GuestImage, ImageShape};
 use super::{PlanRefusal, Recorder, RecorderError, colour_format};
 
@@ -493,9 +493,12 @@ pub struct GuestAttributePlan {
 
 /// One guest draw as every governed plan judged it.
 /// `words` are the guest module's SPIR-V (both entries,
-/// `vs_main` and `fs_main`); `vertices` is the packed row
+/// `vs_main` and `fs_main`); `geometry` is the packed row
 /// stream with the zero vertex's row appended, so a
-/// clamped index fetches it; the SA banks stand padded to
+/// clamped index fetches it, and the clamped indices at
+/// the guest's own width standing whole after it at
+/// `vertex_bytes`, one allocation recording uploads in
+/// place; the SA banks stand padded to
 /// the range their declared lanes bind, empty where the
 /// program declares none; `clip_block` is the 112-byte
 /// block the clip fixup reads.
@@ -508,14 +511,17 @@ pub struct GuestDrawPlan {
     /// whole and the repacked lane where it cannot.
     pub attributes: Vec<GuestAttributePlan>,
     pub stride: u32,
-    /// The packed rows whole, shared where consecutive
-    /// draws name one geometry allocation: the front
-    /// entry packs it once and every replaying draw
-    /// binds the same rows.
-    pub vertices: Arc<[u8]>,
-    /// The clamped indices widened whole, shared with
-    /// the packed rows they assemble.
-    pub indices: Arc<[u32]>,
+    /// The one geometry block whole, shared where
+    /// consecutive draws name one geometry allocation:
+    /// the front entry packs it once and every
+    /// replaying draw binds the same block.
+    pub geometry: Arc<[u8]>,
+    /// Where the indices stand in `geometry`: the packed
+    /// rows and the zero row whole, a stride multiple.
+    pub vertex_bytes: usize,
+    /// Whole primitives' indices, at `index_width`.
+    pub index_count: u32,
+    pub index_width: IndexWidth,
     /// The padded SA banks whole, shared where
     /// consecutive draws name one uniform body
     /// allocation: the front entry pads them once and
@@ -1062,10 +1068,12 @@ pub fn judge_guest_plan(
         }
         if draw.words.is_empty()
             || draw.stride == 0
-            || draw.vertices.is_empty()
-            || !draw.vertices.len().is_multiple_of(draw.stride as usize)
-            || draw.indices.is_empty()
-            || !draw.indices.len().is_multiple_of(draw.topology.index_multiple())
+            || draw.vertex_bytes == 0
+            || !draw.vertex_bytes.is_multiple_of(draw.stride as usize)
+            || draw.index_count == 0
+            || !(draw.index_count as usize).is_multiple_of(draw.topology.index_multiple())
+            || draw.geometry.len()
+                != draw.vertex_bytes + draw.index_count as usize * draw.index_width.bytes()
             || draw.attributes.iter().enumerate().any(|(at, attr)| {
                 vertex_format(attr.format).is_none()
                     || u64::from(attr.offset) + u64::from(attr.format.bytes())

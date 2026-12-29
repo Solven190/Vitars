@@ -103,7 +103,7 @@ use super::super::shader::{
 use super::super::texture::{
     AddressMode, RetainedSpelling, UploadFormat, byte_patch_entries, convert_is_wide,
 };
-use super::super::vertex::FetchFormat;
+use super::super::vertex::{FetchFormat, IndexWidth};
 use super::guest_pass::{
     GuestAttributePlan, GuestDrawPlan, GuestResidentIdentity, GuestScenePlan, GuestSeedBytes,
     GuestSeedDecode, GuestTextureCrop, GuestTexturePlan, MAX_GUEST_PIPELINES,
@@ -5068,7 +5068,7 @@ impl Recorder {
         let mut chunk_bytes: Vec<u64> = Vec::new();
         let mut at = 0u64;
         for draw in &plan.draws {
-            let geometry_bytes = (draw.vertices.len() + draw.indices.len() * 4) as u64;
+            let geometry_bytes = draw.geometry.len() as u64;
             let piece = |at: u64, len: usize| -> (Option<u64>, u64) {
                 if len == 0 {
                     (None, at)
@@ -5149,11 +5149,7 @@ impl Recorder {
                         write(offset, &draw.frag_sa);
                     }
                     write(layout.clip, &draw.clip_block);
-                    write(layout.geometry, &draw.vertices);
-                    let indices_at = layout.geometry as usize + draw.vertices.len();
-                    for (at, index) in draw.indices.iter().enumerate() {
-                        write((indices_at + at * 4) as u64, &index.to_le_bytes());
-                    }
+                    write(layout.geometry, &draw.geometry);
                 }
                 unsafe {
                     self.device.unmap_memory(arena.memory);
@@ -7332,12 +7328,15 @@ impl Recorder {
                     self.device.cmd_bind_index_buffer(
                         self.render,
                         geometry,
-                        geometry_offset + draw.vertices.len() as u64,
-                        vk::IndexType::UINT32,
+                        geometry_offset + draw.vertex_bytes as u64,
+                        match draw.index_width {
+                            IndexWidth::U16 => vk::IndexType::UINT16,
+                            IndexWidth::U32 => vk::IndexType::UINT32,
+                        },
                     );
                     self.device.cmd_draw_indexed(
                         self.render,
-                        draw.indices.len() as u32,
+                        draw.index_count,
                         1,
                         0,
                         0,

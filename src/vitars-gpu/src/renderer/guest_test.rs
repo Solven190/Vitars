@@ -592,3 +592,64 @@ fn bench_guest_window_scene_against_proven() {
         guest.summary()
     );
 }
+
+/// One draw's geometry stands in one planning
+/// allocation whole: the packed rows, the zero vertex
+/// a clamped index fetches and the clamped indices at
+/// the guest's own width, recording uploading that
+/// block in place. A clamped copy and a widened index
+/// list beside the packed rows, cloned again at
+/// record, priced every draw's geometry three times
+/// over before its bytes reached the host buffer.
+#[test]
+fn one_draw_plans_one_geometry_allocation_at_the_guest_index_width() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    // 16-bit indices, the last past the four captured
+    // vertices, clamping to the appended zero vertex.
+    let mut sample = eligible(textured_draw(2, 0.0, 1.0));
+    {
+        let gxp = sample.gxp.as_mut().expect("gxp");
+        gxp.indices = [0u16, 1, 2, 0, 2, 99]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<_>>()
+            .into();
+        gxp.index_u32 = false;
+    }
+    let shape = scene((0..64).map(|_| sample.clone()).collect());
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 0.0, 1.0]);
+    let ours = guest
+        .execute_chain(&[shape], [0.0, 0.0, 0.0, 1.0], 64)
+        .expect("16-bit clamped chain");
+    assert_eq!(ours[0].rgba, proven, "16-bit clamped pixels");
+    let summary = guest.summary();
+    // The front entry packs the one block once whole;
+    // the other 63 identical draws replay it.
+    assert_eq!(
+        count(&summary, "geometry_allocs="),
+        1,
+        "one geometry allocation for identical draws: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "geometry_front_hits="),
+        63,
+        "identical draws replay the geometry block: {summary}"
+    );
+    // Four packed rows and the zero row at the 32-byte
+    // stride, then six 16-bit indices whole.
+    assert_eq!(
+        count(&summary, "geometry_bytes="),
+        5 * 32 + 6 * 2,
+        "geometry bytes at the guest index width: {summary}"
+    );
+}
