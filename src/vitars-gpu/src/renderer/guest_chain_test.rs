@@ -5818,3 +5818,44 @@ fn bench_many_textured_draws_against_proven() {
         guest.summary()
     );
 }
+
+/// Extraction judges one distinct draw shape once a
+/// scene: 64 identical textured draws in each of four
+/// passes extract four times whole and replay the
+/// other 252, pixel-exact against the proven chain.
+#[test]
+fn extraction_judges_one_distinct_draw_once_a_scene() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let one = eligible(textured_draw(2, 0.25, 0.75));
+    let draws: Vec<_> = (0..64).map(|_| one.clone()).collect();
+    let chain: Vec<_> = (0..4)
+        .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
+        .collect();
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("chain");
+    let summary = guest.summary();
+    let count = |name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    // The counters stand process-wide beside the dual
+    // memo's, so a parallel test's extraction can only
+    // add to them: this chain alone replays 252 draws
+    // and judges four, one a pass.
+    assert!(
+        count("extract_draw_hits=") >= 252,
+        "identical draws replay extraction: {summary}"
+    );
+    assert!(
+        count("extract_draw_misses=") >= 4,
+        "one extraction a pass: {summary}"
+    );
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &proven, "extraction replay");
+}

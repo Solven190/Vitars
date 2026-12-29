@@ -1516,19 +1516,46 @@ pub fn extract(scene: &RenderScene, context: &ExtractionContext) -> ExtractedFac
     extract_depth_handoff(scene, context, &device, depth_choice, samples, &mut out);
     extract_resource_bound(scene, context, extent, draws_anything, samples, &mut out);
 
+    // One distinct draw shape judges once a scene: the
+    // scene, context and device stand fixed across its
+    // draws, so a draw naming the same programs, texture
+    // lists and state words by identity replays the
+    // first draw's facts at its own site ranks instead
+    // of re-judging the link, windows and bound
+    // textures whole. The dedup counts the format gate
+    // reads stand counted once beside it, where every
+    // bound texture scanned every draw's bindings.
+    let dedup = dedup_counts(scene);
+    let mut judged: Vec<(DrawKey, Vec<DrawEvent>)> = Vec::new();
     for (index, draw) in scene.draws.iter().enumerate() {
         if draw_rasterises(draw, extent) {
             let base = site::DRAW_BASE + index as u32 * 100;
-            extract_draw(
-                scene,
-                context,
-                depth_only.is_some(),
-                depth_has_stencil,
-                samples,
-                base,
-                draw,
-                &mut out,
-            );
+            let key = draw_key(draw);
+            match judged.iter().find(|(held, _)| *held == key) {
+                Some((_, events)) => {
+                    EXTRACT_DRAW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    for event in events {
+                        event.apply(&mut out, base);
+                    }
+                }
+                None => {
+                    EXTRACT_DRAW_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut events = Vec::new();
+                    extract_draw(
+                        scene,
+                        context,
+                        depth_only.is_some(),
+                        depth_has_stencil,
+                        samples,
+                        base,
+                        draw,
+                        &mut out,
+                        &mut events,
+                        &dedup,
+                    );
+                    judged.push((key, events));
+                }
+            }
         }
     }
     // A positive fact decides its family, whatever else
@@ -2459,6 +2486,240 @@ fn link_draw(
     )
 }
 
+/// One draw fact or undecided family at its offset
+/// from the draw's site base, recorded so an identical
+/// later draw in the scene replays it at its own base
+/// whole: the same families, details, words and ranks
+/// the judgement itself would have spelled.
+#[derive(Clone)]
+enum DrawEvent {
+    Fact {
+        offset: u32,
+        reason: IneligibleReason,
+        detail: u64,
+        word: String,
+    },
+    Undecided {
+        offset: u32,
+        reason: IneligibleReason,
+    },
+    // The bound-texture judgement stands undecided only
+    // where no texture fact stands yet at its site.
+    UndecidedIfNoTexture {
+        offset: u32,
+    },
+}
+
+impl DrawEvent {
+    fn apply(&self, out: &mut ExtractedFacts, base: u32) {
+        match self {
+            DrawEvent::Fact {
+                offset,
+                reason,
+                detail,
+                word,
+            } => out.fact(base + offset, *reason, *detail, word.clone()),
+            DrawEvent::Undecided { offset, reason } => {
+                out.undecided_at(base + offset, *reason)
+            }
+            DrawEvent::UndecidedIfNoTexture { offset } => {
+                if out.facts.texture.is_none() {
+                    out.undecided_at(base + offset, IneligibleReason::Texture);
+                }
+            }
+        }
+    }
+}
+
+fn draw_fact(
+    out: &mut ExtractedFacts,
+    events: &mut Vec<DrawEvent>,
+    base: u32,
+    rank: u32,
+    reason: IneligibleReason,
+    detail: u64,
+    word: String,
+) {
+    events.push(DrawEvent::Fact {
+        offset: rank - base,
+        reason,
+        detail,
+        word: word.clone(),
+    });
+    out.fact(rank, reason, detail, word);
+}
+
+fn draw_undecided(
+    out: &mut ExtractedFacts,
+    events: &mut Vec<DrawEvent>,
+    base: u32,
+    rank: u32,
+    reason: IneligibleReason,
+) {
+    events.push(DrawEvent::Undecided {
+        offset: rank - base,
+        reason,
+    });
+    out.undecided_at(rank, reason);
+}
+
+fn draw_past_limit(
+    out: &mut ExtractedFacts,
+    events: &mut Vec<DrawEvent>,
+    base: u32,
+    context: &ExtractionContext,
+    rank: u32,
+    reason: IneligibleReason,
+    detail: u64,
+    word: String,
+) {
+    if context.stated() {
+        draw_fact(out, events, base, rank, reason, detail, word);
+    } else {
+        draw_undecided(out, events, base, rank, reason);
+    }
+}
+
+/// Draw extraction standing for the summary line: one
+/// judgement a distinct shape a scene, and the replays
+/// beside it.
+static EXTRACT_DRAW_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EXTRACT_DRAW_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn extract_draw_counts() -> (u64, u64) {
+    (
+        EXTRACT_DRAW_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        EXTRACT_DRAW_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// The identity one draw's extraction reads whole: the
+/// shared allocations by address and length - programs,
+/// SA bank, windows, attributes and texture lists stand
+/// shared by capture design, and the scene outlives the
+/// judgement, so an address names its allocation for
+/// the scene's whole extraction - beside every state
+/// word the judgement spells. Anything else a draw
+/// carries (its vertices, uniforms past the dual gates,
+/// clip) extraction never reads.
+#[derive(PartialEq)]
+struct DrawKey {
+    epoch: u64,
+    index_count: u32,
+    mvp: bool,
+    gxp: Option<GxpKey>,
+}
+
+#[derive(PartialEq)]
+struct GxpKey {
+    vprog: (usize, usize),
+    fprog: (usize, usize),
+    patched: (usize, usize),
+    frag_sa: (usize, usize),
+    mem_windows: Vec<(u32, usize, usize)>,
+    frag_mem_windows: Vec<(u32, usize, usize)>,
+    frag_store_windows: Vec<(u32, usize, usize)>,
+    attributes: (usize, usize),
+    textures: (usize, usize),
+    vertex_textures: (usize, usize),
+    indices_len: usize,
+    index_count: u32,
+    index_u32: bool,
+    vertex_stride: u32,
+    primitive: u32,
+    cull_mode: u32,
+    fragment_program_enabled: bool,
+    blend_state: [u8; 7],
+    viewport: [u32; 6],
+    viewport_enable: u32,
+    stencil: [u32; 14],
+    two_sided: bool,
+}
+
+fn arc_key<T>(held: &std::sync::Arc<[T]>) -> (usize, usize) {
+    (std::sync::Arc::as_ptr(held) as *const T as usize, held.len())
+}
+
+fn window_keys(windows: &[(u32, std::sync::Arc<[u8]>)]) -> Vec<(u32, usize, usize)> {
+    windows
+        .iter()
+        .map(|(addr, bytes)| (*addr, arc_key(bytes).0, bytes.len()))
+        .collect()
+}
+
+fn draw_key(draw: &GxmDraw) -> DrawKey {
+    DrawKey {
+        epoch: vitars_shader::emission_epoch(),
+        index_count: draw.index_count,
+        mvp: matches!(draw.space, DrawSpace::Mvp(_)),
+        gxp: draw.gxp.as_ref().map(|gxp| GxpKey {
+            vprog: arc_key(&gxp.vprog),
+            fprog: arc_key(&gxp.fprog),
+            patched: arc_key(&gxp.fprog_patched_vprog),
+            frag_sa: arc_key(&gxp.frag_sa),
+            mem_windows: window_keys(&gxp.mem_windows),
+            frag_mem_windows: window_keys(&gxp.frag_mem_windows),
+            frag_store_windows: window_keys(&gxp.frag_store_windows),
+            attributes: arc_key(&gxp.attributes),
+            textures: arc_key(&gxp.textures),
+            vertex_textures: arc_key(&gxp.vertex_textures),
+            indices_len: gxp.indices.len(),
+            index_count: gxp.index_count,
+            index_u32: gxp.index_u32,
+            vertex_stride: gxp.vertex_stride,
+            primitive: gxp.primitive,
+            cull_mode: gxp.cull_mode,
+            fragment_program_enabled: gxp.fragment_program_enabled,
+            blend_state: gxp.blend_state,
+            viewport: gxp.viewport.map(f32::to_bits),
+            viewport_enable: gxp.viewport_enable,
+            stencil: gxp.stencil,
+            two_sided: gxp.two_sided,
+        }),
+    }
+}
+
+/// How many bindings in the scene name each texture
+/// shape the format gate dedups against, counted once
+/// where every bound texture scanned every draw.
+type DedupCounts = std::collections::HashMap<(u64, u32, u32, u32, u8, bool), u32>;
+
+fn dedup_counts(scene: &RenderScene) -> DedupCounts {
+    let mut counts = DedupCounts::new();
+    for bound in scene
+        .draws
+        .iter()
+        .filter_map(|draw| draw.gxp.as_ref())
+        .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
+    {
+        let tex = &bound.tex;
+        *counts
+            .entry((
+                tex.key,
+                tex.width,
+                tex.height,
+                tex.faces,
+                tex.texel as u8,
+                tex.gamma,
+            ))
+            .or_default() += 1;
+    }
+    counts
+}
+
+fn dedup_possible(dedup: &DedupCounts, tex: &vitars_platform::gpu::GxmTexture) -> bool {
+    dedup
+        .get(&(
+            tex.key,
+            tex.width,
+            tex.height,
+            tex.faces,
+            tex.texel as u8,
+            tex.gamma,
+        ))
+        .is_some_and(|count| *count > 1)
+}
+
 /// One effective draw's facts at its site ranks. Every
 /// family the draw proves is recorded; the verdict keeps
 /// the earliest site whole.
@@ -2472,9 +2733,11 @@ fn extract_draw(
     base: u32,
     draw: &GxmDraw,
     out: &mut ExtractedFacts,
+    events: &mut Vec<DrawEvent>,
+    dedup: &DedupCounts,
 ) {
     let Some(gxp) = draw.gxp.as_ref() else {
-        out.fact(
+        draw_fact(out, events, base,
             base,
             IneligibleReason::DrawWithoutGxp,
             u64::from(draw.index_count),
@@ -2484,7 +2747,7 @@ fn extract_draw(
     };
     let device = context.device();
     if primitive_multiple(gxp.primitive).is_none() {
-        out.fact(
+        draw_fact(out, events, base,
             base + 1,
             IneligibleReason::Primitive,
             u64::from(gxp.primitive),
@@ -2493,7 +2756,7 @@ fn extract_draw(
     }
     if !gxp.frag_store_windows.is_empty() {
         let linked = vitars_shader::store_windows_for_fragment_blob(&gxp.fprog);
-        out.fact(
+        draw_fact(out, events, base,
             base + 2,
             IneligibleReason::StoreWindow,
             u64::from(gxp.frag_store_windows[0].0),
@@ -2504,14 +2767,14 @@ fn extract_draw(
         && matches!(draw.space, DrawSpace::Mvp(_))
         && gxp.cull_mode > 2
     {
-        out.fact(
+        draw_fact(out, events, base,
             base + 3,
             IneligibleReason::BlendState,
             u64::from(gxp.cull_mode),
             format!("cull mode {}", gxp.cull_mode),
         );
     }
-    extract_stencil(depth_has_stencil, base + 4, gxp, out);
+    extract_stencil(depth_has_stencil, base, gxp, out, events);
 
     let target = scene.target.as_ref();
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
@@ -2520,7 +2783,7 @@ fn extract_draw(
     let linked = link_draw(scene, context, depth_only, samples, gxp, asked);
     match linked {
         Err(error) => {
-            out.fact(
+            draw_fact(out, events, base,
                 base + 5,
                 IneligibleReason::LinkFailed,
                 0,
@@ -2537,7 +2800,7 @@ fn extract_draw(
                 (13, IneligibleReason::VertexSampler),
                 (15, IneligibleReason::ClipFixup),
             ] {
-                out.undecided_at(base + offset, reason);
+                draw_undecided(out, events, base, base + offset, reason);
             }
             if gxp
                 .textures
@@ -2545,7 +2808,7 @@ fn extract_draw(
                 .chain(gxp.vertex_textures.iter())
                 .any(|bound| bound.tex.addr_mode_u > 7 || bound.tex.addr_mode_v > 7)
             {
-                out.undecided_at(base + 23, IneligibleReason::SamplerState);
+                draw_undecided(out, events, base, base + 23, IneligibleReason::SamplerState);
             }
         }
         Ok(linked) => extract_linked(
@@ -2559,10 +2822,12 @@ fn extract_draw(
             &linked,
             dual_unknown,
             out,
+            events,
+            dedup,
         ),
     }
     if gxp.vertex_stride == 0 {
-        out.fact(
+        draw_fact(out, events, base,
             base + 17,
             IneligibleReason::Attribute,
             0,
@@ -2571,7 +2836,7 @@ fn extract_draw(
     }
     let index_bytes = if gxp.index_u32 { 4 } else { 2 };
     if gxp.indices.len() != gxp.index_count as usize * index_bytes {
-        out.fact(
+        draw_fact(out, events, base,
             base + 19,
             IneligibleReason::Index,
             u64::from(gxp.index_count),
@@ -2591,7 +2856,7 @@ fn extract_draw(
     if let Some(detail) =
         super::transform::viewport_refusal_detail(gxp.viewport_enable, &gxp.viewport)
     {
-        out.fact(
+        draw_fact(out, events, base,
             base + 24,
             IneligibleReason::Viewport,
             detail,
@@ -2616,6 +2881,8 @@ fn extract_linked(
     linked: &vitars_shader::LinkedProgram,
     dual_unknown: bool,
     out: &mut ExtractedFacts,
+    events: &mut Vec<DrawEvent>,
+    dedup: &DedupCounts,
 ) {
     let device = context.device();
     let target = scene.target.as_ref();
@@ -2623,14 +2890,14 @@ fn extract_linked(
     let alpha_single = target.is_some_and(|target| alpha_single_candidate(target.format));
     if linked.wgsl.contains("enable f16") {
         match device.shader_float16 {
-            Some(false) => out.fact(
+            Some(false) => draw_fact(out, events, base,
                 base + 5,
                 IneligibleReason::LinkFailed,
                 0,
                 "linked module enables f16".to_string(),
             ),
             Some(true) => {}
-            None => out.undecided_at(base + 5, IneligibleReason::LinkFailed),
+            None => draw_undecided(out, events, base, base + 5, IneligibleReason::LinkFailed),
         }
     }
     // Blend equation, after the link named any replacement.
@@ -2648,9 +2915,9 @@ fn extract_linked(
         Ok(()) => {}
         Err(refusal) if dual_unknown => {
             let _ = refusal;
-            out.undecided_at(base + 6, IneligibleReason::BlendState);
+            draw_undecided(out, events, base, base + 6, IneligibleReason::BlendState);
         }
-        Err(refusal) => out.fact(
+        Err(refusal) => draw_fact(out, events, base,
             base + 6,
             IneligibleReason::BlendState,
             refusal.detail,
@@ -2669,9 +2936,9 @@ fn extract_linked(
         && !linked.wgsl.contains("gxp_fst");
     if depth_only && linked.reads_dest_color && !fragment_elided {
         if dual_unknown {
-            out.undecided_at(base + 7, IneligibleReason::DestinationBlend);
+            draw_undecided(out, events, base, base + 7, IneligibleReason::DestinationBlend);
         } else {
-            out.fact(
+            draw_fact(out, events, base,
                 base + 7,
                 IneligibleReason::DestinationBlend,
                 u64::from(scene.depth_addr),
@@ -2680,14 +2947,14 @@ fn extract_linked(
         }
     } else if linked.reads_dest_color && !fragment_elided && !linked.dual_source {
         if samples > 1 && device.sample_rate_shading == Some(false) {
-            out.fact(
+            draw_fact(out, events, base,
                 base + 7,
                 IneligibleReason::DestinationBlend,
                 u64::from(samples),
                 "multisampled destination read needs sample-rate shading".to_string(),
             );
         } else if samples > 1 && device.sample_rate_shading.is_none() {
-            out.undecided_at(base + 7, IneligibleReason::DestinationBlend);
+            draw_undecided(out, events, base, base + 7, IneligibleReason::DestinationBlend);
         } else {
             // The in-place spelling where the gate allows
             // it whole - single-sample, a blending kind,
@@ -2719,9 +2986,9 @@ fn extract_linked(
                 Some(true) => {}
                 Some(false) if in_place_certain => {}
                 Some(false) if in_place_possible => {
-                    out.undecided_at(base + 7, IneligibleReason::DestinationBlend)
+                    draw_undecided(out, events, base, base + 7, IneligibleReason::DestinationBlend)
                 }
-                Some(false) => out.fact(
+                Some(false) => draw_fact(out, events, base,
                     base + 7,
                     IneligibleReason::DestinationBlend,
                     kind as u64,
@@ -2731,12 +2998,12 @@ fn extract_linked(
                     ),
                 ),
                 None if in_place_certain => {}
-                None => out.undecided_at(base + 7, IneligibleReason::DestinationBlend),
+                None => draw_undecided(out, events, base, base + 7, IneligibleReason::DestinationBlend),
             }
         }
     }
     if gxp.frag_store_windows.is_empty() && !linked.fragment_bindings.store_windows.is_empty() {
-        out.fact(
+        draw_fact(out, events, base,
             base + 8,
             IneligibleReason::StoreWindow,
             linked.fragment_bindings.store_windows.len() as u64,
@@ -2758,11 +3025,11 @@ fn extract_linked(
             &gxp.frag_mem_windows,
         ),
     ] {
-        extract_windows(scene, context, samples, base, stage, spec, captured, gxp, out);
+        extract_windows(scene, context, samples, base, stage, spec, captured, gxp, out, events);
     }
     for attr in &linked.vertex_bindings.attributes {
         if attr.location >= device.max_vertex_input_attributes {
-            out.past_limit(
+            draw_past_limit(out, events, base,
                 context,
                 base + 10,
                 IneligibleReason::Attribute,
@@ -2779,7 +3046,7 @@ fn extract_linked(
             .find(|guest| u32::from(guest.reg_index) == attr.base_lane)
             && guest.gxm_format > 10
         {
-            out.fact(
+            draw_fact(out, events, base,
                 base + 10,
                 IneligibleReason::Attribute,
                 u64::from(guest.gxm_format),
@@ -2791,7 +3058,7 @@ fn extract_linked(
         }
     }
     if linked.vertex_bindings.attributes.len() as u32 > device.max_vertex_input_attributes {
-        out.past_limit(
+        draw_past_limit(out, events, base,
             context,
             base + 11,
             IneligibleReason::ResourceLimit,
@@ -2815,11 +3082,11 @@ fn extract_linked(
     if packed_bound > device.max_vertex_input_binding_stride
         || packed_bound > device.max_vertex_input_attribute_offset
     {
-        out.undecided_at(base + 11, IneligibleReason::ResourceLimit);
+        draw_undecided(out, events, base, base + 11, IneligibleReason::ResourceLimit);
     }
     for binding in &linked.fragment_bindings.samplers {
         if binding.raw || (binding.coords >= 3 && !binding.cube) {
-            out.fact(
+            draw_fact(out, events, base,
                 base + 12,
                 IneligibleReason::Texture,
                 u64::from(binding.unit),
@@ -2832,7 +3099,7 @@ fn extract_linked(
     }
     for binding in &linked.vertex_bindings.samplers {
         if binding.raw || (binding.coords >= 3 && !binding.cube) {
-            out.fact(
+            draw_fact(out, events, base,
                 base + 13,
                 IneligibleReason::VertexSampler,
                 u64::from(binding.unit),
@@ -2854,7 +3121,7 @@ fn extract_linked(
         || device.max_per_stage_uniform_buffers < 2
         || device.max_set_uniform_buffers < 1
     {
-        out.past_limit(
+        draw_past_limit(out, events, base,
             context,
             base + 14,
             IneligibleReason::ResourceLimit,
@@ -2871,7 +3138,7 @@ fn extract_linked(
     // written, so only a missing assignment refuses.
     if !linked.wgsl.contains("\n  out.position = ") {
         let count = linked.wgsl.matches("out.position =").count();
-        out.fact(
+        draw_fact(out, events, base,
             base + 15,
             IneligibleReason::ClipFixup,
             count as u64,
@@ -2884,7 +3151,7 @@ fn extract_linked(
     ] {
         let range = u64::from(lanes.div_ceil(4)) * 16;
         if range > u64::from(device.max_uniform_buffer_range) {
-            out.past_limit(
+            draw_past_limit(out, events, base,
                 context,
                 base + 21,
                 IneligibleReason::ResourceLimit,
@@ -2921,6 +3188,8 @@ fn extract_linked(
                 samples,
                 &bound.tex,
                 out,
+                events,
+                dedup_possible(dedup, &bound.tex),
             );
         }
     }
@@ -2949,12 +3218,13 @@ fn extract_windows(
     captured: &[(u32, std::sync::Arc<[u8]>)],
     gxp: &GxpRecompile,
     out: &mut ExtractedFacts,
+    events: &mut Vec<DrawEvent>,
 ) {
     if spec.is_empty() {
         return;
     }
     if spec.len() != captured.len() {
-        out.fact(
+        draw_fact(out, events, base,
             base + 9,
             IneligibleReason::MemoryWindow,
             captured.len() as u64,
@@ -2986,7 +3256,7 @@ fn extract_windows(
                 .iter()
                 .any(|&(addr, bytes)| window_meets(window, addr, bytes));
         if own {
-            out.fact(
+            draw_fact(out, events, base,
                 base + 20,
                 IneligibleReason::MemoryWindow,
                 u64::from(window.0),
@@ -3073,7 +3343,7 @@ fn extract_windows(
                 .iter()
                 .any(|surface| raw64_color_format(surface.format));
             if !fill_destination_aligns(spec, captured, window, eight_byte) {
-                out.fact(
+                draw_fact(out, events, base,
                     base + 20,
                     IneligibleReason::MemoryWindow,
                     u64::from(window.0),
@@ -3145,7 +3415,7 @@ fn extract_windows(
                     )
                 })
                 .collect();
-            out.fact(
+            draw_fact(out, events, base,
                 base + 20,
                 IneligibleReason::MemoryWindow,
                 u64::from(window.0),
@@ -3177,7 +3447,7 @@ fn extract_windows(
     if storage
         && (device.max_per_stage_storage_buffers < 1 || device.max_set_storage_buffers < 1)
     {
-        out.past_limit(
+        draw_past_limit(out, events, base,
             context,
             base + 20,
             IneligibleReason::ResourceLimit,
@@ -3202,7 +3472,7 @@ fn extract_windows(
         spec.iter().map(|window| window.bytes).collect::<Vec<_>>()
     );
     if len_min > max_bytes {
-        out.past_limit(
+        draw_past_limit(out, events, base,
             context,
             base + 20,
             IneligibleReason::MemoryWindow,
@@ -3213,7 +3483,7 @@ fn extract_windows(
         undecided = true;
     }
     if undecided {
-        out.undecided_at(base + 20, IneligibleReason::MemoryWindow);
+        draw_undecided(out, events, base, base + 20, IneligibleReason::MemoryWindow);
     }
 }
 
@@ -3928,6 +4198,29 @@ fn judge_bound_texture(
     BoundJudgement::Refuses("texture meets a retained surface inexactly".to_string())
 }
 
+fn gate_refusal(
+    out: &mut ExtractedFacts,
+    events: &mut Vec<DrawEvent>,
+    base: u32,
+    dedup_possible: bool,
+    data_addr: u32,
+    word: String,
+) {
+    if dedup_possible {
+        draw_undecided(out, events, base, base + 22, IneligibleReason::Texture);
+    } else {
+        draw_fact(
+            out,
+            events,
+            base,
+            base + 22,
+            IneligibleReason::Texture,
+            u64::from(data_addr),
+            word,
+        );
+    }
+}
+
 /// One bound texture's facts at its proven sites: the
 /// shape gate, the retained claim, the address modes,
 /// then the format gate the dedup hit stands in front
@@ -3946,6 +4239,8 @@ fn extract_bound_texture(
     samples: u32,
     tex: &vitars_platform::gpu::GxmTexture,
     out: &mut ExtractedFacts,
+    events: &mut Vec<DrawEvent>,
+    dedup_possible: bool,
 ) {
     let shape_word = format!(
         "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
@@ -3953,7 +4248,7 @@ fn extract_bound_texture(
     );
     let cube = cube_sampler;
     if !matches!(tex.faces, 1 | 6) || tex.width == 0 || tex.height == 0 {
-        out.fact(
+        draw_fact(out, events, base,
             base + 22,
             IneligibleReason::Texture,
             u64::from(tex.faces),
@@ -3962,7 +4257,7 @@ fn extract_bound_texture(
         return;
     }
     if cube && tex.width != tex.height {
-        out.fact(
+        draw_fact(out, events, base,
             base + 22,
             IneligibleReason::Texture,
             u64::from(tex.width),
@@ -3978,7 +4273,7 @@ fn extract_bound_texture(
         tex.width > device.max_image_dimension_2d || tex.height > device.max_image_dimension_2d
     };
     if past_dimension {
-        out.past_limit(
+        draw_past_limit(out, events, base,
             context,
             base + 22,
             IneligibleReason::Texture,
@@ -4061,7 +4356,7 @@ fn extract_bound_texture(
                     })
                 }));
         if claimed {
-            out.fact(
+            draw_fact(out, events, base,
                 base + 22,
                 IneligibleReason::Texture,
                 u64::from(tex.data_addr),
@@ -4073,7 +4368,7 @@ fn extract_bound_texture(
         } else if context.retained_colour.is_none()
             && !(context.store_complete && context.earlier_colour.is_some())
         {
-            out.undecided_at(base + 22, IneligibleReason::Texture);
+            draw_undecided(out, events, base, base + 22, IneligibleReason::Texture);
         }
     }
     // The own-target and reconstruction judgements
@@ -4089,7 +4384,7 @@ fn extract_bound_texture(
     // the family stands undecided, never guessed.
     match judge_bound_texture(scene, context, cube_sampler, vertex, samples, tex, span) {
         BoundJudgement::Refuses(word) => {
-            out.fact(
+            draw_fact(out, events, base,
                 base + 22,
                 IneligibleReason::Texture,
                 u64::from(tex.data_addr),
@@ -4097,6 +4392,7 @@ fn extract_bound_texture(
             );
         }
         BoundJudgement::Undecided => {
+            events.push(DrawEvent::UndecidedIfNoTexture { offset: 22 });
             if out.facts.texture.is_none() {
                 out.undecided_at(base + 22, IneligibleReason::Texture);
             }
@@ -4104,7 +4400,7 @@ fn extract_bound_texture(
         BoundJudgement::Decided => {}
     }
     if tex.addr_mode_u > 7 || tex.addr_mode_v > 7 {
-        out.fact(
+        draw_fact(out, events, base,
             base + 23,
             IneligibleReason::SamplerState,
             u64::from(tex.addr_mode_u.max(tex.addr_mode_v)),
@@ -4152,33 +4448,6 @@ fn extract_bound_texture(
     // descriptor an earlier draw in this scene already
     // bound could answer from it, so the gate's refusal
     // is a fact only at the first binding.
-    let dedup_possible = scene
-        .draws
-        .iter()
-        .filter_map(|draw| draw.gxp.as_ref())
-        .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
-        .filter(|bound| {
-            bound.tex.key == tex.key
-                && bound.tex.width == tex.width
-                && bound.tex.height == tex.height
-                && bound.tex.faces == tex.faces
-                && bound.tex.texel == tex.texel
-                && bound.tex.gamma == tex.gamma
-        })
-        .count()
-        > 1;
-    let gate_refusal = |out: &mut ExtractedFacts, word: String| {
-        if dedup_possible {
-            out.undecided_at(base + 22, IneligibleReason::Texture);
-        } else {
-            out.fact(
-                base + 22,
-                IneligibleReason::Texture,
-                u64::from(tex.data_addr),
-                word,
-            );
-        }
-    };
     for &format in spellings {
         let (index, name) = upload_index(format);
         let facts = device.upload_formats[index];
@@ -4189,10 +4458,10 @@ fn extract_bound_texture(
             Some(features) if features.sampled && features.transfer_dst => {}
             Some(features) => {
                 let linear = linear_ask && features.filter_linear;
-                gate_refusal(out, format!("format {name} not usable linear {linear}"));
+                gate_refusal(out, events, base, dedup_possible, tex.data_addr, format!("format {name} not usable linear {linear}"));
             }
             None => {
-                out.undecided_at(base + 22, IneligibleReason::Texture);
+                draw_undecided(out, events, base, base + 22, IneligibleReason::Texture);
             }
         }
         // The image answer for the spellings generation
@@ -4239,9 +4508,9 @@ fn extract_bound_texture(
                 tex.width, tex.height
             );
             if none_fit && context.stated() {
-                gate_refusal(out, word);
+                gate_refusal(out, events, base, dedup_possible, tex.data_addr, word);
             } else {
-                out.undecided_at(base + 22, IneligibleReason::Texture);
+                draw_undecided(out, events, base, base + 22, IneligibleReason::Texture);
             }
         }
     }
@@ -4259,22 +4528,23 @@ fn alpha_single_candidate(format: u32) -> bool {
 /// format carries one or not.
 fn extract_stencil(
     depth_has_stencil: Option<bool>,
-    rank: u32,
+    base: u32,
     gxp: &GxpRecompile,
     out: &mut ExtractedFacts,
+    events: &mut Vec<DrawEvent>,
 ) {
     if stencil_is_default(&gxp.stencil, gxp.two_sided) {
         return;
     }
     match depth_has_stencil {
         Some(true) => {}
-        Some(false) => out.fact(
-            rank,
+        Some(false) => draw_fact(out, events, base,
+            base + 4,
             IneligibleReason::StencilState,
             u64::from(gxp.stencil[0]),
             format!("stencil state {:#x} needs a stencil plane", gxp.stencil[0]),
         ),
-        None => out.undecided_at(rank, IneligibleReason::StencilState),
+        None => draw_undecided(out, events, base, base + 4, IneligibleReason::StencilState),
     }
 }
 

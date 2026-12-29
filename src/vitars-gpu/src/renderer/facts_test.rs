@@ -1240,3 +1240,43 @@ fn destination_answers_decode_once_per_fragment_blob() {
     let twin: Arc<[u8]> = dual_dest_fragment().into();
     assert_eq!(dest_answers(&twin), first);
 }
+
+#[test]
+fn a_repeated_draw_replays_its_facts_at_its_own_rank() {
+    // One refusing shape bound three times: the sampler
+    // address mode past the guest's eight and a cull
+    // mode past the enum, so facts at two offsets and
+    // the undecided remainder replay whole. The scene
+    // of three spells the same facts, detail words and
+    // verdict as the scene of one, at the first draw's
+    // rank, where re-judging each draw spelled the same.
+    let mut refusing = textured_draw(2, 0.25, 0.75);
+    refusing.gxp.as_mut().expect("gxp").cull_mode = 9;
+    {
+        let tex =
+            &mut Arc::make_mut(&mut refusing.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.addr_mode_u = 8;
+    }
+    refusing.space = DrawSpace::Mvp([0.0; 16]);
+    let one = extract(&scene(vec![refusing.clone()]), &single());
+    assert!(one.facts.sampler_state.is_some(), "{:?}", one.detail_words);
+    let three = extract(
+        &scene(vec![refusing.clone(), refusing.clone(), refusing.clone()]),
+        &single(),
+    );
+    assert_eq!(three.facts, one.facts);
+    assert_eq!(three.detail_words, one.detail_words);
+    assert_eq!(three.verdict, one.verdict);
+    assert_eq!(families(&three), families(&one));
+    for reason in families(&one) {
+        assert_eq!(three.undecided.rank_of(reason), one.undecided.rank_of(reason));
+    }
+    // A draw differing in one state word judges on its
+    // own: the clean cull mode beside the refusing one
+    // keeps the sampler fact and drops nothing else.
+    let mut clean_cull = refusing.clone();
+    clean_cull.gxp.as_mut().expect("gxp").cull_mode = 0;
+    let mixed = extract(&scene(vec![clean_cull]), &single());
+    assert!(mixed.facts.sampler_state.is_some());
+    assert_eq!(mixed.facts.blend_state, None);
+}

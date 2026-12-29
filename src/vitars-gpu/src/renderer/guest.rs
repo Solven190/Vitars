@@ -1217,6 +1217,9 @@ pub struct GuestRecorder {
     uniforms: UniformRing,
     clip: ClipFeed,
     dest_memo: Vec<DestMemo>,
+    /// Extraction draw judgements standing when this
+    /// recorder opened, so its summary counts its own.
+    extract_at_open: (u64, u64),
     /// Whether the device fetches each attribute format
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
@@ -1306,6 +1309,7 @@ impl GuestRecorder {
             uniforms: UniformRing::default(),
             clip: ClipFeed::default(),
             dest_memo: Vec::new(),
+            extract_at_open: super::facts::extract_draw_counts(),
             fetchable: Vec::new(),
             #[cfg(test)]
             force_dest_copy: false,
@@ -1459,11 +1463,11 @@ impl GuestRecorder {
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
              tex_staged={} \
-             modules={} module_hits={} pipelines={} pipe_hits={} pipe_misses={} \
+             modules={} module_hits={} module_identity_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
-             desc_sets_allocated={} dual_hits={} dual_misses={} frames_held={} \
+             desc_sets_allocated={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -1524,6 +1528,7 @@ impl GuestRecorder {
             tex_staged,
             self.modules.len(),
             self.modules.hits(),
+            self.modules.identity_hits(),
             pipelines,
             pipe_hits,
             pipe_misses,
@@ -1540,6 +1545,8 @@ impl GuestRecorder {
             desc_sets_allocated,
             dual_hits,
             dual_misses,
+            super::facts::extract_draw_counts().0 - self.extract_at_open.0,
+            super::facts::extract_draw_counts().1 - self.extract_at_open.1,
             self.frames.held(),
             colour_held,
             depth_held,
@@ -5455,12 +5462,12 @@ impl GuestRecorder {
         );
         let words = self
             .modules
-            .words(
+            .words_linked(
                 ProgramIdentity {
                     vertex_hash: linked.vertex_hash,
                     fragment_hash: linked.fragment_hash,
                 },
-                &linked.wgsl,
+                &linked,
                 spelling,
                 device,
             )

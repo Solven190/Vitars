@@ -4444,3 +4444,71 @@ and Boost setup. Organisation: no new file, no file
 deleted; the old tree and wgpu deletion stay gated on
 phone proof, Dynarmic untouched. Swap gate: 0 pass, 8
 partial, 2 blocked.
+
+A fresh ranked profile after the module-identity and
+multisample-seed slices (lavapipe only, host load
+1.5-3.7, counts the proof) split the steady deferred
+chain - four passes of 64 textured draws, presentable
+final held across a simulated 15 ms guest frame, 20
+chains - as plan_scene 195-320 ms whole: extraction
+90-142 of it (bound textures 37-56, the format gate's
+dedup scan over every draw's bindings 38 of that,
+link 6-12, the linked remainder beside them), draw
+planning 96-161 (samples 25-45, vertex 26-40,
+uniforms 8-13, clip feed 6-10, state and binding
+5-8, link 5-10, module words 5-7), bodies 34-53,
+recording 7-11, descriptor flush 4.5-7.5, pipelines
+2.4-4.4, attachments 1.9-3.3, finish wait about
+nothing beside gpu 150-187 overlapped whole. The
+heavier 960x544 six-pass chain ranked extraction
+first again (108-154 over five chains, bound
+textures 87-128 of it), samples 58-95 and bodies
+13-64 beside it; a varied chain of distinct plain
+textures ranked samples and bodies beside the same
+extraction. Extraction therefore stood heaviest
+coherent: every draw re-judged the link, windows and
+bound textures its identical neighbour had just
+judged, and every bound texture scanned every draw's
+bindings for the format gate's dedup answer.
+
+One distinct draw shape now judges once a scene. The
+scene, context and device stand fixed across a
+scene's draws, so a draw naming the same programs,
+SA bank, windows, attributes and texture lists by
+shared-allocation identity, beside every state word
+extraction spells and the emission epoch, replays
+the first draw's facts and undecided families at its
+own site ranks whole - the conditional texture
+undecided included - and the dedup counts stand
+counted once a scene beside it. Nothing stands
+across scenes: the store a later pass plans against
+judges fresh whole. The summary counts
+extract_draw_hits and extract_draw_misses for the
+recorder's own chains. Fail-before: no count stood
+and the bench's 5376 draws extracted 5376 times.
+After: 84 misses and 5292 hits over the bench's 21
+chains, dual_hits falling 5375 to 83 beside them,
+pixels exact against the proven chain on lavapipe
+and a repeated refusing draw spelling the same
+facts, detail words, verdict and undecided ranks as
+one. Bench, lavapipe only: the four passes stood
+21.2 ms a chain before (record 303.7 over 21) and
+16.4-17.8 after (record 221.5-225.8), the proven
+chain 4.3-4.6 across the same runs; the heavy
+chain's record stood 34.3 ms a chain after, against
+48-63 with profile timers before. Full vitars-gpu
+suite 917 passed, 93 ignored, baseline 915 and 93
+at the multisample seed; Clippy vitars-gpu
+--all-targets clean with -D warnings, workspace
+Clippy blocked locally by the Dynarmic pin and
+Boost setup. Organisation: no new file, no file deleted;
+the old tree and wgpu deletion stay gated on phone
+proof, Dynarmic untouched. Swap gate: 0 pass, 8
+partial, 2 blocked.
+The multisample-seed snapshot had landed over the
+module-identity commit and clobbered its guest.rs
+half - the summary counter and the words_linked
+call - while its shader and docs halves stood; this
+slice's guest.rs restores that half beside the
+extraction counters, so identity hits count again
+whole.
