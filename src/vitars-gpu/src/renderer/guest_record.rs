@@ -6889,7 +6889,11 @@ impl Recorder {
         // in one of this scene's chunks at its offset.
         #[derive(Clone, Copy)]
         enum Piece {
-            Standing(vk::Buffer, u64),
+            /// A memo entry by index and offset: its
+            /// buffer stands once the arena that placed
+            /// it allocates, this scene or an earlier.
+            StandingArc(usize, u64),
+            StandingClip(usize, u64),
             Fresh(usize, u64),
         }
         struct Layout {
@@ -6946,12 +6950,13 @@ impl Recorder {
                 if body.is_empty() {
                     return None;
                 }
-                if let Some(&(_, buffer, offset)) = memo
+                if let Some((index, &(_, _, offset))) = memo
                     .arcs
                     .iter()
-                    .find(|(held, _, _)| std::sync::Arc::ptr_eq(held, body))
+                    .enumerate()
+                    .find(|(_, (held, _, _))| std::sync::Arc::ptr_eq(held, body))
                 {
-                    return Some(Piece::Standing(buffer, offset));
+                    return Some(Piece::StandingArc(index, offset));
                 }
                 let offset = align(*at, to);
                 *at = offset + body.len() as u64;
@@ -6964,9 +6969,10 @@ impl Recorder {
             let clip = match memo
                 .clips
                 .iter()
-                .find(|(clip, _, _)| *clip == draw.clip_block)
+                .enumerate()
+                .find(|(_, (clip, _, _))| *clip == draw.clip_block)
             {
-                Some(&(_, buffer, offset)) => Piece::Standing(buffer, offset),
+                Some((index, &(_, _, offset))) => Piece::StandingClip(index, offset),
                 None => {
                     let offset = align(at, 256);
                     at = offset + draw.clip_block.len() as u64;
@@ -7039,7 +7045,8 @@ impl Recorder {
                 }
             }
             let placed = |piece: Piece| match piece {
-                Piece::Standing(buffer, offset) => (buffer, offset),
+                Piece::StandingArc(index, offset) => (memo.arcs[index].1, offset),
+                Piece::StandingClip(index, offset) => (memo.clips[index].1, offset),
                 Piece::Fresh(chunk, offset) => (arenas[chunk].buffer, offset),
             };
             Ok(layouts

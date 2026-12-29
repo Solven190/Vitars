@@ -1172,7 +1172,7 @@ fn resting_reader_layout_presents_without_flip_flop() {
     );
     let raw_barriers = summary_count(&guest.summary(), "barriers") - before;
     eprintln!("resting raw chain plus present barriers: {raw_barriers}");
-    assert_eq!(raw_barriers, 3, "resting raw barrier count");
+    assert_eq!(raw_barriers, 1, "resting raw barrier count");
 }
 
 #[test]
