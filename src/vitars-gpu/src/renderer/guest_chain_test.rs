@@ -6043,3 +6043,72 @@ fn a_bound_texture_judges_once_a_scene() {
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven, "own-target texture judges fresh");
 }
+
+/// One geometry packs once at the front: 64 identical
+/// textured draws in each of four passes pack their
+/// rows and clamp their indices once whole and replay
+/// the packed geometry beside the other 255 draws,
+/// pixel-exact against the proven chain, where every
+/// draw judged its layout, packed its rows and copied
+/// its indices whole before. A draw naming another
+/// vertex allocation stands at the front in its turn
+/// and never replays its neighbour's geometry.
+#[test]
+fn one_geometry_packs_once_at_the_front() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let one = eligible(textured_draw(2, 0.25, 0.75));
+    let draws: Vec<_> = (0..64).map(|_| one.clone()).collect();
+    let chain: Vec<_> = (0..4)
+        .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
+        .collect();
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("chain");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "geometry_front_hits="),
+        255,
+        "identical draws replay the packed geometry: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "geometry_front_misses="),
+        1,
+        "one geometry packs whole: {summary}"
+    );
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &proven, "geometry front replay");
+
+    // Another vertex allocation stands at the front in
+    // its turn: the same rows in a fresh allocation
+    // alternating with the first pack whole each time,
+    // so no draw replays its neighbour's geometry.
+    let mut fresh = one.clone();
+    fresh.gxp.as_mut().expect("gxp").vertices =
+        std::sync::Arc::from(&*one.gxp.as_ref().expect("gxp").vertices);
+    let alternating = vec![one.clone(), fresh.clone(), one, fresh];
+    let chain = vec![at_addr(scene(alternating), 0x10000)];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("alternating");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "geometry_front_hits="),
+        0,
+        "another allocation never replays: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "geometry_front_misses="),
+        4,
+        "each alternating geometry packs whole: {summary}"
+    );
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &proven, "alternating allocations pack whole");
+}

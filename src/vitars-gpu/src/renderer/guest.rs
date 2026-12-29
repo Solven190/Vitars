@@ -544,6 +544,39 @@ struct TexturePlanMemo {
     plan: GuestTexturePlan,
 }
 
+/// The last geometry judged and packed whole, standing
+/// at the front of the vertex judgement: a draw naming
+/// the same linked program, guest attributes, vertex
+/// rows and index bytes by shared allocation, under
+/// the same stride, primitive, index count and width,
+/// replays the packed rows and clamped indices whole
+/// instead of re-judging its layout, re-packing its
+/// rows and re-copying its indices. The source
+/// allocations stand held strong, so no address can be
+/// reused by another geometry while the entry stands,
+/// and the device answers the layout judged against -
+/// its fetchable formats and vertex limits - are the
+/// recorder's own for its whole life. Anything else
+/// judges fresh whole and stands at the front in its
+/// turn; the geometry ring still places every draw,
+/// replayed or not, so its refusal stands per draw.
+struct GeometryFront {
+    linked: std::sync::Arc<vitars_shader::LinkedProgram>,
+    attributes: std::sync::Arc<[vitars_platform::gpu::GxpAttr]>,
+    vertices: std::sync::Arc<[u8]>,
+    indices: std::sync::Arc<[u8]>,
+    vertex_stride: u32,
+    primitive: u32,
+    index_count: u32,
+    index_u32: bool,
+    plan_attributes: Vec<GuestAttributePlan>,
+    stride: u32,
+    packed_bytes: usize,
+    upload_bytes: usize,
+    packed: std::sync::Arc<[u8]>,
+    clamped: std::sync::Arc<[u32]>,
+}
+
 fn unsupported(what: &'static str) -> GuestError {
     GuestError::Unsupported(what)
 }
@@ -1374,6 +1407,11 @@ pub struct GuestRecorder {
     texture_plans: Vec<TexturePlanMemo>,
     tex_plan_hits: u64,
     tex_plan_misses: u64,
+    /// The last packed geometry, replayed whole where
+    /// the next draw names its allocations again.
+    geometry_front: Option<GeometryFront>,
+    geometry_front_hits: u64,
+    geometry_front_misses: u64,
     /// Test seam: deny the in-place spelling whole, as
     /// the opt-out knob does, so the copy split records
     /// at one sample beside the multisampled shapes.
@@ -1464,6 +1502,9 @@ impl GuestRecorder {
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
             tex_plan_misses: 0,
+            geometry_front: None,
+            geometry_front_hits: 0,
+            geometry_front_misses: 0,
             #[cfg(test)]
             force_dest_copy: false,
             scenes_recorded: 0,
@@ -1620,7 +1661,7 @@ impl GuestRecorder {
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
-             desc_sets_allocated={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} frames_held={} \
+             desc_sets_allocated={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -1705,6 +1746,8 @@ impl GuestRecorder {
             super::facts::extract_draw_counts().1 - self.extract_at_open.1,
             self.tex_plan_hits,
             self.tex_plan_misses,
+            self.geometry_front_hits,
+            self.geometry_front_misses,
             self.frames.held(),
             colour_held,
             depth_held,
@@ -5416,6 +5459,176 @@ impl GuestRecorder {
         Ok(plans)
     }
 
+    /// One draw's geometry whole: the front entry's
+    /// packed rows and clamped indices where the draw
+    /// names its allocations again, judged, packed and
+    /// clamped fresh whole where it does not, standing
+    /// at the front in its turn. The ring places the
+    /// geometry either way, so its refusal is per draw.
+    fn pack_geometry(
+        &mut self,
+        linked: &std::sync::Arc<vitars_shader::LinkedProgram>,
+        gxp: &vitars_platform::gpu::GxpRecompile,
+    ) -> Result<
+        (
+            Vec<GuestAttributePlan>,
+            u32,
+            std::sync::Arc<[u8]>,
+            std::sync::Arc<[u32]>,
+        ),
+        GuestError,
+    > {
+        let front = self.geometry_front.as_ref().and_then(|front| {
+            (std::sync::Arc::ptr_eq(&front.linked, linked)
+                && std::sync::Arc::ptr_eq(&front.attributes, &gxp.attributes)
+                && std::sync::Arc::ptr_eq(&front.vertices, &gxp.vertices)
+                && std::sync::Arc::ptr_eq(&front.indices, &gxp.indices)
+                && front.vertex_stride == gxp.vertex_stride
+                && front.primitive == gxp.primitive
+                && front.index_count == gxp.index_count
+                && front.index_u32 == gxp.index_u32)
+                .then(|| {
+                    (
+                        front.plan_attributes.clone(),
+                        front.stride,
+                        front.packed_bytes,
+                        front.upload_bytes,
+                        front.packed.clone(),
+                        front.clamped.clone(),
+                    )
+                })
+        });
+        if let Some((plan_attributes, stride, packed_bytes, upload_bytes, packed, clamped)) =
+            front
+        {
+            self.geometry_front_hits += 1;
+            self.geometry
+                .place(
+                    packed_bytes,
+                    stride,
+                    upload_bytes,
+                    IndexWidth::of(gxp.index_u32),
+                )
+                .map_err(|refusal| GuestError::Refused {
+                    reason: refusal.reason,
+                    detail: format!("geometry ring detail {}", refusal.detail),
+                })?;
+            return Ok((plan_attributes, stride, packed, clamped));
+        }
+        self.geometry_front_misses += 1;
+        let linked_attrs: Vec<LinkedAttribute> = linked
+            .vertex_bindings
+            .attributes
+            .iter()
+            .map(|attr| LinkedAttribute {
+                location: attr.location,
+                base_lane: attr.base_lane,
+                fill: std::array::from_fn(|c| surplus_fill(c, attr.surplus_fill[c].value())),
+                observed: std::array::from_fn(|c| attr.surplus_fill[c].observed()),
+                int_fetch: attr.int_fetch,
+                guest_components: attr.guest_components,
+            })
+            .collect();
+        let limits = self.recorder.vertex_limits();
+        let fetchable = &mut self.fetchable;
+        let recorder = &self.recorder;
+        let layout = judge_layout(&linked_attrs, &gxp.attributes, limits, |format| {
+            if let Some((_, answer)) = fetchable.iter().find(|(held, _)| *held == format) {
+                return *answer;
+            }
+            let answer = recorder.vertex_fetchable(format);
+            fetchable.push((format, answer));
+            answer
+        })
+        .map_err(|refusal| GuestError::Refused {
+            reason: refusal.reason,
+            detail: format!("vertex detail {}", refusal.detail),
+        })?;
+        let geometry = judge_geometry(&layout, gxp.vertex_stride, gxp.vertices.len(), limits)
+            .map_err(|refusal| GuestError::Refused {
+                reason: refusal.reason,
+                detail: format!("geometry detail {}", refusal.detail),
+            })?;
+        let index_plan = judge_indices(
+            gxp.primitive,
+            gxp.index_count,
+            &gxp.indices,
+            gxp.index_u32,
+            geometry.vertex_count,
+        )
+        .map_err(|refusal| GuestError::Refused {
+            reason: refusal.reason,
+            detail: format!("index detail {}", refusal.detail),
+        })?;
+        if index_plan.whole_count == 0 {
+            return Err(unsupported("draw assembles no whole primitive"));
+        }
+        self.geometry
+            .place(
+                geometry.packed_bytes,
+                layout.stride,
+                index_plan.upload_bytes,
+                IndexWidth::of(gxp.index_u32),
+            )
+            .map_err(|refusal| GuestError::Refused {
+                reason: refusal.reason,
+                detail: format!("geometry ring detail {}", refusal.detail),
+            })?;
+        // Packed rows plus the zero vertex a clamped index
+        // fetches, then clamped indices widened to u32.
+        let mut vertices = vec![0u8; geometry.packed_bytes + layout.stride as usize];
+        pack_into(
+            &mut vertices[..geometry.packed_bytes],
+            &gxp.vertices,
+            gxp.vertex_stride as usize,
+            &layout,
+        );
+        let mut clamped = vec![0u8; index_plan.upload_bytes];
+        clamp_into(
+            &mut clamped,
+            &gxp.indices,
+            index_plan.width,
+            geometry.vertex_count,
+        );
+        let indices: std::sync::Arc<[u32]> = clamped
+            .chunks_exact(index_plan.width.bytes())
+            .take(index_plan.whole_count as usize)
+            .map(|chunk| match index_plan.width {
+                IndexWidth::U32 => u32::from_le_bytes(chunk.try_into().expect("four bytes")),
+                IndexWidth::U16 => {
+                    u32::from(u16::from_le_bytes(chunk.try_into().expect("two bytes")))
+                }
+            })
+            .collect();
+        let plan_attributes: Vec<GuestAttributePlan> = layout
+            .attributes
+            .iter()
+            .map(|attr| GuestAttributePlan {
+                location: attr.location,
+                offset: attr.offset,
+                format: attr.format,
+            })
+            .collect();
+        let packed: std::sync::Arc<[u8]> = vertices.into();
+        self.geometry_front = Some(GeometryFront {
+            linked: linked.clone(),
+            attributes: gxp.attributes.clone(),
+            vertices: gxp.vertices.clone(),
+            indices: gxp.indices.clone(),
+            vertex_stride: gxp.vertex_stride,
+            primitive: gxp.primitive,
+            index_count: gxp.index_count,
+            index_u32: gxp.index_u32,
+            plan_attributes: plan_attributes.clone(),
+            stride: layout.stride,
+            packed_bytes: geometry.packed_bytes,
+            upload_bytes: index_plan.upload_bytes,
+            packed: packed.clone(),
+            clamped: indices.clone(),
+        });
+        Ok((plan_attributes, layout.stride, packed, indices))
+    }
+
     fn plan_draw(
         &mut self,
         draw: &GxmDraw,
@@ -5805,91 +6018,12 @@ impl GuestRecorder {
         // it whole, and keeps the repacked lane where it
         // cannot or where a surplus lane's fill is not
         // the fetch's; the fill and its observation are
-        // the linker's, under the fill knob.
-        let linked_attrs: Vec<LinkedAttribute> = linked
-            .vertex_bindings
-            .attributes
-            .iter()
-            .map(|attr| LinkedAttribute {
-                location: attr.location,
-                base_lane: attr.base_lane,
-                fill: std::array::from_fn(|c| surplus_fill(c, attr.surplus_fill[c].value())),
-                observed: std::array::from_fn(|c| attr.surplus_fill[c].observed()),
-                int_fetch: attr.int_fetch,
-                guest_components: attr.guest_components,
-            })
-            .collect();
-        let limits = self.recorder.vertex_limits();
-        let fetchable = &mut self.fetchable;
-        let recorder = &self.recorder;
-        let layout = judge_layout(&linked_attrs, &gxp.attributes, limits, |format| {
-            if let Some((_, answer)) = fetchable.iter().find(|(held, _)| *held == format) {
-                return *answer;
-            }
-            let answer = recorder.vertex_fetchable(format);
-            fetchable.push((format, answer));
-            answer
-        })
-        .map_err(|refusal| GuestError::Refused {
-            reason: refusal.reason,
-            detail: format!("vertex detail {}", refusal.detail),
-        })?;
-        let geometry = judge_geometry(&layout, gxp.vertex_stride, gxp.vertices.len(), limits)
-            .map_err(|refusal| GuestError::Refused {
-                reason: refusal.reason,
-                detail: format!("geometry detail {}", refusal.detail),
-            })?;
-        let index_plan = judge_indices(
-            gxp.primitive,
-            gxp.index_count,
-            &gxp.indices,
-            gxp.index_u32,
-            geometry.vertex_count,
-        )
-        .map_err(|refusal| GuestError::Refused {
-            reason: refusal.reason,
-            detail: format!("index detail {}", refusal.detail),
-        })?;
-        if index_plan.whole_count == 0 {
-            return Err(unsupported("draw assembles no whole primitive"));
-        }
-        self.geometry
-            .place(
-                geometry.packed_bytes,
-                layout.stride,
-                index_plan.upload_bytes,
-                IndexWidth::of(gxp.index_u32),
-            )
-            .map_err(|refusal| GuestError::Refused {
-                reason: refusal.reason,
-                detail: format!("geometry ring detail {}", refusal.detail),
-            })?;
-        // Packed rows plus the zero vertex a clamped index
-        // fetches, then clamped indices widened to u32.
-        let mut vertices = vec![0u8; geometry.packed_bytes + layout.stride as usize];
-        pack_into(
-            &mut vertices[..geometry.packed_bytes],
-            &gxp.vertices,
-            gxp.vertex_stride as usize,
-            &layout,
-        );
-        let mut clamped = vec![0u8; index_plan.upload_bytes];
-        clamp_into(
-            &mut clamped,
-            &gxp.indices,
-            index_plan.width,
-            geometry.vertex_count,
-        );
-        let indices: Vec<u32> = clamped
-            .chunks_exact(index_plan.width.bytes())
-            .take(index_plan.whole_count as usize)
-            .map(|chunk| match index_plan.width {
-                IndexWidth::U32 => u32::from_le_bytes(chunk.try_into().expect("four bytes")),
-                IndexWidth::U16 => {
-                    u32::from(u16::from_le_bytes(chunk.try_into().expect("two bytes")))
-                }
-            })
-            .collect();
+        // the linker's, under the fill knob. A draw
+        // naming the front geometry's allocations whole
+        // replays its packed rows and clamped indices;
+        // the ring placement still stands its own.
+        let (plan_attributes, stride, vertices, indices) =
+            self.pack_geometry(&linked, gxp)?;
 
         // Textures, a stage at a time in pair order:
         // descriptor and sampler judged, staging placed,
@@ -6042,16 +6176,8 @@ impl GuestRecorder {
 
         Ok(GuestDrawPlan {
             words,
-            attributes: layout
-                .attributes
-                .iter()
-                .map(|attr| GuestAttributePlan {
-                    location: attr.location,
-                    offset: attr.offset,
-                    format: attr.format,
-                })
-                .collect(),
-            stride: layout.stride,
+            attributes: plan_attributes,
+            stride,
             vertices,
             indices,
             vert_sa,

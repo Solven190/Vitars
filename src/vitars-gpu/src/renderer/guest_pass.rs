@@ -449,8 +449,14 @@ pub struct GuestDrawPlan {
     /// whole and the repacked lane where it cannot.
     pub attributes: Vec<GuestAttributePlan>,
     pub stride: u32,
-    pub vertices: Vec<u8>,
-    pub indices: Vec<u32>,
+    /// The packed rows whole, shared where consecutive
+    /// draws name one geometry allocation: the front
+    /// entry packs it once and every replaying draw
+    /// binds the same rows.
+    pub vertices: Arc<[u8]>,
+    /// The clamped indices widened whole, shared with
+    /// the packed rows they assemble.
+    pub indices: Arc<[u32]>,
     pub vert_sa: Vec<u8>,
     pub frag_sa: Vec<u8>,
     /// The guest-memory window block each stage binds

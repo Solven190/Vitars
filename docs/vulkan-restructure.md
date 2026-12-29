@@ -4689,3 +4689,62 @@ Dynarmic pin and Boost setup. Organisation: no new
 file, no file deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate: 0 pass, 8 partial, 2 blocked.
+
+A fresh split of the families the front-entry slice
+left standing, probed whole first with section timers
+on the same two workloads, lavapipe only, host load
+high and timings spread wide, ranked the vertex
+family first on both shapes. On the four passes of
+64 textured draws (21 chains) the vertex family
+stood about 30 ms whole (linked attributes 4.4,
+layout judgement 4.6, geometry and index judgement
+5.6, pack 7.8, index copy 7.7), beside textures
+11.4 with the plan hits standing whole (key and mix
+2.4, scan and clone 2.4, resident re-proof 1.2, the
+147 miss judgements 2.3), uniforms 10.7 (banks 4.6,
+clip block and placements 6.2) and the link 8.3
+(call 5.9, preparation 2.4); on the heavier 960x544
+six-pass chain the vertex subparts stood beside the
+same families again. Every steady draw re-judged
+its layout, re-packed its rows and re-copied its
+indices whole, though the capture hands consecutive
+draws of one mesh the same vertex, index, attribute
+and linked-program allocations.
+
+One front entry now stands in front of the vertex
+judgement: the last geometry judged and packed
+whole, its source allocations held strong so no
+address can be reused by another geometry while the
+entry stands, beside the stride, primitive, index
+count and width whole. A draw naming those
+allocations under the same scalars replays the
+packed rows and clamped indices, now shared whole
+in the draw plan; anything else judges, packs and
+clamps fresh whole and stands at the front in its
+turn. The geometry ring still places every draw,
+replayed or not, so its refusal stands per draw,
+and the device answers the layout judged against
+are the recorder's own for its whole life. The
+summary counts geometry_front_hits and
+geometry_front_misses beside tex_plan_hits.
+Fail-before: no count stood and every one of the
+bench's 5376 draws packed its geometry whole.
+After: geometry_front_hits=5375 of 5376 draws over
+the steady bench's 21 chains and 4158 of 4224 over
+the heavy bench's eleven, a fresh vertex allocation
+alternating with the first packing whole each time,
+pixels exact against the proven chain on lavapipe.
+Bench, lavapipe only, host load high and timings
+spread wide: the counts are the proof, the steady
+record spreading 204.7-769.5 ms over 21 chains
+after against 477.6-555.9 before in neighbouring
+load windows, the proven chain 7.7-20.1 ms a chain
+across those same windows; the phone decides the
+felt gain. Full vitars-gpu suite 921 passed, 93
+ignored, baseline 920 and 93 at the front-entry
+slice; Clippy vitars-gpu --all-targets clean with
+-D warnings, workspace Clippy blocked locally by
+the Dynarmic pin and Boost setup. Organisation: no
+new file, no file deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate: 0 pass, 8 partial, 2 blocked.
