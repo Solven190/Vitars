@@ -780,8 +780,8 @@ fn extraction_and_planning_share_one_destination_answer_a_draw() {
     );
     assert_eq!(
         count(&summary, "dest_shared="),
-        129,
-        "reader scan, clip feed and first plan share whole: {summary}"
+        192,
+        "reader scan, clip feed and every plan key share whole: {summary}"
     );
 
     // A window draw asks in the resource pricing first,
@@ -818,7 +818,7 @@ fn extraction_and_planning_share_one_destination_answer_a_draw() {
     );
     assert_eq!(
         count(&summary, "dest_shared="),
-        129 + 130,
+        192 + 193,
         "resource, facts and planning share whole: {summary}"
     );
 }

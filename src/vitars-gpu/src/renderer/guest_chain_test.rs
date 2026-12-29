@@ -6465,7 +6465,18 @@ fn one_linked_program_stands_at_the_front() {
             .expect("summary count number")
     };
     let one = eligible(textured_draw(2, 0.25, 0.75));
-    let draws: Vec<_> = (0..64).map(|_| one.clone()).collect();
+    // A real title hands every draw fresh SA and
+    // texture-set allocations under one program; the
+    // link depends on neither allocation.
+    let draws: Vec<_> = (0..64)
+        .map(|_| {
+            let mut draw = one.clone();
+            let gxp = draw.gxp.as_mut().expect("gxp");
+            gxp.frag_sa = std::sync::Arc::from(&*gxp.frag_sa);
+            gxp.textures = std::sync::Arc::from(&*gxp.textures);
+            draw
+        })
+        .collect();
     let chain: Vec<_> = (0..4)
         .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
         .collect();

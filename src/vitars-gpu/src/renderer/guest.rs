@@ -676,9 +676,10 @@ struct LinkFront {
     fprog: std::sync::Arc<[u8]>,
     patched: std::sync::Arc<[u8]>,
     attributes: std::sync::Arc<[vitars_platform::gpu::GxpAttr]>,
-    textures: std::sync::Arc<[vitars_platform::gpu::GxpTex]>,
-    frag_sa: std::sync::Arc<[u8]>,
-    frag_windows: Vec<(u32, std::sync::Arc<[u8]>)>,
+    asked: bool,
+    zero_bias_units: u64,
+    dest_multisampled: bool,
+    written_mask: u32,
     device_dual: bool,
     raw64: bool,
     depth_only: bool,
@@ -687,7 +688,6 @@ struct LinkFront {
     fragment_enabled: bool,
     samples: u32,
     epoch: u64,
-    asked: bool,
     fragment_elided: bool,
     linked: std::sync::Arc<vitars_shader::LinkedProgram>,
 }
@@ -7182,30 +7182,31 @@ impl GuestRecorder {
         // anything else prepares its options and asks
         // extraction's judgement beside it below.
         let epoch = vitars_shader::emission_epoch();
+        // The link depends on the programs and the
+        // scalars derived from the draw, never on the
+        // SA or texture-set allocations a title hands
+        // fresh to every draw.
+        let asked = self.dest_dual(answer, gxp);
+        let zero_bias_units = super::facts::zero_bias_units(gxp);
+        let dest_multisampled = samples > 1 && self.dest_reads(answer, gxp);
         let front = self
             .link_front
             .iter()
             .find(|front| {
                 std::sync::Arc::ptr_eq(&front.vprog, &gxp.vprog)
                     && std::sync::Arc::ptr_eq(&front.fprog, &gxp.fprog)
-                && std::sync::Arc::ptr_eq(&front.patched, &gxp.fprog_patched_vprog)
-                && std::sync::Arc::ptr_eq(&front.attributes, &gxp.attributes)
-                && std::sync::Arc::ptr_eq(&front.textures, &gxp.textures)
-                && std::sync::Arc::ptr_eq(&front.frag_sa, &gxp.frag_sa)
-                && front.frag_windows.len() == gxp.frag_mem_windows.len()
-                && front
-                    .frag_windows
-                    .iter()
-                    .zip(&gxp.frag_mem_windows)
-                    .all(|(held, named)| {
-                        held.0 == named.0 && std::sync::Arc::ptr_eq(&held.1, &named.1)
-                    })
-                && front.device_dual == device_dual
-                && front.raw64 == raw64
-                && front.depth_only == ranges.depth_only
-                && front.alpha_single == ranges.alpha_single
-                && front.blend_mask == gxp.blend_state[0]
-                && front.fragment_enabled == gxp.fragment_program_enabled
+                    && std::sync::Arc::ptr_eq(&front.patched, &gxp.fprog_patched_vprog)
+                    && std::sync::Arc::ptr_eq(&front.attributes, &gxp.attributes)
+                    && front.asked == asked
+                    && front.zero_bias_units == zero_bias_units
+                    && front.dest_multisampled == dest_multisampled
+                    && front.written_mask == written_mask
+                    && front.device_dual == device_dual
+                    && front.raw64 == raw64
+                    && front.depth_only == ranges.depth_only
+                    && front.alpha_single == ranges.alpha_single
+                    && front.blend_mask == gxp.blend_state[0]
+                    && front.fragment_enabled == gxp.fragment_program_enabled
                     && front.samples == samples
                     && front.epoch == epoch
             })
@@ -7217,7 +7218,6 @@ impl GuestRecorder {
             }
             None => {
                 self.link_front_misses += 1;
-                let asked = self.dest_dual(answer, gxp);
                 // Extraction's judgement carries the
                 // spelling it linked under whole where
                 // it spells this draw's attributes; a
@@ -7254,12 +7254,12 @@ impl GuestRecorder {
                     // multisampled read names its sample.
                     dual_source: dual_source_asked(asked, device_dual, raw64)
                         && !ranges.depth_only,
-                    dest_multisampled: samples > 1 && self.dest_reads(answer, gxp),
+                    dest_multisampled,
                     guest_attrs,
                     colour_output_masked_off: ranges.depth_only || written_mask == 0,
                     raw64_output: raw64 && !ranges.depth_only,
                     alpha_to_red: ranges.alpha_single && !ranges.depth_only,
-                    zero_bias_units: super::facts::zero_bias_units(gxp),
+                    zero_bias_units,
                     patched_against: (!gxp.fprog_patched_vprog.is_empty())
                         .then(|| gxp.fprog_patched_vprog.clone()),
                     ..Default::default()
@@ -7307,9 +7307,10 @@ impl GuestRecorder {
                             fprog: gxp.fprog.clone(),
                             patched: gxp.fprog_patched_vprog.clone(),
                             attributes: gxp.attributes.clone(),
-                            textures: gxp.textures.clone(),
-                            frag_sa: gxp.frag_sa.clone(),
-                            frag_windows: gxp.frag_mem_windows.clone(),
+                            asked,
+                            zero_bias_units,
+                            dest_multisampled,
+                            written_mask,
                             device_dual,
                             raw64,
                             depth_only: ranges.depth_only,
@@ -7318,7 +7319,6 @@ impl GuestRecorder {
                             fragment_enabled: gxp.fragment_program_enabled,
                             samples,
                             epoch,
-                            asked,
                             fragment_elided,
                             linked: linked.clone(),
                         },
@@ -7327,15 +7327,10 @@ impl GuestRecorder {
                                 && std::sync::Arc::ptr_eq(&held.fprog, &entry.fprog)
                                 && std::sync::Arc::ptr_eq(&held.patched, &entry.patched)
                                 && std::sync::Arc::ptr_eq(&held.attributes, &entry.attributes)
-                                && std::sync::Arc::ptr_eq(&held.textures, &entry.textures)
-                                && std::sync::Arc::ptr_eq(&held.frag_sa, &entry.frag_sa)
-                                && held.frag_windows.len() == entry.frag_windows.len()
-                                && held.frag_windows.iter().zip(&entry.frag_windows).all(
-                                    |(held, named)| {
-                                        held.0 == named.0
-                                            && std::sync::Arc::ptr_eq(&held.1, &named.1)
-                                    },
-                                )
+                                && held.asked == entry.asked
+                                && held.zero_bias_units == entry.zero_bias_units
+                                && held.dest_multisampled == entry.dest_multisampled
+                                && held.written_mask == entry.written_mask
                                 && held.device_dual == entry.device_dual
                                 && held.raw64 == entry.raw64
                                 && held.depth_only == entry.depth_only

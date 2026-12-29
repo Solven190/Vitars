@@ -5865,3 +5865,16 @@ ignored on lavapipe; Clippy vitars-gpu
 none deleted; old tree and wgpu deletion stay gated
 on phone proof, Dynarmic untouched. Swap gate 0
 pass, 8 partial, 2 blocked.
+
+The link front keys on the programs and the scalars
+derived from the draw (dual-source ask, zero-bias
+units, multisampled destination, written mask),
+never on the SA or texture-set allocations a title
+hands fresh to every draw. Phone log at 427a2e3 hit
+1,360 of 28,117. Fail-before 64 draws a pass under
+fresh allocations hit 0 of 255 replays; after, 255,
+pixels exact. Full vitars-gpu suite 948 passed, 93
+ignored on lavapipe; Clippy clean. No new file,
+none deleted; deletion stays gated on phone proof,
+Dynarmic untouched. Swap gate 0 pass, 8 partial, 2
+blocked.
