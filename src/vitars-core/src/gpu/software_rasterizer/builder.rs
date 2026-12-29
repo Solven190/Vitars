@@ -1810,7 +1810,7 @@ impl RenderSceneBuilder {
                     block_source(t)
                 }
             }),
-            guest_mips: guest_mips(t),
+            guest_mips: guest_mips(t, key),
         };
         // THE PREVIOUS DECODE OF THIS SAME GUEST TEXTURE IS DROPPED HERE, and the choice
         // between dropping it and merely marking it for eviction was MEASURED, both ways, on

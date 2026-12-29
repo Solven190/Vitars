@@ -320,8 +320,19 @@ fn report_guest_mip_length_mismatch(got: usize, want: usize) {
 /// presence check is layout arithmetic alone and the
 /// decode runs only where an uploader reads it, on a
 /// cache miss. A video frame declares one level and
-/// never reaches here.
-pub(super) fn guest_mips(t: &BoundTexture) -> Option<GuestMips> {
+/// never reaches here. `key` is level 0's decode
+/// identity whole: it folds the pixel buffer's minted
+/// identity, and that buffer holds the chain below
+/// level 0 beside it, so the levels' identity derives
+/// from it - domain-separated from level 0's, and
+/// folded with the chain shape the key does not name -
+/// instead of standing at zero, where no resident
+/// cache could prove a rebuilt chain and every frame
+/// staged the whole texture again only to compare it
+/// against the copy it already held. Changed contents
+/// mint a new pixel identity, so they derive a new
+/// chain identity and upload fresh.
+pub(super) fn guest_mips(t: &BoundTexture, key: u64) -> Option<GuestMips> {
     if t.width == 0 || t.height == 0 || matches!(t.base_format, YUV420P2 | YUV420P3 | YUV422) {
         return None;
     }
@@ -343,10 +354,33 @@ pub(super) fn guest_mips(t: &BoundTexture) -> Option<GuestMips> {
         .sum::<usize>()
         * t.faces.max(1) as usize;
     let src = t.clone();
+    let decode_id = if key == 0 {
+        0
+    } else {
+        let mut h = key ^ 0x6d69_7073_5f63_6861;
+        for word in [
+            u64::from(levels),
+            u64::from(t.levels),
+            u64::from(t.faces.max(1)),
+            u64::from(t.face_bytes),
+            bytes as u64,
+        ] {
+            h ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            h = h.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        match h ^ (h >> 31) {
+            0 => 1,
+            id => id,
+        }
+    };
     Some(GuestMips {
         levels,
         bytes,
-        texels: Texels::lazy(move || {
+        texels: Texels::lazy_with_id(decode_id, move || {
             let seam = seam_for_format(src.base_format);
             let bpt = seam.bytes_per_texel();
             let mut out = Vec::new();

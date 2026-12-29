@@ -549,10 +549,13 @@ fn a_plain_texture_uploads_once_and_hits_across_chains() {
 /// A resident hit proven by identity stages nothing
 /// and forces no decode: planning answers from the
 /// resident entry before any texel materialises, for
-/// a plain texture, a guest mip chain whose levels
-/// carry no decode identity of their own, and a
-/// generated gamma chain alike. The miss before each
-/// hit stages whole exactly as it always has.
+/// a plain texture, a guest mip chain rebuilt under
+/// the chain identity its level-0 key derives, and a
+/// generated gamma chain alike. Changed mip contents
+/// under the same texture identity and address derive
+/// a new chain identity and upload fresh. The miss
+/// before each hit stages whole exactly as it always
+/// has.
 #[test]
 fn a_resident_hit_stages_nothing_and_forces_no_decode() {
     let _knob = knob_read_lock();
@@ -592,22 +595,32 @@ fn a_resident_hit_stages_nothing_and_forces_no_decode() {
         guest.summary()
     );
 
-    // Guest mip chain: level 0 by decode identity, the
-    // guest levels by the held handle itself, neither
-    // read on the hit chain.
+    // Guest mip chain: level 0 and the guest levels
+    // each by decode identity, neither read on the hit
+    // chain, whose rebuilt handles share no allocation
+    // with the upload's.
     let mut guest_chain = mip_draw(false, true);
     {
         let tex = tex_mut(&mut guest_chain);
         let level0 = tex.rgba.clone();
         tex.rgba = Texels::lazy_with_id(0x2222, move || (*level0).clone());
+        let mips = tex.guest_mips.as_mut().expect("guest mips");
+        let levels = mips.texels.clone();
+        mips.texels = Texels::lazy_with_id(0x2223, move || (*levels).clone());
     }
     let first = guest
         .execute_chain(&chain(guest_chain.clone()), CLEAR, 64)
         .expect("guest chain first");
     let staged = count(&guest.summary(), "tex_staged=");
+    let uploads = count(&guest.summary(), "tex_uploads=");
     let mut unread = guest_chain.clone();
-    tex_mut(&mut unread).rgba =
-        Texels::lazy_with_id(0x2222, || panic!("a guest-chain hit forced level 0"));
+    {
+        let tex = tex_mut(&mut unread);
+        tex.rgba =
+            Texels::lazy_with_id(0x2222, || panic!("a guest-chain hit forced level 0"));
+        tex.guest_mips.as_mut().expect("guest mips").texels =
+            Texels::lazy_with_id(0x2223, || panic!("a guest-chain hit forced the levels"));
+    }
     let second = guest
         .execute_chain(&chain(unread), CLEAR, 64)
         .expect("guest chain hit");
@@ -616,6 +629,42 @@ fn a_resident_hit_stages_nothing_and_forces_no_decode() {
         count(&guest.summary(), "tex_staged="),
         staged,
         "a guest-chain hit staged texels: {}",
+        guest.summary()
+    );
+    assert_eq!(
+        count(&guest.summary(), "tex_uploads="),
+        uploads,
+        "a guest-chain hit uploaded: {}",
+        guest.summary()
+    );
+    // Changed mip contents under the same texture
+    // identity and address: the new chain identity
+    // misses whole, stages and uploads fresh, and the
+    // pinned last level paints its new texel.
+    let mut changed = guest_chain.clone();
+    {
+        let mut fresh = mip_draw(false, true);
+        let tex = tex_mut(&mut changed);
+        tex.rgba = tex_mut(&mut fresh).rgba.clone();
+        let mips = tex.guest_mips.as_mut().expect("guest mips");
+        let mut levels = (*mips.texels).clone();
+        let last = levels.len() - 4;
+        levels[last..].copy_from_slice(&[240, 30, 200, 255]);
+        mips.texels = Texels::lazy_with_id(0x2224, move || levels.clone());
+    }
+    let changed_pixels = guest
+        .execute_chain(&chain(changed), CLEAR, 64)
+        .expect("changed guest chain");
+    assert_ne!(changed_pixels[0].rgba, first[0].rgba, "changed mip pixels");
+    assert_eq!(
+        count(&guest.summary(), "tex_uploads="),
+        uploads + 1,
+        "changed mips uploaded fresh: {}",
+        guest.summary()
+    );
+    assert!(
+        count(&guest.summary(), "tex_staged=") > staged,
+        "changed mips staged whole: {}",
         guest.summary()
     );
 

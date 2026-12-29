@@ -2396,8 +2396,30 @@ mod texture_tests {
         t.levels = 2;
         t.declared_levels = 2;
         t.face_bytes = 80;
-        let mips = guest_mips(&t).expect("the declared chain is held");
+        let mips = guest_mips(&t, 0x1234).expect("the declared chain is held");
         assert_eq!(mips.levels, 2);
+        // The chain carries a decode identity derived
+        // from level 0's key, never zero and never level
+        // 0's own: a resident cache proves a rebuilt
+        // chain by it without staging to compare, and
+        // changed contents - a new key - derive another.
+        assert_ne!(mips.texels.decode_id(), 0);
+        assert_ne!(mips.texels.decode_id(), 0x1234);
+        assert_eq!(
+            guest_mips(&t, 0x1234).expect("same chain").texels.decode_id(),
+            mips.texels.decode_id(),
+            "the same key derives the same chain identity"
+        );
+        assert_ne!(
+            guest_mips(&t, 0x5678).expect("changed chain").texels.decode_id(),
+            mips.texels.decode_id(),
+            "changed contents derive a new chain identity"
+        );
+        assert_eq!(
+            guest_mips(&t, 0).expect("identity-less chain").texels.decode_id(),
+            0,
+            "no level-0 identity proves no chain identity"
+        );
         let bytes = &mips.texels[..];
         assert_eq!(bytes.len(), 4 * 4 * 8);
         assert_eq!(lanes(bytes, 0), [-1.0, 1.0, 0.0, 1.0]);
