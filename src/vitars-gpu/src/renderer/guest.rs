@@ -408,6 +408,142 @@ struct SelfRead<'a> {
     reader: (f32, f32, f32, f32),
 }
 
+/// Every fact one bound texture's plan judges from
+/// beside the scene's own ranges, the retained store
+/// and the device, which stand fixed across a scene's
+/// draws: the descriptor and sampler words whole, the
+/// guest address and unwritten witness, and the texel
+/// identity the resident cache proves by. The unit and
+/// LOD bias stand outside it - the plan binds at the
+/// unit its caller names and the bias rides the clip
+/// block - so one texture bound twice replays whole.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TexturePlanKey {
+    cube_sampler: bool,
+    identity: u64,
+    decode_id: u64,
+    mips_decode_id: u64,
+    data_addr: u32,
+    width: u32,
+    height: u32,
+    faces: u32,
+    row_bytes: u32,
+    base_format: u32,
+    swizzle: u32,
+    levels: u32,
+    mip_filter: u32,
+    addr_mode_u: u32,
+    addr_mode_v: u32,
+    lod_min: u32,
+    texel: TexelSeam,
+    gamma: bool,
+    guest_bytes_unwritten: bool,
+    min_filter_linear: bool,
+    mag_filter_linear: bool,
+    compressed: bool,
+    planar_yuv: bool,
+    raw_linear: Option<bool>,
+    guest_mips: Option<(u32, usize)>,
+}
+
+impl TexturePlanKey {
+    fn of(bound: &vitars_platform::gpu::GxpTex, cube_sampler: bool) -> Self {
+        let tex = &bound.tex;
+        Self {
+            cube_sampler,
+            identity: tex.key,
+            decode_id: tex.rgba.decode_id(),
+            mips_decode_id: tex
+                .guest_mips
+                .as_ref()
+                .map_or(0, |mips| mips.texels.decode_id()),
+            data_addr: tex.data_addr,
+            width: tex.width,
+            height: tex.height,
+            faces: tex.faces,
+            row_bytes: tex.row_bytes,
+            base_format: tex.base_format,
+            swizzle: tex.swizzle,
+            levels: tex.levels,
+            mip_filter: tex.mip_filter,
+            addr_mode_u: tex.addr_mode_u,
+            addr_mode_v: tex.addr_mode_v,
+            lod_min: tex.lod_min,
+            texel: tex.texel,
+            gamma: tex.gamma,
+            guest_bytes_unwritten: tex.guest_bytes_unwritten,
+            min_filter_linear: tex.min_filter_linear,
+            mag_filter_linear: tex.mag_filter_linear,
+            compressed: tex.compressed.is_some(),
+            planar_yuv: tex.planar_yuv.is_some(),
+            raw_linear: tex
+                .raw
+                .as_ref()
+                .map(|raw| raw.src_levels.iter().all(|level| !level.swizzled)),
+            guest_mips: tex.guest_mips.as_ref().map(|mips| (mips.levels, mips.bytes)),
+        }
+    }
+
+    /// A cheap whole-key mix, so a scene binding many
+    /// distinct textures scans hashes, not keys.
+    fn mix(&self) -> u64 {
+        let mut hash = self.identity ^ self.decode_id.rotate_left(17);
+        let mut fold = |word: u64| {
+            hash ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            hash = hash.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        };
+        fold(self.mips_decode_id);
+        for word in [
+            self.data_addr,
+            self.width,
+            self.height,
+            self.faces,
+            self.row_bytes,
+            self.base_format,
+            self.swizzle,
+            self.levels,
+            self.mip_filter,
+            self.addr_mode_u,
+            self.addr_mode_v,
+            self.lod_min,
+        ] {
+            fold(u64::from(word));
+        }
+        let flags = u64::from(self.cube_sampler)
+            | u64::from(self.gamma) << 1
+            | u64::from(self.guest_bytes_unwritten) << 2
+            | u64::from(self.min_filter_linear) << 3
+            | u64::from(self.mag_filter_linear) << 4
+            | u64::from(self.compressed) << 5
+            | u64::from(self.planar_yuv) << 6
+            | u64::from(self.texel as u8) << 8
+            | match self.raw_linear {
+                None => 0,
+                Some(false) => 1 << 16,
+                Some(true) => 2 << 16,
+            };
+        fold(flags);
+        if let Some((levels, bytes)) = self.guest_mips {
+            fold(u64::from(levels) ^ (bytes as u64).rotate_left(29));
+        }
+        hash
+    }
+}
+
+/// One judged texture plan standing for replay this
+/// scene, under its whole key beside the texel
+/// handles the key alone cannot prove: where a
+/// decode carries no identity, only the same decode
+/// allocation names the same texels, as the resident
+/// cache proves its own hits.
+struct TexturePlanMemo {
+    mix: u64,
+    key: TexturePlanKey,
+    source: vitars_platform::gpu::Texels,
+    mips_source: Option<vitars_platform::gpu::Texels>,
+    plan: GuestTexturePlan,
+}
+
 fn unsupported(what: &'static str) -> GuestError {
     GuestError::Unsupported(what)
 }
@@ -1224,6 +1360,20 @@ pub struct GuestRecorder {
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
     fetchable: Vec<(FetchFormat, bool)>,
+    /// Texture plans judged this scene, by whole key:
+    /// a later draw binding the same texture under the
+    /// same descriptor replays the plan whole instead
+    /// of re-judging claims, descriptor, mips and the
+    /// device answers its neighbour just judged. Only
+    /// a plan staging no texels and naming no window
+    /// of the scene's own target stands here, so a
+    /// replay places nothing, reads no written
+    /// rectangle and clones no texel bytes; the memo
+    /// clears at every scene, where the store and
+    /// ranges a plan judges against stand fresh.
+    texture_plans: Vec<TexturePlanMemo>,
+    tex_plan_hits: u64,
+    tex_plan_misses: u64,
     /// Test seam: deny the in-place spelling whole, as
     /// the opt-out knob does, so the copy split records
     /// at one sample beside the multisampled shapes.
@@ -1311,6 +1461,9 @@ impl GuestRecorder {
             dest_memo: Vec::new(),
             extract_at_open: super::facts::extract_draw_counts(),
             fetchable: Vec::new(),
+            texture_plans: Vec::new(),
+            tex_plan_hits: 0,
+            tex_plan_misses: 0,
             #[cfg(test)]
             force_dest_copy: false,
             scenes_recorded: 0,
@@ -1467,7 +1620,7 @@ impl GuestRecorder {
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
-             desc_sets_allocated={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} frames_held={} \
+             desc_sets_allocated={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
@@ -1547,6 +1700,8 @@ impl GuestRecorder {
             dual_misses,
             super::facts::extract_draw_counts().0 - self.extract_at_open.0,
             super::facts::extract_draw_counts().1 - self.extract_at_open.1,
+            self.tex_plan_hits,
+            self.tex_plan_misses,
             self.frames.held(),
             colour_held,
             depth_held,
@@ -2732,6 +2887,7 @@ impl GuestRecorder {
         requested_scale: u32,
         disposition: Option<PassDisposition>,
     ) -> Result<GuestScenePlan, GuestError> {
+        self.texture_plans.clear();
         let extent = scene_extent(scene);
         let rasterising: Vec<&GxmDraw> = scene
             .draws
@@ -3724,7 +3880,11 @@ impl GuestRecorder {
     /// One bound texture judged whole for either stage:
     /// descriptor and sampler from the `texture`
     /// judgement, staging placed in the ring the slot
-    /// rewinds.
+    /// rewinds. Beside the plan, whether a later draw
+    /// this scene may replay it whole: only where it
+    /// stages no texels and names no window of the
+    /// scene's own target, whose written rectangles
+    /// the draws between would move.
     fn plan_texture(
         &mut self,
         bound: &vitars_platform::gpu::GxpTex,
@@ -3732,7 +3892,7 @@ impl GuestRecorder {
         ranges: WindowRanges,
         in_chain: bool,
         self_read: &SelfRead<'_>,
-    ) -> Result<GuestTexturePlan, GuestError> {
+    ) -> Result<(GuestTexturePlan, bool), GuestError> {
         let own = ranges.own;
         let tex = &bound.tex;
         // Every seam whole as an upload: gamma byte
@@ -3921,6 +4081,13 @@ impl GuestRecorder {
         let own_overlap = u64::from(tex.data_addr)
             < u64::from(ranges.colour.0).saturating_add(ranges.colour.1)
             && u64::from(ranges.colour.0) < u64::from(tex.data_addr).saturating_add(priced_span);
+        // Whether the plan standing below may replay
+        // for a later draw this scene whole, beside
+        // every return it takes.
+        let judged = |plan: GuestTexturePlan| {
+            let replayable = !own_overlap && plan.texels.is_empty() && !plan.self_live;
+            (plan, replayable)
+        };
         // A cube uploads whole: six captured faces, one
         // flat face replicated over them, or face 0 of a
         // cube on a plain sampler, gamma, mip chain and
@@ -3949,7 +4116,9 @@ impl GuestRecorder {
                     "cube texture samples a retained plane, surface or its own target",
                 ));
             }
-            return self.upload_plan(tex, &descriptor, &shape, verdict, anisotropy);
+            return self
+                .upload_plan(tex, &descriptor, &shape, verdict, anisotropy)
+                .map(&judged);
         }
         // A window of this pass's own target, judged
         // before any earlier answer: an exact translated
@@ -4069,7 +4238,9 @@ impl GuestRecorder {
             else {
                 unreachable!("a winning window converts");
             };
-            return self.self_window_plan(tex, &descriptor, &shape, spelling, rect, source, ranges);
+            return self
+                .self_window_plan(tex, &descriptor, &shape, spelling, rect, source, ranges)
+                .map(&judged);
         }
         // A descriptor naming a retained depth or
         // stencil plane exact - plane address, raster
@@ -4154,7 +4325,7 @@ impl GuestRecorder {
                         ),
                     });
                 };
-                return Ok(GuestTexturePlan {
+                return Ok(judged(GuestTexturePlan {
                     width: tex.width,
                     height: tex.height,
                     texels: Vec::new(),
@@ -4183,7 +4354,7 @@ impl GuestRecorder {
                         format_word,
                     }),
                     resident: None,
-                });
+                }));
             }
             recycled_plane = true;
         }
@@ -4218,7 +4389,9 @@ impl GuestRecorder {
             if self_rect.is_none() && own_overlap {
                 return Err(unsupported("texture samples the scene's own target"));
             }
-            return self.upload_plan(tex, &descriptor, &shape, verdict, anisotropy);
+            return self
+                .upload_plan(tex, &descriptor, &shape, verdict, anisotropy)
+                .map(&judged);
         }
         if plane_spelling.is_some() && !at_colour_base && tight_touch {
             // A plane-shaped descriptor is a colour
@@ -4703,15 +4876,17 @@ impl GuestRecorder {
                 // it answers, as the proven judgement
                 // converts it where nothing earlier does.
                 if let Some(rect) = self_rect {
-                    return self.self_window_plan(
-                        tex,
-                        &descriptor,
-                        &shape,
-                        spelling,
-                        rect,
-                        SelfWindowSource::Start,
-                        ranges,
-                    );
+                    return self
+                        .self_window_plan(
+                            tex,
+                            &descriptor,
+                            &shape,
+                            spelling,
+                            rect,
+                            SelfWindowSource::Start,
+                            ranges,
+                        )
+                        .map(&judged);
                 }
                 if chain_plane_claim {
                     return Err(plane_refusal(
@@ -4757,15 +4932,17 @@ impl GuestRecorder {
             // the attachment as found stands, never the
             // stale captured bytes an upload would paint.
             if let Some(rect) = self_rect {
-                return self.self_window_plan(
-                    tex,
-                    &descriptor,
-                    &shape,
-                    spelling,
-                    rect,
-                    SelfWindowSource::Start,
-                    ranges,
-                );
+                return self
+                    .self_window_plan(
+                        tex,
+                        &descriptor,
+                        &shape,
+                        spelling,
+                        rect,
+                        SelfWindowSource::Start,
+                        ranges,
+                    )
+                    .map(&judged);
             }
             if chain_plane_claim {
                 return Err(plane_refusal(
@@ -4783,7 +4960,9 @@ impl GuestRecorder {
             // captured texels upload whole at whatever
             // pitch it spells, the pitch naming guest
             // layout no retained surface stands behind.
-            return self.upload_plan(tex, &descriptor, &shape, verdict, anisotropy);
+            return self
+                .upload_plan(tex, &descriptor, &shape, verdict, anisotropy)
+                .map(&judged);
         }
         // A retained serving spells its image as the
         // descriptor asks: a packed conversion decodes
@@ -4891,7 +5070,7 @@ impl GuestRecorder {
                     detail: format!("staging detail {}", refusal.detail),
                 })?;
         }
-        Ok(GuestTexturePlan {
+        Ok(judged(GuestTexturePlan {
             width: tex.width,
             height: tex.height,
             texels,
@@ -4913,7 +5092,7 @@ impl GuestRecorder {
             dummy: false,
             depth: None,
             resident: None,
-        })
+        }))
     }
 
     /// One self-window binding as the plan spells it:
@@ -5122,13 +5301,102 @@ impl GuestRecorder {
             }
             match bound.iter().find(|texture| texture.unit == sampler.unit) {
                 Some(texture) => {
-                    let mut plan = self.plan_texture(
-                        texture,
-                        sampler.cube,
-                        ranges,
-                        in_chain,
-                        self_read,
-                    )?;
+                    let key = TexturePlanKey::of(texture, sampler.cube);
+                    let mix = key.mix();
+                    // A plan judged earlier this scene
+                    // under the whole key replays whole:
+                    // the ranges, store, knobs and device
+                    // it judged against stand fixed across
+                    // the scene's draws, and only a plan
+                    // staging no texels and naming no own
+                    // window stands in the memo, so the
+                    // written rectangles growing beside it
+                    // cannot move its answer. A resident
+                    // plan re-proves its hit, keeping the
+                    // cache's recency and epoch exact; an
+                    // entry that no longer proves judges
+                    // fresh whole.
+                    let replay = self
+                        .texture_plans
+                        .iter()
+                        .find(|memo| {
+                            memo.mix == mix
+                                && memo.key == key
+                                && memo.source.same_decode(&texture.tex.rgba)
+                                && match (&memo.mips_source, &texture.tex.guest_mips) {
+                                    (Some(held), Some(mips)) => {
+                                        held.same_decode(&mips.texels)
+                                    }
+                                    (None, None) => true,
+                                    _ => false,
+                                }
+                        })
+                        .map(|memo| memo.plan.clone())
+                        .filter(|plan| match &plan.resident {
+                            Some(identity) => self.recorder.resident_hit(
+                                identity,
+                                plan.width,
+                                plan.height,
+                                plan.format,
+                                plan.levels,
+                                plan.layers,
+                                plan.cube,
+                            ),
+                            None => true,
+                        });
+                    let mut plan = match replay {
+                        Some(plan) => {
+                            self.tex_plan_hits += 1;
+                            plan
+                        }
+                        None => {
+                            self.tex_plan_misses += 1;
+                            let (plan, replayable) = self.plan_texture(
+                                texture,
+                                sampler.cube,
+                                ranges,
+                                in_chain,
+                                self_read,
+                            )?;
+                            // Past the cap a scene binding
+                            // ever more distinct textures
+                            // judges each fresh, as it did
+                            // before the memo stood.
+                            if replayable {
+                                let memo = TexturePlanMemo {
+                                    mix,
+                                    key,
+                                    source: texture.tex.rgba.clone(),
+                                    mips_source: texture
+                                        .tex
+                                        .guest_mips
+                                        .as_ref()
+                                        .map(|mips| mips.texels.clone()),
+                                    plan: plan.clone(),
+                                };
+                                // A stale entry under the
+                                // same key - its resident
+                                // proof gone - stands
+                                // replaced whole; past the
+                                // cap a scene binding ever
+                                // more distinct textures
+                                // judges each fresh, as it
+                                // did before the memo stood.
+                                let standing = self
+                                    .texture_plans
+                                    .iter()
+                                    .position(|held| held.mix == mix && held.key == key);
+                                match standing {
+                                    Some(at) => self.texture_plans[at] = memo,
+                                    None if self.texture_plans.len() < 64 => {
+                                        self.texture_plans.push(memo);
+                                    }
+                                    None => {}
+                                }
+                            }
+                            plan
+                        }
+                    };
                     plan.unit = sampler.unit;
                     plans.push(plan);
                 }

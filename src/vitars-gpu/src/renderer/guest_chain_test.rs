@@ -5859,3 +5859,103 @@ fn extraction_judges_one_distinct_draw_once_a_scene() {
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven, "extraction replay");
 }
+
+/// A bound texture judges once a scene: 64 identical
+/// textured draws in each of four passes replay the
+/// first resident plan whole beside the one upload
+/// scene staging its texels, a draw differing in one
+/// sampler word judges on its own, and a texture
+/// naming the scene's own target never replays, its
+/// answer standing on the written rectangles growing
+/// between draws. Pixel-exact against the proven
+/// chain whole.
+#[test]
+fn a_bound_texture_judges_once_a_scene() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let one = eligible(textured_draw(2, 0.25, 0.75));
+    let draws: Vec<_> = (0..64).map(|_| one.clone()).collect();
+    let chain: Vec<_> = (0..4)
+        .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
+        .collect();
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("chain");
+    let summary = guest.summary();
+    // The first scene stages the upload whole a draw,
+    // no plan replaying staged texels; each later
+    // scene judges its first draw and replays the
+    // other 63 resident plans whole.
+    assert_eq!(
+        count(&summary, "tex_plan_hits="),
+        189,
+        "identical draws replay the texture plan: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "tex_plan_misses="),
+        67,
+        "one judgement a scene past the upload scene: {summary}"
+    );
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &proven, "texture plan replay");
+
+    // One sampler word apart, the same texels judge
+    // under their own key: alternating draws replay
+    // each shape's plan, never the other's.
+    let mut other = one.clone();
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut other.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.mag_filter_linear = !tex.mag_filter_linear;
+    }
+    let alternating = vec![one.clone(), other.clone(), one.clone(), other];
+    let chain = vec![at_addr(scene(alternating), 0x10000)];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    guest.execute_chain(&chain, [0.0; 4], 64).expect("warmup");
+    guest.execute_chain(&chain, [0.0; 4], 64).expect("steady");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "tex_plan_hits="),
+        2,
+        "each sampler shape replays its own plan: {summary}"
+    );
+
+    // A texture naming the pass's own target exact
+    // stands outside the memo whole, however often
+    // the identical draw repeats.
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; 8 * 4 * 4]);
+    }
+    let samples: Vec<_> = (0..4).map(|_| sample.clone()).collect();
+    let chain = vec![
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+        at_addr(scene(samples), 0x4000),
+    ];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("own chain");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "tex_plan_hits="),
+        0,
+        "an own-target texture never replays: {summary}"
+    );
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &proven, "own-target texture judges fresh");
+}

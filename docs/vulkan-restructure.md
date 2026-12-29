@@ -4512,3 +4512,73 @@ call - while its shader and docs halves stood; this
 slice's guest.rs restores that half beside the
 extraction counters, so identity hits count again
 whole.
+
+Sample planning stood next in the ledger, probed
+whole first with section timers on the same two
+workloads, lavapipe only, host load 1.5-3.5. On the
+four passes of 64 textured draws (21 chains) draw
+planning split samples 30-32 ms whole, vertex
+26-31, words 17-43, state 15-16, link 10-12,
+uniforms 9-10; inside one texture judgement the
+claims queries stood 4-6, descriptor, mips and the
+knob reads 7, the meeting and grace queries 3, the
+upload judgement 8 with its two device queries 3 of
+it, and no single item carried the section - the
+whole re-judgement of an identical texture did. On
+the heavier 960x544 six-pass chain samples stood
+141.6 whole against vertex 18.4, the retained
+claims scan 133.6 of it, so sample planning stood
+heaviest coherent on both shapes: every draw
+re-judged the claims, descriptor, mips, knobs and
+device answers its identical neighbour had just
+judged, where the proven chain answers a bound
+texture from its resident and retained caches
+without re-asking the store whole.
+
+One bound texture now judges once a scene. A later
+draw binding the same texture under the same
+descriptor and sampler words whole, the same guest
+address and unwritten witness, and the same texel
+identity the resident cache proves by - the decode
+allocation itself where no decode identity stands -
+replays the first plan whole, the ranges, retained
+store, knobs and device it judged against standing
+fixed across the scene's draws. Only a plan staging
+no texels and naming no window of the scene's own
+target stands in the memo, so a replay places
+nothing in the staging ring, clones no texel bytes
+and reads no written rectangle the draws between
+grew; an upload miss stages whole a draw until its
+resident hit stands, and an own-target texture
+judges fresh whole however often it repeats. A
+resident plan re-proves its hit on replay, keeping
+the cache's recency and epoch exact, and an entry
+that no longer proves judges fresh and stands
+replaced. The memo caps at 64 distinct textures a
+scene and clears at every scene, where the store a
+later pass plans against judges fresh whole. The
+summary counts tex_plan_hits and tex_plan_misses.
+Fail-before: no count stood and the bench's 5376
+draws judged 5376 texture plans. After: 5229 hits
+and 147 misses over the bench's 21 chains - the
+first scene staging its upload a draw, each later
+scene judging once - and 1386 hits of 1408 textured
+draws on the heavy chain, pixels exact against the
+proven chain on lavapipe, a draw differing in one
+sampler word judging under its own key, and an
+own-target texture replaying never. Bench, lavapipe
+only, host load high and timings spread wide: the
+steady record stood 210-219 ms over 21 chains
+before and 200-203 after in one load window, the
+proven chain 4.5-5.6 ms a chain across those runs,
+and the heavy record 12.7 ms a chain after against
+34.3 at the extraction slice; the counts are the
+proof and the phone decides the felt gain. Full
+vitars-gpu suite 918 passed, 93 ignored, baseline
+917 and 93 at the extraction slice; Clippy
+vitars-gpu --all-targets clean with -D warnings,
+workspace Clippy blocked locally by the Dynarmic
+pin and Boost setup. Organisation: no new file, no
+file deleted; the old tree and wgpu deletion stay
+gated on phone proof, Dynarmic untouched. Swap
+gate: 0 pass, 8 partial, 2 blocked.
