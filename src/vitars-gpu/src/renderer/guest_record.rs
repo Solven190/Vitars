@@ -95,6 +95,7 @@ use ash::vk;
 
 use super::super::facts::{DestAnswer, LinkedJudgement};
 use super::super::guest_depth::GuestDepthWriteback;
+use super::super::guest_window::{FillCopy, WindowShells};
 use super::super::input::{PassSpelling, reader_barrier};
 use super::super::msaa::sample_flag_word;
 use super::super::retained::{
@@ -110,10 +111,9 @@ use super::super::texture::{
 use super::super::vertex::{FetchFormat, IndexWidth};
 use super::guest_pass::{
     GuestAttributePlan, GuestDrawPlan, GuestPlaneInjection, GuestResidentIdentity, GuestScenePlan,
-    GuestSeedBytes,
-    GuestSeedDecode, GuestTextureCrop, GuestTexturePlan, MAX_GUEST_PIPELINES,
-    MAX_GUEST_PIPELINES_HARD, judge_guest_plan,
-    judged_accesses, judged_layout, judged_stages, vertex_format,
+    GuestSeedBytes, GuestSeedDecode, GuestTextureCrop, GuestTexturePlan, GuestWindowFill,
+    MAX_GUEST_PIPELINES, MAX_GUEST_PIPELINES_HARD, judge_guest_plan, judged_accesses,
+    judged_layout, judged_stages, vertex_format,
 };
 use super::guest_surface::GuestAttachments;
 use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw, PatchKind};
@@ -185,9 +185,7 @@ fn layout_sync(layout: vk::ImageLayout) -> (vk::PipelineStageFlags, vk::AccessFl
 /// The stages one barrier waits where it transitions
 /// several images at once: the union of every layout
 /// they stand in, whole.
-fn layouts_stages(
-    layouts: impl IntoIterator<Item = vk::ImageLayout>,
-) -> vk::PipelineStageFlags {
+fn layouts_stages(layouts: impl IntoIterator<Item = vk::ImageLayout>) -> vk::PipelineStageFlags {
     layouts
         .into_iter()
         .fold(vk::PipelineStageFlags::empty(), |stages, layout| {
@@ -270,10 +268,7 @@ fn ranges_meet(one: (u32, u64), other: (u32, u64)) -> bool {
 /// after it, the caller pruning once before the pass
 /// builds, for the servings earlier passes left, and
 /// once after it commits, for its own.
-fn prune_servings(
-    servings: &mut Vec<GuestServing>,
-    plan: &GuestScenePlan,
-) -> Vec<GuestServing> {
+fn prune_servings(servings: &mut Vec<GuestServing>, plan: &GuestScenePlan) -> Vec<GuestServing> {
     let mut writes: Vec<(u32, u64)> = Vec::new();
     if !plan.depth_only {
         writes.push((plan.colour_key.addr, plan.colour_key.bytes()));
@@ -879,12 +874,7 @@ const GUEST_DESCRIPTOR_WRITE_SCRATCH_CAP_BYTES: usize = 2 * 1024 * 1024;
 
 /// Push one entry, pricing the allocation where the
 /// list grows whole.
-fn push_priced<T>(
-    list: &mut Vec<T>,
-    entry: T,
-    allocs: &mut u64,
-    bytes: &mut u64,
-) {
+fn push_priced<T>(list: &mut Vec<T>, entry: T, allocs: &mut u64, bytes: &mut u64) {
     let stood = list.capacity();
     list.push(entry);
     if list.capacity() != stood {
@@ -896,12 +886,7 @@ fn push_priced<T>(
 /// Reserve a list to `needed` entries whole, pricing
 /// the one allocation where the standing capacity
 /// falls short.
-fn reserve_priced<T>(
-    list: &mut Vec<T>,
-    needed: usize,
-    allocs: &mut u64,
-    bytes: &mut u64,
-) {
+fn reserve_priced<T>(list: &mut Vec<T>, needed: usize, allocs: &mut u64, bytes: &mut u64) {
     if list.capacity() < needed {
         list.reserve_exact(needed - list.len());
         *allocs += 1;
@@ -978,6 +963,13 @@ const GUEST_SERVING_SOURCE_SHELL_CAPACITY: usize = 128;
 /// their draw or pass. The shell stands empty: it
 /// returned only where nothing submitted names its
 /// contents.
+const GUEST_WINDOW_BYTE_SHELL_CAP: usize = 512;
+const GUEST_WINDOW_BYTE_SHELL_CAPACITY: usize = 1024 * 1024;
+const GUEST_WINDOW_LIST_SHELL_CAP: usize = 2048;
+const GUEST_WINDOW_LIST_SHELL_CAPACITY: usize = 64;
+const GUEST_WINDOW_CAPTURED_SHELL_CAPACITY: usize = 1024;
+const GUEST_WINDOW_FILL_SHELL_CAP: usize = 1024;
+const GUEST_WINDOW_FILL_SHELL_CAPACITY: usize = 4096;
 const GUEST_SCENE_LIST_SHELL_CAP: usize = 4;
 const GUEST_SCENE_LIST_SHELL_CAPACITY: usize = 8192;
 const GUEST_TEXEL_SHELL_CAP: usize = 64;
@@ -1024,10 +1016,7 @@ fn return_shell<T>(
     max_capacity: usize,
 ) {
     shell.clear();
-    if shell.capacity() > 0
-        && shell.capacity() <= max_capacity
-        && pool.len() < max_shells
-    {
+    if shell.capacity() > 0 && shell.capacity() <= max_capacity && pool.len() < max_shells {
         pool.push(shell);
     }
 }
@@ -1058,14 +1047,10 @@ impl GuestDescriptorWrites {
 
     /// Capacity bytes the four lists stand at whole.
     fn capacity_bytes(&self) -> usize {
-        self.buffers.capacity()
-            * std::mem::size_of::<vk::DescriptorBufferInfo>()
-            + self.images.capacity()
-                * std::mem::size_of::<vk::DescriptorImageInfo>()
-            + self.specs.capacity()
-                * std::mem::size_of::<GuestDescriptorWrite>()
-            + self.writes.capacity()
-                * std::mem::size_of::<vk::WriteDescriptorSet>()
+        self.buffers.capacity() * std::mem::size_of::<vk::DescriptorBufferInfo>()
+            + self.images.capacity() * std::mem::size_of::<vk::DescriptorImageInfo>()
+            + self.specs.capacity() * std::mem::size_of::<GuestDescriptorWrite>()
+            + self.writes.capacity() * std::mem::size_of::<vk::WriteDescriptorSet>()
     }
 
     /// Reserve the exact writes `plan` gathers whole:
@@ -1085,8 +1070,7 @@ impl GuestDescriptorWrites {
                 + usize::from(draw.vert_window.is_some())
                 + usize::from(draw.frag_window.is_some());
             images += usize::from(draw.needs_dest)
-                + 2 * (draw.fragment_textures.len()
-                    + draw.vertex_textures.len());
+                + 2 * (draw.fragment_textures.len() + draw.vertex_textures.len());
         }
         reserve_priced(
             &mut self.buffers,
@@ -1094,12 +1078,7 @@ impl GuestDescriptorWrites {
             &mut self.allocs,
             &mut self.bytes,
         );
-        reserve_priced(
-            &mut self.images,
-            images,
-            &mut self.allocs,
-            &mut self.bytes,
-        );
+        reserve_priced(&mut self.images, images, &mut self.allocs, &mut self.bytes);
         reserve_priced(
             &mut self.specs,
             buffers + images,
@@ -1127,18 +1106,8 @@ impl GuestDescriptorWrites {
             ty,
             info: GuestDescriptorInfo::Buffer(self.buffers.len()),
         };
-        push_priced(
-            &mut self.specs,
-            spec,
-            &mut self.allocs,
-            &mut self.bytes,
-        );
-        push_priced(
-            &mut self.buffers,
-            info,
-            &mut self.allocs,
-            &mut self.bytes,
-        );
+        push_priced(&mut self.specs, spec, &mut self.allocs, &mut self.bytes);
+        push_priced(&mut self.buffers, info, &mut self.allocs, &mut self.bytes);
     }
 
     fn image(
@@ -1154,18 +1123,8 @@ impl GuestDescriptorWrites {
             ty,
             info: GuestDescriptorInfo::Image(self.images.len()),
         };
-        push_priced(
-            &mut self.specs,
-            spec,
-            &mut self.allocs,
-            &mut self.bytes,
-        );
-        push_priced(
-            &mut self.images,
-            info,
-            &mut self.allocs,
-            &mut self.bytes,
-        );
+        push_priced(&mut self.specs, spec, &mut self.allocs, &mut self.bytes);
+        push_priced(&mut self.images, info, &mut self.allocs, &mut self.bytes);
     }
 
     /// Spell every gathered write and update the sets
@@ -1197,12 +1156,7 @@ impl GuestDescriptorWrites {
                     write.p_image_info = &self.images[info];
                 }
             }
-            push_priced(
-                &mut self.writes,
-                write,
-                &mut self.allocs,
-                &mut self.bytes,
-            );
+            push_priced(&mut self.writes, write, &mut self.allocs, &mut self.bytes);
         }
         unsafe {
             device.update_descriptor_sets(&self.writes, &[]);
@@ -1505,6 +1459,165 @@ impl Recorder {
         )
     }
 
+    /// Window block and list counts whole, as
+    /// [`Self::guest_geometry_summary`] spells: the
+    /// packed blocks and placements, fill lists and
+    /// captured lists guest planning stands in pooled
+    /// shells, priced only where a program declares
+    /// memory windows.
+    pub(crate) fn guest_window_list_summary(&self) -> (u64, u64, u64) {
+        (
+            self.guest_window_list_allocs,
+            self.guest_window_list_bytes,
+            self.guest_window_list_reused,
+        )
+    }
+
+    /// Price one window judgement whole, as
+    /// [`Self::note_plan_list_pricing`] spells.
+    pub(crate) fn note_window_list_pricing(&mut self, pricing: PlanListPricing) {
+        self.guest_window_list_allocs += pricing.allocs;
+        self.guest_window_list_bytes += pricing.bytes;
+        self.guest_window_list_reused += pricing.reused;
+    }
+
+    /// The window shells one stage's judgement stands
+    /// in whole: the widest standing block, placement,
+    /// address and placed shells beside each other,
+    /// priced where the judgement fills them.
+    pub(crate) fn take_window_shells(&mut self) -> WindowShells {
+        WindowShells {
+            bytes: Self::take_widest_shell(&mut self.guest_window_byte_shells),
+            data: Self::take_widest_shell(&mut self.guest_window_data_shells),
+            addrs: Self::take_widest_shell(&mut self.guest_window_addr_shells),
+            placed: Self::take_widest_shell(&mut self.guest_window_placed_shells),
+        }
+    }
+
+    /// Return the window shells a judgement spent or
+    /// a refusal left whole, each under its caps; the
+    /// block and placements a judged plan carries
+    /// return at its reclaim beside them.
+    pub(crate) fn return_window_shells(&mut self, shells: WindowShells) {
+        return_byte_shell(
+            &mut self.guest_window_byte_shells,
+            shells.bytes,
+            GUEST_WINDOW_BYTE_SHELL_CAP,
+            GUEST_WINDOW_BYTE_SHELL_CAPACITY,
+        );
+        return_shell(
+            &mut self.guest_window_data_shells,
+            shells.data,
+            GUEST_WINDOW_LIST_SHELL_CAP,
+            GUEST_WINDOW_LIST_SHELL_CAPACITY,
+        );
+        return_shell(
+            &mut self.guest_window_addr_shells,
+            shells.addrs,
+            GUEST_WINDOW_LIST_SHELL_CAP,
+            GUEST_WINDOW_LIST_SHELL_CAPACITY,
+        );
+        return_shell(
+            &mut self.guest_window_placed_shells,
+            shells.placed,
+            GUEST_WINDOW_LIST_SHELL_CAP,
+            GUEST_WINDOW_LIST_SHELL_CAPACITY,
+        );
+    }
+
+    /// One empty fill list shell whole, as
+    /// [`Self::take_attribute_shell`] spells; its
+    /// count stands unknown where planning takes it,
+    /// so the widest standing shell answers first and
+    /// its pushes price beside it.
+    pub(crate) fn take_window_fill_shell(&mut self) -> Vec<GuestWindowFill> {
+        let shell = Self::take_widest_shell(&mut self.guest_window_fill_shells);
+        debug_assert!(shell.is_empty());
+        if shell.capacity() > 0 {
+            self.guest_window_list_reused += 1;
+        }
+        shell
+    }
+
+    /// One empty captured fill list shell whole at
+    /// `needed` windows, as
+    /// [`Self::take_attribute_shell`] spells; no
+    /// captured window stands in no shell beside it.
+    pub(crate) fn take_window_outer_shell(
+        &mut self,
+        needed: usize,
+    ) -> Vec<Vec<(ColourKey, FillCopy)>> {
+        if needed == 0 {
+            return Vec::new();
+        }
+        take_shell(
+            &mut self.guest_window_outer_shells,
+            needed,
+            &mut self.guest_window_list_allocs,
+            &mut self.guest_window_list_bytes,
+            &mut self.guest_window_list_reused,
+        )
+    }
+
+    /// One empty captured copy list shell whole, as
+    /// [`Self::take_window_fill_shell`] spells.
+    pub(crate) fn take_window_captured_shell(&mut self) -> Vec<(ColourKey, FillCopy)> {
+        let shell = Self::take_widest_shell(&mut self.guest_window_captured_shells);
+        debug_assert!(shell.is_empty());
+        if shell.capacity() > 0 {
+            self.guest_window_list_reused += 1;
+        }
+        shell
+    }
+
+    /// Return the captured fill lists planning spent
+    /// whole, their inner shells beside the outer
+    /// under their caps, beside a refusal planning
+    /// named beside them.
+    pub(crate) fn return_window_outer_shell(&mut self, mut shell: Vec<Vec<(ColourKey, FillCopy)>>) {
+        for inner in shell.drain(..) {
+            return_shell(
+                &mut self.guest_window_captured_shells,
+                inner,
+                GUEST_WINDOW_LIST_SHELL_CAP,
+                GUEST_WINDOW_CAPTURED_SHELL_CAPACITY,
+            );
+        }
+        return_shell(
+            &mut self.guest_window_outer_shells,
+            shell,
+            GUEST_WINDOW_LIST_SHELL_CAP,
+            GUEST_WINDOW_LIST_SHELL_CAPACITY,
+        );
+    }
+
+    /// One empty address list shell whole at `needed`
+    /// windows, as [`Self::take_window_outer_shell`]
+    /// spells.
+    pub(crate) fn take_window_addr_shell(&mut self, needed: usize) -> Vec<u32> {
+        if needed == 0 {
+            return Vec::new();
+        }
+        take_shell(
+            &mut self.guest_window_addr_shells,
+            needed,
+            &mut self.guest_window_list_allocs,
+            &mut self.guest_window_list_bytes,
+            &mut self.guest_window_list_reused,
+        )
+    }
+
+    /// Return one spent address list shell whole,
+    /// under its caps.
+    pub(crate) fn return_window_addr_shell(&mut self, shell: Vec<u32>) {
+        return_shell(
+            &mut self.guest_window_addr_shells,
+            shell,
+            GUEST_WINDOW_LIST_SHELL_CAP,
+            GUEST_WINDOW_LIST_SHELL_CAPACITY,
+        );
+    }
+
     /// One empty judgement list shell whole at
     /// `needed` draws, as
     /// [`Self::take_attribute_shell`] spells; a pass
@@ -1528,10 +1641,7 @@ impl Recorder {
 
     /// Return one spent judgement list shell whole,
     /// under its caps.
-    pub(crate) fn return_judgement_list_shell(
-        &mut self,
-        shell: Vec<Option<LinkedJudgement>>,
-    ) {
+    pub(crate) fn return_judgement_list_shell(&mut self, shell: Vec<Option<LinkedJudgement>>) {
         return_shell(
             &mut self.guest_judgement_shells,
             shell,
@@ -1543,10 +1653,7 @@ impl Recorder {
     /// One empty answer list shell whole at
     /// `needed` draws, as
     /// [`Self::take_judgement_list_shell`] spells.
-    pub(crate) fn take_answer_list_shell(
-        &mut self,
-        needed: usize,
-    ) -> Vec<Option<DestAnswer>> {
+    pub(crate) fn take_answer_list_shell(&mut self, needed: usize) -> Vec<Option<DestAnswer>> {
         if needed == 0 {
             return Vec::new();
         }
@@ -1600,10 +1707,7 @@ impl Recorder {
     /// One empty written list shell whole at
     /// `needed` draws, as
     /// [`Self::take_judgement_list_shell`] spells.
-    pub(crate) fn take_written_list_shell(
-        &mut self,
-        needed: usize,
-    ) -> Vec<(f32, f32, f32, f32)> {
+    pub(crate) fn take_written_list_shell(&mut self, needed: usize) -> Vec<(f32, f32, f32, f32)> {
         if needed == 0 {
             return Vec::new();
         }
@@ -1869,8 +1973,7 @@ impl Recorder {
         let stood = overlay_bytes.capacity();
         pricing.reserve(&mut overlay_bytes, plan.overlay_bytes.len());
         for group in &plan.overlay_bytes {
-            let segments_shell =
-                Self::take_widest_shell(&mut self.guest_serving_segment_shells);
+            let segments_shell = Self::take_widest_shell(&mut self.guest_serving_segment_shells);
             debug_assert!(segments_shell.is_empty());
             let segments = self.fill_serving_shell(segments_shell, &group.segments, &mut pricing);
             pricing.push(
@@ -1882,14 +1985,12 @@ impl Recorder {
             );
         }
         pricing.stood(&overlay_bytes, stood);
-        let mut injections =
-            Self::take_widest_shell(&mut self.guest_serving_injection_shells);
+        let mut injections = Self::take_widest_shell(&mut self.guest_serving_injection_shells);
         debug_assert!(injections.is_empty());
         let stood = injections.capacity();
         pricing.reserve(&mut injections, plan.injections.len());
         for injection in &plan.injections {
-            let segments_shell =
-                Self::take_widest_shell(&mut self.guest_serving_segment_shells);
+            let segments_shell = Self::take_widest_shell(&mut self.guest_serving_segment_shells);
             debug_assert!(segments_shell.is_empty());
             let segments =
                 self.fill_serving_shell(segments_shell, &injection.segments, &mut pricing);
@@ -2063,7 +2164,10 @@ impl Recorder {
 
     /// Restore lent shells whole, each under its
     /// caps beside the shells standing.
-    pub(crate) fn return_extraction_shells(&mut self, shells: super::super::facts::ExtractionShells) {
+    pub(crate) fn return_extraction_shells(
+        &mut self,
+        shells: super::super::facts::ExtractionShells,
+    ) {
         for shell in shells.crops {
             self.return_plan_crop_shell(shell);
         }
@@ -2109,6 +2213,29 @@ impl Recorder {
                     GUEST_TEXEL_SHELL_CAPACITY,
                 );
             }
+            return_shell(
+                &mut self.guest_window_fill_shells,
+                std::mem::take(&mut draw.window_fills),
+                GUEST_WINDOW_FILL_SHELL_CAP,
+                GUEST_WINDOW_FILL_SHELL_CAPACITY,
+            );
+            for block in [&mut draw.vert_window, &mut draw.frag_window]
+                .into_iter()
+                .flatten()
+            {
+                return_byte_shell(
+                    &mut self.guest_window_byte_shells,
+                    std::mem::take(&mut block.bytes),
+                    GUEST_WINDOW_BYTE_SHELL_CAP,
+                    GUEST_WINDOW_BYTE_SHELL_CAPACITY,
+                );
+                return_shell(
+                    &mut self.guest_window_data_shells,
+                    std::mem::take(&mut block.data),
+                    GUEST_WINDOW_LIST_SHELL_CAP,
+                    GUEST_WINDOW_LIST_SHELL_CAPACITY,
+                );
+            }
         }
     }
 
@@ -2151,9 +2278,7 @@ impl Recorder {
     /// never allocated, it drops whole.
     fn return_guest_patch_entry_scratch(&mut self, mut scratch: Vec<u8>) {
         scratch.clear();
-        if scratch.capacity() > 0
-            && scratch.capacity() <= GUEST_PATCH_ENTRY_SCRATCH_CAP_BYTES
-        {
+        if scratch.capacity() > 0 && scratch.capacity() <= GUEST_PATCH_ENTRY_SCRATCH_CAP_BYTES {
             self.guest_patch_entry_scratch = scratch;
         }
     }
@@ -2256,24 +2381,19 @@ impl Recorder {
                     .layouts
                     .chunks_exact(4)
                     .zip(pipelines)
-                    .all(|(held, &pipeline)| {
-                        held == self.guest_pipelines[pipeline].set_layouts
-                    })
+                    .all(|(held, &pipeline)| held == self.guest_pipelines[pipeline].set_layouts)
         }) {
             self.guest_desc_sets_reused += (pipelines.len() * 4) as u64;
             self.guest_object_reused += 1;
             return Ok(self.guest_desc_sets.remove(at));
         }
-        let mut layouts: Vec<vk::DescriptorSetLayout> =
-            Vec::with_capacity(pipelines.len() * 4);
+        let mut layouts: Vec<vk::DescriptorSetLayout> = Vec::with_capacity(pipelines.len() * 4);
         for &pipeline in pipelines {
-            layouts
-                .extend_from_slice(&self.guest_pipelines[pipeline].set_layouts);
+            layouts.extend_from_slice(&self.guest_pipelines[pipeline].set_layouts);
         }
         self.guest_object_allocs += 1;
-        self.guest_object_bytes += (layouts.capacity()
-            * std::mem::size_of::<vk::DescriptorSetLayout>())
-            as u64;
+        self.guest_object_bytes +=
+            (layouts.capacity() * std::mem::size_of::<vk::DescriptorSetLayout>()) as u64;
         let pool = unsafe {
             self.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -2338,9 +2458,7 @@ impl Recorder {
     /// held, hits, misses, evicted, shared layout
     /// shapes held, and the record attribute-list
     /// allocations, bytes and shared answers whole.
-    pub(crate) fn guest_pipeline_summary(
-        &self,
-    ) -> (usize, u64, u64, u64, usize, u64, u64, u64) {
+    pub(crate) fn guest_pipeline_summary(&self) -> (usize, u64, u64, u64, usize, u64, u64, u64) {
         (
             self.guest_pipelines.len(),
             self.guest_pipeline_hits,
@@ -2376,9 +2494,11 @@ impl Recorder {
         let state = GuestPipelineState::of(plan, draw);
         self.guest_pipeline_clock += 1;
         let clock = self.guest_pipeline_clock;
-        if let Some(at) = self.guest_pipelines.iter().position(|entry| {
-            entry.key.matches(&state, draw) && entry.words == draw.words
-        }) {
+        if let Some(at) = self
+            .guest_pipelines
+            .iter()
+            .position(|entry| entry.key.matches(&state, draw) && entry.words == draw.words)
+        {
             self.guest_pipelines[at].last_used = clock;
             self.guest_pipeline_hits += 1;
             if !draw.attributes.is_empty() {
@@ -2393,8 +2513,8 @@ impl Recorder {
         let key = GuestPipelineKey::of(state, draw);
         if !key.attributes.is_empty() {
             self.guest_pipeline_attr_allocs += 1;
-            self.guest_pipeline_attr_bytes += (key.attributes.len()
-                * std::mem::size_of::<GuestAttributePlan>()) as u64;
+            self.guest_pipeline_attr_bytes +=
+                (key.attributes.len() * std::mem::size_of::<GuestAttributePlan>()) as u64;
         }
         // The binding layout the shader plan spells: SA
         // sets where lanes stand, a memory window beside
@@ -2476,8 +2596,7 @@ impl Recorder {
                     }
                     Ok(unsafe {
                         self.device.create_pipeline_layout(
-                            &vk::PipelineLayoutCreateInfo::default()
-                                .set_layouts(&set_layouts),
+                            &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
                             None,
                         )
                     }?)
@@ -2494,8 +2613,7 @@ impl Recorder {
                         for set_layout in set_layouts {
                             if set_layout != vk::DescriptorSetLayout::null() {
                                 unsafe {
-                                    self.device
-                                        .destroy_descriptor_set_layout(set_layout, None)
+                                    self.device.destroy_descriptor_set_layout(set_layout, None)
                                 };
                             }
                         }
@@ -2575,15 +2693,14 @@ impl Recorder {
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings_in)
             .vertex_attribute_descriptions(&attributes);
-        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(
-            match draw.topology {
+        let input_assembly =
+            vk::PipelineInputAssemblyStateCreateInfo::default().topology(match draw.topology {
                 super::super::pipeline::Topology::TriangleList => {
                     vk::PrimitiveTopology::TRIANGLE_LIST
                 }
                 super::super::pipeline::Topology::LineList => vk::PrimitiveTopology::LINE_LIST,
                 super::super::pipeline::Topology::PointList => vk::PrimitiveTopology::POINT_LIST,
-            },
-        );
+            });
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
@@ -2898,8 +3015,7 @@ impl Recorder {
                         for texture in &mut objects.textures {
                             if texture.view == serving.view
                                 && !texture.resident
-                                && let Some((image, memory, view, staging)) =
-                                    texture.owned.take()
+                                && let Some((image, memory, view, staging)) = texture.owned.take()
                             {
                                 if let Some(staging) = staging {
                                     self.release_host_buffer(staging);
@@ -3018,16 +3134,14 @@ impl Recorder {
         }
         .ok()?;
         let (start, end) = (buffers[0], buffers[1]);
-        let record = |buffer: vk::CommandBuffer, query: u32, stage: vk::PipelineStageFlags| {
-            unsafe {
-                self.device
-                    .begin_command_buffer(buffer, &vk::CommandBufferBeginInfo::default())?;
-                if query == 0 {
-                    self.device.cmd_reset_query_pool(buffer, pool, 0, 2);
-                }
-                self.device.cmd_write_timestamp(buffer, stage, pool, query);
-                self.device.end_command_buffer(buffer)
+        let record = |buffer: vk::CommandBuffer, query: u32, stage: vk::PipelineStageFlags| unsafe {
+            self.device
+                .begin_command_buffer(buffer, &vk::CommandBufferBeginInfo::default())?;
+            if query == 0 {
+                self.device.cmd_reset_query_pool(buffer, pool, 0, 2);
             }
+            self.device.cmd_write_timestamp(buffer, stage, pool, query);
+            self.device.end_command_buffer(buffer)
         };
         if record(start, 0, vk::PipelineStageFlags::TOP_OF_PIPE).is_err()
             || record(end, 1, vk::PipelineStageFlags::BOTTOM_OF_PIPE).is_err()
@@ -3059,9 +3173,9 @@ impl Recorder {
             )
         };
         if read.is_ok() && stamps[1] >= stamps[0] {
-            self.guest_gpu_ms_total +=
-                (stamps[1] - stamps[0]) as f64 * f64::from(self.guest_timestamp_period_ns)
-                    / 1_000_000.0;
+            self.guest_gpu_ms_total += (stamps[1] - stamps[0]) as f64
+                * f64::from(self.guest_timestamp_period_ns)
+                / 1_000_000.0;
         }
     }
 
@@ -3103,8 +3217,7 @@ impl Recorder {
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
-                    !entry.pending
-                        && (over_ceiling || entry.epoch != self.guest_texture_epoch)
+                    !entry.pending && (over_ceiling || entry.epoch != self.guest_texture_epoch)
                 })
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(at, _)| at)
@@ -3457,9 +3570,10 @@ impl Recorder {
                     && if planned_hit {
                         entry.proves(identity)
                     } else {
-                        entry.pinned.as_ref().is_none_or(|pinned| {
-                            pinned.as_slice() == plan.texels.as_slice()
-                        })
+                        entry
+                            .pinned
+                            .as_ref()
+                            .is_none_or(|pinned| pinned.as_slice() == plan.texels.as_slice())
                     }
             }) {
                 self.guest_textures[at].last_used = clock;
@@ -3517,9 +3631,7 @@ impl Recorder {
                 let Some(view) = self
                     .guest_texture_graveyard
                     .iter()
-                    .find(|entry| {
-                        entry.key == key && !entry.invalidated && entry.proves(identity)
-                    })
+                    .find(|entry| entry.key == key && !entry.invalidated && entry.proves(identity))
                     .map(|entry| entry.view)
                 else {
                     return Err(RecorderError::Refused(PlanRefusal::GuestShape));
@@ -3670,8 +3782,7 @@ impl Recorder {
                         &mut self.guest_inner_list_bytes,
                         &mut self.guest_inner_list_reused,
                     );
-                    let mut sources =
-                        [(0, <vk::ImageView as ash::vk::Handle>::from_raw(0)); 2];
+                    let mut sources = [(0, <vk::ImageView as ash::vk::Handle>::from_raw(0)); 2];
                     let mut source_count = 0usize;
                     for (needed, binding, aspect) in aspects {
                         if !needed {
@@ -4158,8 +4269,7 @@ impl Recorder {
                     // source sample and lane in the plane.
                     let entry_count: usize =
                         injection.segments.iter().map(|&(_, _, len)| len).sum();
-                    let mut bytes =
-                        self.take_guest_patch_entry_scratch(entry_count * 16);
+                    let mut bytes = self.take_guest_patch_entry_scratch(entry_count * 16);
                     for &(dst, src, len) in &injection.segments {
                         for at in 0..len {
                             let sample = (src + at) / injection.sample_bytes;
@@ -4174,10 +4284,9 @@ impl Recorder {
                         }
                     }
                     debug_assert_eq!(bytes.len(), entry_count * 16);
-                    let entries = match self.take_host_buffer(
-                        bytes.len() as u64,
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
-                    ) {
+                    let entries = match self
+                        .take_host_buffer(bytes.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER)
+                    {
                         Ok(entries) => entries,
                         Err(why) => {
                             self.return_guest_patch_entry_scratch(bytes);
@@ -4211,8 +4320,7 @@ impl Recorder {
                         &mut self.guest_inner_list_bytes,
                         &mut self.guest_inner_list_reused,
                     );
-                    let mut sources =
-                        [(0, <vk::ImageView as ash::vk::Handle>::from_raw(0)); 2];
+                    let mut sources = [(0, <vk::ImageView as ash::vk::Handle>::from_raw(0)); 2];
                     let mut source_count = 0usize;
                     for (needed, binding, aspect) in aspects {
                         if !needed {
@@ -4407,14 +4515,12 @@ impl Recorder {
                     // entry list gathering beside the
                     // bytes the host buffer takes.
                     let entry_count = byte_patch_entry_count(&group.segments);
-                    let mut bytes =
-                        self.take_guest_patch_entry_scratch(entry_count * 16);
+                    let mut bytes = self.take_guest_patch_entry_scratch(entry_count * 16);
                     spell_byte_patch_entries(&group.segments, src_row, &mut bytes);
                     debug_assert_eq!(bytes.len(), entry_count * 16);
-                    let entries = match self.take_host_buffer(
-                        bytes.len() as u64,
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
-                    ) {
+                    let entries = match self
+                        .take_host_buffer(bytes.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER)
+                    {
                         Ok(entries) => entries,
                         Err(why) => {
                             self.return_guest_patch_entry_scratch(bytes);
@@ -6136,9 +6242,7 @@ impl Recorder {
             self.guest_desc_write_reused += 1;
         }
         writes.clear();
-        if writes.capacity_bytes()
-            <= GUEST_DESCRIPTOR_WRITE_SCRATCH_CAP_BYTES
-        {
+        if writes.capacity_bytes() <= GUEST_DESCRIPTOR_WRITE_SCRATCH_CAP_BYTES {
             self.guest_desc_writes = writes;
         }
         let outcome = built.and_then(|()| {
@@ -6197,7 +6301,8 @@ impl Recorder {
         // serving whose source this pass wrote stands
         // for this pass alone and retires here, before
         // any later pass can bind it stale.
-        self.guest_serving_graveyard.extend(prune_servings(servings, &plan));
+        self.guest_serving_graveyard
+            .extend(prune_servings(servings, &plan));
         Ok(GuestPassFlight {
             plan,
             attachments,
@@ -6328,12 +6433,11 @@ impl Recorder {
                 .map(|pass| {
                     self.harvest_guest_readback(&pass.plan, &pass.attachments)
                         .and_then(|pixels| {
-                            self.harvest_depth_readback(&pass.attachments).and_then(
-                                |depth| {
+                            self.harvest_depth_readback(&pass.attachments)
+                                .and_then(|depth| {
                                     self.harvest_diag_grid(&pass.plan, &pass.attachments)
                                         .map(|grid| (pixels, depth, grid))
-                                },
-                            )
+                                })
                         })
                 })
                 .collect::<Result<Vec<_>, _>>(),
@@ -6476,9 +6580,8 @@ impl Recorder {
             return Ok(Vec::new());
         };
         let (stored_width, stored_height) = plan.stored_extent();
-        let bytes = (u64::from(stored_width)
-            * u64::from(stored_height)
-            * plan.colour_kind.bytes()) as usize;
+        let bytes = (u64::from(stored_width) * u64::from(stored_height) * plan.colour_kind.bytes())
+            as usize;
         let grid = unsafe {
             let mapped = self.device.map_memory(
                 diag_grid.memory,
@@ -8867,14 +8970,8 @@ impl Recorder {
                             IndexWidth::U32 => vk::IndexType::UINT32,
                         },
                     );
-                    self.device.cmd_draw_indexed(
-                        self.render,
-                        draw.index_count,
-                        1,
-                        0,
-                        0,
-                        0,
-                    );
+                    self.device
+                        .cmd_draw_indexed(self.render, draw.index_count, 1, 0, 0, 0);
                 }
                 self.scene.note_draw()?;
             }

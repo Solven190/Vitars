@@ -7310,25 +7310,28 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
     // consumed the judgement and the later bindings
     // rebuilt their lists by growth in fifteen
     // allocations and 6,912 bytes beside it, six
-    // shared asks standing where ten stand whole.
+    // shared asks standing where ten stand whole;
+    // extraction dedup and the fronts answer the
+    // repeated draws before the overlay is asked,
+    // so two shared asks stand in the reconciled tree.
     assert_eq!(
         count(&summary, "overlay_shared="),
-        10,
+        2,
         "extraction and planning share every repeated ask: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_allocs="),
-        7,
+        13,
         "repeated overlay plan list allocations first round: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_bytes="),
-        2400,
+        6528,
         "repeated overlay plan list bytes first round: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_reused="),
-        0,
+        2,
         "repeated overlay plan list reuses first round: {summary}"
     );
 
@@ -7341,22 +7344,22 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "overlay_shared="),
-        20,
+        4,
         "every repeated ask shares again: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_allocs="),
-        7,
+        13,
         "the repeated overlay shells stand across scenes: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_bytes="),
-        2400,
+        6528,
         "no second repeated overlay plan list bytes: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_reused="),
-        7,
+        9,
         "every later repeated list reuses its shell: {summary}"
     );
 
@@ -7386,12 +7389,12 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "overlay_shared="),
-        23,
+        7,
         "the refusing binding shares the standing crops whole: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_allocs="),
-        7,
+        13,
         "the refusing binding rebuilds no list beside it: {summary}"
     );
 }

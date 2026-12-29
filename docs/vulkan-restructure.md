@@ -5838,3 +5838,15 @@ No new file, none deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2
 blocked.
+
+Window blocks and lists stand in pooled shells across
+passes: judging a memory window, its fill copies and
+captured bytes reuse returned shells under caps instead
+of allocating a fresh list a draw, priced in the summary
+as window_list_allocs, bytes and reused. Reconciled onto
+the ledger stack; the named lavapipe tests pass in the
+reconciled tree and the full vitars-gpu suite and Clippy
+are verified at the integrated head. Organisation: no
+new file, no file deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic untouched.
+Swap gate: 0 pass, 8 partial, 2 blocked.

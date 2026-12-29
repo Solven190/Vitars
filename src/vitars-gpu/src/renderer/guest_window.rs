@@ -45,6 +45,7 @@ use vitars_shader::module::{
     mem_window_storage,
 };
 
+use super::retained::PlanListPricing;
 use crate::vulkan::refusal::IneligibleReason;
 
 /// The device limits one window block judges against: the
@@ -72,6 +73,24 @@ pub struct WindowBlock {
     pub data: Vec<(u64, u64)>,
 }
 
+/// Empty window shells lent to the judgement whole:
+/// the packed block bytes and their placements a
+/// finished pass returned, and the addresses and
+/// placed spans a per-draw set gathers beside them,
+/// held for a later window of the same shape instead
+/// of every draw allocating and zeroing its block
+/// afresh. A refused spelling leaves its shells here
+/// for the next attempt, their capacities standing
+/// whole; a judged block takes the bytes and
+/// placements whole and leaves the rest beside them.
+#[derive(Clone, Debug, Default)]
+pub struct WindowShells {
+    pub bytes: Vec<u8>,
+    pub data: Vec<(u64, u64)>,
+    pub addrs: Vec<u32>,
+    pub placed: Vec<(u64, u64, u32)>,
+}
+
 /// Why a stage's windows do not bind, in the refusal
 /// contract's family with the values that decided it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +115,37 @@ pub fn judge_windows(
     captured: &[(u32, Arc<[u8]>)],
     extents: Option<&[u32]>,
     limits: WindowLimits,
+) -> Result<Option<WindowBlock>, Refusal> {
+    judge_windows_into(
+        stage,
+        spec,
+        captured,
+        extents,
+        limits,
+        &mut WindowShells::default(),
+        &mut PlanListPricing::default(),
+    )
+}
+
+/// Judge and pack as [`judge_windows`] spells, into
+/// the caller's standing shells whole: the block
+/// bytes reserve their exact length once where the
+/// standing capacity falls short and fill zero whole
+/// beside it, so no stale byte stands in a header
+/// lane or a padding span, the placements reserve
+/// the captured count exact once, and a per-draw
+/// set's addresses and placed spans gather in their
+/// shells beside them, every allocation and standing
+/// shell priced as it stands. A refusal leaves the
+/// shells with the caller whole.
+pub(crate) fn judge_windows_into(
+    stage: u32,
+    spec: &[MemWindow],
+    captured: &[(u32, Arc<[u8]>)],
+    extents: Option<&[u32]>,
+    limits: WindowLimits,
+    shells: &mut WindowShells,
+    pricing: &mut PlanListPricing,
 ) -> Result<Option<WindowBlock>, Refusal> {
     if spec.is_empty() {
         return Ok(None);
@@ -150,21 +200,47 @@ pub fn judge_windows(
         // merges, each placed after the headers at a vec4
         // boundary, so a window's bytes sit at its own
         // offset inside its span.
-        let addrs: Vec<u32> = captured.iter().map(|(addr, _)| *addr).collect();
+        let mut addrs = std::mem::take(&mut shells.addrs);
+        addrs.clear();
+        let stood = addrs.capacity();
+        pricing.reserve(&mut addrs, captured.len());
+        pricing.stood(&addrs, stood);
+        addrs.extend(captured.iter().map(|(addr, _)| *addr));
         let (spans, span_of) = vitars_platform::gpu::per_draw_window_spans(&addrs, extents);
+        shells.addrs = addrs;
         let mut word = captured.len() as u64 * 4;
-        let mut placed: Vec<(u64, u64, u32)> = Vec::with_capacity(spans.len());
+        let mut placed = std::mem::take(&mut shells.placed);
+        placed.clear();
+        let stood = placed.capacity();
+        pricing.reserve(&mut placed, spans.len());
+        pricing.stood(&placed, stood);
         for &(start, end) in &spans {
-            let first = u32::try_from(word).map_err(|_| past_range(word * 4))?;
+            let first = match u32::try_from(word) {
+                Ok(first) => first,
+                Err(_) => {
+                    shells.placed = placed;
+                    return Err(past_range(word * 4));
+                }
+            };
             placed.push((start, end, first));
             word += (end - start).div_ceil(16) * 4;
         }
         let len = word * 4;
         if len > max_bytes {
+            shells.placed = placed;
             return Err(past_range(len));
         }
-        let mut bytes = vec![0u8; len as usize];
-        let mut placed_data = Vec::with_capacity(captured.len());
+        let mut bytes = std::mem::take(&mut shells.bytes);
+        let stood = bytes.capacity();
+        pricing.reserve(&mut bytes, len as usize);
+        pricing.stood(&bytes, stood);
+        bytes.resize(len as usize, 0);
+        bytes.fill(0);
+        let mut placed_data = std::mem::take(&mut shells.data);
+        placed_data.clear();
+        let stood = placed_data.capacity();
+        pricing.reserve(&mut placed_data, captured.len());
+        pricing.stood(&placed_data, stood);
         for (at, ((base, data), &extent)) in captured.iter().zip(extents).enumerate() {
             let span = placed[span_of[at]];
             let first = span.2 + ((u64::from(*base) - span.0) / 4) as u32;
@@ -178,6 +254,7 @@ pub fn judge_windows(
             bytes[into..into + take].copy_from_slice(&data[..take]);
             placed_data.push((u64::from(first) * 4, u64::from(words) * 4));
         }
+        shells.placed = placed;
         return Ok(Some(WindowBlock {
             bytes,
             storage,
@@ -188,11 +265,20 @@ pub fn judge_windows(
     if len > max_bytes {
         return Err(past_range(len));
     }
-    let mut bytes = vec![0u8; len as usize];
+    let mut bytes = std::mem::take(&mut shells.bytes);
+    let stood = bytes.capacity();
+    pricing.reserve(&mut bytes, len as usize);
+    pricing.stood(&bytes, stood);
+    bytes.resize(len as usize, 0);
+    bytes.fill(0);
     for (at, (base, _)) in captured.iter().enumerate() {
         bytes[at * 16..at * 16 + 4].copy_from_slice(&base.to_le_bytes());
     }
-    let mut placed_data = Vec::with_capacity(captured.len());
+    let mut placed_data = std::mem::take(&mut shells.data);
+    placed_data.clear();
+    let stood = placed_data.capacity();
+    pricing.reserve(&mut placed_data, captured.len());
+    pricing.stood(&placed_data, stood);
     for ((_, data), place) in captured.iter().zip(mem_window_placements(spec)) {
         let into = place.first_word as usize * 4;
         let take = data.len().min(bytes.len().saturating_sub(into));
@@ -257,8 +343,31 @@ pub fn judge_window_fill(
     len: u64,
     surfaces: &[FillSurface],
 ) -> Result<Vec<FillCopy>, Refusal> {
+    let mut copies = Vec::new();
+    judge_window_fill_into(
+        addr,
+        len,
+        surfaces,
+        &mut copies,
+        &mut PlanListPricing::default(),
+    )?;
+    Ok(copies)
+}
+
+/// Judge the fill as [`judge_window_fill`] spells,
+/// into the caller's standing copy shell whole,
+/// priced as it stands; a refusal leaves the shell
+/// empty beside the caller.
+pub(crate) fn judge_window_fill_into(
+    addr: u32,
+    len: u64,
+    surfaces: &[FillSurface],
+    copies: &mut Vec<FillCopy>,
+    pricing: &mut PlanListPricing,
+) -> Result<(), Refusal> {
     let (lo, hi) = (u64::from(addr), u64::from(addr).saturating_add(len));
-    let mut copies: Vec<FillCopy> = Vec::new();
+    copies.clear();
+    let stood = copies.capacity();
     for (at, surface) in surfaces.iter().enumerate() {
         let pitch_px = surface.stride_px.max(surface.width);
         let guest_bpp = u64::from(surface.guest_bpp.max(1));
@@ -334,11 +443,12 @@ pub fn judge_window_fill(
                 {
                     held.rows += 1;
                 }
-                _ => copies.push(copy),
+                _ => pricing.push(copies, copy),
             }
         }
     }
-    Ok(copies)
+    pricing.stood(copies, stood);
+    Ok(())
 }
 
 /// Whether a captured window's guest range meets

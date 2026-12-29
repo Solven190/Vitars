@@ -163,8 +163,7 @@ pub enum RecorderError {
 impl From<vk::Result> for RecorderError {
     fn from(result: vk::Result) -> Self {
         match result {
-            vk::Result::ERROR_SURFACE_LOST_KHR
-            | vk::Result::ERROR_NATIVE_WINDOW_IN_USE_KHR => {
+            vk::Result::ERROR_SURFACE_LOST_KHR | vk::Result::ERROR_NATIVE_WINDOW_IN_USE_KHR => {
                 RecorderError::SurfaceLost
             }
             _ => RecorderError::Vulkan(result),
@@ -711,8 +710,7 @@ pub struct Recorder {
     /// the idle or the unsubmitted abort proved
     /// nothing submitted names its contents.
     guest_object_buffer_shells: Vec<Vec<HostBuffer>>,
-    guest_object_texture_shells:
-        Vec<Vec<guest_record::GuestTextureObjects>>,
+    guest_object_texture_shells: Vec<Vec<guest_record::GuestTextureObjects>>,
     guest_objects_shells: Vec<Vec<guest_record::GuestObjects>>,
     guest_object_allocs: u64,
     guest_object_bytes: u64,
@@ -846,6 +844,40 @@ pub struct Recorder {
     guest_scene_list_allocs: u64,
     guest_scene_list_bytes: u64,
     guest_scene_list_reused: u64,
+    /// Window block and list shells finished passes
+    /// and planning returned whole, held for a later
+    /// window of the same shape: a stage's packed
+    /// block bytes and their placements, a draw's
+    /// retained-surface fill list, the captured fill
+    /// lists and addresses planning gathers beside
+    /// them and the placed spans a per-draw set
+    /// spells, with the lists' allocation events,
+    /// allocated capacity bytes and takes a standing
+    /// capacity answered with no allocation beside
+    /// it. A plan shell returns only where the finish
+    /// fence, the idle, the unsubmitted abort or a
+    /// build failure proved nothing submitted names
+    /// its contents, as the draw plan shells beside
+    /// them spell; a planning shell returns where
+    /// planning spent it whole, beside a refusal it
+    /// named beside them. The surface, key and copy
+    /// scratches beside them stand cleared between
+    /// windows whole.
+    guest_window_byte_shells: Vec<Vec<u8>>,
+    guest_window_data_shells: Vec<Vec<(u64, u64)>>,
+    guest_window_fill_shells: Vec<Vec<guest_pass::GuestWindowFill>>,
+    guest_window_outer_shells:
+        Vec<Vec<Vec<(super::retained::ColourKey, super::guest_window::FillCopy)>>>,
+    guest_window_captured_shells:
+        Vec<Vec<(super::retained::ColourKey, super::guest_window::FillCopy)>>,
+    guest_window_addr_shells: Vec<Vec<u32>>,
+    guest_window_placed_shells: Vec<Vec<(u64, u64, u32)>>,
+    guest_window_surfaces: Vec<super::guest_window::FillSurface>,
+    guest_window_surface_keys: Vec<super::retained::ColourKey>,
+    guest_window_copies: Vec<super::guest_window::FillCopy>,
+    guest_window_list_allocs: u64,
+    guest_window_list_bytes: u64,
+    guest_window_list_reused: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1461,6 +1493,19 @@ impl Recorder {
             guest_scene_list_allocs: 0,
             guest_scene_list_bytes: 0,
             guest_scene_list_reused: 0,
+            guest_window_byte_shells: Vec::new(),
+            guest_window_data_shells: Vec::new(),
+            guest_window_fill_shells: Vec::new(),
+            guest_window_outer_shells: Vec::new(),
+            guest_window_captured_shells: Vec::new(),
+            guest_window_addr_shells: Vec::new(),
+            guest_window_placed_shells: Vec::new(),
+            guest_window_surfaces: Vec::new(),
+            guest_window_surface_keys: Vec::new(),
+            guest_window_copies: Vec::new(),
+            guest_window_list_allocs: 0,
+            guest_window_list_bytes: 0,
+            guest_window_list_reused: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,
@@ -2510,7 +2555,8 @@ impl Drop for Recorder {
                 entry.destroy_owned(&self.device);
             }
             if self.guest_timestamp_pool != vk::QueryPool::null() {
-                self.device.destroy_query_pool(self.guest_timestamp_pool, None);
+                self.device
+                    .destroy_query_pool(self.guest_timestamp_pool, None);
             }
             for (_, sampler, _) in self.guest_samplers.drain(..) {
                 self.device.destroy_sampler(sampler, None);

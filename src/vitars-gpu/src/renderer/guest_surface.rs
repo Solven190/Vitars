@@ -17,9 +17,14 @@
 
 use ash::vk;
 
-use super::super::guest_window::{
-    FillCopy, FillSurface, Refusal as WindowRefusal, judge_window_fill,
+use super::super::facts::{
+    EarlierColourSurface, EarlierDepthPlane, ResourceState, RetainedDepthSurface,
 };
+use super::super::guest_window::{
+    FillCopy, FillSurface, Refusal as WindowRefusal, judge_window_fill_into,
+};
+use super::super::msaa::grid_scale;
+use super::super::retained::PlanListPricing;
 use super::super::retained::{
     ByteWriter, ColourKey, ColourStart, DepthKey, HeldColour, HeldDepth, PlaneWriter, colour_start,
     depth_store_retires, invalidate_colour, invalidate_depth,
@@ -28,10 +33,6 @@ use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
 use super::guest_pass::GuestScenePlan;
 use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline, PatchPipeline};
-use super::super::facts::{
-    EarlierColourSurface, EarlierDepthPlane, ResourceState, RetainedDepthSurface,
-};
-use super::super::msaa::grid_scale;
 use super::{HostBuffer, Recorder, RecorderError, colour_format};
 
 /// The retained store as fact extraction reads it at
@@ -315,20 +316,26 @@ impl Recorder {
 
     /// The copies filling one memory window from the
     /// retained colour surfaces standing in the store, in
-    /// record order, each naming its surface by identity.
+    /// record order, each naming its surface by identity,
+    /// gathered into the caller's standing shell whole.
     /// A window meeting no surface fills nothing; one
     /// splitting a texel refuses by name in the window
     /// judgement. The scene's own surfaces are judged in
     /// `guest` first, under the refusal family; this
     /// answers for earlier surfaces only where the caller
-    /// has ruled its own out.
+    /// has ruled its own out. The standing surfaces,
+    /// their keys and the judged copies gather in the
+    /// recorder's scratches beside the shell, cleared
+    /// whole between windows, priced as they stand.
     pub(crate) fn guest_window_fills(
-        &self,
+        &mut self,
         addr: u32,
         bytes: u64,
-    ) -> Result<Vec<(ColourKey, FillCopy)>, WindowRefusal> {
+        out: &mut Vec<(ColourKey, FillCopy)>,
+    ) -> Result<(), WindowRefusal> {
+        debug_assert!(out.is_empty());
         if self.guest_surfaces.colour.is_empty() || bytes == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         // A raw surface's guest bytes are its image
         // words whole, so a window fills from it as from
@@ -349,35 +356,49 @@ impl Recorder {
                 ),
             });
         }
-        let standing: Vec<(usize, FillSurface)> = self
+        let mut pricing = PlanListPricing::default();
+        let mut surfaces = std::mem::take(&mut self.guest_window_surfaces);
+        let mut keys = std::mem::take(&mut self.guest_window_surface_keys);
+        surfaces.clear();
+        keys.clear();
+        let stood = surfaces.capacity();
+        let keys_stood = keys.capacity();
+        for surface in self
             .guest_surfaces
             .colour
             .iter()
-            .enumerate()
-            .filter(|(_, surface)| surface.key.format == 0 || surface.key.kind().is_raw64())
-            .map(|(index, surface)| {
-                (
-                    index,
-                    FillSurface {
-                        addr: surface.key.addr,
-                        width: surface.key.width,
-                        height: surface.key.height,
-                        stride_px: surface.key.stride_px,
-                        guest_bpp: if surface.key.kind().is_raw64() { 8 } else { 4 },
-                    },
-                )
-            })
-            .collect();
-        let surfaces: Vec<FillSurface> = standing.iter().map(|&(_, surface)| surface).collect();
-        Ok(judge_window_fill(addr, bytes, &surfaces)?
-            .into_iter()
-            .map(|copy| {
-                (
-                    self.guest_surfaces.colour[standing[copy.surface].0].key,
-                    copy,
-                )
-            })
-            .collect())
+            .filter(|surface| surface.key.format == 0 || surface.key.kind().is_raw64())
+        {
+            pricing.push(
+                &mut surfaces,
+                FillSurface {
+                    addr: surface.key.addr,
+                    width: surface.key.width,
+                    height: surface.key.height,
+                    stride_px: surface.key.stride_px,
+                    guest_bpp: if surface.key.kind().is_raw64() { 8 } else { 4 },
+                },
+            );
+            pricing.push(&mut keys, surface.key);
+        }
+        pricing.stood(&surfaces, stood);
+        pricing.stood(&keys, keys_stood);
+        let mut copies = std::mem::take(&mut self.guest_window_copies);
+        let judged = judge_window_fill_into(addr, bytes, &surfaces, &mut copies, &mut pricing);
+        if judged.is_ok() {
+            let stood = out.capacity();
+            pricing.reserve(out, copies.len());
+            pricing.stood(out, stood);
+            out.extend(copies.iter().map(|copy| (keys[copy.surface], *copy)));
+        }
+        copies.clear();
+        self.guest_window_copies = copies;
+        surfaces.clear();
+        keys.clear();
+        self.guest_window_surfaces = surfaces;
+        self.guest_window_surface_keys = keys;
+        self.note_window_list_pricing(pricing);
+        judged
     }
 
     /// Whether a guest range meets a retained depth or
@@ -748,21 +769,24 @@ impl Recorder {
                 )
             })
             .collect();
-        earlier_colour.extend(self.guest_surfaces.chain_superseded.iter().map(
-            |&(addr, bytes)| EarlierColourSurface {
-                addr,
-                // One byte a texel at the alpha spelling:
-                // the priced range stands exact whole.
-                width: u32::try_from(bytes).unwrap_or(u32::MAX),
-                height: 1,
-                stride_px: u32::try_from(bytes).unwrap_or(u32::MAX),
-                format: 0x8080_0000,
-                gamma: false,
-                standing: false,
-                chain_written: true,
-                claims: true,
-            },
-        ));
+        earlier_colour.extend(
+            self.guest_surfaces
+                .chain_superseded
+                .iter()
+                .map(|&(addr, bytes)| EarlierColourSurface {
+                    addr,
+                    // One byte a texel at the alpha spelling:
+                    // the priced range stands exact whole.
+                    width: u32::try_from(bytes).unwrap_or(u32::MAX),
+                    height: 1,
+                    stride_px: u32::try_from(bytes).unwrap_or(u32::MAX),
+                    format: 0x8080_0000,
+                    gamma: false,
+                    standing: false,
+                    chain_written: true,
+                    claims: true,
+                }),
+        );
         let chain_colour = if chain == 0 {
             Vec::new()
         } else {
@@ -1456,8 +1480,7 @@ impl Recorder {
                     plan.width,
                     plan.height,
                     1,
-                    vk::ImageUsageFlags::COLOR_ATTACHMENT
-                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
                     vk::ImageAspectFlags::COLOR,
                     matches!(
                         plan.colour_kind,
@@ -1494,9 +1517,7 @@ impl Recorder {
             let diag_grid = if plan.diag_grid && plan.raw {
                 let (stored_width, stored_height) = plan.stored_extent();
                 Some(self.take_host_buffer(
-                    u64::from(stored_width)
-                        * u64::from(stored_height)
-                        * plan.colour_kind.bytes(),
+                    u64::from(stored_width) * u64::from(stored_height) * plan.colour_kind.bytes(),
                     vk::BufferUsageFlags::TRANSFER_DST,
                 )?)
             } else {
@@ -1649,9 +1670,9 @@ impl Recorder {
                     .depth
                     .and_then(|depth| depth.store.or(depth.load))
                     .map_or(plan.plane_ranges[0].0, |key| key.addr),
-                stencil_addr: plan.depth.map_or(plan.plane_ranges[1].0, |depth| {
-                    depth.stencil_addr
-                }),
+                stencil_addr: plan
+                    .depth
+                    .map_or(plan.plane_ranges[1].0, |depth| depth.stencil_addr),
                 colour_addr: plan.colour_key.addr,
                 width: plan.width,
                 height: plan.height,
@@ -1769,14 +1790,15 @@ impl Recorder {
             self.guest_surfaces.colour.push(surface);
         }
         if let Some(depth) = plan.depth {
-            if let Some(load) = depth.load.filter(|_| {
-                depth.load_served && (depth.load != depth.store || depth.sample_store)
-            }) && let Some(surface) = self
-                .guest_surfaces
-                .depth
-                .iter_mut()
-                .rev()
-                .find(|surface| surface.key == load && !surface.sample_only)
+            if let Some(load) = depth
+                .load
+                .filter(|_| depth.load_served && (depth.load != depth.store || depth.sample_store))
+                && let Some(surface) = self
+                    .guest_surfaces
+                    .depth
+                    .iter_mut()
+                    .rev()
+                    .find(|surface| surface.key == load && !surface.sample_only)
             {
                 // A load source apart from the store
                 // rests depth read-only whole behind
@@ -1886,10 +1908,7 @@ impl Recorder {
         {
             self.invalidate_resident_textures(store.addr, store.depth_guest_bytes());
             if depth.stencil_addr != 0 {
-                self.invalidate_resident_textures(
-                    depth.stencil_addr,
-                    store.stencil_guest_bytes(),
-                );
+                self.invalidate_resident_textures(depth.stencil_addr, store.stencil_guest_bytes());
             }
         }
         self.sweep_guest_surfaces(plan);

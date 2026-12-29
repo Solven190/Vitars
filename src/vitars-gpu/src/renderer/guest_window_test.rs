@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use super::*;
 use super::tests::{at_addr, eligible};
+use super::*;
 use crate::vulkan::oracle_fixtures::{
     draw, knob_read_lock, mem_fragment_program, mem_vertex_program, open_device, scene,
 };
@@ -28,7 +28,6 @@ fn proven_outcome(device: &Device, shape: &RenderScene, clear: [f32; 4]) -> GxmS
         .draw_scene(device, shape, clear)
         .expect("window proven outcome")
 }
-
 
 /// The window bytes both oracle programs load: one green
 /// vec4 at the window base, zeroes past it, so the drawn
@@ -364,5 +363,110 @@ fn bench_guest_window_fill_against_proven() {
         proven_elapsed,
         proven_elapsed / rounds,
         guest.summary()
+    );
+}
+
+/// Window blocks and lists stand in pooled shells
+/// whole: a draw declaring memory windows in both
+/// stages over a retained surface plans its packed
+/// blocks, their placements, its retained-surface
+/// fills and the captured fills planning gathers in
+/// shells a finished pass returned, so the same shape
+/// again reserves nothing beside the shells it
+/// reuses, as the reference shape copies its uniforms
+/// through standing ring buffers instead of gathering
+/// a heap block a draw afresh. A changed writer over
+/// the reused shells spells no stale fill whole,
+/// pixels stand exact against the proven chain either
+/// way, and a texel-splitting window refuses by the
+/// same name beside them with no new allocation.
+#[test]
+fn window_blocks_and_lists_stand_in_pooled_shells_across_passes() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // Texel bytes [0, 0, 128, 63] are f32 1.0 and
+    // [0, 0, 0, 63] are f32 0.5 little-endian, so the
+    // filled window paints white, then grey.
+    let rounds = [
+        [0.0, 0.0, 128.0 / 255.0, 63.0 / 255.0],
+        [0.0, 0.0, 0.0, 63.0 / 255.0],
+    ];
+    let mut both = zero_vertex_window(0x1000);
+    {
+        let gxp = both.gxp.as_mut().expect("gxp");
+        gxp.fprog = mem_fragment_program().into();
+        gxp.frag_mem_windows = vec![(0x1000, vec![0u8; 64].into())];
+    }
+    let reader = at_addr(
+        scene((0..16).map(|_| plain(both.clone())).collect()),
+        0x3000,
+    );
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    for (round, colour) in rounds.into_iter().enumerate() {
+        let writer = scene(vec![draw(colour)]);
+        let proven = proven_chain(&device, &[writer.clone(), reader.clone()], clear);
+        guest
+            .execute_scene(&writer, clear)
+            .unwrap_or_else(|why| panic!("window shell writer {round}: {why:?}"));
+        let recorded = guest
+            .execute_scene(&reader, clear)
+            .unwrap_or_else(|why| panic!("window shell reader {round}: {why:?}"));
+        assert_eq!(recorded, proven[1], "window shell pixels round {round}");
+        assert_eq!(guest.frames_held(), 0, "window shell slot round {round}");
+    }
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let summary = guest.summary();
+    // One round's shells whole, the second reusing
+    // every one: a fill list a draw, a packed block
+    // and its placements a stage a draw, and the one
+    // captured outer and inner list and the surface,
+    // key and copy scratches planning returns beside
+    // each stage whole.
+    assert_eq!(
+        count(&summary, "window_list_allocs="),
+        16 + 32 + 32 + 5,
+        "window lists reserve once a pass shape: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "window_list_bytes="),
+        (16 * 4 * std::mem::size_of::<GuestWindowFill>()
+            + 32 * 80
+            + 32 * std::mem::size_of::<(u64, u64)>()
+            + std::mem::size_of::<Vec<(ColourKey, super::super::guest_window::FillCopy)>>()
+            + std::mem::size_of::<(ColourKey, super::super::guest_window::FillCopy)>()
+            + 4 * std::mem::size_of::<super::super::guest_window::FillSurface>()
+            + 4 * std::mem::size_of::<ColourKey>()
+            + 4 * std::mem::size_of::<super::super::guest_window::FillCopy>()) as u64,
+        "window list capacity bytes exact: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "window_list_reused="),
+        458,
+        "the second pass reuses every window shell: {summary}"
+    );
+
+    // A texel-splitting window over the retained
+    // surface refuses by the same name over the
+    // standing shells, reserving nothing beside them.
+    let splitting = at_addr(scene(vec![zero_fragment_window(0x1002)]), 0x4000);
+    match guest.execute_scene(&splitting, clear) {
+        Err(GuestError::Refused { reason, .. }) => {
+            assert_eq!(reason, IneligibleReason::MemoryWindow, "splitting family")
+        }
+        other => panic!("splitting verdict: {other:?}"),
+    }
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "window_list_allocs="),
+        16 + 32 + 32 + 5,
+        "the refusal reserves no window list beside the shells: {summary}"
     );
 }

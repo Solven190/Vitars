@@ -213,7 +213,7 @@ use super::facts::{
 use super::frame_ring::{FRAMES_IN_FLIGHT, FrameRing};
 pub use super::guest_depth::GuestDepthWriteback;
 use super::guest_depth::judge_chain_depth;
-use super::guest_window::{judge_windows, window_meets};
+use super::guest_window::{judge_windows_into, window_meets};
 use super::input::{InputGate, OPT_OUT_KNOB, enabled as input_enabled};
 use super::msaa::{
     DepthWriteback, SceneSampleFacts, Setting, TargetGrid, guest_spelling, judge_framebuffer,
@@ -1972,8 +1972,7 @@ impl GuestRecorder {
             desc_write_bytes,
             desc_write_reused,
         ) = self.recorder.guest_descriptor_summary();
-        let (object_allocs, object_bytes, object_reused) =
-            self.recorder.guest_object_summary();
+        let (object_allocs, object_bytes, object_reused) = self.recorder.guest_object_summary();
         let (pass_list_allocs, pass_list_bytes, pass_list_reused) =
             self.recorder.guest_pass_list_summary();
         let (patch_entry_allocs, patch_entry_bytes, patch_entry_reused) =
@@ -1989,6 +1988,8 @@ impl GuestRecorder {
         let (texel_allocs, texel_bytes, texel_reused) = self.recorder.guest_texel_summary();
         let (scene_list_allocs, scene_list_bytes, scene_list_reused) =
             self.recorder.guest_scene_list_summary();
+        let (window_list_allocs, window_list_bytes, window_list_reused) =
+            self.recorder.guest_window_list_summary();
         format!(
             "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
              refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} \
@@ -2011,6 +2012,7 @@ impl GuestRecorder {
              scene_list_allocs={} scene_list_bytes={} scene_list_reused={} \
              extraction_list_allocs={} extraction_list_bytes={} \
              extraction_list_reused={} \
+             window_list_allocs={} window_list_bytes={} window_list_reused={} \
              guest_attr_allocs={} guest_attr_bytes={} guest_attr_shared={} \
              overlay_allocs={} overlay_bytes={} overlay_shared={} overlay_reused={} \
              mixed_list_allocs={} mixed_list_bytes={} mixed_list_reused={} \
@@ -2105,6 +2107,9 @@ impl GuestRecorder {
             self.extraction_list_allocs,
             self.extraction_list_bytes,
             self.extraction_list_reused,
+            window_list_allocs,
+            window_list_bytes,
+            window_list_reused,
             self.guest_attr_allocs,
             self.guest_attr_bytes,
             self.guest_attr_shared,
@@ -3034,8 +3039,7 @@ impl GuestRecorder {
                 self.finish_wait_total += wait;
                 self.scenes_recorded += pending.depth_named.len() as u64;
                 self.draws_recorded += pending.draws;
-                let mut grid_bytes: Vec<Vec<u8>> =
-                    vec![Vec::new(); pending.targets.len()];
+                let mut grid_bytes: Vec<Vec<u8>> = vec![Vec::new(); pending.targets.len()];
                 for ((named, at), (pixels, depth, grid)) in pending
                     .depth_named
                     .iter()
@@ -3153,8 +3157,9 @@ impl GuestRecorder {
         // probes it, so a planned hit stands protected
         // while this scene records, as a chain's does.
         self.recorder.open_guest_texture_epoch();
-        let plan = match self.plan_scene(scene, clear, in_chain, false, false, true, None, false, 1, None)
-        {
+        let plan = match self.plan_scene(
+            scene, clear, in_chain, false, false, true, None, false, 1, None,
+        ) {
             Ok(plan) => plan,
             Err(why) => {
                 // Placements a refused plan made rewind with
@@ -3529,9 +3534,7 @@ impl GuestRecorder {
         // gathered each list afresh a pass and dropped
         // it spent, however many passes spelled the
         // same draws.
-        let mut judgements = self
-            .recorder
-            .take_judgement_list_shell(rasterising.len());
+        let mut judgements = self.recorder.take_judgement_list_shell(rasterising.len());
         let mut extracted_linked = std::mem::take(&mut extracted.linked);
         judgements.extend(
             extracted_linked
@@ -5527,27 +5530,30 @@ impl GuestRecorder {
                         shell
                     });
                     let byte_groups =
-                        self.bound_overlays[at].byte_groups.as_ref().map(|standing| {
-                            let mut shell = self.recorder.take_plan_group_shell();
-                            let stood = shell.capacity();
-                            pricing.reserve(&mut shell, standing.len());
-                            for group in standing {
-                                let mut segments = self.recorder.take_plan_segment_shell();
-                                let segments_stood = segments.capacity();
-                                pricing.reserve(&mut segments, group.segments.len());
-                                segments.extend_from_slice(&group.segments);
-                                pricing.stood(&segments, segments_stood);
-                                pricing.push(
-                                    &mut shell,
-                                    GuestSeedBytes {
-                                        key: group.key,
-                                        segments,
-                                    },
-                                );
-                            }
-                            pricing.stood(&shell, stood);
-                            shell
-                        });
+                        self.bound_overlays[at]
+                            .byte_groups
+                            .as_ref()
+                            .map(|standing| {
+                                let mut shell = self.recorder.take_plan_group_shell();
+                                let stood = shell.capacity();
+                                pricing.reserve(&mut shell, standing.len());
+                                for group in standing {
+                                    let mut segments = self.recorder.take_plan_segment_shell();
+                                    let segments_stood = segments.capacity();
+                                    pricing.reserve(&mut segments, group.segments.len());
+                                    segments.extend_from_slice(&group.segments);
+                                    pricing.stood(&segments, segments_stood);
+                                    pricing.push(
+                                        &mut shell,
+                                        GuestSeedBytes {
+                                            key: group.key,
+                                            segments,
+                                        },
+                                    );
+                                }
+                                pricing.stood(&shell, stood);
+                                shell
+                            });
                     (crops, byte_groups)
                 } else {
                     let standing = self.bound_overlays.swap_remove(at);
@@ -5731,10 +5737,7 @@ impl GuestRecorder {
                 "texture samples a retained depth plane over an overlay no crop spells",
             ));
         }
-        if self_rect.is_none()
-            && own_overlap
-            && !(self_mip_refusal && !meeting.is_empty())
-        {
+        if self_rect.is_none() && own_overlap && !(self_mip_refusal && !meeting.is_empty()) {
             // No window spells the own target: an earlier
             // surface's answer stands only for the exact
             // window, mip-chained included, and the grace
@@ -5768,8 +5771,8 @@ impl GuestRecorder {
             && crops.as_ref().is_some_and(|crops| {
                 crops_cover(raw_width, tex.height, crops, &mut row_cover_pricing)
             });
-        let groups_reached = !crops_covered
-            && (crops.is_none() || (injections.is_empty() && !grace));
+        let groups_reached =
+            !crops_covered && (crops.is_none() || (injections.is_empty() && !grace));
         let groups_covered = groups_reached
             && byte_groups.as_ref().is_some_and(|groups| {
                 byte_segments_cover(
@@ -6485,8 +6488,7 @@ impl GuestRecorder {
                 }
                 None => {
                     self.dummy_binds += 1;
-                    let mut plan =
-                        Self::dummy_texture_plan(sampler.cube && sampler.coords >= 3);
+                    let mut plan = Self::dummy_texture_plan(sampler.cube && sampler.coords >= 3);
                     plan.unit = sampler.unit;
                     plan.dummy = true;
                     plans.push(plan);
@@ -6964,8 +6966,23 @@ impl GuestRecorder {
         // the SA bank it binds with, and each fill lands
         // at its window's packed placement, clipped to
         // the bytes packing landed.
+        // The blocks and lists below stand in pooled
+        // shells whole, as the reference shape copies
+        // its uniforms through standing ring buffers
+        // instead of gathering a heap block a draw
+        // afresh: a finished pass returns a plan's
+        // blocks, placements and fills at its reclaim,
+        // and planning returns the captured lists and
+        // addresses it spent beside a refusal it named.
         let mut windows: [Option<super::guest_window::WindowBlock>; 2] = [None, None];
-        let mut window_fills: Vec<GuestWindowFill> = Vec::new();
+        let mut window_fills = if linked.vertex_bindings.mem_windows.is_empty()
+            && linked.fragment_bindings.mem_windows.is_empty()
+        {
+            Vec::new()
+        } else {
+            self.recorder.take_window_fill_shell()
+        };
+        let mut fill_pricing = PlanListPricing::default();
         for (stage, spec, captured) in [
             (0u32, &linked.vertex_bindings.mem_windows, &gxp.mem_windows),
             (
@@ -6978,15 +6995,16 @@ impl GuestRecorder {
                 continue;
             }
             let set_aligned = captured.iter().all(|window| window.0 % 4 == 0);
-            let mut fills = Vec::with_capacity(captured.len());
-            for window in captured {
+            let mut fills = self.recorder.take_window_outer_shell(captured.len());
+            let mut refusal: Option<GuestError> = None;
+            'gather: for window in captured {
                 let own = window_meets(window, ranges.colour.0, ranges.colour.1)
                     || ranges
                         .depth
                         .iter()
                         .any(|&(addr, bytes)| window_meets(window, addr, bytes));
                 if own {
-                    return Err(GuestError::Refused {
+                    refusal = Some(GuestError::Refused {
                         reason: IneligibleReason::MemoryWindow,
                         detail: format!(
                             "stage {stage} window {:#x}+{} overlaps own target {:#x} \
@@ -6998,12 +7016,13 @@ impl GuestRecorder {
                             ranges.depth[1].0
                         ),
                     });
+                    break 'gather;
                 }
                 if self
                     .recorder
                     .guest_range_meets_retained_depth(window.0, window.1.len() as u64)
                 {
-                    return Err(GuestError::Refused {
+                    refusal = Some(GuestError::Refused {
                         reason: IneligibleReason::MemoryWindow,
                         detail: format!(
                             "stage {stage} window {:#x}+{} overlaps earlier depth surface",
@@ -7011,47 +7030,78 @@ impl GuestRecorder {
                             window.1.len()
                         ),
                     });
+                    break 'gather;
                 }
-                let copies = self
-                    .recorder
-                    .guest_window_fills(window.0, window.1.len() as u64)
-                    .map_err(|refusal| GuestError::Refused {
-                        reason: refusal.reason,
-                        detail: format!("stage {stage} {}", refusal.detail),
-                    })?;
+                let mut copies = self.recorder.take_window_captured_shell();
+                if let Err(refusal_) =
+                    self.recorder
+                        .guest_window_fills(window.0, window.1.len() as u64, &mut copies)
+                {
+                    refusal = Some(GuestError::Refused {
+                        reason: refusal_.reason,
+                        detail: format!("stage {stage} {}", refusal_.detail),
+                    });
+                    fills.push(copies);
+                    break 'gather;
+                }
                 if !copies.is_empty() && !set_aligned {
-                    return Err(GuestError::Refused {
+                    refusal = Some(GuestError::Refused {
                         reason: IneligibleReason::MemoryWindow,
                         detail: format!(
                             "stage {stage} window set names a window off the word grid                              over a retained surface"
                         ),
                     });
+                    fills.push(copies);
+                    break 'gather;
                 }
                 fills.push(copies);
             }
-            let extents = vitars_shader::module::mem_window_per_draw(spec).then(|| {
-                let addrs: Vec<u32> = captured.iter().map(|(addr, _)| *addr).collect();
-                vitars_shader::reach::per_draw_extents(
+            if let Some(refusal) = refusal {
+                self.recorder.return_window_outer_shell(fills);
+                self.recorder.note_window_list_pricing(fill_pricing);
+                return Err(refusal);
+            }
+            let extents = if vitars_shader::module::mem_window_per_draw(spec) {
+                let mut addrs = self.recorder.take_window_addr_shell(captured.len());
+                addrs.extend(captured.iter().map(|(addr, _)| *addr));
+                let extents = vitars_shader::reach::per_draw_extents(
                     &gxp.fprog,
                     spec,
                     &gxp.frag_sa,
                     &addrs,
                     ranges.extent,
-                )
-            });
-            let block = judge_windows(
+                );
+                self.recorder.return_window_addr_shell(addrs);
+                Some(extents)
+            } else {
+                None
+            };
+            let mut shells = self.recorder.take_window_shells();
+            let mut pricing = PlanListPricing::default();
+            let block = judge_windows_into(
                 stage,
                 spec,
                 captured,
                 extents.as_deref(),
                 self.recorder.window_limits(),
-            )
-            .map_err(|refusal| GuestError::Refused {
-                reason: refusal.reason,
-                detail: refusal.detail,
-            })?;
+                &mut shells,
+                &mut pricing,
+            );
+            self.recorder.note_window_list_pricing(pricing);
+            self.recorder.return_window_shells(shells);
+            let block = match block {
+                Ok(block) => block,
+                Err(refusal) => {
+                    self.recorder.return_window_outer_shell(fills);
+                    self.recorder.note_window_list_pricing(fill_pricing);
+                    return Err(GuestError::Refused {
+                        reason: refusal.reason,
+                        detail: refusal.detail,
+                    });
+                }
+            };
             if let Some(block) = &block {
-                for (copies, &(data, packed)) in fills.iter().zip(&block.data) {
+                'expand: for (copies, &(data, packed)) in fills.iter().zip(&block.data) {
                     for (key, copy) in copies {
                         // Only the bytes packing landed are
                         // readable in this block: a capture
@@ -7066,31 +7116,43 @@ impl GuestRecorder {
                             if start >= end {
                                 continue;
                             }
-                            if !(end - start).is_multiple_of(guest_bpp) || !(data + start).is_multiple_of(4) {
-                                return Err(GuestError::Refused {
+                            if !(end - start).is_multiple_of(guest_bpp)
+                                || !(data + start).is_multiple_of(4)
+                            {
+                                refusal = Some(GuestError::Refused {
                                     reason: IneligibleReason::MemoryWindow,
                                     detail: format!(
                                         "stage {stage} window fill clips a texel at                                          retained surface {:#x}",
                                         key.addr
                                     ),
                                 });
+                                break 'expand;
                             }
-                            window_fills.push(GuestWindowFill {
-                                key: *key,
-                                stage,
-                                x: copy.x,
-                                y: copy.y + row,
-                                width: ((end - start) / guest_bpp) as u32,
-                                rows: 1,
-                                dst: data + start,
-                                row_pitch_px: copy.row_pitch_px,
-                            });
+                            fill_pricing.push(
+                                &mut window_fills,
+                                GuestWindowFill {
+                                    key: *key,
+                                    stage,
+                                    x: copy.x,
+                                    y: copy.y + row,
+                                    width: ((end - start) / guest_bpp) as u32,
+                                    rows: 1,
+                                    dst: data + start,
+                                    row_pitch_px: copy.row_pitch_px,
+                                },
+                            );
                         }
                     }
                 }
             }
+            self.recorder.return_window_outer_shell(fills);
+            if let Some(refusal) = refusal {
+                self.recorder.note_window_list_pricing(fill_pricing);
+                return Err(refusal);
+            }
             windows[stage as usize] = block;
         }
+        self.recorder.note_window_list_pricing(fill_pricing);
         let [vert_window, frag_window] = windows;
         let bindings = guest_bindings(&BindingShape {
             vertex_sa_lanes: linked.vertex_bindings.sa_lane_count,
