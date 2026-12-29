@@ -6345,10 +6345,12 @@ fn one_geometry_packs_once_at_the_front() {
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven, "geometry front replay");
 
-    // Another vertex allocation stands at the front in
-    // its turn: the same rows in a fresh allocation
-    // alternating with the first pack whole each time,
-    // so no draw replays its neighbour's geometry.
+    // Another vertex allocation stands beside the
+    // first in the cache: the same rows in a fresh
+    // allocation alternating with the first pack once
+    // each and replay their own entry after, so no
+    // draw replays its neighbour's geometry and the
+    // alternating set stops evicting itself.
     let mut fresh = one.clone();
     fresh.gxp.as_mut().expect("gxp").vertices =
         std::sync::Arc::from(&*one.gxp.as_ref().expect("gxp").vertices);
@@ -6359,13 +6361,13 @@ fn one_geometry_packs_once_at_the_front() {
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "geometry_front_hits="),
-        0,
-        "another allocation never replays: {summary}"
+        2,
+        "each allocation replays its own entry: {summary}"
     );
     assert_eq!(
         count(&summary, "geometry_front_misses="),
-        4,
-        "each alternating geometry packs whole: {summary}"
+        2,
+        "each alternating geometry packs once: {summary}"
     );
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven, "alternating allocations pack whole");
@@ -6414,10 +6416,11 @@ fn one_uniform_body_stands_at_the_front() {
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven, "uniform front replay");
 
-    // Another SA allocation stands at the front in its
-    // turn: the same bytes in a fresh allocation
-    // alternating with the first pad whole each time,
-    // so no draw replays its neighbour's banks.
+    // Another SA allocation stands beside the first
+    // in the cache: the same bytes in a fresh
+    // allocation alternating with the first pad once
+    // each and replay their own entry after, so no
+    // draw replays its neighbour's banks.
     let mut fresh = one.clone();
     fresh.gxp.as_mut().expect("gxp").frag_sa =
         std::sync::Arc::from(&*one.gxp.as_ref().expect("gxp").frag_sa);
@@ -6428,13 +6431,13 @@ fn one_uniform_body_stands_at_the_front() {
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "uniform_front_hits="),
-        0,
-        "another allocation never replays: {summary}"
+        2,
+        "each allocation replays its own entry: {summary}"
     );
     assert_eq!(
         count(&summary, "uniform_front_misses="),
-        4,
-        "each alternating body pads whole: {summary}"
+        2,
+        "each alternating body pads once: {summary}"
     );
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven, "alternating allocations pad whole");
@@ -6483,10 +6486,11 @@ fn one_linked_program_stands_at_the_front() {
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven, "link front replay");
 
-    // Another fragment allocation stands at the front
-    // in its turn: the same bytes in a fresh allocation
-    // alternating with the first link whole each time,
-    // so no draw replays its neighbour's program.
+    // Another fragment allocation stands beside the
+    // first in the cache: the same bytes in a fresh
+    // allocation alternating with the first link once
+    // each and replay their own entry after, so no
+    // draw replays its neighbour's program.
     let mut fresh = one.clone();
     fresh.gxp.as_mut().expect("gxp").fprog =
         std::sync::Arc::from(&*one.gxp.as_ref().expect("gxp").fprog);
@@ -6497,13 +6501,13 @@ fn one_linked_program_stands_at_the_front() {
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "link_front_hits="),
-        0,
-        "another allocation never replays: {summary}"
+        2,
+        "each allocation replays its own entry: {summary}"
     );
     assert_eq!(
         count(&summary, "link_front_misses="),
-        4,
-        "each alternating program links whole: {summary}"
+        2,
+        "each alternating program links once: {summary}"
     );
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven, "alternating allocations link whole");

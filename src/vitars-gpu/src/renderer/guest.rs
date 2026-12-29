@@ -562,7 +562,30 @@ struct TexturePlanMemo {
     pending: bool,
 }
 
-/// The last geometry judged and packed whole, standing
+/// Entries each front cache holds whole. A scene
+/// alternates a handful of programs, bodies and
+/// geometries draw to draw; one entry missed nearly
+/// every draw on a real title, and eight cover the
+/// alternating set without holding a title's whole
+/// working set of packed geometry.
+const FRONT_CAP: usize = 8;
+
+/// Stand one entry in a front cache whole: an entry
+/// naming the same key replaces its predecessor, the
+/// newest stands last, and the oldest leaves past
+/// the cap, so the alternating set a scene names
+/// stays resident instead of evicting itself.
+fn front_insert<T>(cache: &mut Vec<T>, entry: T, same: impl Fn(&T, &T) -> bool) {
+    if let Some(at) = cache.iter().position(|held| same(held, &entry)) {
+        cache.remove(at);
+    }
+    cache.push(entry);
+    if cache.len() > FRONT_CAP {
+        cache.remove(0);
+    }
+}
+
+/// A geometry judged and packed whole, standing
 /// at the front of the vertex judgement: a draw naming
 /// the same linked program, guest attributes, vertex
 /// rows and index bytes by shared allocation, under
@@ -597,7 +620,7 @@ struct GeometryFront {
     width: IndexWidth,
 }
 
-/// The last uniform body judged whole, standing at
+/// A uniform body judged whole, standing at
 /// the front of the uniform judgement: a draw naming
 /// the same SA bank and bound-texture allocations by
 /// shared allocation, under the same declared lane
@@ -627,7 +650,7 @@ struct UniformFront {
     clip_block: [u8; 112],
 }
 
-/// The last linked program, standing at the front of
+/// A linked program, standing at the front of
 /// the link judgement: a draw naming the same vertex,
 /// fragment and patched-against programs, guest
 /// attributes, bound textures, fragment SA bank and
@@ -1927,19 +1950,19 @@ pub struct GuestRecorder {
     texture_plans: Vec<TexturePlanMemo>,
     tex_plan_hits: u64,
     tex_plan_misses: u64,
-    /// The last packed geometry, replayed whole where
-    /// the next draw names its allocations again.
-    geometry_front: Option<GeometryFront>,
+    /// Packed geometries, replayed whole where a draw
+    /// names their allocations again.
+    geometry_front: Vec<GeometryFront>,
     geometry_front_hits: u64,
     geometry_front_misses: u64,
-    /// The last uniform body, replayed whole where
-    /// the next draw names its allocations again.
-    uniform_front: Option<UniformFront>,
+    /// Uniform bodies, replayed whole where a draw
+    /// names their allocations again.
+    uniform_front: Vec<UniformFront>,
     uniform_front_hits: u64,
     uniform_front_misses: u64,
-    /// The last linked program, replayed whole where
-    /// the next draw names its allocations again.
-    link_front: Option<LinkFront>,
+    /// Linked programs, replayed whole where a draw
+    /// names their allocations again.
+    link_front: Vec<LinkFront>,
     link_front_hits: u64,
     link_front_misses: u64,
     /// Test seam: deny the in-place spelling whole, as
@@ -2083,13 +2106,13 @@ impl GuestRecorder {
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
             tex_plan_misses: 0,
-            geometry_front: None,
+            geometry_front: Vec::new(),
             geometry_front_hits: 0,
             geometry_front_misses: 0,
-            uniform_front: None,
+            uniform_front: Vec::new(),
             uniform_front_hits: 0,
             uniform_front_misses: 0,
-            link_front: None,
+            link_front: Vec::new(),
             link_front_hits: 0,
             link_front_misses: 0,
             #[cfg(test)]
@@ -6910,28 +6933,31 @@ impl GuestRecorder {
         ),
         GuestError,
     > {
-        let front = self.geometry_front.as_ref().and_then(|front| {
-            (std::sync::Arc::ptr_eq(&front.linked, linked)
-                && std::sync::Arc::ptr_eq(&front.attributes, &gxp.attributes)
-                && std::sync::Arc::ptr_eq(&front.vertices, &gxp.vertices)
-                && std::sync::Arc::ptr_eq(&front.indices, &gxp.indices)
-                && front.vertex_stride == gxp.vertex_stride
-                && front.primitive == gxp.primitive
-                && front.index_count == gxp.index_count
-                && front.index_u32 == gxp.index_u32)
-                .then(|| {
-                    (
-                        front.plan_attributes.clone(),
-                        front.stride,
-                        front.packed_bytes,
-                        front.upload_bytes,
-                        front.geometry.clone(),
-                        front.vertex_bytes,
-                        front.whole_count,
-                        front.width,
-                    )
-                })
-        });
+        let front = self
+            .geometry_front
+            .iter()
+            .find(|front| {
+                std::sync::Arc::ptr_eq(&front.linked, linked)
+                    && std::sync::Arc::ptr_eq(&front.attributes, &gxp.attributes)
+                    && std::sync::Arc::ptr_eq(&front.vertices, &gxp.vertices)
+                    && std::sync::Arc::ptr_eq(&front.indices, &gxp.indices)
+                    && front.vertex_stride == gxp.vertex_stride
+                    && front.primitive == gxp.primitive
+                    && front.index_count == gxp.index_count
+                    && front.index_u32 == gxp.index_u32
+            })
+            .map(|front| {
+                (
+                    front.plan_attributes.clone(),
+                    front.stride,
+                    front.packed_bytes,
+                    front.upload_bytes,
+                    front.geometry.clone(),
+                    front.vertex_bytes,
+                    front.whole_count,
+                    front.width,
+                )
+            });
         if let Some((plan_attributes, stride, packed_bytes, upload_bytes, geometry, vertex_bytes, whole_count, width)) =
             front
         {
@@ -7050,24 +7076,37 @@ impl GuestRecorder {
         self.geometry_bytes += geometry_block.len() as u64;
         let plan_attributes = layout.attributes;
         let geometry_block: std::sync::Arc<[u8]> = geometry_block.into();
-        self.geometry_front = Some(GeometryFront {
-            linked: linked.clone(),
-            attributes: gxp.attributes.clone(),
-            vertices: gxp.vertices.clone(),
-            indices: gxp.indices.clone(),
-            vertex_stride: gxp.vertex_stride,
-            primitive: gxp.primitive,
-            index_count: gxp.index_count,
-            index_u32: gxp.index_u32,
-            plan_attributes: plan_attributes.clone(),
-            stride: layout.stride,
-            packed_bytes: geometry.packed_bytes,
-            upload_bytes: index_plan.upload_bytes,
-            geometry: geometry_block.clone(),
-            vertex_bytes,
-            whole_count: index_plan.whole_count,
-            width: index_plan.width,
-        });
+        front_insert(
+            &mut self.geometry_front,
+            GeometryFront {
+                linked: linked.clone(),
+                attributes: gxp.attributes.clone(),
+                vertices: gxp.vertices.clone(),
+                indices: gxp.indices.clone(),
+                vertex_stride: gxp.vertex_stride,
+                primitive: gxp.primitive,
+                index_count: gxp.index_count,
+                index_u32: gxp.index_u32,
+                plan_attributes: plan_attributes.clone(),
+                stride: layout.stride,
+                packed_bytes: geometry.packed_bytes,
+                upload_bytes: index_plan.upload_bytes,
+                geometry: geometry_block.clone(),
+                vertex_bytes,
+                whole_count: index_plan.whole_count,
+                width: index_plan.width,
+            },
+            |held, entry| {
+                std::sync::Arc::ptr_eq(&held.linked, &entry.linked)
+                    && std::sync::Arc::ptr_eq(&held.attributes, &entry.attributes)
+                    && std::sync::Arc::ptr_eq(&held.vertices, &entry.vertices)
+                    && std::sync::Arc::ptr_eq(&held.indices, &entry.indices)
+                    && held.vertex_stride == entry.vertex_stride
+                    && held.primitive == entry.primitive
+                    && held.index_count == entry.index_count
+                    && held.index_u32 == entry.index_u32
+            },
+        );
         Ok((
             plan_attributes,
             layout.stride,
@@ -7135,9 +7174,12 @@ impl GuestRecorder {
         // anything else prepares its options and asks
         // extraction's judgement beside it below.
         let epoch = vitars_shader::emission_epoch();
-        let front = self.link_front.as_ref().and_then(|front| {
-            (std::sync::Arc::ptr_eq(&front.vprog, &gxp.vprog)
-                && std::sync::Arc::ptr_eq(&front.fprog, &gxp.fprog)
+        let front = self
+            .link_front
+            .iter()
+            .find(|front| {
+                std::sync::Arc::ptr_eq(&front.vprog, &gxp.vprog)
+                    && std::sync::Arc::ptr_eq(&front.fprog, &gxp.fprog)
                 && std::sync::Arc::ptr_eq(&front.patched, &gxp.fprog_patched_vprog)
                 && std::sync::Arc::ptr_eq(&front.attributes, &gxp.attributes)
                 && std::sync::Arc::ptr_eq(&front.textures, &gxp.textures)
@@ -7156,10 +7198,10 @@ impl GuestRecorder {
                 && front.alpha_single == ranges.alpha_single
                 && front.blend_mask == gxp.blend_state[0]
                 && front.fragment_enabled == gxp.fragment_program_enabled
-                && front.samples == samples
-                && front.epoch == epoch)
-                .then(|| (front.linked.clone(), front.asked, front.fragment_elided))
-        });
+                    && front.samples == samples
+                    && front.epoch == epoch
+            })
+            .map(|front| (front.linked.clone(), front.asked, front.fragment_elided));
         let (linked, asked, fragment_elided) = match front {
             Some(body) => {
                 self.link_front_hits += 1;
@@ -7250,26 +7292,52 @@ impl GuestRecorder {
                 // the entry nowhere: the spelling it
                 // produced names neither epoch whole.
                 if vitars_shader::emission_epoch() == epoch {
-                    self.link_front = Some(LinkFront {
-                        vprog: gxp.vprog.clone(),
-                        fprog: gxp.fprog.clone(),
-                        patched: gxp.fprog_patched_vprog.clone(),
-                        attributes: gxp.attributes.clone(),
-                        textures: gxp.textures.clone(),
-                        frag_sa: gxp.frag_sa.clone(),
-                        frag_windows: gxp.frag_mem_windows.clone(),
-                        device_dual,
-                        raw64,
-                        depth_only: ranges.depth_only,
-                        alpha_single: ranges.alpha_single,
-                        blend_mask: gxp.blend_state[0],
-                        fragment_enabled: gxp.fragment_program_enabled,
-                        samples,
-                        epoch,
-                        asked,
-                        fragment_elided,
-                        linked: linked.clone(),
-                    });
+                    front_insert(
+                        &mut self.link_front,
+                        LinkFront {
+                            vprog: gxp.vprog.clone(),
+                            fprog: gxp.fprog.clone(),
+                            patched: gxp.fprog_patched_vprog.clone(),
+                            attributes: gxp.attributes.clone(),
+                            textures: gxp.textures.clone(),
+                            frag_sa: gxp.frag_sa.clone(),
+                            frag_windows: gxp.frag_mem_windows.clone(),
+                            device_dual,
+                            raw64,
+                            depth_only: ranges.depth_only,
+                            alpha_single: ranges.alpha_single,
+                            blend_mask: gxp.blend_state[0],
+                            fragment_enabled: gxp.fragment_program_enabled,
+                            samples,
+                            epoch,
+                            asked,
+                            fragment_elided,
+                            linked: linked.clone(),
+                        },
+                        |held, entry| {
+                            std::sync::Arc::ptr_eq(&held.vprog, &entry.vprog)
+                                && std::sync::Arc::ptr_eq(&held.fprog, &entry.fprog)
+                                && std::sync::Arc::ptr_eq(&held.patched, &entry.patched)
+                                && std::sync::Arc::ptr_eq(&held.attributes, &entry.attributes)
+                                && std::sync::Arc::ptr_eq(&held.textures, &entry.textures)
+                                && std::sync::Arc::ptr_eq(&held.frag_sa, &entry.frag_sa)
+                                && held.frag_windows.len() == entry.frag_windows.len()
+                                && held.frag_windows.iter().zip(&entry.frag_windows).all(
+                                    |(held, named)| {
+                                        held.0 == named.0
+                                            && std::sync::Arc::ptr_eq(&held.1, &named.1)
+                                    },
+                                )
+                                && held.device_dual == entry.device_dual
+                                && held.raw64 == entry.raw64
+                                && held.depth_only == entry.depth_only
+                                && held.alpha_single == entry.alpha_single
+                                && held.blend_mask == entry.blend_mask
+                                && held.fragment_enabled == entry.fragment_enabled
+                                && held.samples == entry.samples
+                                && held.epoch == entry.epoch
+                        },
+                    );
                 }
                 (linked, asked, fragment_elided)
             }
@@ -7733,16 +7801,19 @@ impl GuestRecorder {
             clip.y_sense.to_bits(),
         ];
         let clip_window = clip.window.map(|window| [window[0].to_bits(), window[1].to_bits()]);
-        let front = self.uniform_front.as_ref().and_then(|front| {
-            (std::sync::Arc::ptr_eq(&front.vert_source, &gxp.vert_sa)
-                && std::sync::Arc::ptr_eq(&front.frag_source, &gxp.frag_sa)
-                && std::sync::Arc::ptr_eq(&front.textures, &gxp.textures)
-                && front.vert_lanes == vert_lanes
-                && front.frag_lanes == frag_lanes
-                && front.clip_words == clip_words
-                && front.window == clip_window)
-                .then(|| (front.vert_sa.clone(), front.frag_sa.clone(), front.clip_block))
-        });
+        let front = self
+            .uniform_front
+            .iter()
+            .find(|front| {
+                std::sync::Arc::ptr_eq(&front.vert_source, &gxp.vert_sa)
+                    && std::sync::Arc::ptr_eq(&front.frag_source, &gxp.frag_sa)
+                    && std::sync::Arc::ptr_eq(&front.textures, &gxp.textures)
+                    && front.vert_lanes == vert_lanes
+                    && front.frag_lanes == frag_lanes
+                    && front.clip_words == clip_words
+                    && front.window == clip_window
+            })
+            .map(|front| (front.vert_sa.clone(), front.frag_sa.clone(), front.clip_block));
         let vert_placed = place_bank(SaStage::Vertex, vert_lanes, &mut self.uniforms)?;
         let frag_placed = place_bank(SaStage::Fragment, frag_lanes, &mut self.uniforms)?;
         for block in [&vert_window, &frag_window].into_iter().flatten() {
@@ -7825,18 +7896,30 @@ impl GuestRecorder {
                 for (at, lane) in lanes.iter().enumerate() {
                     clip_block[at * 4..at * 4 + 4].copy_from_slice(&lane.to_le_bytes());
                 }
-                self.uniform_front = Some(UniformFront {
-                    vert_source: gxp.vert_sa.clone(),
-                    frag_source: gxp.frag_sa.clone(),
-                    textures: gxp.textures.clone(),
-                    vert_lanes,
-                    frag_lanes,
-                    clip_words,
-                    window: clip_window,
-                    vert_sa: vert_sa.clone(),
-                    frag_sa: frag_sa.clone(),
-                    clip_block,
-                });
+                front_insert(
+                    &mut self.uniform_front,
+                    UniformFront {
+                        vert_source: gxp.vert_sa.clone(),
+                        frag_source: gxp.frag_sa.clone(),
+                        textures: gxp.textures.clone(),
+                        vert_lanes,
+                        frag_lanes,
+                        clip_words,
+                        window: clip_window,
+                        vert_sa: vert_sa.clone(),
+                        frag_sa: frag_sa.clone(),
+                        clip_block,
+                    },
+                    |held, entry| {
+                        std::sync::Arc::ptr_eq(&held.vert_source, &entry.vert_source)
+                            && std::sync::Arc::ptr_eq(&held.frag_source, &entry.frag_source)
+                            && std::sync::Arc::ptr_eq(&held.textures, &entry.textures)
+                            && held.vert_lanes == entry.vert_lanes
+                            && held.frag_lanes == entry.frag_lanes
+                            && held.clip_words == entry.clip_words
+                            && held.window == entry.window
+                    },
+                );
                 (vert_sa, frag_sa, clip_block)
             }
         };
