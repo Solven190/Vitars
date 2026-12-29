@@ -5019,3 +5019,46 @@ pass in the reconciled tree and the full vitars-gpu suite
 and Clippy are verified at the integrated head. No new file, none deleted; the old tree and
 wgpu deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2 blocked.
+
+Planning reads its knobs once a scene whole. The
+record ledger split the steady four passes of 64
+textured draws (lavapipe only, debug) as planning
+the heavier half against building the pass, and
+inside planning the sampler judgement beside the
+vertex judgement, extraction standing near the
+draw loop itself: every bound texture re-read the
+two mip arms and the anisotropy cap behind the
+knob table's lock, hash and environment lookup,
+extraction stated the same mip arms again, and a
+bound texture that judged whole still formatted
+its refusal word whole, where the proven planner
+caches its mip arms once and the reference shape
+reads its settings at scene scope, never per
+binding. The scene now reads the three values
+once, extraction states that reading, and every
+draw's textures judge against it carried in the
+scene ranges, a changed setting answering from
+the next scene as the anisotropy row already
+stands; the extraction refusal word spells only
+where a fact stands. The fullscreen auxiliary
+passes were audited beside it and stand as they
+stood: the seed already draws inside the guest
+pass, the raw expansion and resolve are the
+stored grid's own spelling and removing either
+means retaining the multisample image under a
+new identity, not a slice this size can prove,
+and their passes and pipelines already cache
+whole. The summary counts knob_reads.
+Fail-before: one scene of 64 draws binding one
+texture stood at 194 knob reads. After: 3, the
+second scene 6, the bench's 84 scenes 252 where
+16,296 stood, pixels exact against the proven
+chain on lavapipe throughout. Bench, lavapipe
+only, host load high and timings spread wide
+across both engines: the count is the proof and
+the phone decides the felt gain. Reconciled onto the ledger stack; the named lavapipe tests
+pass in the reconciled tree and the full vitars-gpu suite
+and Clippy are verified at the integrated head. No new file, none deleted; the old
+tree and wgpu deletion stay gated on phone
+proof, Dynarmic untouched. Swap gate 0 pass, 8
+partial, 2 blocked.

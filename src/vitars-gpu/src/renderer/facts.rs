@@ -4242,17 +4242,23 @@ fn extract_bound_texture(
     events: &mut Vec<DrawEvent>,
     dedup_possible: bool,
 ) {
-    let shape_word = format!(
-        "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
-        tex.width, tex.height, tex.faces, tex.base_format, tex.texel
-    );
+    // The refusal word spelled only where a fact
+    // stands: a bound texture that judges whole pays
+    // no formatting or allocation for a word nothing
+    // reads, however many draws bind it.
+    let shape_word = || {
+        format!(
+            "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
+            tex.width, tex.height, tex.faces, tex.base_format, tex.texel
+        )
+    };
     let cube = cube_sampler;
     if !matches!(tex.faces, 1 | 6) || tex.width == 0 || tex.height == 0 {
         draw_fact(out, events, base,
             base + 22,
             IneligibleReason::Texture,
             u64::from(tex.faces),
-            shape_word,
+            shape_word(),
         );
         return;
     }
@@ -4261,7 +4267,7 @@ fn extract_bound_texture(
             base + 22,
             IneligibleReason::Texture,
             u64::from(tex.width),
-            shape_word,
+            shape_word(),
         );
         return;
     }
@@ -4278,7 +4284,7 @@ fn extract_bound_texture(
             base + 22,
             IneligibleReason::Texture,
             u64::from(tex.width.max(tex.height)),
-            shape_word.clone(),
+            shape_word(),
         );
     }
     // The retained claim, where the caller states its

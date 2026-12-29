@@ -692,6 +692,12 @@ fn a_scene_stages_one_resident_texture_once() {
     );
     assert_eq!(count(&summary, "tex_uploads="), 1, "{summary}");
     assert_eq!(count(&summary, "tex_hits="), 63, "{summary}");
+    assert_eq!(count(&summary, "tex_cached="), 1, "{summary}");
+    assert_eq!(
+        count(&summary, "knob_reads="),
+        3,
+        "planning knobs read once a scene, not per draw: {summary}"
+    );
     let mut renderer = GxmSceneRenderer::new(&device);
     let proven = match renderer
         .draw_chain(&device, &chain, CLEAR, 64)
@@ -751,6 +757,11 @@ fn a_scene_stages_one_resident_texture_once() {
         "a rebuilt decode staged once: {summary}"
     );
     assert_eq!(count(&summary, "tex_uploads="), 81, "{summary}");
+    assert_eq!(
+        count(&summary, "knob_reads="),
+        9,
+        "each scene reads its knobs once more: {summary}"
+    );
     assert_eq!(ours[0].rgba.as_slice(), &*proven[0].rgba, "rebuilt pixels");
 }
 

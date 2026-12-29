@@ -398,6 +398,12 @@ struct WindowRanges {
     depth_only: bool,
     colour_kind: ColourKind,
     alpha_single: bool,
+    /// The planning knobs the scene read once whole:
+    /// the mip arms and the anisotropy cap every bound
+    /// texture judges against, constant across the
+    /// scene's draws however many bind.
+    mip_knobs: MipKnobs,
+    anisotropy: u32,
 }
 
 /// What one draw's self-window bindings judge against:
@@ -1560,6 +1566,11 @@ pub struct GuestRecorder {
     serving_staged: u64,
     /// Bindings the serving staged dedup answered whole.
     serving_staged_dedup: u64,
+    /// Planning knob values read whole: the mip arms
+    /// and the anisotropy cap stand constant across a
+    /// scene, so the count grows with scenes planned,
+    /// never with the draws or textures binding them.
+    knob_reads: u64,
     /// Whether the device fetches each attribute format
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
@@ -1683,6 +1694,7 @@ impl GuestRecorder {
             serving_stage_next: 1,
             serving_staged: 0,
             serving_staged_dedup: 0,
+            knob_reads: 0,
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
@@ -1847,7 +1859,7 @@ impl GuestRecorder {
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
-             tex_staged={} tex_serving_staged={} tex_serving_staged_dedup={} \
+             tex_staged={} tex_serving_staged={} tex_serving_staged_dedup={} knob_reads={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
@@ -1915,6 +1927,7 @@ impl GuestRecorder {
             tex_staged,
             self.serving_staged,
             self.serving_staged_dedup,
+            self.knob_reads,
             self.modules.len(),
             self.modules.hits(),
             self.modules.identity_hits(),
@@ -3146,6 +3159,29 @@ impl GuestRecorder {
             .collect();
         let draws_anything = !rasterising.is_empty() || clear_pass;
         let msaa_mode = vitars_platform::knobs::msaa_mode();
+        // The planning knobs read once for the scene
+        // whole, as the proven planner caches its mip
+        // arms: extraction states them, every draw's
+        // textures judge against the same answers, and
+        // no binding re-reads the knob table or the
+        // environment behind its own lock and hash. A
+        // changed setting answers from the next scene,
+        // as the anisotropy row already stands.
+        self.knob_reads += 3;
+        let mip_knobs = MipKnobs {
+            guest_levels: vitars_platform::knobs::var("VITARS_GXP_MIPS_GUEST_LEVELS")
+                .ok()
+                .as_deref()
+                != Some("0"),
+            generated: vitars_platform::knobs::var("VITARS_GXP_MIPS")
+                .ok()
+                .as_deref()
+                != Some("0"),
+        };
+        let anisotropy = anisotropy_cap(
+            vitars_platform::knobs::texture_anisotropy(),
+            self.recorder.anisotropy_ceiling(),
+        );
         // The entry stated whole: the retained store and
         // cache occupancy standing here, the knobs this
         // plan reads, and the pass disposition the chain
@@ -3197,15 +3233,8 @@ impl GuestRecorder {
                 dest_input_enabled: Some(dest_input_enabled()),
                 resources: Some(resources),
                 retain_colour: Some(draws_anything && scene.target.is_some()),
-                guest_mip_levels: Some(
-                    vitars_platform::knobs::var("VITARS_GXP_MIPS_GUEST_LEVELS")
-                        .ok()
-                        .as_deref()
-                        != Some("0"),
-                ),
-                generated_mips: Some(
-                    vitars_platform::knobs::var("VITARS_GXP_MIPS").ok().as_deref() != Some("0"),
-                ),
+                guest_mip_levels: Some(mip_knobs.guest_levels),
+                generated_mips: Some(mip_knobs.generated),
                 earlier_colour: Some(&store.earlier_colour),
                 chain_colour: Some(&store.chain_colour),
                 earlier_depth_ranges: Some(&store.earlier_depth_ranges),
@@ -3847,6 +3876,8 @@ impl GuestRecorder {
             depth_only,
             colour_kind,
             alpha_single: colour_key.alpha_single(),
+            mip_knobs,
+            anisotropy,
         };
         let mut draws = Vec::with_capacity(rasterising.len());
         // The rectangles the draws planned so far wrote,
@@ -4320,20 +4351,11 @@ impl GuestRecorder {
             .iter()
             .any(|key| ranges_meet(key.addr, key.bytes(), tex.data_addr, priced_span));
         let at_colour_base = standing.iter().any(|key| key.addr == tex.data_addr);
-        // The mip knobs as the proven planner reads
-        // them: the guest's own levels selected and
-        // generated chains on, each with its diagnostic
-        // arm back to the older spelling.
-        let knobs = MipKnobs {
-            guest_levels: vitars_platform::knobs::var("VITARS_GXP_MIPS_GUEST_LEVELS")
-                .ok()
-                .as_deref()
-                != Some("0"),
-            generated: vitars_platform::knobs::var("VITARS_GXP_MIPS")
-                .ok()
-                .as_deref()
-                != Some("0"),
-        };
+        // The mip knobs the scene read once whole:
+        // the guest's own levels selected and generated
+        // chains on, each with its diagnostic arm back
+        // to the older spelling.
+        let knobs = ranges.mip_knobs;
         let mut shape = judge_descriptor(
             &descriptor,
             cube_sampler,
@@ -4374,10 +4396,7 @@ impl GuestRecorder {
                 )
             },
         );
-        let anisotropy = anisotropy_cap(
-            vitars_platform::knobs::texture_anisotropy(),
-            self.recorder.anisotropy_ceiling(),
-        );
+        let anisotropy = ranges.anisotropy;
         // Whether the descriptor's span names the own
         // target at all, priced as the proven own-surface
         // judgement prices it: the guest span whole,
