@@ -700,6 +700,23 @@ pub struct Recorder {
     guest_desc_write_allocs: u64,
     guest_desc_write_bytes: u64,
     guest_desc_write_reused: u64,
+    /// Per-draw object list shells finished passes
+    /// returned empty, held for a later draw of the
+    /// same shape: each draw's host-buffer list and
+    /// texture list, and each pass's object list
+    /// beside them, with the lists' allocation events,
+    /// allocated capacity bytes and takes a standing
+    /// capacity answered with no allocation beside it.
+    /// A shell returns only where the finish fence,
+    /// the idle or the unsubmitted abort proved
+    /// nothing submitted names its contents.
+    guest_object_buffer_shells: Vec<Vec<HostBuffer>>,
+    guest_object_texture_shells:
+        Vec<Vec<guest_record::GuestTextureObjects>>,
+    guest_objects_shells: Vec<Vec<guest_record::GuestObjects>>,
+    guest_object_allocs: u64,
+    guest_object_bytes: u64,
+    guest_object_reused: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
     /// capped by count and bytes per size class.
@@ -1261,6 +1278,12 @@ impl Recorder {
             guest_desc_write_allocs: 0,
             guest_desc_write_bytes: 0,
             guest_desc_write_reused: 0,
+            guest_object_buffer_shells: Vec::new(),
+            guest_object_texture_shells: Vec::new(),
+            guest_objects_shells: Vec::new(),
+            guest_object_allocs: 0,
+            guest_object_bytes: 0,
+            guest_object_reused: 0,
             host_pool: HashMap::new(),
             host_pool_held: 0,
             host_pool_small_bytes: 0,
@@ -2371,6 +2394,8 @@ pub use guest_pass::{
     crops_cover, judge_guest_plan,
 };
 pub use guest_record::{GuestChainRecording, GuestFlight};
+#[cfg(test)]
+pub(crate) use guest_record::{GuestObjects, GuestTextureObjects};
 
 #[cfg(test)]
 #[path = "present_test.rs"]

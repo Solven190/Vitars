@@ -5373,3 +5373,47 @@ vitars-gpu --all-targets clean with -D warnings. No
 new file, none deleted; the old tree and wgpu
 deletion stay gated on phone proof, Dynarmic
 untouched. Swap gate 0 pass, 8 partial, 2 blocked.
+
+Per-draw object lists stand in pooled shells whole.
+A draw's host-buffer list and texture list grew
+from empty and died with the draw, the texture
+list standing four deep for one texture, and the
+pass's object list doubled through its growth
+beside them; the pass also spelled its layout
+sequence into a fresh list a pass only to compare
+it against the held draw-set bundles and drop it
+whole on the hit. The buffer and texture lists now
+take pooled shells reserving their exact counts
+once - the SA, clip, window and geometry buffers
+standing, the sampler pairs bound - return empty
+where the pass's finish proved nothing submitted
+names their contents, and answer a later draw of
+the same shape with no allocation, as the
+reference shape holds its per-draw state across
+draws instead of gathering it afresh; the pass's
+object list stands in a pooled shell beside them,
+and the layout sequence compares in place against
+each pipeline's standing layouts, spelling its
+list once only where a fresh bundle stands under
+it. Shells cap whole: 4096 buffer and texture
+shells at capacity eight, eight object shells at
+capacity 2048, past which a returned shell drops.
+The pipelines list and draw pool sizes a pass
+stand beside this slice and stay owed their own,
+as do a texture's inner crop, view and patch
+lists where those spell. The summary counts
+object_allocs, object_bytes and object_reused.
+Fail-before: one scene of 64 textured draws stood
+at 134 object-list allocations and 157,184
+allocated capacity bytes, repeated whole in the
+next scene. After: 130 allocations and 51,200
+bytes reserved exact, and the same shape in a
+later scene reuses the shells and the held bundle
+whole with no second allocation, pixels exact
+against the proven chain on lavapipe throughout.
+Full vitars-gpu suite 929 passed, 93 ignored,
+baseline 928 and 93; Clippy vitars-gpu
+--all-targets clean with -D warnings. No new
+file, none deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2 blocked.

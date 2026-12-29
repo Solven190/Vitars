@@ -1151,3 +1151,87 @@ fn descriptor_writes_stand_in_one_scratch_across_passes() {
         "the later pass reuses the scratch whole: {summary}"
     );
 }
+
+/// The per-draw object lists stand in pooled shells
+/// whole: a draw's host-buffer and texture lists and
+/// the pass's object list reserve their exact counts
+/// once, return empty at the pass's finish and answer
+/// the next pass of the same shape with no allocation
+/// beside them, and the pass's layout sequence
+/// compares against the held draw-set bundle in place
+/// instead of spelling a list a pass to drop on the
+/// hit, instead of every list growing from empty and
+/// dying a draw or a pass. Pixels stand exact against
+/// the proven chain either way.
+#[test]
+fn object_lists_stand_in_pooled_shells_across_passes() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let sample = eligible(textured_draw(2, 0.0, 1.0));
+    let shape = scene((0..64).map(|_| sample.clone()).collect());
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain");
+    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    let summary = guest.summary();
+    // A texture list a draw, the object list and the
+    // layout list a pass, the buffer lists standing
+    // empty beside the pass body arena: 66 allocations
+    // whole, each reserved exact once.
+    assert_eq!(
+        count(&summary, "object_allocs="),
+        66,
+        "object lists reserve once for 64 draws: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "object_reused="),
+        0,
+        "no standing shell answers the first pass: {summary}"
+    );
+    // One texture a draw, 64 objects and 256 layouts
+    // a pass, each list reserved exact once.
+    let bytes = (64 * std::mem::size_of::<super::super::recorder::GuestTextureObjects>()
+        + 64 * std::mem::size_of::<super::super::recorder::GuestObjects>()
+        + 256 * std::mem::size_of::<ash::vk::DescriptorSetLayout>()) as u64;
+    assert_eq!(
+        count(&summary, "object_bytes="),
+        bytes,
+        "object bytes reserved exact whole: {summary}"
+    );
+
+    // The same shape in a later scene answers from the
+    // pooled shells and the held bundle whole: no
+    // second allocation stands beside them.
+    let shape = at_addr(shape, 0x20_0000);
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain again");
+    assert_eq!(ours[0].rgba, proven, "textured pixels again");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "object_allocs="),
+        66,
+        "the shells stand across scenes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "object_bytes="),
+        bytes,
+        "no second object allocation bytes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "object_reused="),
+        66,
+        "the later pass reuses the shells whole: {summary}"
+    );
+}

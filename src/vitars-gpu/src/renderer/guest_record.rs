@@ -616,7 +616,7 @@ const RESIDENT_TEXTURE_CAP_BYTES: u64 = 256 * 1024 * 1024;
 const GUEST_SAMPLER_CAP: usize = 256;
 
 /// One draw's per-scene objects; all die after the fence.
-struct GuestObjects {
+pub(crate) struct GuestObjects {
     pipeline: usize,
     sets: [vk::DescriptorSet; 4],
     buffers: Vec<super::HostBuffer>,
@@ -655,7 +655,7 @@ struct DrawBodyPlacement {
 /// limit spells where the per-draw buffers stood.
 const BODY_ARENA_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 
-struct GuestTextureObjects {
+pub(crate) struct GuestTextureObjects {
     /// The uploaded image whole, where the texture
     /// uploads; `None` where a retained surface binds in
     /// place and only the sampler is this scene's.
@@ -901,6 +901,63 @@ fn reserve_priced<T>(
         list.reserve_exact(needed - list.len());
         *allocs += 1;
         *bytes += (list.capacity() * std::mem::size_of::<T>()) as u64;
+    }
+}
+
+/// Object list shells held between passes, and the
+/// capacity a held shell may stand at whole, past
+/// which a returned shell drops instead of standing:
+/// a draw's buffer and texture lists beside the
+/// pass's object list, as the held descriptor pools
+/// beside them cap whole.
+const GUEST_OBJECT_SHELL_CAP: usize = 4096;
+const GUEST_OBJECT_SHELL_CAPACITY: usize = 8;
+const GUEST_OBJECTS_SHELL_CAP: usize = 8;
+const GUEST_OBJECTS_SHELL_CAPACITY: usize = 2048;
+
+/// Take one object list shell whole: a returned shell
+/// whose standing capacity answers `needed` with no
+/// allocation, or a shell reserving that exact count
+/// once, priced as it stands, where every draw's
+/// buffer and texture lists and every pass's object
+/// list grew from empty and died with their draw or
+/// pass. The shell stands empty: it returned only
+/// where nothing submitted names its contents.
+fn take_shell<T>(
+    pool: &mut Vec<Vec<T>>,
+    needed: usize,
+    allocs: &mut u64,
+    bytes: &mut u64,
+    reused: &mut u64,
+) -> Vec<T> {
+    let mut shell = pool.pop().unwrap_or_default();
+    debug_assert!(shell.is_empty());
+    if needed > 0 {
+        if shell.capacity() >= needed {
+            *reused += 1;
+        } else {
+            reserve_priced(&mut shell, needed, allocs, bytes);
+        }
+    }
+    shell
+}
+
+/// Return one emptied object list shell to its pool,
+/// where the pool and the shell's capacity stand
+/// under their caps; past either, or where the shell
+/// never allocated, it drops whole.
+fn return_shell<T>(
+    pool: &mut Vec<Vec<T>>,
+    mut shell: Vec<T>,
+    max_shells: usize,
+    max_capacity: usize,
+) {
+    shell.clear();
+    if shell.capacity() > 0
+        && shell.capacity() <= max_capacity
+        && pool.len() < max_shells
+    {
+        pool.push(shell);
     }
 }
 
@@ -1248,6 +1305,19 @@ impl Recorder {
         )
     }
 
+    /// Per-draw object list counts whole, for the
+    /// summary line: the buffer, texture, object and
+    /// layout lists' allocation events, allocated
+    /// capacity bytes and takes a standing capacity
+    /// answered with no allocation beside it.
+    pub(crate) fn guest_object_summary(&self) -> (u64, u64, u64) {
+        (
+            self.guest_object_allocs,
+            self.guest_object_bytes,
+            self.guest_object_reused,
+        )
+    }
+
     /// The descriptor pool a pass of this exact shape
     /// stands on: a held pool spelling it whole,
     /// reset at its return, or a fresh one created at
@@ -1303,28 +1373,50 @@ impl Recorder {
         }
     }
 
-    /// The draw sets a pass spelling `layouts` whole
-    /// stands on: a held bundle of that exact layout
-    /// sequence, its contents to rewrite in the pass's
-    /// one update, or a fresh bundle allocated in one
-    /// call from its own pool sized by `pool_sizes`.
-    /// A held bundle left the held list when its pass
-    /// took it and returns only at that pass's finish,
-    /// so no bundle is ever rewritten while submitted
-    /// work still names it.
+    /// The draw sets a pass spelling its pipelines'
+    /// layout sequence whole stands on: a held bundle
+    /// of that exact sequence, compared in place
+    /// against each pipeline's standing layouts, its
+    /// contents to rewrite in the pass's one update,
+    /// or a fresh bundle allocated in one call from
+    /// its own pool sized by `pool_sizes`, spelling
+    /// the layout list once to stand under it. A held
+    /// bundle left the held list when its pass took
+    /// it and returns only at that pass's finish, so
+    /// no bundle is ever rewritten while submitted
+    /// work still names it, and a hit spells no list
+    /// a pass to drop whole, as the reference shape
+    /// holds its descriptor state across draws
+    /// instead of gathering it afresh.
     fn take_guest_descriptor_sets(
         &mut self,
-        layouts: Vec<vk::DescriptorSetLayout>,
+        pipelines: &[usize],
         pool_sizes: &[vk::DescriptorPoolSize],
     ) -> Result<GuestDescriptorSets, RecorderError> {
-        if let Some(at) = self
-            .guest_desc_sets
-            .iter()
-            .rposition(|held| held.layouts == layouts)
-        {
-            self.guest_desc_sets_reused += layouts.len() as u64;
+        if let Some(at) = self.guest_desc_sets.iter().rposition(|held| {
+            held.layouts.len() == pipelines.len() * 4
+                && held
+                    .layouts
+                    .chunks_exact(4)
+                    .zip(pipelines)
+                    .all(|(held, &pipeline)| {
+                        held == self.guest_pipelines[pipeline].set_layouts
+                    })
+        }) {
+            self.guest_desc_sets_reused += (pipelines.len() * 4) as u64;
+            self.guest_object_reused += 1;
             return Ok(self.guest_desc_sets.remove(at));
         }
+        let mut layouts: Vec<vk::DescriptorSetLayout> =
+            Vec::with_capacity(pipelines.len() * 4);
+        for &pipeline in pipelines {
+            layouts
+                .extend_from_slice(&self.guest_pipelines[pipeline].set_layouts);
+        }
+        self.guest_object_allocs += 1;
+        self.guest_object_bytes += (layouts.capacity()
+            * std::mem::size_of::<vk::DescriptorSetLayout>())
+            as u64;
         let pool = unsafe {
             self.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -4785,7 +4877,13 @@ impl Recorder {
         };
 
         let mut seed_patch: Option<GuestBytePatch> = None;
-        let mut objects: Vec<GuestObjects> = Vec::new();
+        let mut objects: Vec<GuestObjects> = take_shell(
+            &mut self.guest_objects_shells,
+            plan.draws.len(),
+            &mut self.guest_object_allocs,
+            &mut self.guest_object_bytes,
+            &mut self.guest_object_reused,
+        );
         let mut built = match self.build_byte_patch(
             pool.pool,
             &plan.seed_bytes,
@@ -4815,13 +4913,10 @@ impl Recorder {
         // where every pass allocated its sets whole and
         // its pool reset freed them at the finish.
         let mut pipelines: Vec<usize> = Vec::with_capacity(plan.draws.len());
-        let mut layouts: Vec<vk::DescriptorSetLayout> =
-            Vec::with_capacity(plan.draws.len() * 4);
         if built.is_ok() {
             for draw in &plan.draws {
                 match self.guest_pipeline(&plan, pass, draw) {
                     Ok(pipeline) => {
-                        layouts.extend_from_slice(&self.guest_pipelines[pipeline].set_layouts);
                         pipelines.push(pipeline);
                     }
                     Err(why) => {
@@ -4832,7 +4927,7 @@ impl Recorder {
             }
         }
         let mut draw_sets: Option<GuestDescriptorSets> = None;
-        if built.is_ok() && !layouts.is_empty() {
+        if built.is_ok() && !pipelines.is_empty() {
             let mut draw_pool_sizes = vec![
                 vk::DescriptorPoolSize {
                     // Three SA and clip blocks, and a
@@ -4860,7 +4955,7 @@ impl Recorder {
                     descriptor_count: draws.max(1),
                 });
             }
-            match self.take_guest_descriptor_sets(layouts, &draw_pool_sizes) {
+            match self.take_guest_descriptor_sets(&pipelines, &draw_pool_sizes) {
                 Ok(held) => draw_sets = Some(held),
                 Err(why) => built = Err(why),
             }
@@ -4918,7 +5013,12 @@ impl Recorder {
                     *placement,
                     &mut writes,
                 ) {
-                    Ok(built_draw) => objects.push(built_draw),
+                    Ok(built_draw) => push_priced(
+                        &mut objects,
+                        built_draw,
+                        &mut self.guest_object_allocs,
+                        &mut self.guest_object_bytes,
+                    ),
                     Err(why) => {
                         built = Err(why);
                         break;
@@ -5216,15 +5316,33 @@ impl Recorder {
         self.guest_flight
     }
 
-    fn destroy_guest_objects(&mut self, objects: Vec<GuestObjects>) {
-        for object in objects {
-            for texture in object.textures {
+    fn destroy_guest_objects(&mut self, mut objects: Vec<GuestObjects>) {
+        for mut object in objects.drain(..) {
+            for texture in object.textures.drain(..) {
                 self.destroy_guest_texture(texture);
             }
-            for held in object.buffers {
+            return_shell(
+                &mut self.guest_object_texture_shells,
+                object.textures,
+                GUEST_OBJECT_SHELL_CAP,
+                GUEST_OBJECT_SHELL_CAPACITY,
+            );
+            for held in object.buffers.drain(..) {
                 self.release_host_buffer(held);
             }
+            return_shell(
+                &mut self.guest_object_buffer_shells,
+                object.buffers,
+                GUEST_OBJECT_SHELL_CAP,
+                GUEST_OBJECT_SHELL_CAPACITY,
+            );
         }
+        return_shell(
+            &mut self.guest_objects_shells,
+            objects,
+            GUEST_OBJECTS_SHELL_CAP,
+            GUEST_OBJECTS_SHELL_CAPACITY,
+        );
     }
 
     /// Reset the command pair and fence after their
@@ -5467,7 +5585,18 @@ impl Recorder {
         placement: DrawBodyPlacement,
         writes: &mut GuestDescriptorWrites,
     ) -> Result<GuestObjects, RecorderError> {
-        let mut buffers = Vec::new();
+        // The buffer list whole: the window blocks
+        // standing beside the pass body arena, reserved
+        // exact once in a pooled shell.
+        let buffer_count = usize::from(draw.vert_window.is_some())
+            + usize::from(draw.frag_window.is_some());
+        let mut buffers = take_shell(
+            &mut self.guest_object_buffer_shells,
+            buffer_count,
+            &mut self.guest_object_allocs,
+            &mut self.guest_object_bytes,
+            &mut self.guest_object_reused,
+        );
         for (set, bytes, placed) in [
             (sets[0], &draw.vert_sa[..], placement.vert_sa),
             (sets[1], &draw.frag_sa[..], placement.frag_sa),
@@ -5509,7 +5638,12 @@ impl Recorder {
             let held = self.take_host_buffer(block.bytes.len() as u64, usage)?;
             let buffer = held.buffer;
             self.write_host(held.memory, &block.bytes)?;
-            buffers.push(held);
+            push_priced(
+                &mut buffers,
+                held,
+                &mut self.guest_object_allocs,
+                &mut self.guest_object_bytes,
+            );
             window_buffers[stage] = Some(buffer);
             let info = vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
@@ -5556,7 +5690,13 @@ impl Recorder {
         // The sampler pairs in binding order, every
         // fragment pair first and every vertex pair after
         // them whole, each stage in ascending unit order.
-        let mut textures: Vec<GuestTextureObjects> = Vec::new();
+        let mut textures: Vec<GuestTextureObjects> = take_shell(
+            &mut self.guest_object_texture_shells,
+            draw.fragment_textures.len() + draw.vertex_textures.len(),
+            &mut self.guest_object_allocs,
+            &mut self.guest_object_bytes,
+            &mut self.guest_object_reused,
+        );
         for (pair, plan) in draw
             .fragment_textures
             .iter()
@@ -5660,9 +5800,24 @@ impl Recorder {
             let objects = match objects {
                 Ok(objects) => objects,
                 Err(why) => {
-                    for built in textures {
+                    for built in textures.drain(..) {
                         self.destroy_guest_texture(built);
                     }
+                    return_shell(
+                        &mut self.guest_object_texture_shells,
+                        textures,
+                        GUEST_OBJECT_SHELL_CAP,
+                        GUEST_OBJECT_SHELL_CAPACITY,
+                    );
+                    for held in buffers.drain(..) {
+                        self.release_host_buffer(held);
+                    }
+                    return_shell(
+                        &mut self.guest_object_buffer_shells,
+                        buffers,
+                        GUEST_OBJECT_SHELL_CAP,
+                        GUEST_OBJECT_SHELL_CAPACITY,
+                    );
                     return Err(why);
                 }
             };
@@ -5687,7 +5842,12 @@ impl Recorder {
                 let serving = self.guest_serving(key, objects.view);
                 servings.push(serving);
             }
-            textures.push(objects);
+            push_priced(
+                &mut textures,
+                objects,
+                &mut self.guest_object_allocs,
+                &mut self.guest_object_bytes,
+            );
         }
         Ok(GuestObjects {
             pipeline,
