@@ -597,6 +597,16 @@ pub struct Recorder {
     guest_pipeline_hits: u64,
     guest_pipeline_misses: u64,
     guest_pipeline_evicted: u64,
+    /// Record attribute-list allocations whole: the
+    /// pipeline key's spelling and the creation
+    /// descriptions beside it, the payload bytes they
+    /// hold, and the draws a standing key answered
+    /// without spelling its list again. One spelling a
+    /// pipeline created is the shape, never one a draw
+    /// recorded.
+    guest_pipeline_attr_allocs: u64,
+    guest_pipeline_attr_bytes: u64,
+    guest_pipeline_attr_shared: u64,
     /// Plain uploaded textures kept resident across
     /// scenes, and the evicted or invalidated ones
     /// awaiting the finish fence in the graveyard.
@@ -1194,6 +1204,9 @@ impl Recorder {
             guest_pipeline_hits: 0,
             guest_pipeline_misses: 0,
             guest_pipeline_evicted: 0,
+            guest_pipeline_attr_allocs: 0,
+            guest_pipeline_attr_bytes: 0,
+            guest_pipeline_attr_shared: 0,
             guest_textures: Vec::new(),
             guest_texture_graveyard: Vec::new(),
             guest_texture_bytes: 0,

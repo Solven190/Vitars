@@ -331,8 +331,25 @@ pub(super) struct GuestPipeline {
     pub(super) pipeline: vk::Pipeline,
 }
 
+/// One pipeline's identity whole: every state word
+/// creation bakes, beside the attribute spelling
+/// shared in the cache entry. A draw answers against
+/// the standing spelling in place, location, offset
+/// and format in order, so recording spells the list
+/// once where a pipeline is created and never a draw
+/// beside it, as the reference shape holds the vertex
+/// layout in its cached pipeline. The state words
+/// stand apart whole, so the probe a draw spells
+/// allocates nothing and the identity compares the
+/// same fields in the same spelling it always did.
 #[derive(Clone, PartialEq, Eq)]
 struct GuestPipelineKey {
+    state: GuestPipelineState,
+    attributes: Arc<[GuestAttributePlan]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GuestPipelineState {
     words_at: usize,
     words_len: usize,
     vert_sa: bool,
@@ -342,7 +359,6 @@ struct GuestPipelineKey {
     fragment_samplers: usize,
     vertex_samplers: usize,
     stride: u32,
-    attributes: Vec<GuestAttributePlan>,
     cull_word: u32,
     clamp_enable: bool,
     blend_enable: bool,
@@ -363,6 +379,48 @@ struct GuestPipelineKey {
 }
 
 impl GuestPipelineKey {
+    /// The key a created pipeline stands under: the
+    /// state the draw probed with, and its attributes
+    /// spelled once into the shared list the entry
+    /// holds. A draw declaring no attribute spells the
+    /// empty list and allocates nothing, as it stood.
+    fn of(state: GuestPipelineState, draw: &GuestDrawPlan) -> Self {
+        let attributes = if draw.attributes.is_empty() {
+            Arc::default()
+        } else {
+            draw.attributes
+                .iter()
+                .map(|attr| GuestAttributePlan {
+                    location: attr.location,
+                    offset: attr.offset,
+                    format: attr.format,
+                })
+                .collect()
+        };
+        Self { state, attributes }
+    }
+
+    /// Whether this standing key is the pipeline
+    /// `state` and `draw` spell whole: the state words
+    /// exact, and the shared attributes answering the
+    /// draw's in place, in order, with nothing spelled
+    /// beside them.
+    fn matches(&self, state: &GuestPipelineState, draw: &GuestDrawPlan) -> bool {
+        self.state == *state
+            && self.attributes.len() == draw.attributes.len()
+            && self
+                .attributes
+                .iter()
+                .zip(&draw.attributes)
+                .all(|(held, asked)| {
+                    held.location == asked.location
+                        && held.offset == asked.offset
+                        && held.format == asked.format
+                })
+    }
+}
+
+impl GuestPipelineState {
     fn of(plan: &GuestScenePlan, draw: &GuestDrawPlan) -> Self {
         let blend = draw.state.blend;
         let depth = draw.state.depth;
@@ -386,15 +444,6 @@ impl GuestPipelineKey {
             fragment_samplers: draw.fragment_textures.len(),
             vertex_samplers: draw.vertex_textures.len(),
             stride: draw.stride,
-            attributes: draw
-                .attributes
-                .iter()
-                .map(|attr| GuestAttributePlan {
-                    location: attr.location,
-                    offset: attr.offset,
-                    format: attr.format,
-                })
-                .collect(),
             cull_word: draw.state.cull.word(),
             clamp_enable: draw.state.depth.clamp_enable,
             blend_enable: blend.is_some_and(|blend| blend.enable),
@@ -1166,15 +1215,21 @@ impl Recorder {
     }
 
     /// Pipeline cache standing for the summary line:
-    /// held, hits, misses, evicted and shared layout
-    /// shapes held.
-    pub(crate) fn guest_pipeline_summary(&self) -> (usize, u64, u64, u64, usize) {
+    /// held, hits, misses, evicted, shared layout
+    /// shapes held, and the record attribute-list
+    /// allocations, bytes and shared answers whole.
+    pub(crate) fn guest_pipeline_summary(
+        &self,
+    ) -> (usize, u64, u64, u64, usize, u64, u64, u64) {
         (
             self.guest_pipelines.len(),
             self.guest_pipeline_hits,
             self.guest_pipeline_misses,
             self.guest_pipeline_evicted,
             self.guest_layouts.len(),
+            self.guest_pipeline_attr_allocs,
+            self.guest_pipeline_attr_bytes,
+            self.guest_pipeline_attr_shared,
         )
     }
 
@@ -1191,21 +1246,35 @@ impl Recorder {
         // soft cap the cache grows for this chain or
         // scene whole; only the hard cap refuses, by
         // name, as the proven cache refuses.
-        let key = GuestPipelineKey::of(plan, draw);
+        // The probe spells the state words alone and
+        // allocates nothing: a standing key answers the
+        // draw's attributes in place, and only a miss
+        // past the hard cap spells the shared list the
+        // created pipeline stands under, so the refusal
+        // names its site exactly as it stood and a
+        // refused draw spells nothing beside it.
+        let state = GuestPipelineState::of(plan, draw);
         self.guest_pipeline_clock += 1;
         let clock = self.guest_pipeline_clock;
-        if let Some(at) = self
-            .guest_pipelines
-            .iter()
-            .position(|entry| entry.key == key && entry.words == draw.words)
-        {
+        if let Some(at) = self.guest_pipelines.iter().position(|entry| {
+            entry.key.matches(&state, draw) && entry.words == draw.words
+        }) {
             self.guest_pipelines[at].last_used = clock;
             self.guest_pipeline_hits += 1;
+            if !draw.attributes.is_empty() {
+                self.guest_pipeline_attr_shared += 1;
+            }
             return Ok(at);
         }
         self.guest_pipeline_misses += 1;
         if self.guest_pipelines.len() >= MAX_GUEST_PIPELINES_HARD {
             return Err(RecorderError::Refused(PlanRefusal::PipelineCacheFull));
+        }
+        let key = GuestPipelineKey::of(state, draw);
+        if !key.attributes.is_empty() {
+            self.guest_pipeline_attr_allocs += 1;
+            self.guest_pipeline_attr_bytes += (key.attributes.len()
+                * std::mem::size_of::<GuestAttributePlan>()) as u64;
         }
         // The binding layout the shader plan spells: SA
         // sets where lanes stand, a memory window beside
@@ -1352,7 +1421,11 @@ impl Recorder {
             .binding(0)
             .stride(draw.stride)
             .input_rate(vk::VertexInputRate::VERTEX)];
-        let attributes: Vec<vk::VertexInputAttributeDescription> = draw
+        // The creation descriptions spell from the
+        // key's shared list whole, the one spelling
+        // recording stands, and stand only where a
+        // pipeline is created beside it.
+        let attributes: Vec<vk::VertexInputAttributeDescription> = key
             .attributes
             .iter()
             .map(|attr| {
@@ -1363,6 +1436,12 @@ impl Recorder {
                     .offset(attr.offset)
             })
             .collect();
+        if !attributes.is_empty() {
+            self.guest_pipeline_attr_allocs += 1;
+            self.guest_pipeline_attr_bytes += (attributes.len()
+                * std::mem::size_of::<vk::VertexInputAttributeDescription>())
+                as u64;
+        }
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)

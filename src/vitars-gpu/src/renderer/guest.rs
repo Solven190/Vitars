@@ -1882,8 +1882,16 @@ impl GuestRecorder {
             tex_serving_dedup,
             tex_staged,
         ) = self.recorder.guest_texture_summary();
-        let (pipelines, pipe_hits, pipe_misses, pipe_evicted, layouts) =
-            self.recorder.guest_pipeline_summary();
+        let (
+            pipelines,
+            pipe_hits,
+            pipe_misses,
+            pipe_evicted,
+            layouts,
+            pipeline_attr_allocs,
+            pipeline_attr_bytes,
+            pipeline_attr_shared,
+        ) = self.recorder.guest_pipeline_summary();
         let (dual_hits, dual_misses) = super::facts::dest_answers_counts();
         let (
             desc_pools_held,
@@ -1915,6 +1923,7 @@ impl GuestRecorder {
              window_answers={} window_shared={} \
              linked_attribute_allocs={} linked_attribute_bytes={} \
              guest_attr_allocs={} guest_attr_bytes={} guest_attr_shared={} \
+             pipeline_attr_allocs={} pipeline_attr_bytes={} pipeline_attr_shared={} \
              modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
@@ -1996,6 +2005,9 @@ impl GuestRecorder {
             self.guest_attr_allocs,
             self.guest_attr_bytes,
             self.guest_attr_shared,
+            pipeline_attr_allocs,
+            pipeline_attr_bytes,
+            pipeline_attr_shared,
             self.modules.len(),
             self.modules.hits(),
             self.modules.identity_hits(),

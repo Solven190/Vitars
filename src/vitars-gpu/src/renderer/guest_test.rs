@@ -997,3 +997,77 @@ fn guest_attributes_spell_once_across_extraction_and_planning() {
         "the later scene shares whole: {summary}"
     );
 }
+
+/// Recording spells the pipeline attribute list once
+/// whole: the standing pipeline key answers every later
+/// draw by comparing its shared spelling in place, so
+/// neither the key list a draw nor a second spelling
+/// beside it allocates, and the creation descriptions
+/// stand only where a pipeline is created. Pixels stand
+/// exact against the proven chain either way.
+#[test]
+fn pipeline_attributes_spell_once_across_recorded_draws() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let sample = eligible(textured_draw(2, 0.0, 1.0));
+    let shape = scene((0..64).map(|_| sample.clone()).collect());
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain");
+    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    let summary = guest.summary();
+    // Two attributes a draw: the key spelling and the
+    // creation descriptions, one allocation each whole.
+    assert_eq!(
+        count(&summary, "pipeline_attr_allocs="),
+        2,
+        "one key spelling and one creation list for 64 draws: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "pipeline_attr_bytes="),
+        2 * (std::mem::size_of::<super::super::recorder::GuestAttributePlan>()
+            + std::mem::size_of::<ash::vk::VertexInputAttributeDescription>()) as u64,
+        "pipeline attribute bytes in the two lists: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "pipeline_attr_shared="),
+        63,
+        "the standing key answers the later draws: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "pipelines="),
+        1,
+        "one pipeline identity stands whole: {summary}"
+    );
+
+    // The same pipeline in a later scene answers from
+    // the standing key whole: no second spelling stands
+    // beside it.
+    let shape = at_addr(shape, 0x20_0000);
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain again");
+    assert_eq!(ours[0].rgba, proven, "textured pixels again");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "pipeline_attr_allocs="),
+        2,
+        "the spelling stands across scenes: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "pipeline_attr_shared="),
+        63 + 64,
+        "the later scene shares whole: {summary}"
+    );
+}

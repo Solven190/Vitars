@@ -5297,3 +5297,40 @@ and vitars-core beside it. No new file, none deleted;
 the old tree and wgpu deletion stay gated on phone
 proof, Dynarmic untouched. Swap gate 0 pass, 8
 partial, 2 blocked.
+
+Recording spells the pipeline attribute list once
+whole. The pipeline key collected its attribute list
+a draw before the cache lookup, so a hit paid the
+allocation whole only to compare it against the
+standing key and drop it, and creation spelled its
+descriptions from the draw beside that list. The
+state words creation bakes now stand apart whole as
+the probe a draw spells, allocating nothing, and a
+standing key answers the draw's attributes in place
+against the shared spelling its entry holds,
+location, offset and format in order, as the
+reference shape holds the vertex layout in its
+cached pipeline. Only a miss past the hard cap
+spells that shared list, so the pipeline identity -
+the state words exact, the words' identity and
+contents beside them, the canonicalised spellings
+creation cannot tell apart - and the refusal site
+stand as they stood, a refused draw and a draw
+declaring no attribute allocating nothing. The
+creation descriptions spell from the shared list
+whole and stand only where a pipeline is created.
+The summary counts pipeline_attr_allocs,
+pipeline_attr_bytes and pipeline_attr_shared.
+Fail-before: one scene of 64 textured draws stood at
+65 record attribute allocations and 1,568 bytes, no
+shared answer, the key list a draw beside the one
+creation list. After: 2 allocations and 56 bytes, 63
+shared, and the same pipeline in a later scene 64
+shared more with no second spelling, one pipeline
+standing whole, pixels exact against the proven
+chain on lavapipe throughout. Full vitars-gpu suite
+927 passed, 93 ignored, baseline 926 and 93; Clippy
+vitars-gpu --all-targets clean with -D warnings. No
+new file, none deleted; the old tree and wgpu
+deletion stay gated on phone proof, Dynarmic
+untouched. Swap gate 0 pass, 8 partial, 2 blocked.
