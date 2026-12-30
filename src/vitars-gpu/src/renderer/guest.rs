@@ -2358,6 +2358,8 @@ impl GuestRecorder {
              record_ms={:.1} gpu_ms={:.1} barriers={} bind_skips={} \
              aux_seed={} aux_expand={} aux_resolve={} aux_convert={} \
              aux_depth_convert={} aux_patch={} aux_depth_readback={} aux_split={} \
+             aux_convert_direct={} aux_seed_decode={} aux_resolve_scaled={} \
+             aux_resolve_readback={} aux_resolve_present={} \
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
@@ -2443,6 +2445,11 @@ impl GuestRecorder {
             self.recorder.guest_aux_counts()[5],
             self.recorder.guest_aux_counts()[6],
             self.recorder.guest_aux_counts()[7],
+            self.recorder.guest_aux_counts()[8],
+            self.recorder.guest_aux_counts()[9],
+            self.recorder.guest_aux_counts()[10],
+            self.recorder.guest_aux_counts()[11],
+            self.recorder.guest_aux_counts()[12],
             tex_hits,
             tex_misses,
             tex_uploads,
@@ -5484,9 +5491,9 @@ impl GuestRecorder {
                         ),
                     });
                 };
-                // A float depth lane binds the retained
-                // depth aspect direct where the surface
-                // stands single-sample at the raster
+                // A float or unorm depth lane binds the
+                // retained depth aspect direct where the
+                // surface stands single-sample at the raster
                 // extent, this scene attaches neither
                 // plane of it - a conversion snapshots a
                 // surface the scene also loads or stores,
@@ -5499,7 +5506,7 @@ impl GuestRecorder {
                 let expand = key.samples > 1
                     && (tex.width != key.width || tex.height != key.height);
                 let depth_filter = self.recorder.depth_filter_linear(key.format_word);
-                let direct = matches!(spelling.base_format, 0x12 | 0x13)
+                let direct = matches!(spelling.base_format, 0x09 | 0x12 | 0x13)
                     && key.samples == 1
                     && !expand
                     && anisotropy <= 1
@@ -5690,15 +5697,23 @@ impl GuestRecorder {
         // surface's guest bytes whole below.
         let routed = matches!(spelling, Some(RetainedSpelling::Routed(_)));
         // A conversion binds direct only where a view
-        // format decodes its lanes whole on this device;
-        // where none samples, the exact surface keeps
-        // the conversion fallback below, never a refusal
-        // for the view alone.
+        // format decodes its lanes whole on this device
+        // and filters as the descriptor asks; where the
+        // view cannot sample, or cannot filter a linear
+        // ask the conversion's own image would have
+        // filtered whole, the exact surface keeps the
+        // conversion fallback below, never a refusal or
+        // a silently nearest sample for the view alone.
         let direct = routed
             || matches!(
                 spelling,
                 Some(RetainedSpelling::Convert { base_format, .. })
-                    if self.recorder.direct_filter_linear(base_format).is_some()
+                    if self
+                        .recorder
+                        .direct_filter_linear(base_format)
+                        .is_some_and(|linear| {
+                            linear || !(tex.min_filter_linear || tex.mag_filter_linear)
+                        })
             );
         // An exact surface binds in place only at one
         // level, through the sRGB view where gamma

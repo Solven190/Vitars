@@ -92,7 +92,12 @@ pub(super) enum AuxKind {
 /// inside the main pass, the separate expansion,
 /// resolve and conversion passes, the compute patch,
 /// and the depth readback's plane expansions and
-/// plain copies.
+/// plain copies. The conversion and resolve families
+/// split further by the site that stood them - a
+/// direct conversion reading its surface, a seed
+/// decode, and the scaled, readback and present
+/// resolves - beside the family totals, so a log
+/// names which materialisation still stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AuxCount {
     Seed,
@@ -103,10 +108,15 @@ pub(super) enum AuxCount {
     Patch,
     DepthReadback,
     Split,
+    ConvertDirect,
+    SeedDecode,
+    ResolveScaled,
+    ResolveReadback,
+    ResolvePresent,
 }
 
 impl AuxCount {
-    pub(super) const COUNT: usize = 8;
+    pub(super) const COUNT: usize = 13;
 
     fn index(self) -> usize {
         match self {
@@ -118,6 +128,11 @@ impl AuxCount {
             AuxCount::Patch => 5,
             AuxCount::DepthReadback => 6,
             AuxCount::Split => 7,
+            AuxCount::ConvertDirect => 8,
+            AuxCount::SeedDecode => 9,
+            AuxCount::ResolveScaled => 10,
+            AuxCount::ResolveReadback => 11,
+            AuxCount::ResolvePresent => 12,
         }
     }
 
@@ -126,7 +141,8 @@ impl AuxCount {
             AuxKind::Seed { .. } => AuxCount::Seed,
             AuxKind::Expand { .. } => AuxCount::Expand,
             AuxKind::Resolve { .. } => AuxCount::Resolve,
-            AuxKind::Convert { .. } | AuxKind::DirectConvert { .. } => AuxCount::Convert,
+            AuxKind::Convert { .. } => AuxCount::Convert,
+            AuxKind::DirectConvert { .. } => AuxCount::ConvertDirect,
             AuxKind::DepthConvert { .. } => AuxCount::DepthConvert,
         }
     }
@@ -267,10 +283,20 @@ pub(super) struct PatchDraw {
 
 impl Recorder {
     /// Count one recorded auxiliary draw under its
-    /// family whole.
+    /// family whole, and under the family total where
+    /// the site split stands beside it.
     pub(super) fn note_aux(&self, count: AuxCount) {
         let mut counts = self.guest_aux_counts.get();
         counts[count.index()] += 1;
+        match count {
+            AuxCount::ConvertDirect | AuxCount::SeedDecode => {
+                counts[AuxCount::Convert.index()] += 1;
+            }
+            AuxCount::ResolveScaled | AuxCount::ResolveReadback | AuxCount::ResolvePresent => {
+                counts[AuxCount::Resolve.index()] += 1;
+            }
+            _ => {}
+        }
         self.guest_aux_counts.set(counts);
     }
 

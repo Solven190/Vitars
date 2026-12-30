@@ -1613,7 +1613,7 @@ pub(crate) fn judge_guest_plan(
                         || !matches!(depth.format_word, 37 | 97 | 109)
                         || (depth.spelling.stencil_plane && depth.format_word != 37)
                         || (depth.direct
-                            && (!matches!(depth.spelling.base_format, 0x12 | 0x13)
+                            && (!matches!(depth.spelling.base_format, 0x09 | 0x12 | 0x13)
                                 || depth.key.samples != 1
                                 || depth.expand))
                 })

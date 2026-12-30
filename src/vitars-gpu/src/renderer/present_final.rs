@@ -90,9 +90,14 @@ impl Recorder {
 
     /// Stage one final image's quad source: the
     /// retained image itself where it stores the
-    /// picture whole, or the resolved image a raw grid
-    /// averages into at the picture extent. Returns
-    /// the view the descriptor names and the resolve
+    /// picture whole, through its plain view so the
+    /// stored bytes reach the quad undecoded, or the
+    /// resolved image a raw grid averages into at the
+    /// picture extent, the grid read through its own
+    /// view so a gamma grid's samples decode before
+    /// they average and encode whole on the store.
+    /// Returns the view the descriptor names and the
+    /// resolve
     /// to record before the quad. A grid that does not
     /// divide into the picture by a raw count refuses
     /// whole. The
@@ -103,10 +108,10 @@ impl Recorder {
         &mut self,
         key: ColourKey,
         picture: (u32, u32),
-        view: vk::ImageView,
+        views: (vk::ImageView, vk::ImageView),
     ) -> Result<(vk::ImageView, Option<AuxDraw>), RecorderError> {
         if (key.width, key.height) == picture {
-            return Ok((view, None));
+            return Ok((views.0, None));
         }
         let samples = match (key.width, key.height, picture) {
             (w, h, (pw, ph)) if pw != 0 && ph != 0 && w == pw * 2 && h == ph => 2,
@@ -135,7 +140,7 @@ impl Recorder {
         self.ensure_present_resolved(picture, samples, kind, pass, set_layout)?;
         let resolved = self.present_resolved.as_ref().expect("ensured");
         let image_info = [vk::DescriptorImageInfo::default()
-            .image_view(view)
+            .image_view(views.1)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         // SAFETY: the caller waited the present fence,
         // so nothing submitted reads the set this
@@ -154,7 +159,7 @@ impl Recorder {
         Ok((
             resolved.view,
             Some(AuxDraw {
-                count: AuxCount::Resolve,
+                count: AuxCount::ResolvePresent,
                 pass,
                 framebuffer: resolved.framebuffer,
                 pipeline,
@@ -418,19 +423,22 @@ impl Recorder {
             .map(|surface| surface.last_used)
     }
 
-    /// The retained colour view one final
-    /// image presents in place, where the surface still
-    /// stands at the generation it was handed back at
-    /// and rests in the shader-read layout the chain
-    /// commit left it in. `None` where a later
-    /// scene wrote or sampled it, or retention retired
-    /// it: presenting then would sample another
-    /// picture, so the caller refuses by name.
+    /// The retained colour views one final image
+    /// presents in place - the plain view the quad
+    /// samples stored bytes through, and the surface's
+    /// own view a raw grid resolves through - where
+    /// the surface still stands at the generation it
+    /// was handed back at and rests in the shader-read
+    /// layout the chain commit left it in. `None`
+    /// where a later scene wrote or sampled it, or
+    /// retention retired it: presenting then would
+    /// sample another picture, so the caller refuses
+    /// by name.
     pub(crate) fn guest_final_source(
         &self,
         key: ColourKey,
         generation: u64,
-    ) -> Option<vk::ImageView> {
+    ) -> Option<(vk::ImageView, vk::ImageView)> {
         self.guest_surfaces
             .colour
             .iter()
@@ -439,6 +447,11 @@ impl Recorder {
                     && surface.last_used == generation
                     && surface.layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
             })
-            .map(|surface| surface.image.present_view.unwrap_or(surface.image.view))
+            .map(|surface| {
+                (
+                    surface.image.present_view.unwrap_or(surface.image.view),
+                    surface.image.view,
+                )
+            })
     }
 }

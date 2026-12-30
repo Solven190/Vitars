@@ -1620,7 +1620,7 @@ impl Recorder {
                 // picture and no retained image ever names
                 // the scaled extent.
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
-                let draw = self.prepare_aux(
+                let mut draw = self.prepare_aux(
                     pool.expect("aux pool"),
                     AuxKind::Resolve {
                         colour: plan.colour_kind,
@@ -1641,6 +1641,7 @@ impl Recorder {
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                     },
                 )?;
+                draw.count = super::guest_surface_aux::AuxCount::ResolveScaled;
                 framebuffers.push(draw.framebuffer);
                 (Some(draw), None, picture)
             } else if plan.raw && readback {
@@ -1658,7 +1659,7 @@ impl Recorder {
                     ),
                 )?;
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
-                let draw = self.prepare_aux(
+                let mut draw = self.prepare_aux(
                     pool.expect("aux pool"),
                     AuxKind::Resolve {
                         colour: plan.colour_kind,
@@ -1671,6 +1672,7 @@ impl Recorder {
                     plan.height,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 )?;
+                draw.count = super::guest_surface_aux::AuxCount::ResolveReadback;
                 framebuffers.push(draw.framebuffer);
                 let named = (
                     Some(draw),

@@ -1346,6 +1346,30 @@ fn final_image_presents_in_place_and_refuses_stale() {
         &*proven[0].rgba,
         "raw resolved picture exact"
     );
+    // A gamma raw final at mid tones: the resolve
+    // averages the grid's decoded samples and encodes
+    // whole, so the presented bytes are the proven
+    // resolved picture, never the encoded lanes
+    // averaged and encoded a second time.
+    let mut gamma_raw = at_addr(
+        scene(vec![eligible(draw([0.25, 0.5, 0.75, 1.0]))]),
+        0x8000,
+    );
+    {
+        let target = gamma_raw.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+        target.gamma = true;
+    }
+    let chain = vec![gamma_raw];
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest.execute_chain(&chain, clear, 64).expect("gamma raw chain");
+    assert_eq!(
+        final_pixels(&mut guest, &ours[0]).as_slice(),
+        &*proven[0].rgba,
+        "gamma raw resolved picture exact"
+    );
     eprintln!("{}", guest.summary());
 }
 
@@ -2239,6 +2263,22 @@ fn an_exact_retained_surface_binds_direct_at_its_stride() {
         (0x0100_0000, false, 0x1b, 0, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 128),
         (0x0110_0000, false, 0x1b, 1, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 128),
         (0x1100_0000, false, 0x1e, 0, vitars_platform::gpu::TexelSeam::Rg32Float, false, 128),
+        // Reinterpretations a view format decodes whole
+        // over the plain word or the raw64 words: the
+        // ten-bit lanes both ways, unorm halves, the
+        // float lane under its routing, unorm and signed
+        // half quads, and a raw64 half quad under a
+        // routing its own spelling does not name.
+        (0, false, 0x0e, 0, vitars_platform::gpu::TexelSeam::Rgba8, false, 64),
+        (0, false, 0x0e, 1, vitars_platform::gpu::TexelSeam::Rgba8, false, 64),
+        (0, false, 0x0f, 0, vitars_platform::gpu::TexelSeam::Rgba8, false, 64),
+        (0, false, 0x0f, 3, vitars_platform::gpu::TexelSeam::Rgba8, false, 64),
+        (0, false, 0x12, 0, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        (0, false, 0x12, 6, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        (0, true, 0x0e, 0, vitars_platform::gpu::TexelSeam::Rgba8, false, 64),
+        (0x0100_0000, false, 0x1c, 0, vitars_platform::gpu::TexelSeam::Rgba8, false, 128),
+        (0x0100_0000, false, 0x1d, 2, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 128),
+        (0x0100_0000, false, 0x1b, 2, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 128),
     ] {
         let mut writer = at_addr(
             scene(vec![eligible(draw([0.25, 0.5, 0.75, 0.125]))]),
@@ -2311,7 +2351,9 @@ fn a_tight_single_source_conversion_reads_the_surface_direct() {
         // Packed window at an offset inside the surface.
         (0x3000_0000u32, false, 0x4024u32, 4u32, 2u32, 32u32, 0x05u32,
          vitars_platform::gpu::TexelSeam::Rgba8, false),
-        // Plain exact extent in a packed spelling.
+        // Plain exact extent in a ten-bit spelling: a
+        // view decodes it whole, so this case binds
+        // direct and stands no conversion at all.
         (0, false, 0x4000, 8, 4, 64, 0x0e,
          vitars_platform::gpu::TexelSeam::Rgba8, false),
         // Packed-float window read as bytes.
@@ -2373,7 +2415,7 @@ fn a_tight_single_source_conversion_reads_the_surface_direct() {
     assert_eq!(count(&summary, "aux_patch="), 0, "{summary}");
     assert_eq!(
         count(&summary, "aux_convert="),
-        cases.len() as u64,
+        cases.len() as u64 - 1,
         "{summary}"
     );
 }
@@ -2390,7 +2432,15 @@ fn a_float_depth_lane_binds_the_retained_plane_direct() {
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let mut renderer = GxmSceneRenderer::new(&device);
-    for (selector, linear) in [(0u32, false), (3, false), (6, false), (0, true)] {
+    for (base, selector, linear) in [
+        (0x12u32, 0u32, false),
+        (0x12, 3, false),
+        (0x12, 6, false),
+        (0x12, 0, true),
+        (0x09, 0, false),
+        (0x09, 3, false),
+        (0x09, 0, true),
+    ] {
         let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
         strip.region_clip = vitars_platform::gpu::RegionClip {
             mode: vitars_platform::gpu::RegionClip::INSIDE,
@@ -2407,7 +2457,7 @@ fn a_float_depth_lane_binds_the_retained_plane_direct() {
         tex.width = 8;
         tex.height = 4;
         tex.row_bytes = 32;
-        tex.base_format = 0x12;
+        tex.base_format = base;
         tex.swizzle = selector << 12;
         tex.min_filter_linear = linear;
         tex.mag_filter_linear = linear;

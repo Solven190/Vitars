@@ -423,14 +423,14 @@ impl Recorder {
             self.max_image_dimension_2d,
         )
         .map_err(RecorderError::PresentRefused)?;
-        let Some(view) = self.guest_final_source(key, generation) else {
+        let Some(views) = self.guest_final_source(key, generation) else {
             return Err(RecorderError::PresentRefused(
                 PresentRefusal::FinalImageGone,
             ));
         };
         self.check_present_frame()?;
         self.wait_presented()?;
-        let (view, resolve) = self.stage_present_final(key, picture, view)?;
+        let (view, resolve) = self.stage_present_final(key, picture, views)?;
         self.prepare_present_final(&plan, view)?;
         let outcome = self.present_cycle(|recorder, command, pass, framebuffer, extent, format| {
             recorder.record_present_final(

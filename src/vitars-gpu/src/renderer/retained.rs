@@ -2433,12 +2433,15 @@ pub fn own_spelling(key: ColourKey) -> OwnSpelling {
 /// bytes over a plain surface (any routing over the
 /// identity encode, the own routing over a swizzled
 /// encode, identity alone over the signed byte forms
-/// whose encode is the identity), the signed and
-/// two-lane reinterpretations over a plain surface,
-/// the packed floats in their own spelling (lane-exact
-/// against the attachment, as the proven chain binds
-/// them, not guest-bit quantised), and both raw64 word
-/// forms in their own spelling. Anything else keeps
+/// whose encode is the identity), every reinterpretation
+/// a view format decodes whole over a plain surface -
+/// signed bytes, ten-bit lanes, unorm, signed and float
+/// halves and the float lane - the packed floats in
+/// their own spelling (lane-exact against the
+/// attachment, as the proven chain binds them, not
+/// guest-bit quantised), and the raw64 words under any
+/// routing a view spells, their guest words standing
+/// in the image whole. Anything else keeps
 /// the conversion fallback rather than binding a texel
 /// the guest would not read.
 pub fn direct_source_pairing(key: ColourKey, spelling: Option<RetainedSpelling>) -> bool {
@@ -2459,7 +2462,7 @@ pub fn direct_source_pairing(key: ColourKey, spelling: Option<RetainedSpelling>)
             base_format,
             selector,
         }) => match base_format {
-            0x0d | 0x10 | 0x11 => key.format == 0,
+            0x0d..=0x12 => key.format == 0,
             0x19 | 0x1a | 0x9a => {
                 key.kind() == ColourKind::Float16
                     && !key.gamma
@@ -2467,7 +2470,8 @@ pub fn direct_source_pairing(key: ColourKey, spelling: Option<RetainedSpelling>)
                     && own.base_format == base_format
                     && own.selector == selector
             }
-            0x1b | 0x1e => {
+            0x1b..=0x1d => key.kind() == ColourKind::Raw64,
+            0x1e => {
                 key.kind() == ColourKind::Raw64
                     && own.exact
                     && own.base_format == base_format
@@ -2486,9 +2490,12 @@ pub fn direct_source_pairing(key: ColourKey, spelling: Option<RetainedSpelling>)
 /// and gamma as the spelling owes it - a byte surface
 /// sampled across gamma binds the opposite view of the
 /// same texels, a packed float binds only ungammaed,
-/// and a raw64 word form binds at the surface's own
-/// gamma. Geometry and gamma alone stand here; the
-/// caller spells levels, faces and device filtering.
+/// a byte-seam reinterpretation binds only where no
+/// gamma decode stands between its lanes and the
+/// sample, and a raw64 word form binds at the
+/// surface's own gamma. Geometry and gamma alone stand
+/// here; the caller spells levels, faces and device
+/// filtering.
 pub fn direct_exact(
     key: ColourKey,
     addr: u32,
@@ -2504,7 +2511,11 @@ pub fn direct_exact(
             ..
         }) => !gamma,
         Some(RetainedSpelling::Convert {
-            base_format: 0x1b | 0x1e,
+            base_format: 0x0e | 0x0f | 0x1c,
+            ..
+        }) => !gamma,
+        Some(RetainedSpelling::Convert {
+            base_format: 0x1b | 0x1d | 0x1e,
             ..
         }) => gamma == key.gamma,
         _ => true,
