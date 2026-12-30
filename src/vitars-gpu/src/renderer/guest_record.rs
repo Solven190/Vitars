@@ -264,10 +264,13 @@ fn ranges_meet(one: (u32, u64), other: (u32, u64)) -> bool {
 /// whatever range the pass priced it at. A serving
 /// built in this same pass stands for its draws whole
 /// - its copy read the sources before the pass
-/// rendered - and retires here only for the passes
-/// after it, the caller pruning once before the pass
-/// builds, for the servings earlier passes left, and
-/// once after it commits, for its own.
+/// rendered - and a serving an earlier pass or chain
+/// left stands for this pass on the same terms: its
+/// snapshot read the sources before this pass
+/// renders over them, exactly as a fresh prerender
+/// copy would. The caller prunes once after the pass
+/// commits, so no later pass binds a serving an
+/// intervening write left stale.
 fn prune_servings(servings: &mut Vec<GuestServing>, plan: &GuestScenePlan) -> Vec<GuestServing> {
     let mut writes: Vec<(u32, u64)> = Vec::new();
     if !plan.depth_only {
@@ -3401,26 +3404,34 @@ impl Recorder {
     }
 
     /// Whether a standing serving still answers its
-    /// plan whole: every source it read still stands as
-    /// the image it read, so an evicted or recreated
-    /// surface rebuilds instead of sampling what no
-    /// longer stands, and, past the pass that built it,
-    /// in the layout that read left it in - shader-read
-    /// for a copied or painted colour source, read-only
-    /// for a converted plane - because a dedup bind
-    /// records no copy or conversion to transition it
-    /// again and the commit names that layout whole. An
-    /// exact colour source transitions by its plan in
-    /// every pass that samples it, dedup or not, so its
-    /// layout alone never holds the serving back.
+    /// plan whole. An owned serving is a snapshot in
+    /// its own image: it stands until a pass writing
+    /// over its sources retires it after committing,
+    /// or its plan stops matching, so source identity
+    /// churn - an evicted, adopted or recreated surface
+    /// - never rebuilds pixels that already stand
+    /// whole. A serving binding a retained image
+    /// direct stands only while every source still
+    /// stands as the image it read, and, past the pass
+    /// that built it, in the layout that read left it
+    /// in - shader-read for a copied or painted colour
+    /// source, read-only for a converted plane -
+    /// because a dedup bind records no copy or
+    /// conversion to transition it again and the
+    /// commit names that layout whole. An exact colour
+    /// source transitions by its plan in every pass
+    /// that samples it, dedup or not, so its layout
+    /// alone never holds the serving back.
     fn serving_stands(&self, serving: &GuestServing, plan: &GuestTexturePlan) -> bool {
+        if serving.owned.is_some() {
+            return true;
+        }
         let exact = plan.source.is_some() && plan.crops.is_empty() && plan.overlay_bytes.is_empty();
         serving.colour.iter().all(|(key, image)| {
             self.guest_sample_source(*key)
                 .is_some_and(|(standing, _, layout)| {
                     Some(standing) == *image
                         && (serving.fresh
-                            || serving.owned.is_some()
                             || exact
                             || layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 })
@@ -3429,7 +3440,6 @@ impl Recorder {
                 .is_some_and(|(standing, layout)| {
                     Some(standing) == *image
                         && (serving.fresh
-                            || serving.owned.is_some()
                             || layout == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
                 })
         })
@@ -6147,13 +6157,14 @@ impl Recorder {
     /// idles the device, fails its surfaces and destroys
     /// its objects whole, and no standing serving names
     /// a view past the failure. The servings earlier
-    /// passes in the chain built stand into this pass
-    /// whole where this pass writes over none of their
-    /// sources; the ones it writes over retire before
-    /// its draws build, and its own retire after it
-    /// commits where its target or planes meet their
-    /// sources, so a later pass never binds a serving
-    /// an intervening write left stale.
+    /// passes or chains built stand into this pass
+    /// whole: their snapshots read their sources
+    /// before this pass renders, as a fresh prerender
+    /// copy would, even where this pass writes over
+    /// those sources. They retire after it commits
+    /// where its target or planes meet their sources,
+    /// so a later pass never binds a serving an
+    /// intervening write left stale.
     fn build_guest_pass(
         &mut self,
         mut plan: GuestScenePlan,
@@ -6175,8 +6186,6 @@ impl Recorder {
             self.reclaim_plan_lists(&mut plan);
             return Err(RecorderError::Refused(why));
         }
-        self.guest_serving_graveyard
-            .extend(prune_servings(servings, &plan));
         for serving in servings.iter_mut() {
             serving.fresh = false;
         }
