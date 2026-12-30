@@ -1260,6 +1260,75 @@ fn raw_expand_defers_until_a_grid_reader_names_it() {
     assert_eq!(summary_count(&summary, "expand_materialised"), 1, "{summary}");
 }
 
+/// A raw float picture storing no alpha lane adopts
+/// its pending attachment whole: the alpha stands one
+/// in every sample whatever the draws wrote, a blend
+/// reading destination alpha reads that one inside the
+/// pass and across the compose, and no seed contracts
+/// a grid between the passes.
+#[test]
+fn a_raw_float_picture_without_alpha_adopts_its_samples() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 0.0];
+    let raw = |draws: Vec<GxmDraw>| {
+        let mut shape = at_addr(scene(draws), 0x8000);
+        let target = shape.target.as_mut().expect("target");
+        target.format = 0x2100_0000;
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+        shape
+    };
+
+    // Red written with alpha zero, then green blended
+    // by destination alpha alone: the lane the format
+    // never stored reads one, so green replaces red
+    // whole instead of blending over a written zero.
+    let mut by_dst_alpha = eligible(draw([0.0, 1.0, 0.0, 0.0]));
+    by_dst_alpha.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 8, 0, 1, 0];
+    let targets = guest
+        .execute_chain(
+            &[raw(vec![
+                eligible(draw([1.0, 0.0, 0.0, 0.0])),
+                by_dst_alpha,
+            ])],
+            clear,
+            0,
+        )
+        .expect("raw float chain");
+    // A float raw final hands back its resolved
+    // half-float bytes whole.
+    let presented = &targets[0].rgba;
+    assert!(
+        presented
+            .chunks_exact(8)
+            .all(|texel| texel == [0, 0, 0, 60, 0, 0, 0, 60]),
+        "destination alpha stands one: {presented:?}"
+    );
+
+    // Compose half blue over the pending samples: the
+    // attachment loads whole, no expansion or seed
+    // stands between the passes, and alpha stays one.
+    let targets = guest
+        .execute_chain(&[raw(vec![blended([0.0, 0.0, 1.0, 0.5])])], clear, 0)
+        .expect("raw float compose");
+    // The draw's alpha stands at its attribute byte,
+    // 128/255, so green keeps 127/255 beside it.
+    let presented = &targets[0].rgba;
+    assert!(
+        presented
+            .chunks_exact(8)
+            .all(|texel| texel == [0, 0, 247, 55, 4, 56, 0, 60]),
+        "adopted float composes exact: {presented:?}"
+    );
+    let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "aux_expand"), 0, "{summary}");
+    assert_eq!(summary_count(&summary, "aux_seed"), 0, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_adopted"), 1, "{summary}");
+}
+
 /// A small reader of a pending raw grid expands only
 /// the rectangle it reads: the pending attachment
 /// stands for a later compose or present, a reader

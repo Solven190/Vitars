@@ -347,20 +347,45 @@ pub fn alpha_single_write_mask(mask: u8, fragment_enabled: bool) -> u32 {
     }
 }
 
+/// The write mask one target spelling stands: the
+/// single-channel alpha target's red lane alone, a
+/// float target storing no alpha lane with that lane
+/// masked off whole - its alpha stands one from the
+/// clear or seed that started the attachment, and no
+/// draw writes it down - and the guest mask plain
+/// everywhere else.
+pub fn target_write_mask(
+    mask: u8,
+    fragment_enabled: bool,
+    alpha_single: bool,
+    alpha_fix: bool,
+) -> u32 {
+    if alpha_single {
+        alpha_single_write_mask(mask, fragment_enabled)
+    } else if alpha_fix {
+        colour_write_mask(mask, fragment_enabled) & !0x8
+    } else {
+        colour_write_mask(mask, fragment_enabled)
+    }
+}
+
 /// Which guest equations a pipeline blends with,
 /// `(colour, alpha)`: neither where a dual-source or
 /// recovered destination blend replaces both, blending
 /// is disabled on raw words, or no channel is written;
 /// the alpha equation alone on a single-channel alpha
-/// target, whose stored channel it blends; otherwise
-/// each equation only where its channels are written.
-/// An equation outside this is never evaluated, so an
-/// unspellable code in it refuses nothing.
+/// target, whose stored channel it blends, and never
+/// on a float target storing no alpha lane, whose
+/// alpha no draw writes; otherwise each equation only
+/// where its channels are written. An equation outside
+/// this is never evaluated, so an unspellable code in
+/// it refuses nothing.
 pub fn equations_used(
     mask: u8,
     fragment_enabled: bool,
     raw64: bool,
     alpha_single: bool,
+    alpha_fix: bool,
     dual_source: bool,
     dest_blend: bool,
 ) -> (bool, bool) {
@@ -370,7 +395,7 @@ pub fn equations_used(
     if alpha_single {
         return (false, alpha_single_write_mask(mask, fragment_enabled) != 0);
     }
-    let written = colour_write_mask(mask, fragment_enabled);
+    let written = target_write_mask(mask, fragment_enabled, false, alpha_fix);
     (written & 0x7 != 0, written & 0x8 != 0)
 }
 
@@ -419,6 +444,7 @@ pub fn judge_blend_spellable(
     fragment_enabled: bool,
     raw64: bool,
     alpha_single: bool,
+    alpha_fix: bool,
     dual_source: bool,
     dest_blend: bool,
 ) -> Result<(), Refusal> {
@@ -427,6 +453,7 @@ pub fn judge_blend_spellable(
         fragment_enabled,
         raw64,
         alpha_single,
+        alpha_fix,
         dual_source,
         dest_blend,
     );
@@ -504,23 +531,29 @@ pub fn blend_needed(
     fragment_enabled: bool,
     colour: ColourKind,
     alpha_single: bool,
+    alpha_fix: bool,
     dual_source: bool,
     dest_blend: Option<DestBlend>,
 ) -> bool {
-    let written = if alpha_single {
-        alpha_single_write_mask(blend_state[0], fragment_enabled)
-    } else {
-        colour_write_mask(blend_state[0], fragment_enabled)
-    };
+    let written = target_write_mask(blend_state[0], fragment_enabled, alpha_single, alpha_fix);
     let used = equations_used(
         blend_state[0],
         fragment_enabled,
         colour.is_raw64(),
         alpha_single,
+        alpha_fix,
         dual_source,
         dest_blend.is_some(),
     );
-    blend_needed_judged(blend_state, colour, written, used, dual_source, dest_blend)
+    blend_needed_judged(
+        blend_state,
+        colour,
+        written,
+        used,
+        alpha_fix,
+        dual_source,
+        dest_blend,
+    )
 }
 
 /// [`blend_needed`] over facts the caller already
@@ -531,6 +564,7 @@ fn blend_needed_judged(
     colour: ColourKind,
     written: u32,
     used: (bool, bool),
+    alpha_fix: bool,
     dual_source: bool,
     dest_blend: Option<DestBlend>,
 ) -> bool {
@@ -544,8 +578,12 @@ fn blend_needed_judged(
         return true;
     }
     if let Some(blend) = dest_blend {
+        // A target storing no alpha lane blends its
+        // colour term alone: the alpha term writes
+        // nowhere, so a replacing colour term stands
+        // the unit disabled whole.
         return !(blend.colour.src.is_replace(blend.colour.dst)
-            && blend.alpha.src.is_replace(blend.alpha.dst));
+            && (alpha_fix || blend.alpha.src.is_replace(blend.alpha.dst)));
     }
     // No replacement stands here, so the used pair is
     // the guest equations' own.
@@ -752,6 +790,9 @@ pub struct GuestState {
 pub struct SceneState {
     pub colour: ColourKind,
     pub alpha_single: bool,
+    /// The float target stores no alpha lane, so its
+    /// alpha stands one whole and no draw writes it.
+    pub alpha_fix: bool,
     pub depth_format: DepthFormat,
     pub depth_only: bool,
     pub depthless: bool,
@@ -854,17 +895,18 @@ pub fn judge_state(guest: &GuestState, scene: &SceneState) -> Result<JudgedState
     // here; spellability, blend need, the attachment
     // mask and the masked-off spelling all read them.
     let written = colour_write_mask(guest.blend_state[0], guest.fragment_enabled);
-    let write_mask = if scene.alpha_single {
-        u32::from(written & 0x8 != 0)
-    } else {
-        written
-    };
+    let write_mask = target_write_mask(
+        guest.blend_state[0],
+        guest.fragment_enabled,
+        scene.alpha_single,
+        scene.alpha_fix,
+    );
     let used = if scene.colour.is_raw64() || scene.dual_source || scene.dest_blend.is_some() {
         (false, false)
     } else if scene.alpha_single {
         (false, write_mask != 0)
     } else {
-        (written & 0x7 != 0, written & 0x8 != 0)
+        (write_mask & 0x7 != 0, write_mask & 0x8 != 0)
     };
     if let Some(code) = unspellable_code(guest.blend_state, used) {
         return Err(refuse(IneligibleReason::BlendState, u64::from(code)));
@@ -996,6 +1038,7 @@ pub fn judge_state(guest: &GuestState, scene: &SceneState) -> Result<JudgedState
             scene.colour,
             write_mask,
             used,
+            scene.alpha_fix,
             scene.dual_source,
             scene.dest_blend,
         ),
@@ -1009,7 +1052,7 @@ pub fn judge_state(guest: &GuestState, scene: &SceneState) -> Result<JudgedState
         stencil,
         blend,
         cull,
-        colour_masked_off: written == 0,
+        colour_masked_off: written == 0 || (scene.alpha_fix && written & 0x7 == 0),
     })
 }
 
@@ -1098,6 +1141,7 @@ pub struct CanonicalState {
     pub guest: GuestState,
     pub colour: ColourKind,
     pub alpha_single: bool,
+    pub alpha_fix: bool,
     pub depth_format: DepthFormat,
     pub dual_source: bool,
     pub dest_blend: Option<DestBlend>,
@@ -1141,6 +1185,7 @@ pub fn canonicalise(
     let mut guest = *guest;
     let mut colour = scene.colour;
     let mut alpha_single = scene.alpha_single;
+    let mut alpha_fix = scene.alpha_fix;
     let mut depth_format = scene.depth_format;
     let mut dual_source = scene.dual_source;
     let mut dest_blend = scene.dest_blend;
@@ -1160,6 +1205,7 @@ pub fn canonicalise(
         // neither colour spelling reaches creation.
         colour = ColourKind::Unorm8;
         alpha_single = false;
+        alpha_fix = false;
     }
     if colour.is_raw64() {
         // Blending is disabled on raw words, so a
@@ -1187,12 +1233,23 @@ pub fn canonicalise(
         // in its own field beside this.
         guest.blend_state = [0; 7];
     } else {
-        guest.blend_state[0] &= if alpha_single { 0x01 } else { 0x0f };
+        // The mask keeps only the channels the target
+        // stores: the alpha bit alone on a
+        // single-channel target, the colour bits alone
+        // where no alpha lane stands.
+        guest.blend_state[0] &= if alpha_single {
+            0x01
+        } else if alpha_fix {
+            0x0e
+        } else {
+            0x0f
+        };
         let (colour_used, alpha_used) = equations_used(
             guest.blend_state[0],
             true,
             colour.is_raw64(),
             alpha_single,
+            alpha_fix,
             dual_source,
             dest_blend.is_some(),
         );
@@ -1294,6 +1351,7 @@ pub fn canonicalise(
         guest,
         colour,
         alpha_single,
+        alpha_fix,
         depth_format,
         dual_source,
         dest_blend,
@@ -1652,6 +1710,7 @@ mod tests {
         SceneState {
             colour: ColourKind::Unorm8,
             alpha_single: false,
+            alpha_fix: false,
             depth_format: DepthFormat::D32S8,
             depth_only: false,
             depthless: false,
@@ -1774,6 +1833,39 @@ mod tests {
         assert_eq!(blend.colour.dst, BlendFactor::OneMinusDstColour);
         assert_eq!(blend.alpha, blend.colour);
         assert_eq!(blend.write_mask, 0x1);
+    }
+
+    #[test]
+    fn a_target_storing_no_alpha_lane_writes_none() {
+        // The alpha equation names an unspellable code
+        // and the mask writes every channel: the lane
+        // no draw writes refuses nothing, the mask
+        // drops it whole, and the alpha equation stands
+        // replace beside the colour equation's own.
+        let mut guest = guest();
+        guest.blend_state = [15, 1, 1, 4, 5, 11, 5];
+        let mut fixed = scene();
+        fixed.colour = ColourKind::Float16;
+        fixed.alpha_fix = true;
+        let judged = judge_state(&guest, &fixed).expect("alpha fix");
+        let blend = judged.blend.expect("attachment");
+        assert_eq!(blend.write_mask, 0x7);
+        assert_eq!(blend.alpha, BlendEquation::REPLACE);
+        assert!(blend.enable);
+        assert!(!judged.colour_masked_off);
+        // A draw writing the missing lane alone writes
+        // nothing whole.
+        guest.blend_state[0] = 1;
+        let judged = judge_state(&guest, &fixed).expect("alpha only");
+        assert_eq!(judged.blend.expect("attachment").write_mask, 0);
+        assert!(judged.colour_masked_off);
+        // Canonicalisation drops the lane from the mask
+        // and the equation with it, so spellings the
+        // target cannot tell apart share one pipeline.
+        guest.blend_state = [15, 1, 1, 4, 5, 11, 5];
+        let canonical = canonicalise(&guest, &fixed, CanonicalScene::default());
+        assert_eq!(canonical.guest.blend_state, [14, 1, 0, 4, 5, 0, 0]);
+        assert!(canonical.alpha_fix);
     }
 
     #[test]

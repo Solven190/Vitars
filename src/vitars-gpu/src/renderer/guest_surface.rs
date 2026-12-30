@@ -1386,9 +1386,14 @@ impl Recorder {
                         && pending.image.shape.format == colour_format(plan.colour_kind)
                 })
             };
+            // A float target storing no alpha lane
+            // adopts whole beside the rest: its alpha
+            // stands one in every sample from the clear
+            // or seed that started it, no draw writes
+            // that lane, so the samples the pending
+            // attachment holds are the grid's own.
             let adopt_pending = plan.raw
                 && plan.load_colour
-                && !plan.alpha_fix
                 && plan.seed_crops.is_empty()
                 && plan.seed_bytes.is_empty()
                 && plan.seed_decode.is_none()

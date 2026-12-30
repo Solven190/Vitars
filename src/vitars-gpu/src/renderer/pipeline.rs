@@ -74,10 +74,9 @@ use super::shader::{
 };
 use super::state::{
     BlendAttachment, BlendEquation, BlendFactor, BlendOp, CanonicalScene, CanonicalState,
-    ColourKind, CullMode, DepthFormat, GuestState, SceneState, StencilFace,
-    alpha_single_write_mask, blend_component, blend_needed, canonicalise, colour_write_mask,
-    compare_op, depth_test_needed, equations_used, judge_cull, primitive_has_faces, stencil_face,
-    stencil_is_default,
+    ColourKind, CullMode, DepthFormat, GuestState, SceneState, StencilFace, blend_component,
+    blend_needed, canonicalise, compare_op, depth_test_needed, equations_used, judge_cull,
+    primitive_has_faces, stencil_face, stencil_is_default, target_write_mask,
 };
 use super::vertex::{FetchFormat, Refusal, refuse};
 use crate::vulkan::refusal::IneligibleReason;
@@ -304,6 +303,7 @@ impl PipelineIdentity {
         mix(u64::from(self.canonical.depth_format.word())
             | (self.canonical.colour as u64) << 32
             | u64::from(self.canonical.alpha_single) << 34
+            | u64::from(self.canonical.alpha_fix) << 56
             | u64::from(self.needs_dest) << 35
             | u64::from(self.dest_input) << 36
             | u64::from(self.canonical.dual_source) << 37
@@ -516,6 +516,7 @@ pub fn spell(
 
     let colour = identity.canonical.colour;
     let alpha_single = identity.canonical.alpha_single;
+    let alpha_fix = identity.canonical.alpha_fix;
     let dual_source = identity.canonical.dual_source;
     let dest_blend = identity.canonical.dest_blend;
     let (colour_used, alpha_used) = equations_used(
@@ -523,6 +524,7 @@ pub fn spell(
         guest.fragment_enabled,
         colour.is_raw64(),
         alpha_single,
+        alpha_fix,
         dual_source,
         dest_blend.is_some(),
     );
@@ -604,17 +606,19 @@ pub fn spell(
     } else {
         (colour_eq, alpha_eq)
     };
-    let write_mask = if alpha_single {
-        alpha_single_write_mask(guest.blend_state[0], guest.fragment_enabled)
-    } else {
-        colour_write_mask(guest.blend_state[0], guest.fragment_enabled)
-    };
+    let write_mask = target_write_mask(
+        guest.blend_state[0],
+        guest.fragment_enabled,
+        alpha_single,
+        alpha_fix,
+    );
     let blend = (!identity.depth_only).then(|| BlendAttachment {
         enable: blend_needed(
             guest.blend_state,
             guest.fragment_enabled,
             colour,
             alpha_single,
+            alpha_fix,
             dual_source,
             dest_blend,
         ),
@@ -1366,6 +1370,7 @@ mod tests {
             scene: SceneState {
                 colour: ColourKind::Unorm8,
                 alpha_single: false,
+                alpha_fix: false,
                 depth_format: DepthFormat::D32,
                 depth_only: false,
                 depthless: false,

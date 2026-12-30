@@ -359,6 +359,7 @@ fn stencil_state_judges_against_the_chosen_format_and_draws_with_one() {
                 let scene_state = SceneState {
                     colour: ColourKind::Unorm8,
                     alpha_single: false,
+                    alpha_fix: false,
                     depth_format: format,
                     depth_only: false,
                     depthless: false,

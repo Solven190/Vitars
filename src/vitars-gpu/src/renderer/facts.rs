@@ -81,8 +81,8 @@ use super::retained::{
     self_window_rect, surface_tight_intersects_descriptor,
 };
 use super::state::{
-    DepthFormat, DepthIntentFacts, alpha_single_write_mask, colour_write_mask, depth_intent,
-    depth_sample_store_stands, judge_blend_spellable,
+    DepthFormat, DepthIntentFacts, colour_write_mask, depth_intent, depth_sample_store_stands,
+    judge_blend_spellable, target_write_mask,
 };
 use super::texture::{
     Descriptor, RetainedSpelling, UploadFormat, convert_is_wide, depth_spelling, guest_span,
@@ -3166,6 +3166,7 @@ fn link_draw(
     let target = scene.target.as_ref();
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
     let alpha_single = target.is_some_and(|target| alpha_single_candidate(target.format));
+    let alpha_fix = target.is_some_and(|target| alpha_fix_candidate(target.format));
     let (guest_attrs, shared) = guest_attr_spelling(gxp);
     if shared {
         out.guest_attr_shared += 1;
@@ -3174,8 +3175,13 @@ fn link_draw(
         out.guest_attr_bytes +=
             (guest_attrs.len() * std::mem::size_of::<(u32, u8, u8)>()) as u64;
     }
+    // A target storing no alpha lane masks a draw
+    // writing that lane alone off whole, as planning
+    // spells it; every other spelling stands as the
+    // proven planner links it.
     let colour_masked_off = if gxp.fragment_program_enabled {
-        colour_write_mask(gxp.blend_state[0], true) == 0
+        let written = colour_write_mask(gxp.blend_state[0], true);
+        written == 0 || (alpha_fix && written & 0x7 == 0)
     } else {
         true
     };
@@ -3614,6 +3620,7 @@ fn extract_linked(
     let target = scene.target.as_ref();
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
     let alpha_single = target.is_some_and(|target| alpha_single_candidate(target.format));
+    let alpha_fix = target.is_some_and(|target| alpha_fix_candidate(target.format));
     if judgement.f16 {
         match device.shader_float16 {
             Some(false) => draw_fact(out, events, base,
@@ -3635,6 +3642,7 @@ fn extract_linked(
         gxp.fragment_program_enabled,
         raw64,
         alpha_single,
+        alpha_fix,
         linked.dual_source,
         linked.dest_blend.is_some(),
     ) {
@@ -3650,11 +3658,12 @@ fn extract_linked(
             format!("blend state {:?}", gxp.blend_state),
         ),
     }
-    let written = if alpha_single {
-        alpha_single_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
-    } else {
-        colour_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
-    };
+    let written = target_write_mask(
+        gxp.blend_state[0],
+        gxp.fragment_program_enabled,
+        alpha_single,
+        alpha_fix,
+    );
     let fragment_elided = judgement.fragment_elided(depth_only, written);
     if depth_only && linked.reads_dest_color && !fragment_elided {
         if dual_unknown {
@@ -5381,6 +5390,13 @@ fn extract_bound_texture(
 /// formats with the alpha swizzle bit set.
 fn alpha_single_candidate(format: u32) -> bool {
     matches!(format & 0xf180_0000, 0x8080_0000 | 0x9080_0000) && format & 0x0010_0000 != 0
+}
+
+/// Whether a colour format stores no alpha lane: the
+/// packed F11 and SE5 float families, whose alpha
+/// stands one whole.
+fn alpha_fix_candidate(format: u32) -> bool {
+    matches!(format & 0xff80_0000, 0x2100_0000 | 0x3100_0000)
 }
 
 /// A non-default stencil state needs a stencil attachment:

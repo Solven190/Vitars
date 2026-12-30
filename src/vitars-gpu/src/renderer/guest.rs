@@ -241,9 +241,9 @@ use super::shader::{
 };
 use super::state::{
     ColourKind, DepthFormat, DepthIntentFacts, DestBlend, DestFactor, DestTerm, DestVerdict,
-    DrawStencil, GuestState, SceneState, StencilNeed, alpha_single_write_mask, choose_depth_format,
-    colour_write_mask, depth_clear, depth_intent, depth_sample_store_stands, draw_needs_depth,
-    dual_source_asked, judge_destination, judge_state, primitive_has_faces, stencil_needed,
+    DrawStencil, GuestState, SceneState, StencilNeed, choose_depth_format, depth_clear,
+    depth_intent, depth_sample_store_stands, draw_needs_depth, dual_source_asked,
+    judge_destination, judge_state, primitive_has_faces, stencil_needed, target_write_mask,
 };
 use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
@@ -402,6 +402,7 @@ struct WindowRanges {
     depth_only: bool,
     colour_kind: ColourKind,
     alpha_single: bool,
+    alpha_fix: bool,
     /// The planning knobs the scene read once whole:
     /// the mip arms and the anisotropy cap every bound
     /// texture judges against, constant across the
@@ -4693,6 +4694,7 @@ impl GuestRecorder {
             depth_only,
             colour_kind,
             alpha_single: colour_key.alpha_single(),
+            alpha_fix: colour_key.alpha_fix(),
             mip_knobs,
             anisotropy,
         };
@@ -7340,11 +7342,12 @@ impl GuestRecorder {
         let _ = crate::gpu_state::gxp_dest_blend_lowering();
         let _ = crate::gpu_state::gxp_dest_enabled();
         let device_dual = self.recorder.decision().features.dual_source_blend;
-        let written_mask = if ranges.alpha_single {
-            alpha_single_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
-        } else {
-            colour_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
-        };
+        let written_mask = target_write_mask(
+            gxp.blend_state[0],
+            gxp.fragment_program_enabled,
+            ranges.alpha_single,
+            ranges.alpha_fix,
+        );
         let raw64 = ranges.colour_kind == ColourKind::Raw64;
         // A draw naming the front link's allocations
         // whole, under the same pass and state words
@@ -7845,6 +7848,7 @@ impl GuestRecorder {
             &SceneState {
                 colour: ranges.colour_kind,
                 alpha_single: ranges.alpha_single,
+                alpha_fix: ranges.alpha_fix,
                 depth_format,
                 depth_only: ranges.depth_only,
                 depthless,

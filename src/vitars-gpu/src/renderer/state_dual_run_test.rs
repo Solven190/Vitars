@@ -141,6 +141,7 @@ fn scene_state() -> SceneState {
     SceneState {
         colour: ColourKind::Unorm8,
         alpha_single: false,
+        alpha_fix: false,
         depth_format: DepthFormat::D32S8,
         depth_only: false,
         depthless: false,
@@ -382,6 +383,7 @@ fn blend_judgements_match_the_proven_verdicts_exactly() {
                                     fragment,
                                     raw64,
                                     alpha_single,
+                                    false,
                                     dual,
                                     dest_blend.is_some()
                                 ),
@@ -401,6 +403,7 @@ fn blend_judgements_match_the_proven_verdicts_exactly() {
                                     fragment,
                                     raw64,
                                     alpha_single,
+                                    false,
                                     dual,
                                     dest_blend.is_some()
                                 )
@@ -421,6 +424,7 @@ fn blend_judgements_match_the_proven_verdicts_exactly() {
                                     fragment,
                                     colour,
                                     alpha_single,
+                                    false,
                                     dual,
                                     dest_blend
                                 ),
