@@ -1021,26 +1021,92 @@ const ADDRESS_TABLE: [AddressMode; 8] = [
     AddressMode::ClampToEdge,
 ];
 
+/// The word entries one plane injection spells: a
+/// thread a destination word of the tight rows, not a
+/// thread a byte. Each entry names the destination
+/// word, the source byte its first covered lane reads,
+/// the writer's row width in samples, and packed
+/// beside them the covered lanes, the first lane and
+/// the sample size, so the shader walks the word's
+/// lanes and recovers each byte from its own sample
+/// exactly as the per-byte entries spelled it. The
+/// count the entry bytes reserve exact.
+pub fn plane_patch_entry_count(segments: &[(usize, usize, usize)]) -> usize {
+    segments
+        .iter()
+        .filter(|&&(_, _, len)| len > 0)
+        .map(|&(dst, _, len)| (dst + len - 1) / 4 - dst / 4 + 1)
+        .sum()
+}
+
+/// Spell one injection's segments into word entries
+/// whole in `bytes`, reserved exact at
+/// `plane_patch_entry_count` entries, and answer
+/// whether every destination word stands once, in
+/// rising order: only then may the shader write the
+/// scratch plain, no two threads racing one word.
+/// Where a word could stand twice the masked atomic
+/// pair stands as before, a word at a time.
+pub fn spell_plane_patch_entries(
+    segments: &[(usize, usize, usize)],
+    sample_bytes: usize,
+    writer_width: u32,
+    bytes: &mut Vec<u8>,
+) -> bool {
+    let mut unique = true;
+    let mut last_word: Option<usize> = None;
+    for &(dst, src, len) in segments {
+        let mut at = 0;
+        while at < len {
+            let byte = dst + at;
+            let lane = byte % 4;
+            let take = (4 - lane).min(len - at);
+            let lanes = ((1u32 << take) - 1) << lane;
+            let word = byte / 4;
+            if last_word.is_some_and(|last| word <= last) {
+                unique = false;
+            }
+            last_word = Some(word);
+            for value in [
+                word as u32,
+                (src + at) as u32,
+                writer_width,
+                lanes | ((lane as u32) << 4) | ((sample_bytes as u32) << 6),
+            ] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            at += take;
+        }
+    }
+    unique
+}
+
 /// The patch shader injecting one plane's guest bytes
 /// over a mixed descriptor's reconstructed rows: one
-/// thread a guest byte, encoding the sample word as
-/// the guest form spells it - D16 and S8D24 quantised
+/// thread a destination word, walking its covered
+/// lanes and encoding each lane's sample word as the
+/// guest form spells it - D16 and S8D24 quantised
 /// with `floor(x + 0.5)`, the round-half-away the
 /// guest decode spells where WGSL `round` takes ties
 /// to even, DF32 the window depth's own bits, a stored
 /// depth never negative so the mask bit reads clear -
-/// and writing the lane's byte into the scratch word
-/// under atomics, so bytes of one word written by
-/// neighbouring threads land whole beside each other.
-/// The scratch stands at binding 0, the byte entries
-/// at 1, the depth plane at 2 where the word reads it
-/// and the stencil plane at 3 where it reads that.
-pub fn plane_patch_wgsl(guest_format: u32, stencil: bool) -> String {
+/// and landing the word whole: a plain store where
+/// the entries prove each word stands once, the
+/// masked atomic pair where they do not. The scratch
+/// stands at binding 0, the word entries at 1, the
+/// depth plane at 2 where the word reads it and the
+/// stencil plane at 3 where it reads that.
+pub fn plane_patch_wgsl(guest_format: u32, stencil: bool, unique_words: bool) -> String {
     let needs_depth = !stencil;
     let needs_stencil = stencil || guest_format == 0x0126_6000;
-    let mut wgsl = String::from(
-        "@group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
-         @group(0) @binding(1) var<storage, read> entries: array<vec4<u32>>;\n",
+    let scratch = if unique_words {
+        "array<u32>"
+    } else {
+        "array<atomic<u32>>"
+    };
+    let mut wgsl = format!(
+        "@group(0) @binding(0) var<storage, read_write> scratch: {scratch};\n\
+         @group(0) @binding(1) var<storage, read> entries: array<vec4<u32>>;\n"
     );
     if needs_depth {
         wgsl.push_str("@group(0) @binding(2) var depth_tex: texture_depth_2d;\n");
@@ -1068,18 +1134,40 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool) -> String {
     } else {
         ""
     };
+    let land = if unique_words {
+        "if (mask == 0xffffffffu) { scratch[entry.x] = value; } \
+         else { scratch[entry.x] = (scratch[entry.x] & ~mask) | value; }"
+    } else {
+        "atomicAnd(&scratch[entry.x], ~mask);\
+         atomicOr(&scratch[entry.x], value);"
+    };
     wgsl.push_str(&format!(
         "@compute @workgroup_size(64) fn cs(\
              @builtin(global_invocation_id) id: vec3<u32>) {{\
              if (id.x >= arrayLength(&entries)) {{ return; }}\
              let entry = entries[id.x];\
-             let at = vec2<i32>(i32(entry.y), i32(entry.z));\
-             {depth_load}\
-             let guest = {word};\
-             let byte = (guest >> (entry.w * 8u)) & 0xffu;\
-             let shift = (entry.x & 3u) * 8u;\
-             atomicAnd(&scratch[entry.x >> 2u], ~(0xffu << shift));\
-             atomicOr(&scratch[entry.x >> 2u], byte << shift);\
+             let lanes = entry.w & 0xfu;\
+             let first = (entry.w >> 4u) & 3u;\
+             let sample_bytes = (entry.w >> 6u) & 7u;\
+             var value = 0u;\
+             var mask = 0u;\
+             var last_sample = 0xffffffffu;\
+             var guest = 0u;\
+             for (var lane = 0u; lane < 4u; lane++) {{\
+                 if (((lanes >> lane) & 1u) == 0u) {{ continue; }}\
+                 let src = entry.y + (lane - first);\
+                 let sample = src / sample_bytes;\
+                 if (sample != last_sample) {{\
+                     last_sample = sample;\
+                     let at = vec2<i32>(i32(sample % entry.z), i32(sample / entry.z));\
+                     {depth_load}\
+                     guest = {word};\
+                 }}\
+                 let byte = (guest >> ((src % sample_bytes) * 8u)) & 0xffu;\
+                 value |= byte << (lane * 8u);\
+                 mask |= 0xffu << (lane * 8u);\
+             }}\
+             {land}\
          }}\n"
     ));
     wgsl
@@ -3110,4 +3198,44 @@ mod tests {
         let plain = colour_patch_wgsl(0x0000_0000, ColourKind::Unorm8);
         assert!(!plain.contains("TEN_BIT_NEAREST"), "table only where read");
     }
+    #[test]
+    fn plane_patch_entries_stand_a_word_at_a_time() {
+        // A whole tight row of 960 DF32 samples: 960
+        // word entries where 3840 byte entries stood,
+        // every word once in rising order.
+        let segments = [(0usize, 0usize, 3840usize)];
+        assert_eq!(plane_patch_entry_count(&segments), 960);
+        let mut bytes = Vec::new();
+        assert!(spell_plane_patch_entries(&segments, 4, 960, &mut bytes));
+        assert_eq!(bytes.len(), 960 * 16);
+        let entry = |at: usize| -> [u32; 4] {
+            std::array::from_fn(|word| {
+                u32::from_le_bytes(
+                    bytes[at * 16 + word * 4..at * 16 + word * 4 + 4]
+                        .try_into()
+                        .expect("word"),
+                )
+            })
+        };
+        assert_eq!(entry(0), [0, 0, 960, 0xf | (4 << 6)]);
+        assert_eq!(entry(959), [959, 3836, 960, 0xf | (4 << 6)]);
+        // An unaligned segment covers partial words at
+        // both ends, lanes and first lane spelled.
+        let segments = [(2usize, 6usize, 5usize)];
+        assert_eq!(plane_patch_entry_count(&segments), 2);
+        let mut bytes = Vec::new();
+        assert!(spell_plane_patch_entries(&segments, 2, 16, &mut bytes));
+        assert_eq!(bytes.len(), 32);
+        // A word standing twice refuses the plain
+        // spelling: the atomic pair stands instead.
+        let segments = [(0usize, 0usize, 4usize), (0, 8, 2)];
+        let mut bytes = Vec::new();
+        assert!(!spell_plane_patch_entries(&segments, 1, 16, &mut bytes));
+        // The unique spelling carries no atomics; the
+        // shared spelling keeps the masked pair.
+        assert!(!plane_patch_wgsl(0x0126_6000, false, true).contains("atomic"));
+        assert!(plane_patch_wgsl(0x0126_6000, false, false).contains("atomicAnd"));
+        assert!(!plane_patch_wgsl(0, true, true).contains("atomic"));
+    }
 }
+

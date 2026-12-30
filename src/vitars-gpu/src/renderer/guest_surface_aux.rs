@@ -236,7 +236,13 @@ pub(super) struct AuxDraw {
 /// surface's tight-row bytes whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PatchKind {
-    Plane { guest_format: u32, stencil: bool },
+    Plane {
+        guest_format: u32,
+        stencil: bool,
+        /// Every destination word stands once in the
+        /// entries, so the shader writes plain.
+        unique_words: bool,
+    },
     Colour { format: u32, kind: ColourKind },
 }
 
@@ -250,8 +256,8 @@ pub(super) struct PatchPipeline {
 
 /// One patch prepared for a scene: its pipeline
 /// and descriptor set, and the entries it writes -
-/// a thread a byte for a plane, a thread a segment
-/// for colour.
+/// a thread a destination word for a plane, a thread
+/// a segment chunk for colour.
 pub(super) struct PatchDraw {
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
@@ -971,12 +977,13 @@ impl Recorder {
     }
 
     fn build_patch_pipeline(&self, kind: PatchKind) -> Result<PatchPipeline, RecorderError> {
-        let (guest_format, stencil) = match kind {
+        let (guest_format, stencil, unique_words) = match kind {
             PatchKind::Plane {
                 guest_format,
                 stencil,
-            } => (guest_format, stencil),
-            PatchKind::Colour { .. } => (0, false),
+                unique_words,
+            } => (guest_format, stencil, unique_words),
+            PatchKind::Colour { .. } => (0, false, false),
         };
         let mut bindings = vec![
             vk::DescriptorSetLayoutBinding::default()
@@ -1028,7 +1035,7 @@ impl Recorder {
         };
         let built = (|| -> Result<vk::Pipeline, RecorderError> {
             let wgsl = match kind {
-                PatchKind::Plane { .. } => plane_patch_wgsl(guest_format, stencil),
+                PatchKind::Plane { .. } => plane_patch_wgsl(guest_format, stencil, unique_words),
                 PatchKind::Colour { format, kind } => colour_patch_wgsl(format, kind),
             };
             let words = super::spirv(&wgsl, naga::ShaderStage::Compute, "cs")?;

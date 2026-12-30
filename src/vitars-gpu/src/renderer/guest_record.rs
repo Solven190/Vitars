@@ -106,7 +106,8 @@ use super::super::shader::{
 };
 use super::super::texture::{
     AddressMode, Copy as UploadCopy, RetainedSpelling, UploadFormat, byte_patch_entry_count,
-    convert_is_wide, spell_byte_patch_entries,
+    convert_is_wide, plane_patch_entry_count, spell_byte_patch_entries,
+    spell_plane_patch_entries,
 };
 use super::super::vertex::{FetchFormat, IndexWidth};
 use super::guest_pass::{
@@ -4531,27 +4532,19 @@ impl Recorder {
                         injection.key.format_word as u32,
                     )
                     .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.injection_depth_format;format_word={}", injection.key.format_word))))?;
-                    // The byte entries whole in the
+                    // The word entries whole in the
                     // standing scratch, reserved exact at
-                    // one entry a segment byte:
-                    // destination byte in the tight rows,
-                    // source sample and lane in the plane.
-                    let entry_count: usize =
-                        injection.segments.iter().map(|&(_, _, len)| len).sum();
+                    // one entry a destination word the
+                    // segments cover, a thread a word
+                    // where a thread a byte stood.
+                    let entry_count = plane_patch_entry_count(&injection.segments);
                     let mut bytes = self.take_guest_patch_entry_scratch(entry_count * 16);
-                    for &(dst, src, len) in &injection.segments {
-                        for at in 0..len {
-                            let sample = (src + at) / injection.sample_bytes;
-                            for word in [
-                                (dst + at) as u32,
-                                (sample % injection.writer_width as usize) as u32,
-                                (sample / injection.writer_width as usize) as u32,
-                                ((src + at) % injection.sample_bytes) as u32,
-                            ] {
-                                bytes.extend_from_slice(&word.to_le_bytes());
-                            }
-                        }
-                    }
+                    let unique_words = spell_plane_patch_entries(
+                        &injection.segments,
+                        injection.sample_bytes,
+                        injection.writer_width,
+                        &mut bytes,
+                    );
                     debug_assert_eq!(bytes.len(), entry_count * 16);
                     let entries = match self
                         .take_host_buffer(bytes.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER)
@@ -4637,6 +4630,7 @@ impl Recorder {
                         PatchKind::Plane {
                             guest_format: injection.guest_format,
                             stencil: injection.stencil,
+                            unique_words,
                         },
                         scratch.buffer,
                         scratch_bytes,
