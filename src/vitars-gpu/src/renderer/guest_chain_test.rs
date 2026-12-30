@@ -3237,6 +3237,125 @@ fn a_pitch_or_width_mismatched_conversion_gathers_direct() {
     );
 }
 
+/// A conversion the zero grace completes - tight
+/// rows standing in the surface, the rest in its
+/// pitch padding - gathers direct from the surface
+/// whole, the gather's zero answering the padding
+/// where the crop or byte patch over a zero base
+/// and the raw roundtrip stood, and a meeting
+/// surface touching pitch padding alone spends no
+/// capped direct source beside the one surface
+/// answering. Pixel-exact against the proven chain.
+#[test]
+fn a_grace_completed_conversion_gathers_direct() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let writer = |addr: u32, format: u32| {
+        let mut shape = at_addr(
+            scene(vec![eligible(draw([0.25, 0.5, 0.75, 0.125]))]),
+            addr,
+        );
+        let target = shape.target.as_mut().expect("target");
+        target.stride_px = 16;
+        target.format = format;
+        shape
+    };
+    let reader = |addr: u32, width: u32, row_bytes: u32, target: u32| {
+        let mut sample = eligible(textured_draw(2, 0.0, 1.0));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = width;
+        tex.height = 2;
+        tex.row_bytes = row_bytes;
+        tex.base_format = 0x05;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; (width * 2 * 4) as usize]);
+        at_addr(scene(vec![sample]), target)
+    };
+    // Crops over the zero base: the descriptor rows
+    // run from the plain surface's tight half into
+    // its pitch padding whole.
+    // Byte groups over the zero base: the same shape
+    // over a packed surface no crop spells.
+    for (chain, what) in [
+        (
+            vec![writer(0x1_0000, 0), reader(0x1_0010, 16, 64, 0x1_8000)],
+            "grace crops",
+        ),
+        (
+            vec![
+                writer(0x2_0000, 0x3000_0000),
+                reader(0x2_0008, 8, 32, 0x2_8000),
+            ],
+            "grace groups",
+        ),
+    ] {
+        let targets = guest
+            .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64)
+            .expect("grace direct chain");
+        let proven = drawn(proven_chain(
+            &mut renderer,
+            &device,
+            &chain,
+            [0.0, 0.0, 0.0, 1.0],
+            64,
+        ));
+        assert_eq!(targets[1].rgba, &*proven[1].rgba, "{what} pixels");
+    }
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "aux_convert_direct="), 2, "{summary}");
+    assert_eq!(count(&summary, "aux_convert="), 2, "{summary}");
+    assert_eq!(count(&summary, "aux_patch="), 0, "{summary}");
+    assert_eq!(count(&summary, "direct_convert_fail="), 0, "{summary}");
+    // Four neighbours meet the descriptor's span in
+    // its pitch padding alone; the plain surface
+    // answering tight stands the one direct source.
+    let neighbour = |addr: u32, width: u32, stride_px: u32, gamma: bool| {
+        let mut shape = at_addr(
+            scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]),
+            addr,
+        );
+        let target = shape.target.as_mut().expect("target");
+        target.width = width;
+        target.stride_px = stride_px;
+        target.gamma = gamma;
+        shape
+    };
+    let chain = vec![
+        writer(0x4_0000, 0),
+        neighbour(0x4_0010, 2, 16, false),
+        neighbour(0x4_0010, 2, 16, true),
+        neighbour(0x4_0010, 2, 8, false),
+        neighbour(0x4_0018, 1, 16, false),
+        reader(0x4_0000, 4, 32, 0x4_8000),
+    ];
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64)
+        .expect("padding neighbours chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        64,
+    ));
+    assert_eq!(targets[5].rgba, &*proven[5].rgba, "padding neighbours pixels");
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "aux_convert_direct="), 3, "{summary}");
+    assert_eq!(count(&summary, "direct_convert_fail="), 0, "{summary}");
+}
+
 /// A float depth lane binds the retained depth aspect
 /// direct under its selectors, linear filtering
 /// included, with no conversion pass rebuilding the

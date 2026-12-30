@@ -6671,17 +6671,31 @@ impl GuestRecorder {
         // The meeting surfaces tight-covering the
         // descriptor whole convert direct from those
         // surfaces: the cover proof above stands over
-        // them in record order, and no injection or
-        // zero base stands beside it, so the shader
-        // gathers each descriptor byte from its last
-        // writer at whatever pitch or texel width
-        // either side spells, and the crop, byte-overlay
-        // and raw roundtrip the reconstruction spelled
-        // all drop whole.
+        // them in record order, and no injection stands
+        // beside it, so the shader gathers each
+        // descriptor byte from its last writer at
+        // whatever pitch or texel width either side
+        // spells, and the crop, byte-overlay and raw
+        // roundtrip the reconstruction spelled all drop
+        // whole. A conversion the zero grace completes
+        // gathers direct the same way: the crops or
+        // byte segments spell every tight byte a
+        // meeting surface holds and the grace answers
+        // the rest zero, which is the gather's own
+        // starting byte where no tight row holds it, so
+        // the zero base, its fill and the patch or
+        // copies over it drop beside the roundtrip and
+        // the conversion pass already standing is the
+        // only pass left. A routed spelling keeps its
+        // reconstruction there, where no conversion
+        // pass stands to gather into.
         let direct_candidate = source.is_none()
-            && !zero_base
             && injections.is_empty()
-            && (crops_covered || groups_covered);
+            && (crops_covered
+                || groups_covered
+                || (zero_base
+                    && matches!(spelling, Some(RetainedSpelling::Convert { .. }))
+                    && (!crops.is_empty() || !overlay_bytes.is_empty())));
         let direct_convert = if direct_candidate {
             direct_convert_window(
                 &meeting,
@@ -6696,7 +6710,13 @@ impl GuestRecorder {
                 count: shape.count,
                 base_format: tex.base_format,
                 row_bytes: tex.row_bytes,
-                aligned: shape.aligned,
+                // The aligned load names its texel
+                // whole with no tight-row test, so a
+                // grace byte in the pitch padding would
+                // load the padding texel beside it; the
+                // gather's tight test answers zero
+                // there whole.
+                aligned: shape.aligned && !zero_base,
             })
         } else {
             None
@@ -6738,6 +6758,11 @@ impl GuestRecorder {
                 "texture samples a retained depth plane under the zero grace",
             ));
         }
+        // The grace stands answered by the gather
+        // itself where a direct conversion took it, so
+        // no zero base stages or fills beside it; the
+        // guard above judged the grace whole first.
+        let zero_base = zero_base && direct_convert.is_none();
         if !retained {
             // Nothing earlier answers the window and the
             // pass neither wrote it nor reads under it:

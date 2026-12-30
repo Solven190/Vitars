@@ -2585,15 +2585,21 @@ impl DirectConvertShape {
 /// descriptor spelling decodes the assembled texel
 /// once. The caller spells the cover: the overlay
 /// crops or byte segments over these same surfaces
-/// cover the descriptor's tight rows whole, so every
-/// byte the shader gathers stands in some source's
-/// tight rows, with no injection, zero base or exact
-/// source binding beside it. Here stand only the
-/// bounds the shader's arithmetic owes: at most the
-/// capped sources, each encoding into its guest
-/// bytes whole at a pitch and tight row the push
-/// words carry, and every relative byte offset
-/// inside the signed word the push carries. One
+/// cover the descriptor's tight rows whole, or the
+/// zero grace answers the bytes no tight row holds,
+/// which the gather leaves at the zero it starts
+/// from, with no injection or exact source binding
+/// beside it. A meeting surface whose tight rows
+/// touch no descriptor tight byte - pitch padding
+/// alone - answers nothing and stands aside whole,
+/// so it neither spends a capped source nor fails
+/// the encode spelling for bytes it never wrote.
+/// Here stand only the bounds the shader's
+/// arithmetic owes: at most the capped sources, each
+/// encoding into its guest bytes whole at a pitch
+/// and tight row the push words carry, and every
+/// relative byte offset inside the signed word the
+/// push carries. One
 /// source whose texel width, alignment and pitch
 /// step match the descriptor's stands aligned: its
 /// window whole inside the surface's span, one load
@@ -2617,9 +2623,9 @@ pub fn direct_convert_window(
         None => return None,
     };
     if keys.is_empty()
-        || keys.len() > MAX_DIRECT_CONVERT_SOURCES
         || width == 0
         || height == 0
+        || height as usize > MAX_INTERVALS
         || row_bytes == 0
     {
         return None;
@@ -2634,8 +2640,33 @@ pub fn direct_convert_window(
     if span > i64::from(i32::MAX) {
         return None;
     }
+    // Only a surface whose tight rows touch a
+    // descriptor tight byte can answer the gather;
+    // past the interval budget the touch stands
+    // unproven and the surface stays, as the overlay
+    // judgements keep it.
+    let rows = RowIntervals::full(
+        u128::from(addr),
+        u128::from(row_bytes),
+        u128::from(width) * desc_bpp as u128,
+        height,
+    );
+    let (lo, hi) = (rows.lo(), rows.hi());
     let mut sources = [None; MAX_DIRECT_CONVERT_SOURCES];
-    for (at, key) in keys.iter().enumerate() {
+    let mut count = 0usize;
+    for key in keys {
+        let geometry = SurfaceGeometry::new(*key);
+        let mut budget = MAX_INTERVALS;
+        let touches = match tight_intervals(key, geometry.as_ref(), lo, hi, &mut budget) {
+            None => true,
+            Some(tight) => intervals_intersect(tight, rows),
+        };
+        if !touches {
+            continue;
+        }
+        if count >= MAX_DIRECT_CONVERT_SOURCES {
+            return None;
+        }
         let guest_bpp = guest_bytes_per_pixel(key.format)?;
         if key.width == 0
             || key.height == 0
@@ -2649,13 +2680,17 @@ pub fn direct_convert_window(
         if byte_offset < i64::from(i32::MIN) || byte_offset + span > i64::from(i32::MAX) {
             return None;
         }
-        sources[at] = Some(DirectConvertSource {
+        sources[count] = Some(DirectConvertSource {
             key: *key,
             byte_offset: byte_offset as i32,
         });
+        count += 1;
     }
-    let aligned = keys.len() == 1 && {
-        let key = keys[0];
+    if count == 0 {
+        return None;
+    }
+    let aligned = count == 1 && {
+        let key = sources[0].expect("one source stands").key;
         let guest_bpp = guest_bytes_per_pixel(key.format)?;
         let byte_offset = i64::from(addr) - i64::from(key.addr);
         desc_bpp == guest_bpp
@@ -2666,7 +2701,7 @@ pub fn direct_convert_window(
     };
     Some(DirectConvertShape {
         sources,
-        count: keys.len() as u8,
+        count: count as u8,
         aligned,
     })
 }
