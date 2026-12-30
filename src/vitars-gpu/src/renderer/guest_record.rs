@@ -99,7 +99,8 @@ use super::super::guest_window::{FillCopy, WindowShells};
 use super::super::input::{PassSpelling, reader_barrier};
 use super::super::msaa::sample_flag_word;
 use super::super::retained::{
-    ColourKey, DepthKey, PlanListPricing, RowCoverScratch, guest_bytes_per_pixel,
+    ColourKey, DepthKey, PlanListPricing, RowCoverScratch, descriptor_bytes,
+    guest_bytes_per_pixel,
 };
 use super::super::shader::{
     BindingShape, DescriptorKind, Stage, TRIVIAL_FRAGMENT_WGSL, guest_bindings, translate,
@@ -831,10 +832,11 @@ struct GuestTextureConvert {
     /// conversion reads its retained surface whole and
     /// stands no raw image at all.
     raw: Option<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
-    /// The retained surface a direct conversion reads,
-    /// named for its layout alone; never destroyed
-    /// with the conversion.
-    source: Option<vk::Image>,
+    /// The retained surfaces a direct conversion
+    /// reads in record order, named for their layouts
+    /// alone; never destroyed with the conversion.
+    sources: [Option<vk::Image>; 4],
+    source_count: u8,
     /// The owned image's level-0 view the decode
     /// renders into: the plain spelling under a gamma
     /// image, whose sRGB view the sampler reads, and
@@ -3469,7 +3471,12 @@ impl Recorder {
         let stood = colour.capacity();
         pricing.reserve(
             &mut colour,
-            usize::from(plan.source.is_some()) + plan.crops.len() + plan.overlay_bytes.len(),
+            usize::from(plan.source.is_some())
+                + plan
+                    .direct_convert
+                    .map_or(0, |direct| usize::from(direct.count))
+                + plan.crops.len()
+                + plan.overlay_bytes.len(),
         );
         for key in plan.retained_keys() {
             let image = self.guest_sample_source(key).map(|(image, _, _)| image);
@@ -4446,40 +4453,67 @@ impl Recorder {
                             )
                         }?;
                         // A direct conversion reads its
-                        // retained surface through the plain
-                        // view whole - mandatory, so a gamma
-                        // surface encodes its stored texels,
-                        // never sRGB-decoded lanes - and
-                        // stands no raw image; the
+                        // retained surfaces through their
+                        // plain views whole - mandatory, so
+                        // a gamma surface encodes its stored
+                        // texels, never sRGB-decoded lanes -
+                        // and stands no raw image; the
                         // reconstruction spells its raw rows
                         // beside it otherwise.
-                        let (raw, source, kind, source_view, push) =
+                        let (raw, sources, source_count, kind, source_views, view_count, push) =
                             if let Some(direct) = plan.direct_convert {
-                                let Some((source, source_view, _)) =
-                                    self.guest_plain_source(direct.key)
-                                else {
-                                    unsafe {
-                                        self.device.destroy_image_view(dest_view, None)
+                                let mut sources = [None; 4];
+                                let mut source_views = [vk::ImageView::null(); 4];
+                                let mut spellings =
+                                    [(0, super::super::state::ColourKind::Unorm8, 4); 4];
+                                let mut words = [0u32; 17];
+                                words[0] = direct.row_bytes;
+                                for (at, source) in direct.sources().enumerate() {
+                                    let Some((image, view, _)) =
+                                        self.guest_plain_source(source.key)
+                                    else {
+                                        unsafe {
+                                            self.device.destroy_image_view(dest_view, None)
+                                        };
+                                        return Err(RecorderError::Refused(
+                                            PlanRefusal::GuestShape(format!(
+                                                "record.direct_convert_source_gone;key={:?}",
+                                                source.key
+                                            )),
+                                        ));
                                     };
-                                    return Err(RecorderError::Refused(
-                                        PlanRefusal::GuestShape(format!(
-                                            "record.direct_convert_source_gone;key={:?}",
-                                            direct.key
-                                        )),
-                                    ));
-                                };
+                                    let guest_bpp =
+                                        guest_bytes_per_pixel(source.key.format).unwrap_or(4)
+                                            as u32;
+                                    sources[at] = Some(image);
+                                    source_views[at] = view;
+                                    spellings[at] =
+                                        (source.key.format, source.key.kind(), guest_bpp);
+                                    words[1 + at * 4] = source.byte_offset as u32;
+                                    words[2 + at * 4] =
+                                        source.key.pitch_px().saturating_mul(guest_bpp);
+                                    words[3 + at * 4] =
+                                        source.key.width.saturating_mul(guest_bpp);
+                                    words[4 + at * 4] = source.key.height;
+                                }
                                 (
                                     None,
-                                    Some(source),
+                                    sources,
+                                    direct.count,
                                     AuxKind::DirectConvert {
                                         base_format,
                                         selector,
                                         float_output: convert_is_wide(base_format),
-                                        surface_format: direct.key.format,
-                                        kind: direct.key.kind(),
+                                        sources: spellings,
+                                        count: direct.count,
+                                        desc_bpp: descriptor_bytes(base_format)
+                                            .unwrap_or(4)
+                                            as u32,
+                                        aligned: direct.aligned,
                                     },
-                                    source_view,
-                                    Some(([direct.offset_x, direct.offset_y, 0, 0, 0, 0], 2)),
+                                    source_views,
+                                    usize::from(direct.count),
+                                    Some((words, 1 + 4 * u32::from(direct.count))),
                                 )
                             } else {
                                 let raw_usage = vk::ImageUsageFlags::SAMPLED
@@ -4511,22 +4545,29 @@ impl Recorder {
                                 };
                                 (
                                     Some(raw),
-                                    None,
+                                    [None; 4],
+                                    0,
                                     AuxKind::Convert {
                                         base_format,
                                         selector,
                                         float_output: convert_is_wide(base_format),
                                     },
-                                    raw.2,
+                                    [
+                                        raw.2,
+                                        vk::ImageView::null(),
+                                        vk::ImageView::null(),
+                                        vk::ImageView::null(),
+                                    ],
+                                    1,
                                     None,
                                 )
                             };
-                        let mut draw = match self.prepare_aux(
+                        let mut draw = match self.prepare_aux_views(
                             pool,
                             kind,
                             1,
                             false,
-                            source_view,
+                            &source_views[..view_count],
                             dest_view,
                             plan.width,
                             plan.height,
@@ -4546,7 +4587,8 @@ impl Recorder {
                         draw.push = push;
                         Ok(GuestTextureConvert {
                             raw,
-                            source,
+                            sources,
+                            source_count,
                             dest_view,
                             draw,
                         })
@@ -5057,7 +5099,8 @@ impl Recorder {
                     draw.count = super::guest_surface_aux::AuxCount::SeedDecode;
                     Ok(GuestTextureConvert {
                         raw: Some((raw_image, raw_memory, raw_view)),
-                        source: None,
+                        sources: [None; 4],
+                        source_count: 0,
                         dest_view,
                         draw,
                     })
@@ -6545,6 +6588,7 @@ impl Recorder {
                 .map(|texture| {
                     u32::from(
                         matches!(texture.retained, Some(RetainedSpelling::Convert { .. }))
+                            || texture.direct_convert.is_some()
                             || texture.depth.is_some(),
                     ) + texture.injections.len() as u32
                         + texture.overlay_bytes.len() as u32
@@ -6564,6 +6608,9 @@ impl Recorder {
                         2
                     }
                     Some(_) => 1,
+                    None if texture.direct_convert.is_some() => {
+                        u32::from(texture.direct_convert.expect("direct stands").count)
+                    }
                     None if matches!(texture.retained, Some(RetainedSpelling::Convert { .. })) => 1,
                     None => 0,
                 };
@@ -9285,7 +9332,7 @@ impl Recorder {
                             continue;
                         }
                         // A direct conversion reads its
-                        // retained surface whole in the
+                        // retained surfaces whole in the
                         // shader-read layout, decoding into
                         // the owned image in one pass; the
                         // guest levels below it copy, or
@@ -9297,11 +9344,16 @@ impl Recorder {
                                 .convert
                                 .as_ref()
                                 .expect("direct conversion stands");
-                            if let Some(source) = convert.source
-                                && !shader_read.contains(&source)
+                            for (source, held) in direct
+                                .sources()
+                                .zip(convert.sources[..usize::from(convert.source_count)].iter())
                             {
+                                let Some(image) = *held else { continue };
+                                if shader_read.contains(&image) {
+                                    continue;
+                                }
                                 let from = self
-                                    .guest_plain_source(direct.key)
+                                    .guest_plain_source(source.key)
                                     .map(|(_, _, layout)| layout)
                                     .unwrap_or(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
                                 self.guest_barriers.set(self.guest_barriers.get() + 1);
@@ -9313,14 +9365,14 @@ impl Recorder {
                                     &[],
                                     &[],
                                     &[colour_barrier(
-                                        source,
+                                        image,
                                         from,
                                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                     )
                                     .src_access_mask(layout_sync(from).1)
                                     .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                                 );
-                                shader_read.push(source);
+                                shader_read.push(image);
                             }
                             self.record_guest_convert(self.prerender, convert);
                             self.scene.note_prerender_op()?;

@@ -2529,55 +2529,146 @@ pub fn direct_exact(
             .is_some_and(|bpp| u64::from(row_bytes) == u64::from(key.pitch_px()) * bpp as u64)
 }
 
-/// The window one descriptor names inside `key` where
-/// a conversion reads the surface direct, as its
-/// texel offset: the descriptor texel stands at the
-/// surface texel's own width, its pitch is the
-/// surface's guest pitch whole, its address stands
-/// texel-aligned inside the surface's tight rows,
-/// and the attachment encodes into the surface's
-/// guest bytes whole. The caller spells the rest:
-/// one meeting surface whose tight rows cover the
-/// descriptor whole, no injections, zero base or
-/// composite beside it, and no exact source binding
-/// in its place. A routed spelling over a plain
-/// surface keeps its crop copy, which already moves
-/// the texels whole with no roundtrip to remove.
+/// The most retained surfaces one direct conversion
+/// gathers its guest bytes from, in record order: past
+/// it the reconstruction's crops or byte patch stand
+/// as before, so the shader's bindings and push words
+/// stay bounded whole.
+pub const MAX_DIRECT_CONVERT_SOURCES: usize = 4;
+
+/// One retained surface a direct conversion gathers
+/// from: its key whole and the descriptor's first
+/// guest byte relative to the surface's base, signed
+/// where the descriptor starts before the surface and
+/// a later row crosses into it. The surface's pitch,
+/// tight row and height derive from the key where the
+/// shader's push words spell them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectConvertSource {
+    pub key: ColourKey,
+    pub byte_offset: i32,
+}
+
+/// The shape one direct conversion stands: its
+/// sources in record order, the last writer of each
+/// guest byte answering where they overlap, and
+/// whether one source's texels stand aligned whole
+/// under the descriptor's, so the shader loads one
+/// texel a descriptor texel instead of gathering its
+/// bytes one by one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectConvertShape {
+    pub sources: [Option<DirectConvertSource>; MAX_DIRECT_CONVERT_SOURCES],
+    pub count: u8,
+    pub aligned: bool,
+}
+
+impl DirectConvertShape {
+    /// The sources standing, in record order.
+    pub fn sources(&self) -> impl Iterator<Item = DirectConvertSource> + '_ {
+        self.sources[..usize::from(self.count)]
+            .iter()
+            .filter_map(|source| *source)
+    }
+}
+
+/// Whether one descriptor converts direct from the
+/// meeting surfaces `keys` in record order, and the
+/// shape it stands where it does: the conversion
+/// shader addresses every descriptor byte in guest
+/// space - the descriptor's pitch and texel width
+/// stand as declared, neither the surface's pitch
+/// nor its texel width owed - and gathers that byte
+/// from the last surface whose tight rows hold it,
+/// encoding that surface's texel to its guest bytes
+/// whole and taking the byte's lane, before the
+/// descriptor spelling decodes the assembled texel
+/// once. The caller spells the cover: the overlay
+/// crops or byte segments over these same surfaces
+/// cover the descriptor's tight rows whole, so every
+/// byte the shader gathers stands in some source's
+/// tight rows, with no injection, zero base or exact
+/// source binding beside it. Here stand only the
+/// bounds the shader's arithmetic owes: at most the
+/// capped sources, each encoding into its guest
+/// bytes whole at a pitch and tight row the push
+/// words carry, and every relative byte offset
+/// inside the signed word the push carries. One
+/// source whose texel width, alignment and pitch
+/// step match the descriptor's stands aligned: its
+/// window whole inside the surface's span, one load
+/// a texel as the window conversion spelled it. A
+/// routed spelling over a plain surface converts
+/// direct here too where its pitch or composition
+/// would otherwise copy crop by crop; the exact
+/// plain window still binds or copies before this
+/// judgement stands, as the caller orders it.
 pub fn direct_convert_window(
-    key: ColourKey,
+    keys: &[ColourKey],
     addr: u32,
     width: u32,
     height: u32,
     row_bytes: u32,
     spelling: Option<RetainedSpelling>,
-) -> Option<(u32, u32)> {
+) -> Option<DirectConvertShape> {
     let desc_bpp = match spelling {
-        Some(RetainedSpelling::Routed(_)) if key.format != 0 => 4,
+        Some(RetainedSpelling::Routed(_)) => 4,
         Some(RetainedSpelling::Convert { base_format, .. }) => descriptor_bytes(base_format)?,
-        _ => return None,
+        None => return None,
     };
-    let guest_bpp = guest_bytes_per_pixel(key.format)?;
-    if desc_bpp != guest_bpp
+    if keys.is_empty()
+        || keys.len() > MAX_DIRECT_CONVERT_SOURCES
         || width == 0
         || height == 0
-        || !encode_supported(key.kind(), key.format)
-        || u64::from(row_bytes) != u64::from(key.pitch_px()) * guest_bpp as u64
+        || row_bytes == 0
     {
         return None;
     }
-    let pitch_bytes = u64::from(key.pitch_px()) * guest_bpp as u64;
-    let offset = u64::from(addr.checked_sub(key.addr)?);
-    if !offset.is_multiple_of(guest_bpp as u64) {
+    // The descriptor's last tight byte relative to its
+    // first: every byte offset the shader forms stands
+    // between the source offset and that offset plus
+    // this span, so both ends owe the signed word.
+    let span = i64::from(height - 1) * i64::from(row_bytes)
+        + i64::from(width) * desc_bpp as i64
+        - 1;
+    if span > i64::from(i32::MAX) {
         return None;
     }
-    let offset_y = offset / pitch_bytes;
-    let offset_x = (offset % pitch_bytes) / guest_bpp as u64;
-    if offset_x + u64::from(width) > u64::from(key.width)
-        || offset_y + u64::from(height) > u64::from(key.height)
-    {
-        return None;
+    let mut sources = [None; MAX_DIRECT_CONVERT_SOURCES];
+    for (at, key) in keys.iter().enumerate() {
+        let guest_bpp = guest_bytes_per_pixel(key.format)?;
+        if key.width == 0
+            || key.height == 0
+            || !encode_supported(key.kind(), key.format)
+            || u64::from(key.pitch_px()) * guest_bpp as u64 > u64::from(u32::MAX)
+            || u64::from(key.width) * guest_bpp as u64 > u64::from(u32::MAX)
+        {
+            return None;
+        }
+        let byte_offset = i64::from(addr) - i64::from(key.addr);
+        if byte_offset < i64::from(i32::MIN) || byte_offset + span > i64::from(i32::MAX) {
+            return None;
+        }
+        sources[at] = Some(DirectConvertSource {
+            key: *key,
+            byte_offset: byte_offset as i32,
+        });
     }
-    Some((offset_x as u32, offset_y as u32))
+    let aligned = keys.len() == 1 && {
+        let key = keys[0];
+        let guest_bpp = guest_bytes_per_pixel(key.format)?;
+        let byte_offset = i64::from(addr) - i64::from(key.addr);
+        desc_bpp == guest_bpp
+            && byte_offset >= 0
+            && byte_offset % guest_bpp as i64 == 0
+            && u64::from(row_bytes).is_multiple_of(guest_bpp as u64)
+            && byte_offset + span < key.bytes() as i64
+    };
+    Some(DirectConvertShape {
+        sources,
+        count: keys.len() as u8,
+        aligned,
+    })
 }
 
 /// Whether the descriptor names the surface so exactly

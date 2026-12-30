@@ -31,8 +31,9 @@ use super::super::input::{Accesses, Layout, PassSpelling, Stages};
 use super::super::msaa::{DepthWriteback, colour_attachments, grid_scale, sample_flag_word};
 use super::super::pipeline::Topology;
 use super::super::retained::{
-    ColourKey, DepthKey, MIXED_PLANE_MAX_BYTES, MIXED_PLANE_MAX_SEGMENTS, PlanListPricing,
-    PlaneWriter, descriptor_bytes, direct_source_pairing, guest_bytes_per_pixel,
+    ColourKey, DepthKey, DirectConvertSource, MAX_DIRECT_CONVERT_SOURCES, MIXED_PLANE_MAX_BYTES,
+    MIXED_PLANE_MAX_SEGMENTS, PlanListPricing, PlaneWriter, descriptor_bytes,
+    direct_source_pairing, encode_supported, guest_bytes_per_pixel,
 };
 use super::super::state::{
     ColourKind, DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
@@ -116,21 +117,39 @@ pub struct GuestDepthSample {
     pub direct: bool,
 }
 
-/// One retained colour surface a conversion reads
-/// direct: the surface by its key, the descriptor
-/// base format its guest texels decode under, and
-/// the window's texel offset inside the surface.
-/// The conversion shader loads the retained texel,
-/// encodes it to its guest bytes and decodes the
-/// descriptor spelling whole, so no raw image, crop
-/// copy, patch or buffer roundtrip stands between
-/// the surface and the owned image.
+/// The retained colour surfaces one conversion
+/// reads direct, in record order: each surface by
+/// its key and the descriptor's first guest byte
+/// relative to its base, the descriptor base format
+/// its assembled texels decode under, the
+/// descriptor's row pitch in guest bytes, and
+/// whether one source's texels stand aligned whole
+/// under the descriptor's. The conversion shader
+/// addresses every descriptor byte in guest space at
+/// that pitch, gathers it from the last source whose
+/// tight rows hold it - encoding that texel to its
+/// guest bytes and taking the byte's lane - and
+/// decodes the assembled texel under the spelling
+/// once, so no raw image, crop copy, patch or buffer
+/// roundtrip stands between the surfaces and the
+/// owned image, whatever pitch or texel width either
+/// side spells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestDirectConvert {
-    pub key: ColourKey,
+    pub sources: [Option<DirectConvertSource>; MAX_DIRECT_CONVERT_SOURCES],
+    pub count: u8,
     pub base_format: u32,
-    pub offset_x: u32,
-    pub offset_y: u32,
+    pub row_bytes: u32,
+    pub aligned: bool,
+}
+
+impl GuestDirectConvert {
+    /// The sources standing, in record order.
+    pub fn sources(&self) -> impl Iterator<Item = DirectConvertSource> + '_ {
+        self.sources[..usize::from(self.count.min(MAX_DIRECT_CONVERT_SOURCES as u8))]
+            .iter()
+            .filter_map(|source| *source)
+    }
 }
 
 /// One retained plane's bytes injected over a mixed
@@ -426,11 +445,11 @@ pub struct GuestTexturePlan {
     /// base builds from a GPU clear with no staged
     /// texels, so emptiness alone cannot spell it.
     pub serving_builds: bool,
-    /// The single retained surface this conversion
-    /// reads direct, where it stands; no source,
-    /// crops, overlay bytes, injections or zero base
-    /// stand beside it, and the guest levels below
-    /// level 0 stage or generate as a conversion's do.
+    /// The retained surfaces this conversion reads
+    /// direct, where it stands; no source, crops,
+    /// overlay bytes, injections or zero base stand
+    /// beside it, and the guest levels below level 0
+    /// stage or generate as a conversion's do.
     pub direct_convert: Option<GuestDirectConvert>,
 }
 
@@ -470,7 +489,11 @@ impl GuestTexturePlan {
     pub fn retained_keys(&self) -> impl Iterator<Item = ColourKey> + '_ {
         self.source
             .into_iter()
-            .chain(self.direct_convert.iter().map(|direct| direct.key))
+            .chain(
+                self.direct_convert
+                    .iter()
+                    .flat_map(|direct| direct.sources().map(|source| source.key)),
+            )
             .chain(self.crops.iter().map(|crop| crop.key))
             .chain(self.overlay_bytes.iter().map(|group| group.key))
     }
@@ -1651,12 +1674,23 @@ pub(crate) fn judge_guest_plan(
                         || key.height != texture.height
                         || key.stride_px < texture.width
                 })
-                // A direct conversion stands alone: one
-                // surface, its window whole inside the
-                // tight extent at the descriptor's own
-                // texel width, the spelling naming its
-                // base whole, and nothing beside it.
+                // A direct conversion stands alone: its
+                // capped sources in record order, every
+                // relative byte offset inside the signed
+                // push word at the descriptor's pitch
+                // whole, each source encoding into its
+                // guest bytes at a pitch the push words
+                // carry, the spelling naming its base
+                // whole, and nothing beside it. The
+                // aligned spelling stands only where one
+                // source's texel width, alignment and
+                // pitch step match the descriptor's.
                 || texture.direct_convert.is_some_and(|direct| {
+                    let desc_bpp = descriptor_bytes(direct.base_format);
+                    let span = i64::from(texture.height.saturating_sub(1))
+                        * i64::from(direct.row_bytes)
+                        + i64::from(texture.width) * desc_bpp.unwrap_or(0) as i64
+                        - 1;
                     texture.source.is_some()
                         || !texture.crops.is_empty()
                         || !texture.overlay_bytes.is_empty()
@@ -1667,21 +1701,60 @@ pub(crate) fn judge_guest_plan(
                         || texture.resident.is_some()
                         || texture.cube
                         || texture.layers != 1
-                        || direct.offset_x.checked_add(texture.width).is_none_or(|end| {
-                            end > direct.key.width
+                        || direct.count == 0
+                        || usize::from(direct.count) > MAX_DIRECT_CONVERT_SOURCES
+                        || direct.row_bytes == 0
+                        || desc_bpp.is_none()
+                        || span > i64::from(i32::MAX)
+                        || direct.sources[..usize::from(
+                            direct.count.min(MAX_DIRECT_CONVERT_SOURCES as u8),
+                        )]
+                            .iter()
+                            .any(|source| source.is_none())
+                        || direct.sources[usize::from(
+                            direct.count.min(MAX_DIRECT_CONVERT_SOURCES as u8),
+                        )..]
+                            .iter()
+                            .any(|source| source.is_some())
+                        || direct.sources().any(|source| {
+                            let guest_bpp = guest_bytes_per_pixel(source.key.format);
+                            guest_bpp.is_none_or(|guest_bpp| {
+                                source.key.width == 0
+                                    || source.key.height == 0
+                                    || !encode_supported(
+                                        source.key.kind(),
+                                        source.key.format,
+                                    )
+                                    || u64::from(source.key.pitch_px()) * guest_bpp as u64
+                                        > u64::from(u32::MAX)
+                                    || u64::from(source.key.width) * guest_bpp as u64
+                                        > u64::from(u32::MAX)
+                            }) || i64::from(source.byte_offset) + span
+                                > i64::from(i32::MAX)
                         })
-                        || direct.offset_y.checked_add(texture.height).is_none_or(|end| {
-                            end > direct.key.height
-                        })
-                        || descriptor_bytes(direct.base_format)
-                            != guest_bytes_per_pixel(direct.key.format)
+                        || (direct.aligned
+                            && (direct.count != 1
+                                || direct.sources().next().is_none_or(|source| {
+                                    let guest_bpp =
+                                        guest_bytes_per_pixel(source.key.format);
+                                    desc_bpp != guest_bpp
+                                        || source.byte_offset < 0
+                                        || guest_bpp.is_none_or(|guest_bpp| {
+                                            i64::from(source.byte_offset)
+                                                % guest_bpp as i64
+                                                != 0
+                                                || !u64::from(direct.row_bytes)
+                                                    .is_multiple_of(guest_bpp as u64)
+                                        })
+                                        || i64::from(source.byte_offset) + span
+                                            >= source.key.bytes() as i64
+                                })))
                         || match texture.retained {
                             Some(RetainedSpelling::Convert { base_format, .. }) => {
                                 base_format != direct.base_format
                             }
                             Some(RetainedSpelling::Routed(_)) => {
                                 !matches!(direct.base_format, 0x0c | 0x14 | 0x16)
-                                    || direct.key.format == 0
                             }
                             None => true,
                         }

@@ -6398,32 +6398,35 @@ impl GuestRecorder {
                 return Err(unsupported("texture meets a retained surface inexactly"));
             }
         };
-        // One surface tight-covering the descriptor
-        // whole at its own texel width and pitch
-        // converts direct from that surface: the cover
-        // proof above stands, and no injection, zero
-        // base or composite stands beside it, so the
-        // crop, byte-overlay and raw roundtrip the
-        // reconstruction spelled all drop whole.
+        // The meeting surfaces tight-covering the
+        // descriptor whole convert direct from those
+        // surfaces: the cover proof above stands over
+        // them in record order, and no injection or
+        // zero base stands beside it, so the shader
+        // gathers each descriptor byte from its last
+        // writer at whatever pitch or texel width
+        // either side spells, and the crop, byte-overlay
+        // and raw roundtrip the reconstruction spelled
+        // all drop whole.
         let direct_convert = if source.is_none()
             && !zero_base
             && injections.is_empty()
-            && meeting.len() == 1
             && (crops_covered || groups_covered)
         {
             direct_convert_window(
-                meeting[0],
+                &meeting,
                 tex.data_addr,
                 tex.width,
                 tex.height,
                 tex.row_bytes,
                 spelling,
             )
-            .map(|(offset_x, offset_y)| GuestDirectConvert {
-                key: meeting[0],
+            .map(|shape| GuestDirectConvert {
+                sources: shape.sources,
+                count: shape.count,
                 base_format: tex.base_format,
-                offset_x,
-                offset_y,
+                row_bytes: tex.row_bytes,
+                aligned: shape.aligned,
             })
         } else {
             None
@@ -6442,11 +6445,19 @@ impl GuestRecorder {
         // A zero base never paints over a retained depth
         // plane's bytes: where a plane wrote last and no
         // mixed plan injected it, the grace refuses there
-        // named rather than standing zero wrong.
+        // named rather than standing zero wrong. A direct
+        // conversion stands beside the crops it dropped
+        // whole: its cover proof and the empty injections
+        // spell the colour answering every byte, the
+        // plane's included where colour wrote last.
         if in_chain
             && !recycled_plane
             && injections.is_empty()
-            && (zero_base || (source.is_none() && crops.is_empty() && overlay_bytes.is_empty()))
+            && (zero_base
+                || (source.is_none()
+                    && direct_convert.is_none()
+                    && crops.is_empty()
+                    && overlay_bytes.is_empty()))
             && chain_plane_claim
         {
             return Err(plane_refusal(

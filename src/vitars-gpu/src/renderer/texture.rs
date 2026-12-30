@@ -308,29 +308,41 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32, float_output: bool
 }
 
 /// The direct conversion shader for one spelling over
-/// one retained surface: a fullscreen triangle loading
-/// the retained texel at the pushed window offset,
-/// encoding it to its guest bytes and decoding the
-/// descriptor spelling whole - encode then decode in
-/// one load, no raw image, crop, patch or buffer
-/// roundtrip between the surface and the owned image.
-/// The surface reads through its plain view whole, so
-/// a gamma surface's stored texels encode as the bytes
-/// they stand, never sRGB-decoded first.
+/// the retained surfaces standing in record order: a
+/// fullscreen triangle addressing every descriptor
+/// byte in guest space at the pushed descriptor pitch
+/// - neither the surfaces' pitch nor their texel
+/// width owed - gathering that byte from the last
+/// source whose tight rows hold it, encoding that
+/// texel to its guest bytes whole and taking the
+/// byte's lane, then decoding the assembled texel
+/// under the descriptor spelling once, selector and
+/// all. No raw image, crop, patch or buffer roundtrip
+/// stands between the surfaces and the owned image.
+/// Each source reads through its plain view whole, so
+/// a gamma surface's stored texels encode as the
+/// bytes they stand, never sRGB-decoded first. One
+/// aligned source loads one texel a descriptor texel
+/// whole instead of gathering its bytes one by one.
+/// `sources` names each surface's guest format, kind
+/// and guest bytes a texel in record order;
+/// `desc_bpp` is the descriptor texel's guest width.
 pub fn direct_convert_wgsl(
     base_format: u32,
     selector: u32,
     float_output: bool,
-    surface_format: u32,
-    kind: ColourKind,
+    sources: &[(u32, ColourKind, u32)],
+    desc_bpp: u32,
+    aligned: bool,
 ) -> String {
     convert_wgsl(
         base_format,
         selector,
         float_output,
         ConvertSource::Direct {
-            format: surface_format,
-            kind,
+            sources: sources.to_vec(),
+            desc_bpp,
+            aligned,
         },
     )
 }
@@ -374,14 +386,16 @@ pub fn seed_direct_wgsl(
 }
 
 /// Where a conversion's guest texel stands: the
-/// reconstructed raw rows, the retained surface
-/// itself at the window offset, or the seed scratch
-/// rows a direct seed paints its samples from.
+/// reconstructed raw rows, the retained surfaces
+/// themselves at their pushed byte offsets, or the
+/// seed scratch rows a direct seed paints its
+/// samples from.
 enum ConvertSource {
     Raw,
     Direct {
-        format: u32,
-        kind: ColourKind,
+        sources: Vec<(u32, ColourKind, u32)>,
+        desc_bpp: u32,
+        aligned: bool,
     },
     Seed {
         colour: ColourKind,
@@ -508,7 +522,7 @@ fn convert_wgsl(
     // the half or byte they stand on in the word.
     let direct = matches!(source, ConvertSource::Direct { .. });
     let (raw_at, word) = match (direct, base_format) {
-        // Direct: the guest word holds this texel alone,
+        // Direct: the assembled guest word holds this texel alone,
         // its narrow lanes standing in the low bytes.
         (true, 0x00 | 0x01) => ("", "(w & 0xffu)".to_string()),
         (true, 0x02..=0x0b) => ("", "(w & 0xffffu)".to_string()),
@@ -841,8 +855,8 @@ fn convert_wgsl(
     // The guest words stand in `w` and `w2` whole:
     // loaded from the reconstructed raw rows, the
     // second word beside the first where the texel
-    // crosses it, or encoded from the retained texel
-    // at the window offset in one load.
+    // crosses it, or gathered byte by byte from the
+    // retained surfaces at their byte offsets.
     let (header, load) = match &source {
         ConvertSource::Raw => {
             let second = match base_format {
@@ -875,22 +889,102 @@ fn convert_wgsl(
                 ),
             )
         }
-        ConvertSource::Direct { format, kind } => {
-            let (texel_type, encode, ten_table) = colour_encode_spelling(*format, *kind);
-            (
+        ConvertSource::Direct {
+            sources,
+            desc_bpp,
+            aligned,
+        } => {
+            // One binding a source in record order, the
+            // ten-bit table once where any source's
+            // encode reads it, and the push words flat:
+            // the descriptor pitch, then each source's
+            // relative byte offset, pitch, tight row
+            // and height whole.
+            let mut header = String::new();
+            let mut push_fields = "row_bytes: u32".to_string();
+            let mut ten_table = String::new();
+            let mut encodes = Vec::new();
+            for (at, (format, kind, _)) in sources.iter().enumerate() {
+                let (texel_type, encode, table) = colour_encode_spelling(*format, *kind);
+                header.push_str(&format!(
+                    "@group(0) @binding({at}) var src{at}: {texel_type};\n"
+                ));
+                push_fields.push_str(&format!(
+                    ", s{at}_offset: i32, s{at}_pitch: u32, s{at}_tight: u32, s{at}_height: u32"
+                ));
+                if ten_table.is_empty() {
+                    ten_table = table;
+                }
+                encodes.push(encode);
+            }
+            header.push_str(&format!(
+                "struct Push {{ {push_fields} }}\n\
+                 var<immediate> push: Push;\n\
+                 {ten_table}{COLOUR_ENCODE_HELPERS}"
+            ));
+            let load = if *aligned {
+                // One texel a descriptor texel whole:
+                // its first guest byte names the source
+                // texel at the source pitch, and the
+                // encode's guest word is the descriptor
+                // texel's own.
+                let guest_bpp = sources[0].2;
                 format!(
-                    "@group(0) @binding(0) var src: {texel_type};\n\
-                     struct Push {{ offset: vec2<i32> }}\n\
-                     var<immediate> push: Push;\n\
-                     {ten_table}{COLOUR_ENCODE_HELPERS}"
-                ),
-                format!(
-                    "let texel = textureLoad(src, vec2<i32>(pos.xy) + push.offset, 0);\n\
-                     \x20   {encode}\n\
+                    "let byte_at = u32(push.s0_offset) + u32(pos.y) * push.row_bytes \
+                     + u32(pos.x) * {desc_bpp}u;\n\
+                     \x20   let texel = textureLoad(src0, vec2<i32>(\
+                     i32((byte_at % push.s0_pitch) / {guest_bpp}u), \
+                     i32(byte_at / push.s0_pitch)), 0);\n\
+                     \x20   {}\n\
                      \x20   let w = guest.x;\n\
-                     \x20   let w2 = guest.y;\n"
-                ),
-            )
+                     \x20   let w2 = guest.y;\n",
+                    encodes[0]
+                )
+            } else {
+                // Every descriptor byte gathered whole:
+                // its guest offset relative to each
+                // source, the last source whose tight
+                // rows hold it answering - the record
+                // order the reconstruction painted in -
+                // its texel encoded and the byte's lane
+                // taken, assembled little-endian into
+                // the words the decode reads.
+                let mut load = "var w = 0u;\n   var w2 = 0u;\n".to_string();
+                for byte in 0..*desc_bpp {
+                    load.push_str("   {\n");
+                    for at in 0..sources.len() {
+                        load.push_str(&format!(
+                            "   let rel{at} = push.s{at}_offset + i32(u32(pos.y) \
+                             * push.row_bytes + u32(pos.x) * {desc_bpp}u + {byte}u);\n"
+                        ));
+                    }
+                    load.push_str("   var gathered = 0u;\n");
+                    for (at, (_, _, guest_bpp)) in sources.iter().enumerate().rev() {
+                        load.push_str(&format!(
+                            "   {}if rel{at} >= 0 \
+                             && u32(rel{at}) / push.s{at}_pitch < push.s{at}_height \
+                             && u32(rel{at}) % push.s{at}_pitch < push.s{at}_tight {{\n\
+                             \x20      let texel = textureLoad(src{at}, vec2<i32>(\
+                             i32((u32(rel{at}) % push.s{at}_pitch) / {guest_bpp}u), \
+                             i32(u32(rel{at}) / push.s{at}_pitch)), 0);\n\
+                             \x20      {}\n\
+                             \x20      let lane = u32(rel{at}) % {guest_bpp}u;\n\
+                             \x20      gathered = (select(guest.x, guest.y, lane >= 4u) \
+                             >> ((lane % 4u) * 8u)) & 0xffu;\n\
+                             \x20   }}",
+                            if at + 1 == sources.len() { "" } else { "else " },
+                            encodes[at]
+                        ));
+                    }
+                    load.push_str(&format!(
+                        "\n   {} |= gathered << {}u;\n   }}\n",
+                        if byte < 4 { "w" } else { "w2" },
+                        (byte % 4) * 8
+                    ));
+                }
+                load
+            };
+            (header, load)
         }
         ConvertSource::Seed {
             colour,

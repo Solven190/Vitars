@@ -27,7 +27,8 @@ use super::super::msaa::grid_scale;
 use super::super::retained::PlanListPricing;
 use super::super::retained::{
     ByteWriter, ColourKey, ColourStart, DepthKey, HeldColour, HeldDepth, PlaneWriter, colour_start,
-    depth_store_retires, guest_bytes_per_pixel, invalidate_colour, invalidate_depth,
+    depth_store_retires, descriptor_bytes, guest_bytes_per_pixel, invalidate_colour,
+    invalidate_depth,
 };
 use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
@@ -1366,16 +1367,54 @@ impl Recorder {
                         note_read(&mut reads, key, None);
                     }
                     if let Some(direct) = texture.direct_convert {
-                        note_read(
-                            &mut reads,
-                            direct.key,
-                            Some(AuxRect::new(
-                                direct.offset_x,
-                                direct.offset_y,
-                                texture.width,
-                                texture.height,
-                            )),
-                        );
+                        // The rectangle each source's bytes
+                        // stand in: the window whole where
+                        // one aligned source walks at its
+                        // own pitch, the row band the
+                        // descriptor's byte span crosses
+                        // otherwise, whole where that span
+                        // names no row of the source.
+                        let desc_bpp =
+                            descriptor_bytes(direct.base_format).unwrap_or(4) as i64;
+                        let span = i64::from(texture.height.saturating_sub(1))
+                            * i64::from(direct.row_bytes)
+                            + i64::from(texture.width) * desc_bpp
+                            - 1;
+                        for source in direct.sources() {
+                            let guest_bpp =
+                                guest_bytes_per_pixel(source.key.format).unwrap_or(4) as u64;
+                            let pitch = u64::from(source.key.pitch_px()) * guest_bpp;
+                            let rect = if direct.aligned
+                                && u64::from(direct.row_bytes) == pitch
+                                && source.byte_offset >= 0
+                            {
+                                let offset = source.byte_offset as u64;
+                                Some(AuxRect::new(
+                                    ((offset % pitch) / guest_bpp) as u32,
+                                    (offset / pitch) as u32,
+                                    texture.width,
+                                    texture.height,
+                                ))
+                            } else {
+                                let first = i64::from(source.byte_offset).max(0);
+                                let last = (i64::from(source.byte_offset) + span)
+                                    .min(source.key.bytes() as i64 - 1);
+                                (pitch > 0 && first <= last).then(|| {
+                                    let top = (first as u64 / pitch) as u32;
+                                    let bottom = (last as u64 / pitch) as u32;
+                                    AuxRect::new(
+                                        0,
+                                        top.min(source.key.height),
+                                        source.key.width,
+                                        bottom
+                                            .saturating_add(1)
+                                            .min(source.key.height)
+                                            .saturating_sub(top.min(source.key.height)),
+                                    )
+                                })
+                            };
+                            note_read(&mut reads, source.key, rect);
+                        }
                     }
                     for crop in &texture.crops {
                         note_read(
@@ -1493,9 +1532,9 @@ impl Recorder {
                     .chain(&draw.vertex_textures)
                     .any(|texture| {
                         texture.source == Some(plan.colour_key)
-                            || texture
-                                .direct_convert
-                                .is_some_and(|direct| direct.key == plan.colour_key)
+                            || texture.direct_convert.is_some_and(|direct| {
+                                direct.sources().any(|source| source.key == plan.colour_key)
+                            })
                             || texture.crops.iter().any(|crop| crop.key == plan.colour_key)
                             || texture
                                 .overlay_bytes
@@ -2092,6 +2131,7 @@ impl Recorder {
                                 crop.dst_y,
                                 crop.width,
                                 crop.height,
+                                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                             ],
                             6,
                         )),

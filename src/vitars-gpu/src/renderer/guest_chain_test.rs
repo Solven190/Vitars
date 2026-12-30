@@ -3046,6 +3046,197 @@ fn a_tight_single_source_conversion_reads_the_surface_direct() {
     );
 }
 
+/// A conversion whose descriptor pitch or texel
+/// width differs from the retained surface's - or
+/// whose bytes stand composed of two surfaces, the
+/// later overwriting the earlier where they overlap -
+/// gathers its guest bytes direct from those
+/// surfaces in one shader, selector applied once to
+/// the assembled texel, with no crop copy, byte patch
+/// or raw roundtrip rebuilding the serving,
+/// pixel-exact against the proven chain. Every texel
+/// stands its own colour, so a byte gathered from
+/// the wrong row, lane or writer shows whole. Each
+/// case stands at its own address and the writer
+/// rewrites its surface before every reader, so no
+/// pooled serving answers in the direct convert's
+/// place.
+#[test]
+fn a_pitch_or_width_mismatched_conversion_gathers_direct() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    // One writer surface, every texel its own colour:
+    // red by column, green by row, blue by both.
+    let writer = |addr: u32, format: u32, gamma: bool, swap: bool| {
+        let mut draws = Vec::new();
+        for y in 0..4u32 {
+            for x in 0..8u32 {
+                let (r, g) = (x as f32 / 7.0, y as f32 / 3.0);
+                let colour = if swap {
+                    [g, r, (x + 2 * y) as f32 / 13.0, 1.0]
+                } else {
+                    [r, g, (2 * x + y) as f32 / 17.0, 0.25 + x as f32 / 10.0]
+                };
+                let mut texel = eligible(draw(colour));
+                texel.region_clip = vitars_platform::gpu::RegionClip {
+                    mode: vitars_platform::gpu::RegionClip::INSIDE,
+                    rect: [x, y, x, y],
+                };
+                draws.push(texel);
+            }
+        }
+        let mut shape = at_addr(scene(draws), addr);
+        let target = shape.target.as_mut().expect("target");
+        target.stride_px = 16;
+        target.format = format;
+        target.gamma = gamma;
+        shape
+    };
+    let reader = |addr: u32,
+                  offset: u32,
+                  width: u32,
+                  height: u32,
+                  row_bytes: u32,
+                  base: u32,
+                  selector: u32,
+                  seam: vitars_platform::gpu::TexelSeam,
+                  gamma: bool| {
+        let mut sample = eligible(textured_draw(2, 0.0, 1.0));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr + offset;
+        tex.width = width;
+        tex.height = height;
+        tex.row_bytes = row_bytes;
+        tex.base_format = base;
+        tex.swizzle = selector << 12;
+        tex.texel = seam;
+        tex.gamma = gamma;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; (width * height) as usize * seam.bytes_per_texel()]);
+        at_addr(scene(vec![sample]), addr + 0x8000)
+    };
+    use vitars_platform::gpu::TexelSeam;
+    // (surface format, surface gamma, descriptor
+    // offset, width, height, row bytes, base,
+    // selector, seam, descriptor gamma)
+    let cases = [
+        // Diagonal pitch: descriptor rows walk two
+        // texels further into each surface row, at a
+        // pitch no surface row spells, in a ten-bit
+        // spelling over a gamma surface read through
+        // its plain view whole.
+        (0u32, true, 0u32, 2u32, 4u32, 72u32, 0x0eu32, 1u32,
+         TexelSeam::Rgba8, true),
+        // Wider pitch: descriptor rows land on every
+        // second surface row, routed bytes over the
+        // plain surface under its selector once.
+        (0, false, 0, 8, 2, 128, 0x0c, 2, TexelSeam::Rgba8, false),
+        // Wider descriptor texel: each routed texel
+        // gathers two packed surface texels' bytes.
+        (0x3000_0000, false, 0, 4, 2, 32, 0x0c, 1, TexelSeam::Rgba8, false),
+        // Narrower descriptor texel at a narrower
+        // pitch: packed texels gather across the plain
+        // surface's first row whole.
+        (0, false, 0, 8, 2, 16, 0x05, 1, TexelSeam::Rgba8, false),
+        // Byte-unaligned descriptor over a gamma
+        // surface: every texel crosses two stored
+        // texels, its bytes as they stand.
+        (0, true, 1, 4, 2, 64, 0x0c, 0, TexelSeam::Rgba8, false),
+        // Eight-byte descriptor texel over the plain
+        // surface: unorm halves gathered from two
+        // stored texels a descriptor texel.
+        (0, false, 0, 4, 2, 64, 0x1c, 3, TexelSeam::Rgba8, false),
+        // One-byte descriptor texels at a pitch
+        // between the surface's rows: the plane
+        // spelling gathers its lane across the tight
+        // rows whole.
+        (0, false, 0, 8, 4, 72, 0x00, 3, TexelSeam::Rgba8, false),
+    ];
+    for (
+        index,
+        (format, gamma, offset, width, height, row_bytes, base, selector, seam, tex_gamma),
+    ) in cases.into_iter().enumerate()
+    {
+        let addr = 0x1_0000 + index as u32 * 0x1_0000;
+        let chain = vec![
+            writer(addr, format, gamma, false),
+            reader(addr, offset, width, height, row_bytes, base, selector, seam, tex_gamma),
+        ];
+        let targets = guest
+            .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+            .expect("direct gather chain");
+        let proven = drawn(proven_chain(
+            &mut renderer,
+            &device,
+            &chain,
+            [0.0, 0.0, 0.0, 1.0],
+            16,
+        ));
+        assert_eq!(
+            targets[1].rgba, &*proven[1].rgba,
+            "direct gather {format:#x}/{base:#x} pixels"
+        );
+    }
+    let before = guest.summary();
+    assert_eq!(count(&before, "aux_patch="), 0, "{before}");
+    assert_eq!(
+        count(&before, "aux_convert_direct="),
+        cases.len() as u64,
+        "{before}"
+    );
+    assert_eq!(
+        count(&before, "aux_convert="),
+        cases.len() as u64,
+        "{before}"
+    );
+    // Composite: a packed surface written over the
+    // plain surface's second descriptor row stands
+    // last there, the plain surface answering the
+    // first row whole; the gather takes each byte
+    // from its last writer.
+    let addr = 0x10_0000;
+    let chain = vec![
+        writer(addr, 0, false, false),
+        writer(addr + 32, 0x3000_0000, false, true),
+        reader(addr, 0, 4, 2, 32, 0x0c, 1, TexelSeam::Rgba8, false),
+    ];
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("direct composite chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(
+        targets[2].rgba, &*proven[2].rgba,
+        "direct composite pixels"
+    );
+    // The composite reader itself patches nothing and
+    // converts direct once; the packed writer's own
+    // seed over the plain surface stands beside it in
+    // the totals and is not the reader's roundtrip.
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "aux_convert_direct="),
+        count(&before, "aux_convert_direct=") + 1,
+        "{summary}"
+    );
+}
+
 /// A float depth lane binds the retained depth aspect
 /// direct under its selectors, linear filtering
 /// included, with no conversion pass rebuilding the
@@ -7778,7 +7969,7 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
         vec![writer, at_addr(scene(vec![sample]), base + 0x7000)]
     };
     // A window over two retained surfaces at `base`:
-    // its crops copy the overlay rectangles whole.
+    // its bytes gather direct from both whole.
     let window = |base: u32| {
         let mut lower = at_addr(
             scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]),
@@ -7911,15 +8102,15 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
 
     round(&mut guest, 0, "inner lists first");
     let summary = guest.summary();
-    // Six inner lists a round whole: the depth
-    // conversion's views, the window's two crops, the
-    // diagonal's byte group, and the mixed
-    // descriptor's crop, patch group and views. The
-    // mixed crop and views answer from the window
-    // and depth shells standing beside them, so four
-    // lists reserve exact once: the views at two
-    // deep, the crops at two, and one group a patch
-    // and byte list beside them.
+    // Five inner lists a round whole: the depth
+    // conversion's views, the diagonal's byte group,
+    // and the mixed descriptor's crop, patch group
+    // and views; the window over two surfaces gathers
+    // direct and stands no crop list beside them. The
+    // mixed views answer from the depth shell standing
+    // beside them, so four lists reserve exact once:
+    // the views at two deep, the crop at two, and one
+    // group a patch and byte list beside them.
     assert_eq!(
         count(&summary, "inner_list_allocs="),
         4,
@@ -7927,13 +8118,13 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     );
     assert_eq!(
         count(&summary, "inner_list_bytes="),
-        344,
+        288,
         "inner list bytes reserved exact: {summary}"
     );
     assert_eq!(
         count(&summary, "inner_list_reused="),
-        2,
-        "the mixed crop and views reuse standing shells: {summary}"
+        1,
+        "the mixed views reuse a standing shell: {summary}"
     );
     // The overlay lists a round whole: the window's
     // crops and the diagonal's refused crop attempt
@@ -8049,13 +8240,13 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     );
     assert_eq!(
         count(&summary, "inner_list_bytes="),
-        344,
+        288,
         "no second inner list allocation bytes: {summary}"
     );
     assert_eq!(
         count(&summary, "inner_list_reused="),
-        8,
-        "all six later lists reuse the shells whole: {summary}"
+        6,
+        "all five later lists reuse the shells whole: {summary}"
     );
     // The same overlay shapes at fresh addresses
     // spell into the shells the first round's plans
@@ -8197,7 +8388,7 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
     };
     // A window over two retained surfaces at `base`,
     // sampled by three draws of one scene whole: its
-    // crops copy the overlay rectangles beside each.
+    // bytes gather direct from both beside each.
     let window = |base: u32| {
         let mut lower = at_addr(
             scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]),
@@ -8380,8 +8571,8 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
     );
     assert_eq!(
         count(&summary, "plan_list_allocs="),
-        13,
-        "the refusing binding rebuilds no list beside it: {summary}"
+        14,
+        "the refusing binding rebuilds no overlay list beside it: {summary}"
     );
 }
 

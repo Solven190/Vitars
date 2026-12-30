@@ -86,16 +86,20 @@ pub(super) enum AuxKind {
         /// reduction a byte attachment or sample takes.
         float_output: bool,
     },
-    /// A conversion reading one retained surface
-    /// direct: the descriptor spelling, the surface's
-    /// guest format and kind its texels encode from,
-    /// and the window offset pushed at record.
+    /// A conversion reading the retained surfaces
+    /// direct: the descriptor spelling and texel
+    /// width, each source's guest format, kind and
+    /// texel width in record order, whether one
+    /// source stands aligned whole, and the byte
+    /// offsets pushed at record.
     DirectConvert {
         base_format: u32,
         selector: u32,
         float_output: bool,
-        surface_format: u32,
-        kind: ColourKind,
+        sources: [(u32, ColourKind, u32); 4],
+        count: u8,
+        desc_bpp: u32,
+        aligned: bool,
     },
     /// A retained plane converted exact: its spelling,
     /// the source sample count and stored-grid
@@ -395,10 +399,11 @@ pub(super) struct AuxDraw {
     /// scissor alone bound the work.
     pub(super) area: Option<AuxRect>,
     /// The words a draw pushes whole and how many of
-    /// them stand: a direct conversion's window offset,
-    /// a seed crop's rectangle; `None` beside every
-    /// other auxiliary draw.
-    pub(super) push: Option<([u32; 6], u32)>,
+    /// them stand: a direct conversion's descriptor
+    /// pitch and source byte offsets, a seed crop's
+    /// rectangle; `None` beside every other auxiliary
+    /// draw.
+    pub(super) push: Option<([u32; 17], u32)>,
 }
 
 /// Which guest bytes one patch paints into the
@@ -571,9 +576,18 @@ impl Recorder {
                 base_format,
                 selector,
                 float_output,
-                surface_format,
-                kind,
-            } => direct_convert_wgsl(base_format, selector, float_output, surface_format, kind),
+                sources,
+                count,
+                desc_bpp,
+                aligned,
+            } => direct_convert_wgsl(
+                base_format,
+                selector,
+                float_output,
+                &sources[..usize::from(count)],
+                desc_bpp,
+                aligned,
+            ),
             AuxKind::DepthConvert {
                 spelling,
                 samples: source_samples,
@@ -598,10 +612,13 @@ impl Recorder {
             {
                 &[0, 1]
             }
+            AuxKind::DirectConvert { count: 2, .. } => &[0, 1],
+            AuxKind::DirectConvert { count: 3, .. } => &[0, 1, 2],
+            AuxKind::DirectConvert { count: 4, .. } => &[0, 1, 2, 3],
             _ => &[0],
         };
         let push = match kind {
-            AuxKind::DirectConvert { .. } => 8,
+            AuxKind::DirectConvert { count, .. } => (1 + 4 * u32::from(count)) * 4,
             AuxKind::SeedCrop { .. } => 24,
             AuxKind::SeedDirect { .. } => 4,
             _ => 0,
@@ -788,8 +805,8 @@ impl Recorder {
 
     /// Prepare one auxiliary draw: the cached pass and
     /// pipeline for its kind, a framebuffer over the
-    /// destination view, and a descriptor set naming the
-    /// source view, allocated from the scene's pool.
+    /// destination view, and a descriptor set naming
+    /// the source view, allocated from the scene's pool.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_aux(
         &mut self,
@@ -798,6 +815,35 @@ impl Recorder {
         samples: u32,
         raw: bool,
         source_view: vk::ImageView,
+        dest_view: vk::ImageView,
+        width: u32,
+        height: u32,
+        final_layout: vk::ImageLayout,
+    ) -> Result<AuxDraw, RecorderError> {
+        self.prepare_aux_views(
+            pool,
+            kind,
+            samples,
+            raw,
+            &[source_view],
+            dest_view,
+            width,
+            height,
+            final_layout,
+        )
+    }
+
+    /// Prepare one auxiliary draw naming its source
+    /// views at their bindings in order, as a direct
+    /// conversion's sources stand.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_aux_views(
+        &mut self,
+        pool: vk::DescriptorPool,
+        kind: AuxKind,
+        samples: u32,
+        raw: bool,
+        source_views: &[vk::ImageView],
         dest_view: vk::ImageView,
         width: u32,
         height: u32,
@@ -827,18 +873,26 @@ impl Recorder {
                     .set_layouts(&[set_layout]),
             )
         }?[0];
-        let image_info = [vk::DescriptorImageInfo::default()
-            .image_view(source_view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let image_infos: [vk::DescriptorImageInfo; 4] = std::array::from_fn(|at| {
+            vk::DescriptorImageInfo::default()
+                .image_view(
+                    source_views
+                        .get(at)
+                        .copied()
+                        .unwrap_or(vk::ImageView::null()),
+                )
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        });
+        let writes: [vk::WriteDescriptorSet; 4] = std::array::from_fn(|at| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(at as u32)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&image_infos[at..at + 1])
+        });
         unsafe {
-            self.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&image_info)],
-                &[],
-            );
+            self.device
+                .update_descriptor_sets(&writes[..source_views.len()], &[]);
         }
         let framebuffer = unsafe {
             self.device.create_framebuffer(
@@ -886,7 +940,7 @@ impl Recorder {
         width: u32,
         height: u32,
         area: Option<AuxRect>,
-        push: Option<([u32; 6], u32)>,
+        push: Option<([u32; 17], u32)>,
     ) -> Result<AuxDraw, RecorderError> {
         let at = self.aux_pipeline(kind, samples, raw, pass, depth)?;
         let (set_layout, layout, pipeline) = {
@@ -986,7 +1040,7 @@ impl Recorder {
             width,
             height,
             area: None,
-            push: Some(([word_width, 0, 0, 0, 0, 0], 1)),
+            push: Some(([word_width, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1)),
         })
     }
 
@@ -1121,7 +1175,7 @@ impl Recorder {
     /// names any.
     fn record_aux_push(&self, command: vk::CommandBuffer, draw: &AuxDraw) {
         if let Some((words, count)) = draw.push {
-            let mut bytes = [0u8; 24];
+            let mut bytes = [0u8; 68];
             for (at, word) in words.iter().enumerate() {
                 bytes[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
             }
