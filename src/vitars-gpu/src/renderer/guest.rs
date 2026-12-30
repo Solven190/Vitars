@@ -579,29 +579,240 @@ const UNIFORM_FRONT_CAP: usize = 1024;
 const UNIFORM_FRONT_BYTES: usize = 16 * 1024 * 1024;
 const LINK_FRONT_CAP: usize = 256;
 
-/// Stand one entry in a front cache whole: an entry
-/// naming the same key replaces its predecessor, the
-/// newest stands last, and the oldest leaves past
-/// the entry cap or the held-byte budget, so the
-/// working set a title names stays resident instead
-/// of evicting itself. One entry past the budget
-/// alone still stands, the newest draw's own.
-fn front_insert<T>(
-    cache: &mut Vec<T>,
-    cap: usize,
-    budget: usize,
-    bytes: impl Fn(&T) -> usize,
-    entry: T,
-    same: impl Fn(&T, &T) -> bool,
-) {
-    if let Some(at) = cache.iter().position(|held| same(held, &entry)) {
-        cache.remove(at);
+/// A whole-key mix for a front cache bucket, spelled
+/// as the texture plan key mixes its own: equal keys
+/// share a bucket, and the bucket's entries still
+/// prove equality whole at the lookup.
+fn front_hash(words: impl IntoIterator<Item = u64>) -> u64 {
+    let mut hash = 0u64;
+    for word in words {
+        hash ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        hash = hash.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     }
-    cache.push(entry);
-    while cache.len() > 1
-        && (cache.len() > cap || cache.iter().map(&bytes).sum::<usize>() > budget)
-    {
-        cache.remove(0);
+    hash
+}
+
+/// One front cache whole: entries stand in slots
+/// under a hash bucket each, oldest first in the
+/// order queue, the held bytes counted as they
+/// stand. A lookup walks its bucket alone and an
+/// insert evicts from the queue's head, where the
+/// standing Vec spelled both as a scan of every
+/// entry a draw and a head removal shifting every
+/// entry behind it: a title handing each draw fresh
+/// SA allocations missed the uniform front nearly
+/// every draw, so planning paid a thousand-entry
+/// scan, a second scan summing the held bytes and
+/// a quarter-megabyte shift a draw, most of its
+/// whole time. The judgement stands exactly as the
+/// Vec spelled it: an entry naming the same key
+/// replaces its predecessor, the newest stands
+/// last, the oldest leaves past the entry cap or
+/// the held-byte budget, one entry past the budget
+/// alone still stands, and a hit moves nothing.
+struct FrontCache<T> {
+    slots: Vec<Option<FrontSlot<T>>>,
+    order: std::collections::VecDeque<usize>,
+    index: vitars_platform::fasthash::FxHashMap<u64, usize>,
+    free: Vec<usize>,
+    held_bytes: usize,
+}
+
+struct FrontSlot<T> {
+    hash: u64,
+    bytes: usize,
+    next: Option<usize>,
+    entry: T,
+}
+
+impl<T> Default for FrontCache<T> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            order: std::collections::VecDeque::new(),
+            index: vitars_platform::fasthash::FxHashMap::default(),
+            free: Vec::new(),
+            held_bytes: 0,
+        }
+    }
+}
+
+impl<T> FrontCache<T> {
+    /// The entry in `hash`'s bucket proving equality
+    /// whole, where one stands.
+    fn find(&self, hash: u64, eq: impl Fn(&T) -> bool) -> Option<&T> {
+        let mut at = self.index.get(&hash).copied();
+        while let Some(slot) = at {
+            let held = self.slots[slot].as_ref().expect("indexed slot stands");
+            if eq(&held.entry) {
+                return Some(&held.entry);
+            }
+            at = held.next;
+        }
+        None
+    }
+
+    /// Stand one entry whole under `hash`: a same-key
+    /// predecessor leaves first, the entry stands
+    /// newest, and the oldest leaves while the cap
+    /// or the byte budget stands past, the newest
+    /// alone always standing.
+    fn insert(
+        &mut self,
+        hash: u64,
+        cap: usize,
+        budget: usize,
+        bytes: usize,
+        entry: T,
+        same: impl Fn(&T, &T) -> bool,
+    ) {
+        let mut at = self.index.get(&hash).copied();
+        while let Some(slot) = at {
+            let held = self.slots[slot].as_ref().expect("indexed slot stands");
+            if same(&held.entry, &entry) {
+                self.remove(slot);
+                break;
+            }
+            at = held.next;
+        }
+        let next = self.index.get(&hash).copied();
+        let slot = match self.free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.slots.push(None);
+                self.slots.len() - 1
+            }
+        };
+        self.slots[slot] = Some(FrontSlot {
+            hash,
+            bytes,
+            next,
+            entry,
+        });
+        self.index.insert(hash, slot);
+        self.order.push_back(slot);
+        self.held_bytes += bytes;
+        while self.order.len() > 1 && (self.order.len() > cap || self.held_bytes > budget) {
+            let oldest = self.order.pop_front().expect("order stands");
+            self.unlink(oldest);
+        }
+    }
+
+    /// One slot out whole, wherever it stands in the
+    /// order: its bytes leave the held count, its
+    /// bucket chain splices past it, and the slot
+    /// stands free for the next entry.
+    fn remove(&mut self, slot: usize) {
+        if let Some(at) = self.order.iter().position(|held| *held == slot) {
+            self.order.remove(at);
+        }
+        self.unlink(slot);
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let held = self.slots[slot].take().expect("slot stands");
+        self.held_bytes -= held.bytes;
+        match self.index.get(&held.hash).copied() {
+            Some(head) if head == slot => match held.next {
+                Some(next) => {
+                    self.index.insert(held.hash, next);
+                }
+                None => {
+                    self.index.remove(&held.hash);
+                }
+            },
+            Some(head) => {
+                let mut at = head;
+                loop {
+                    let predecessor = self.slots[at].as_mut().expect("chained slot stands");
+                    if predecessor.next == Some(slot) {
+                        predecessor.next = held.next;
+                        break;
+                    }
+                    at = predecessor.next.expect("chain reaches the slot");
+                }
+            }
+            None => debug_assert!(false, "indexed slot names its bucket"),
+        }
+        self.free.push(slot);
+    }
+}
+
+#[cfg(test)]
+mod front_cache_tests {
+    use super::FrontCache;
+
+    fn stand(cache: &mut FrontCache<u32>, hash: u64, cap: usize, budget: usize, entry: u32) {
+        cache.insert(hash, cap, budget, entry as usize, entry, |held, entry| {
+            held == entry
+        });
+    }
+
+    /// The bucket answers its own entries whole, a
+    /// colliding hash never answers its neighbour,
+    /// and a hit moves no order.
+    #[test]
+    fn bucket_answers_only_its_own() {
+        let mut cache = FrontCache::default();
+        stand(&mut cache, 7, 8, usize::MAX, 10);
+        stand(&mut cache, 7, 8, usize::MAX, 20);
+        stand(&mut cache, 9, 8, usize::MAX, 30);
+        assert_eq!(cache.find(7, |held| *held == 10), Some(&10));
+        assert_eq!(cache.find(7, |held| *held == 20), Some(&20));
+        assert_eq!(cache.find(7, |held| *held == 30), None);
+        assert_eq!(cache.find(9, |held| *held == 30), Some(&30));
+        assert_eq!(cache.order.len(), 3);
+    }
+
+    /// Past the cap the oldest leaves first, however
+    /// often it hit, and its bucket goes with it.
+    #[test]
+    fn cap_evicts_oldest_first() {
+        let mut cache = FrontCache::default();
+        for entry in 0..4 {
+            stand(&mut cache, u64::from(entry), 3, usize::MAX, entry);
+        }
+        assert_eq!(cache.find(0, |held| *held == 0), None);
+        for entry in 1..4 {
+            assert_eq!(
+                cache.find(u64::from(entry), |held| *held == entry),
+                Some(&entry)
+            );
+        }
+        assert_eq!(cache.index.len(), 3);
+    }
+
+    /// Past the byte budget the oldest leaves until
+    /// the held bytes stand inside it, and one entry
+    /// past the budget alone still stands.
+    #[test]
+    fn budget_evicts_until_inside() {
+        let mut cache = FrontCache::default();
+        stand(&mut cache, 1, 8, 25, 10);
+        stand(&mut cache, 2, 8, 25, 20);
+        assert_eq!(cache.find(1, |held| *held == 10), None);
+        assert_eq!(cache.held_bytes, 20);
+        stand(&mut cache, 3, 8, 25, 30);
+        assert_eq!(cache.find(2, |held| *held == 20), None);
+        assert_eq!(cache.find(3, |held| *held == 30), Some(&30));
+        assert_eq!(cache.held_bytes, 30);
+    }
+
+    /// A same-key entry replaces its predecessor and
+    /// stands newest, so the next eviction takes the
+    /// entry that stood beside it, not the replaced
+    /// key.
+    #[test]
+    fn same_key_replaces_and_stands_newest() {
+        let mut cache = FrontCache::default();
+        stand(&mut cache, 1, 2, usize::MAX, 10);
+        stand(&mut cache, 2, 2, usize::MAX, 20);
+        stand(&mut cache, 1, 2, usize::MAX, 10);
+        assert_eq!(cache.order.len(), 2);
+        assert_eq!(cache.held_bytes, 30);
+        stand(&mut cache, 3, 2, usize::MAX, 30);
+        assert_eq!(cache.find(2, |held| *held == 20), None);
+        assert_eq!(cache.find(1, |held| *held == 10), Some(&10));
     }
 }
 
@@ -1972,17 +2183,17 @@ pub struct GuestRecorder {
     tex_plan_misses: u64,
     /// Packed geometries, replayed whole where a draw
     /// names their allocations again.
-    geometry_front: Vec<GeometryFront>,
+    geometry_front: FrontCache<GeometryFront>,
     geometry_front_hits: u64,
     geometry_front_misses: u64,
     /// Uniform bodies, replayed whole where a draw
     /// names their allocations again.
-    uniform_front: Vec<UniformFront>,
+    uniform_front: FrontCache<UniformFront>,
     uniform_front_hits: u64,
     uniform_front_misses: u64,
     /// Linked programs, replayed whole where a draw
     /// names their allocations again.
-    link_front: Vec<LinkFront>,
+    link_front: FrontCache<LinkFront>,
     link_front_hits: u64,
     link_front_misses: u64,
     /// Test seam: deny the in-place spelling whole, as
@@ -2141,13 +2352,13 @@ impl GuestRecorder {
             texture_plans: Vec::new(),
             tex_plan_hits: 0,
             tex_plan_misses: 0,
-            geometry_front: Vec::new(),
+            geometry_front: FrontCache::default(),
             geometry_front_hits: 0,
             geometry_front_misses: 0,
-            uniform_front: Vec::new(),
+            uniform_front: FrontCache::default(),
             uniform_front_hits: 0,
             uniform_front_misses: 0,
-            link_front: Vec::new(),
+            link_front: FrontCache::default(),
             link_front_hits: 0,
             link_front_misses: 0,
             #[cfg(test)]
@@ -7186,10 +7397,19 @@ impl GuestRecorder {
         ),
         GuestError,
     > {
+        let bucket = front_hash([
+            std::sync::Arc::as_ptr(linked) as *const () as usize as u64,
+            std::sync::Arc::as_ptr(&gxp.attributes) as *const () as usize as u64,
+            std::sync::Arc::as_ptr(&gxp.vertices) as *const () as usize as u64,
+            std::sync::Arc::as_ptr(&gxp.indices) as *const () as usize as u64,
+            u64::from(gxp.vertex_stride),
+            u64::from(gxp.primitive),
+            u64::from(gxp.index_count),
+            u64::from(gxp.index_u32),
+        ]);
         let front = self
             .geometry_front
-            .iter()
-            .find(|front| {
+            .find(bucket, |front| {
                 std::sync::Arc::ptr_eq(&front.linked, linked)
                     && std::sync::Arc::ptr_eq(&front.attributes, &gxp.attributes)
                     && std::sync::Arc::ptr_eq(&front.vertices, &gxp.vertices)
@@ -7329,11 +7549,11 @@ impl GuestRecorder {
         self.geometry_bytes += geometry_block.len() as u64;
         let plan_attributes = layout.attributes;
         let geometry_block: std::sync::Arc<[u8]> = geometry_block.into();
-        front_insert(
-            &mut self.geometry_front,
+        self.geometry_front.insert(
+            bucket,
             GEOMETRY_FRONT_CAP,
             GEOMETRY_FRONT_BYTES,
-            |held: &GeometryFront| held.geometry.len() + held.vertices.len() + held.indices.len(),
+            geometry_block.len() + gxp.vertices.len() + gxp.indices.len(),
             GeometryFront {
                 linked: linked.clone(),
                 attributes: gxp.attributes.clone(),
@@ -7438,10 +7658,27 @@ impl GuestRecorder {
         let asked = self.dest_dual(answer, gxp);
         let zero_bias_units = super::facts::zero_bias_units(gxp);
         let dest_multisampled = samples > 1 && self.dest_reads(answer, gxp);
+        let bucket = front_hash([
+            std::sync::Arc::as_ptr(&gxp.vprog) as *const () as usize as u64,
+            std::sync::Arc::as_ptr(&gxp.fprog) as *const () as usize as u64,
+            std::sync::Arc::as_ptr(&gxp.fprog_patched_vprog) as *const () as usize as u64,
+            std::sync::Arc::as_ptr(&gxp.attributes) as *const () as usize as u64,
+            zero_bias_units,
+            u64::from(written_mask),
+            u64::from(gxp.blend_state[0]),
+            u64::from(samples),
+            epoch,
+            u64::from(asked)
+                | u64::from(dest_multisampled) << 1
+                | u64::from(device_dual) << 2
+                | u64::from(raw64) << 3
+                | u64::from(ranges.depth_only) << 4
+                | u64::from(ranges.alpha_single) << 5
+                | u64::from(gxp.fragment_program_enabled) << 6,
+        ]);
         let front = self
             .link_front
-            .iter()
-            .find(|front| {
+            .find(bucket, |front| {
                 std::sync::Arc::ptr_eq(&front.vprog, &gxp.vprog)
                     && std::sync::Arc::ptr_eq(&front.fprog, &gxp.fprog)
                     && std::sync::Arc::ptr_eq(&front.patched, &gxp.fprog_patched_vprog)
@@ -7549,11 +7786,11 @@ impl GuestRecorder {
                 // the entry nowhere: the spelling it
                 // produced names neither epoch whole.
                 if vitars_shader::emission_epoch() == epoch {
-                    front_insert(
-                        &mut self.link_front,
+                    self.link_front.insert(
+                        bucket,
                         LINK_FRONT_CAP,
                         usize::MAX,
-                        |_: &LinkFront| 0,
+                        0,
                         LinkFront {
                             vprog: gxp.vprog.clone(),
                             fprog: gxp.fprog.clone(),
@@ -8057,10 +8294,24 @@ impl GuestRecorder {
             clip.y_sense.to_bits(),
         ];
         let clip_window = clip.window.map(|window| [window[0].to_bits(), window[1].to_bits()]);
+        let bucket = front_hash(
+            [
+                std::sync::Arc::as_ptr(&gxp.vert_sa) as *const () as usize as u64,
+                std::sync::Arc::as_ptr(&gxp.frag_sa) as *const () as usize as u64,
+                std::sync::Arc::as_ptr(&gxp.textures) as *const () as usize as u64,
+                u64::from(vert_lanes),
+                u64::from(frag_lanes),
+            ]
+            .into_iter()
+            .chain(clip_words.into_iter().map(u64::from))
+            .chain(match clip_window {
+                Some(window) => [1, u64::from(window[0]), u64::from(window[1])],
+                None => [0, 0, 0],
+            }),
+        );
         let front = self
             .uniform_front
-            .iter()
-            .find(|front| {
+            .find(bucket, |front| {
                 std::sync::Arc::ptr_eq(&front.vert_source, &gxp.vert_sa)
                     && std::sync::Arc::ptr_eq(&front.frag_source, &gxp.frag_sa)
                     && std::sync::Arc::ptr_eq(&front.textures, &gxp.textures)
@@ -8152,11 +8403,11 @@ impl GuestRecorder {
                 for (at, lane) in lanes.iter().enumerate() {
                     clip_block[at * 4..at * 4 + 4].copy_from_slice(&lane.to_le_bytes());
                 }
-                front_insert(
-                    &mut self.uniform_front,
+                self.uniform_front.insert(
+                    bucket,
                     UNIFORM_FRONT_CAP,
                     UNIFORM_FRONT_BYTES,
-                    |held: &UniformFront| held.vert_sa.len() + held.frag_sa.len(),
+                    vert_sa.len() + frag_sa.len(),
                     UniformFront {
                         vert_source: gxp.vert_sa.clone(),
                         frag_source: gxp.frag_sa.clone(),
