@@ -1926,12 +1926,18 @@ impl Recorder {
     }
 
     fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
-        (0..self.memory.memory_type_count).find(|index| {
-            bits & (1 << index) != 0
-                && self.memory.memory_types[*index as usize]
-                    .property_flags
-                    .contains(wanted)
-        })
+        // Scored as the proven renderer scores it, not
+        // first match: a host-visible allocation prefers
+        // a cached type, then a device-local one, where
+        // the first coherent type a driver lists is
+        // commonly the uncached one and every arena,
+        // staging and readback byte crosses the CPU
+        // through this choice.
+        crate::vulkan::device_resources::choose_memory_type(
+            bits,
+            wanted,
+            &self.memory.memory_types[..self.memory.memory_type_count as usize],
+        )
     }
 
     fn allocate(
