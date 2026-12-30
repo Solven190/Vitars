@@ -3679,7 +3679,8 @@ fn extract_linked(
             draw_undecided(out, events, base, base + 7, IneligibleReason::DestinationBlend);
         } else {
             // The in-place spelling where the gate allows
-            // it whole - single-sample, a blending kind,
+            // it whole - one, two or four samples over a
+            // resolved picture, a blending kind,
             // the knob on, the format carrying input
             // attachment beside its other uses, and the
             // descriptor limits binding one - else the
@@ -3691,13 +3692,21 @@ fn extract_linked(
             let colour_facts = device.colour_formats[kind];
             let limits_carry = device.max_per_stage_input_attachments >= 1
                 && device.max_set_input_attachments >= 1;
-            let in_place_certain = samples == 1
+            let in_place_certain = matches!(samples, 1 | 2 | 4)
+                && colour_facts
+                    .attachment_counts
+                    .is_some_and(|counts| counts & (1 << samples) != 0)
                 && !raw64
+                && !(samples > 1 && target.is_some_and(|target| !target.msaa_downscale))
                 && context.dest_input_enabled == Some(true)
                 && colour_facts.dest_input_offered == Some(true)
                 && limits_carry;
-            let in_place_possible = samples == 1
+            let in_place_possible = matches!(samples, 1 | 2 | 4)
+                && colour_facts
+                    .attachment_counts
+                    .is_none_or(|counts| counts & (1 << samples) != 0)
                 && !raw64
+                && !(samples > 1 && target.is_some_and(|target| !target.msaa_downscale))
                 && context.dest_input_enabled != Some(false)
                 && colour_facts.dest_input_offered != Some(false)
                 && limits_carry;

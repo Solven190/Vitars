@@ -1060,7 +1060,7 @@ impl Recorder {
         // stands whole either way: an overlapping chain
         // pass seeds its picture by copying the overlay
         // crops into it.
-        let input_usage = if self.dest_input_format_offered(plan.colour_kind) {
+        let input_usage = if self.dest_input_format_offered(plan.colour_kind, 1) {
             vk::ImageUsageFlags::INPUT_ATTACHMENT
         } else {
             vk::ImageUsageFlags::empty()
@@ -1209,7 +1209,17 @@ impl Recorder {
                     plan.samples,
                     vk::ImageUsageFlags::COLOR_ATTACHMENT
                         | vk::ImageUsageFlags::SAMPLED
-                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        // A multisampled reader reads the
+                        // samples in place whole, so the
+                        // transient image carries the input
+                        // usage the gate already proved the
+                        // format offers at this count.
+                        | if plan.dest_input {
+                            vk::ImageUsageFlags::INPUT_ATTACHMENT
+                        } else {
+                            vk::ImageUsageFlags::empty()
+                        },
                     vk::ImageAspectFlags::COLOR,
                     matches!(
                         plan.colour_kind,

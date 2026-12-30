@@ -1221,7 +1221,7 @@ pub(crate) fn judge_guest_plan(
                     .is_none_or(|end| end > plan.colour_key.height)
         })
         || (plan.dest_input
-            && (plan.samples != 1
+            && (!matches!(plan.samples, 1 | 2 | 4)
                 || plan.raw
                 || plan.colour_kind.is_raw64()
                 || !plan.retain_colour
@@ -2062,7 +2062,7 @@ impl Recorder {
     /// already has, asked whole: a format that cannot
     /// carry them together keeps the reader off the
     /// in-place path however well it carries each alone.
-    pub(crate) fn dest_input_format_offered(&self, kind: ColourKind) -> bool {
+    pub(crate) fn dest_input_format_offered(&self, kind: ColourKind, samples: u32) -> bool {
         unsafe {
             self.instance.get_physical_device_image_format_properties(
                 self.physical,
@@ -2077,7 +2077,11 @@ impl Recorder {
                 vk::ImageCreateFlags::empty(),
             )
         }
-        .is_ok()
+        .is_ok_and(|properties| {
+            properties
+                .sample_counts
+                .contains(vk::SampleCountFlags::from_raw(samples))
+        })
     }
 
     /// Whether the colour format samples and transfers

@@ -2,8 +2,9 @@
 //! for the refounded renderer: a fragment reading the
 //! colour the pass is writing, served in place as the
 //! attachment's own input attachment where the gate
-//! allows and by the copy split where it denies
-//! (multisampled, or the in-place spelling denied
+//! allows - one, two or four samples over a resolved
+//! picture - and by the copy split where it denies
+//! (the raw grid, or the in-place spelling denied
 //! whole), beside the dual-source and recovered-blend
 //! lowerings that blend in the unit and read nothing.
 //! Compared byte for byte against the proven renderer's
@@ -188,28 +189,26 @@ fn reader_draw() -> GxmDraw {
 }
 
 #[test]
-fn a_multisampled_destination_reader_copies_pixel_exact_against_the_proven() {
+fn a_multisampled_destination_reader_reads_in_place_pixel_exact() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let clear = [0.0, 0.0, 0.0, 1.0];
 
-    // The in-place spelling is single-sample only, so a
-    // multisampled reader splits: the segment before it
-    // stores its samples whole, copies them into the
-    // sampled image the fragment reads per sample, and
-    // the continuation loads colour and depth. Two
-    // readers split twice, the second copying what the
-    // first wrote; a reader beside depth and texture
-    // keeps both across the split; a raw grid expands
-    // the samples the reader left. Where the device
-    // cannot shade per sample, both renderers refuse
-    // the reader under DestinationBlend instead.
+    // The in-place spelling reads the samples whole:
+    // no segment split, no destination copy, the
+    // fragment reading its own sample in place. Two
+    // readers read in turn, the second what the first
+    // wrote; a reader beside depth and texture keeps
+    // both whole; a raw grid keeps its split and
+    // expands the samples the reader left. Where the
+    // device cannot shade per sample, both renderers
+    // refuse the reader under DestinationBlend instead.
     let mut depth_reader = draw([0.0, 1.0, 0.0, 0.0]);
     depth_reader.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
     let shapes: Vec<(&str, RenderScene)> = vec![
         (
-            "multisampled destination copy",
+            "multisampled destination reader",
             multisampled(over_red(dest_fragment()), true),
         ),
         (
@@ -267,10 +266,10 @@ fn a_multisampled_destination_reader_copies_pixel_exact_against_the_proven() {
         }
         assert_eq!(guest.frames_held(), 0, "{name} slot released");
     }
-    // Composing onto the retained resolve through the
-    // copy: red retained at four samples, then a reader
-    // alone seeds its samples from it, copies them, and
-    // reads the copy per sample, standing yellow.
+    // Composing onto the retained resolve in place:
+    // red retained at four samples, then a reader alone
+    // seeds its samples from it and reads them per
+    // sample in place, standing yellow.
     let first = at_addr(
         multisampled(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), true),
         0x8000,
@@ -279,10 +278,10 @@ fn a_multisampled_destination_reader_copies_pixel_exact_against_the_proven() {
     let second = at_addr(multisampled(scene(vec![reader_draw()]), true), 0x8000);
     let recorded = guest
         .execute_scene(&second, clear)
-        .expect("msaa reader composes through the copy");
+        .expect("msaa reader composes in place");
     assert!(
         recorded.chunks_exact(4).all(|px| px == [255, 255, 0, 255]),
-        "composed msaa copy picture stands yellow whole"
+        "composed msaa picture stands yellow whole"
     );
 
     // The raw grid through the copy: the named bytes
@@ -304,7 +303,16 @@ fn a_multisampled_destination_reader_copies_pixel_exact_against_the_proven() {
     );
     assert_eq!(guest.scenes_recorded(), shapes.len() as u64 + 3);
     assert_eq!(guest.scenes_refused(), 0);
-    eprintln!("{}", guest.summary());
+    // Every multisampled reader above reads the samples
+    // in place; the raw grid alone keeps its split.
+    let summary = guest.summary();
+    let splits: u64 = summary
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("aux_split="))
+        .expect("summary split count")
+        .parse()
+        .expect("summary split number");
+    assert_eq!(splits, 1, "{summary}");
 }
 
 #[test]

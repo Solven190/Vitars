@@ -18,6 +18,11 @@ use crate::vulkan::shader::{dest_input_spirv, wgsl_to_spirv, wgsl_to_spirv_entry
 
 #[test]
 fn the_gate_matches_the_proven_gate_and_seam_order() {
+    // At one sample the gate is the proven gate whole.
+    // At two or four it widens past it deliberately:
+    // the multisampled reader reads in place where
+    // every other fact allows, and the proven gate's
+    // single-sample denial is the only difference.
     for depth_only in [false, true] {
         for samples in [1, 2, 4] {
             for raw_colour in [false, true] {
@@ -76,12 +81,27 @@ fn the_gate_matches_the_proven_gate_and_seam_order() {
                                             reader_answer
                                         },
                                     );
-                                    assert_eq!(mine, proven, "{at}");
-                                    assert_eq!(
-                                        mine_seams.into_inner(),
-                                        proven_seams.into_inner(),
-                                        "seam order: {at}"
-                                    );
+                                    if samples == 1 {
+                                        assert_eq!(mine, proven, "{at}");
+                                        assert_eq!(
+                                            mine_seams.into_inner(),
+                                            proven_seams.into_inner(),
+                                            "seam order: {at}"
+                                        );
+                                    } else {
+                                        assert_eq!(
+                                            mine,
+                                            !depth_only
+                                                && enabled_answer
+                                                && !raw_colour
+                                                && format_answer
+                                                && per_stage >= 1
+                                                && set >= 1
+                                                && reader_answer,
+                                            "{at}"
+                                        );
+                                        assert!(!proven, "proven denies multisample: {at}");
+                                    }
                                 }
                             }
                         }

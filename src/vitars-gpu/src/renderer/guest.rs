@@ -4061,7 +4061,9 @@ impl GuestRecorder {
         let gate = InputGate {
             depth_only,
             samples,
-            raw_colour: raw64,
+            // Raw colour words and the raw sample grid
+            // keep the copy split whole.
+            raw_colour: raw64 || (samples > 1 && !downscale),
             per_stage_input_attachments: per_stage,
             set_input_attachments: per_set,
         };
@@ -4070,7 +4072,7 @@ impl GuestRecorder {
         // still allows, exactly as `allows` judges it.
         let mut dest_input = gate.allows(
             dest_input_enabled,
-            || self.recorder.dest_input_format_offered(colour_kind),
+            || self.recorder.dest_input_format_offered(colour_kind, samples),
             || true,
         );
         #[cfg(test)]

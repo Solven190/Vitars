@@ -84,8 +84,8 @@ pub struct InputGate {
     /// A depth-only pass has no colour attachment to
     /// name as an input.
     pub depth_only: bool,
-    /// The pass's sample count. Only one sample reads
-    /// in place.
+    /// The pass's sample count. One, two or four
+    /// samples read in place, per sample whole.
     pub samples: u32,
     /// Raw colour words do not blend, so the read
     /// keeps its copy.
@@ -112,7 +112,7 @@ impl InputGate {
     ) -> bool {
         !self.depth_only
             && enabled()
-            && self.samples == 1
+            && matches!(self.samples, 1 | 2 | 4)
             && !self.raw_colour
             && format_ok()
             && self.per_stage_input_attachments >= 1
@@ -957,7 +957,7 @@ mod tests {
         );
         for deny in [
             InputGate {
-                samples: 4,
+                samples: 3,
                 ..gate()
             },
             InputGate {
