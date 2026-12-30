@@ -2963,30 +2963,38 @@ fn a_tight_single_source_conversion_reads_the_surface_direct() {
             .expect("summary count number")
     };
     // (surface format, surface gamma, descriptor addr,
-    // width, height, row bytes, base, seam, gamma)
+    // width, height, row bytes, base, seam, gamma, selector)
     let cases = [
         // Packed window at an offset inside the surface.
         (0x3000_0000u32, false, 0x4024u32, 4u32, 2u32, 32u32, 0x05u32,
-         vitars_platform::gpu::TexelSeam::Rgba8, false),
+         vitars_platform::gpu::TexelSeam::Rgba8, false, 0),
         // Plain exact extent in a ten-bit spelling: a
         // view decodes it whole, so this case binds
         // direct and stands no conversion at all.
         (0, false, 0x4000, 8, 4, 64, 0x0e,
-         vitars_platform::gpu::TexelSeam::Rgba8, false),
+         vitars_platform::gpu::TexelSeam::Rgba8, false, 0),
         // Packed-float window read as bytes.
         (0x2100_0000, false, 0x4048, 4, 2, 64, 0x0c,
-         vitars_platform::gpu::TexelSeam::Rgba8, false),
+         vitars_platform::gpu::TexelSeam::Rgba8, false, 0),
         // Raw64 window read as four unorm halves.
         (0x0100_0000, false, 0x4090, 4, 2, 128, 0x1c,
-         vitars_platform::gpu::TexelSeam::Rgba8, false),
+         vitars_platform::gpu::TexelSeam::Rgba8, false, 0),
         // Gamma surface through its plain view whole.
         (0, true, 0x4000, 8, 4, 64, 0x0e,
-         vitars_platform::gpu::TexelSeam::Rgba8, true),
+         vitars_platform::gpu::TexelSeam::Rgba8, true, 0),
+        // Routed byte windows over a signed-byte
+        // surface: the direct decode routes once.
+        (0xD080_0000, false, 0x4048, 4, 2, 64, 0x14,
+         vitars_platform::gpu::TexelSeam::Rgba8, false, 1),
+        (0xD080_0000, false, 0x4048, 4, 2, 64, 0x14,
+         vitars_platform::gpu::TexelSeam::Rgba8, false, 2),
+        (0xD080_0000, false, 0x4048, 4, 2, 64, 0x16,
+         vitars_platform::gpu::TexelSeam::Rgba8, false, 3),
         // Plain window in a signed spelling.
         (0, false, 0x4048, 4, 2, 64, 0x0d,
-         vitars_platform::gpu::TexelSeam::Rgba16Float, false),
+         vitars_platform::gpu::TexelSeam::Rgba16Float, false, 0),
     ];
-    for (index, (format, gamma, addr, width, height, row_bytes, base, seam, tex_gamma)) in
+    for (index, (format, gamma, addr, width, height, row_bytes, base, seam, tex_gamma, selector)) in
         cases.into_iter().enumerate()
     {
         // Each case stands at its own address whole, so
@@ -3008,24 +3016,25 @@ fn a_tight_single_source_conversion_reads_the_surface_direct() {
         tex.height = height;
         tex.row_bytes = row_bytes;
         tex.base_format = base;
+        tex.swizzle = selector << 12;
         tex.texel = seam;
         tex.gamma = tex_gamma;
         tex.guest_bytes_unwritten = true;
         tex.rgba = Texels::ready(vec![0u8; (width * height) as usize * seam.bytes_per_texel()]);
-        let chain = vec![writer, at_addr(scene(vec![sample]), base_addr + 0x4000)];
+        let chain = vec![writer, at_addr(scene(vec![sample]), base_addr + 0x4000), at_addr(scene(vec![eligible(draw([0.0, 0.0, 0.0, 1.0]))]), base_addr + 0x8000)];
         let targets = guest
-            .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+            .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64)
             .expect("direct convert chain");
         let proven = drawn(proven_chain(
             &mut renderer,
             &device,
             &chain,
             [0.0, 0.0, 0.0, 1.0],
-            16,
+            64,
         ));
         assert_eq!(
             targets[1].rgba, &*proven[1].rgba,
-            "direct convert {format:#x}/{base:#x} pixels"
+            "direct convert {format:#x}/{base:#x}/{selector} pixels ours={:?} proven={:?}", &targets[1].rgba[..16.min(targets[1].rgba.len())], &proven[1].rgba[..16.min(proven[1].rgba.len())]
         );
     }
     let summary = guest.summary();

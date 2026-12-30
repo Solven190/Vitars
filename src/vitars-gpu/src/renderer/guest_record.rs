@@ -4411,7 +4411,16 @@ impl Recorder {
                 plan.cube,
                 vk_upload_format(plan.format),
                 owned_usage,
-                Self::routed_components(selector),
+                // A direct decode routes its lanes in
+                // the shader whole, so its owned view
+                // stands identity; a routed crop or
+                // overlay lands guest bytes and the
+                // view routes them instead.
+                if plan.direct_convert.is_some() {
+                    None
+                } else {
+                    Self::routed_components(selector)
+                },
             )?;
             let convert = match convert_spelling {
                 None => None,
