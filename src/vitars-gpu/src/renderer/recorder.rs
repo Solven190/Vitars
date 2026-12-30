@@ -928,6 +928,22 @@ pub struct Recorder {
     draws_executed: u64,
 }
 
+/// The API version the instance declares: the newest
+/// this code uses that the loader offers, capped at
+/// 1.3. Declaring the 1.0 floor hid every 1.1+ feature
+/// query behind it - native shader float16 above all,
+/// which guest fragment programs are mostly spelled
+/// in - and declaring past the loader fails creation.
+fn declared_api_version(entry: &ash::Entry) -> u32 {
+    // SAFETY: the entry points were just resolved from
+    // the loaded library.
+    unsafe { entry.try_enumerate_instance_version() }
+        .ok()
+        .flatten()
+        .unwrap_or(vk::API_VERSION_1_0)
+        .min(vk::API_VERSION_1_3)
+}
+
 impl Recorder {
     /// Open only when the knob selects the refounded
     /// renderer. Any other value, including absence, keeps
@@ -948,15 +964,16 @@ impl Recorder {
     pub(crate) fn open() -> Result<Self, RecorderError> {
         let entry = unsafe { ash::Entry::load() }
             .map_err(|_| RecorderError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        let loader_version = declared_api_version(&entry);
         let instance = unsafe {
             entry.create_instance(
                 &vk::InstanceCreateInfo::default().application_info(
-                    &vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_0),
+                    &vk::ApplicationInfo::default().api_version(loader_version),
                 ),
                 None,
             )
         }?;
-        Self::open_on(entry, instance, None, None)
+        Self::open_on(entry, instance, loader_version, None, None)
     }
 
     /// Headless opening whose driver pipeline cache
@@ -969,15 +986,16 @@ impl Recorder {
     ) -> Result<Self, RecorderError> {
         let entry = unsafe { ash::Entry::load() }
             .map_err(|_| RecorderError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        let loader_version = declared_api_version(&entry);
         let instance = unsafe {
             entry.create_instance(
                 &vk::InstanceCreateInfo::default().application_info(
-                    &vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_0),
+                    &vk::ApplicationInfo::default().api_version(loader_version),
                 ),
                 None,
             )
         }?;
-        Self::open_on(entry, instance, None, Some(cache_dir))
+        Self::open_on(entry, instance, loader_version, None, Some(cache_dir))
     }
 
     /// Persisted driver-cache bytes loaded at open;
@@ -1017,11 +1035,12 @@ impl Recorder {
         let entry = unsafe { ash::Entry::load() }
             .map_err(|_| RecorderError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED))?;
         let extensions = [vk::KHR_SURFACE_NAME, vk::KHR_ANDROID_SURFACE_NAME];
+        let loader_version = declared_api_version(&entry);
         let instance = unsafe {
             entry.create_instance(
                 &vk::InstanceCreateInfo::default()
                     .application_info(
-                        &vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_0),
+                        &vk::ApplicationInfo::default().api_version(loader_version),
                     )
                     .enabled_extension_names(&extensions.map(|name| name.as_ptr())),
                 None,
@@ -1045,7 +1064,7 @@ impl Recorder {
         // error path, before the instance can drop.
         let cache_dir = (!cache_dir.as_os_str().is_empty()).then_some(cache_dir);
         let mut recorder =
-            Self::open_on(entry, instance, Some((surface_loader.clone(), surface)), cache_dir)?;
+            Self::open_on(entry, instance, loader_version, Some((surface_loader.clone(), surface)), cache_dir)?;
         recorder.attach_present(surface_loader, surface, width, height)?;
         Ok(recorder)
     }
@@ -1053,6 +1072,7 @@ impl Recorder {
     fn open_on(
         entry: ash::Entry,
         instance: ash::Instance,
+        loader_version: u32,
         surface: Option<(ash::khr::surface::Instance, vk::SurfaceKHR)>,
         cache_dir: Option<&std::path::Path>,
     ) -> Result<Self, RecorderError> {
@@ -1108,6 +1128,51 @@ impl Recorder {
                     queue_count: family.queue_count,
                 });
             }
+            // The usable version is the lesser of what
+            // the instance declared and what the device
+            // offers: the 1.2 float16 promotion and the
+            // SPIR-V 1.3 spelling only count where both
+            // reach them.
+            let effective_version = loader_version.min(properties.api_version);
+            let extensions =
+                unsafe { instance.enumerate_device_extension_properties(*physical) }
+                    .unwrap_or_default();
+            let offers = |name: &std::ffi::CStr| {
+                extensions
+                    .iter()
+                    .any(|property| property.extension_name_as_c_str().unwrap_or(c"") == name)
+            };
+            let float16_extension_offered = offers(vk::KHR_SHADER_FLOAT16_INT8_NAME);
+            // Native shader float16, where the device
+            // offers it: guest fragment programs are
+            // mostly f16, and without the feature every
+            // f16 store narrows through portable bit
+            // arithmetic inlined per store. The query
+            // needs Vulkan 1.1; below 1.2 it also needs
+            // its extension offered. The knob is the
+            // proven chain's own arm back to the
+            // portable narrowing.
+            let float16_offered = effective_version >= vk::API_VERSION_1_1
+                && (effective_version >= vk::API_VERSION_1_2 || float16_extension_offered)
+                && {
+                    let mut float16 =
+                        vk::PhysicalDeviceShaderFloat16Int8Features::default();
+                    let mut features2 = vk::PhysicalDeviceFeatures2::default()
+                        .push_next(&mut float16);
+                    // SAFETY: physical came from this
+                    // instance's enumeration, the instance
+                    // declared 1.1 or newer above, and
+                    // features2 with its chain outlives
+                    // the call.
+                    unsafe {
+                        instance.get_physical_device_features2(*physical, &mut features2)
+                    };
+                    float16.shader_float16 == vk::TRUE
+                };
+            let shader_float16 = float16_offered
+                && vitars_platform::knobs::var("VITARS_GXP_NATIVE_F16")
+                    .map(|value| value.trim() != "0")
+                    .unwrap_or(true);
             if surface.is_some() {
                 // One queue draws and presents, and the
                 // swapchain extension is part of
@@ -1116,15 +1181,7 @@ impl Recorder {
                 let shared = queues
                     .iter()
                     .any(|family| family.graphics && family.present && family.queue_count > 0);
-                let offered = unsafe { instance.enumerate_device_extension_properties(*physical) }
-                    .map(|offered| {
-                        offered.iter().any(|property| {
-                            property.extension_name_as_c_str().unwrap_or(c"")
-                                == vk::KHR_SWAPCHAIN_NAME
-                        })
-                    })
-                    .unwrap_or(false);
-                if !shared || !offered {
+                if !shared || !offers(vk::KHR_SWAPCHAIN_NAME) {
                     for family in &mut queues {
                         family.graphics = false;
                     }
@@ -1139,21 +1196,18 @@ impl Recorder {
                     _ => DeviceKind::Other,
                 },
                 api_version: (
-                    vk::api_version_major(properties.api_version),
-                    vk::api_version_minor(properties.api_version),
+                    vk::api_version_major(effective_version),
+                    vk::api_version_minor(effective_version),
                 ),
                 queues,
                 features: FeatureBits {
                     dual_source_blend: features.dual_src_blend != 0,
-                    // The float16 gate is a 1.2 feature
-                    // struct; not queried at the 1.0 floor
-                    // this slice opens, so it stays off and
-                    // the fallback spelling stands.
-                    shader_float16: false,
+                    shader_float16,
                     depth_clamp: features.depth_clamp != 0,
                     sample_rate_shading: features.sample_rate_shading != 0,
                     sampler_anisotropy: features.sampler_anisotropy != 0,
                 },
+                float16_extension_offered,
                 limits: DeviceLimits {
                     max_sampler_anisotropy: properties.limits.max_sampler_anisotropy,
                     max_image_dimension_2d: properties.limits.max_image_dimension2_d,
@@ -1214,23 +1268,32 @@ impl Recorder {
             .sampler_anisotropy(enabled.sampler_anisotropy > 1.0);
         let priorities = [1.0f32];
         let family = decision.queues.graphics_family as u32;
-        let device_extensions: Vec<*const std::ffi::c_char> = if surface.is_some() {
+        let mut device_extensions: Vec<*const std::ffi::c_char> = if surface.is_some() {
             vec![vk::KHR_SWAPCHAIN_NAME.as_ptr()]
         } else {
             Vec::new()
         };
-        let device = match unsafe {
-            instance.create_device(
-                physical,
-                &vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&[vk::DeviceQueueCreateInfo::default()
-                        .queue_family_index(family)
-                        .queue_priorities(&priorities)])
-                    .enabled_extension_names(&device_extensions)
-                    .enabled_features(&features),
-                None,
-            )
-        } {
+        if enabled.shader_float16_extension {
+            device_extensions.push(vk::KHR_SHADER_FLOAT16_INT8_NAME.as_ptr());
+        }
+        let mut float16_features = vk::PhysicalDeviceShaderFloat16Int8Features::default()
+            .shader_float16(enabled.shader_float16);
+        let queue_infos = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family)
+            .queue_priorities(&priorities)];
+        let mut create_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_infos)
+            .enabled_extension_names(&device_extensions)
+            .enabled_features(&features);
+        // Chain the feature struct only where it is
+        // valid: core at effective 1.2, or behind the
+        // extension enabled above. Elsewhere its mere
+        // presence in the chain is invalid, feature off
+        // or not.
+        if enabled.shader_float16 {
+            create_info = create_info.push_next(&mut float16_features);
+        }
+        let device = match unsafe { instance.create_device(physical, &create_info, None) } {
             Ok(device) => device,
             Err(why) => {
                 if let Some((loader, surface)) = &surface {
@@ -1298,6 +1361,23 @@ impl Recorder {
             // guest plan judge the lowering from it.
             vitars_shader::module::set_dual_source_blend(true);
         }
+        // The f16 narrowing arm, set before any program
+        // is linked on this device: the link memo keys
+        // on the arm through the emission epoch, so a
+        // module linked for the other arm is never
+        // served here. Set either way, so falling back
+        // to a device without the feature cannot inherit
+        // this one's arm.
+        vitars_shader::wgsl::set_native_f16(decision.features.shader_float16);
+        tracing::info!(
+            target: "vitars::gxm",
+            "gxm vulkan: refounded shader float16 {}",
+            if decision.features.shader_float16 {
+                "ON (native f16 narrowing)"
+            } else {
+                "OFF (portable narrowing)"
+            }
+        );
         // The driver cache stands before the first
         // pipeline this recorder creates, loaded from
         // the cache directory where one stands, so no

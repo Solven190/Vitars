@@ -2348,7 +2348,7 @@ impl GuestRecorder {
         let (window_list_allocs, window_list_bytes, window_list_reused) =
             self.recorder.guest_window_list_summary();
         format!(
-            "refounded guest: scenes={} draws={} refused={} chains={} chains_refused={} \
+            "refounded guest: shader_f16={} scenes={} draws={} refused={} chains={} chains_refused={} \
              refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} refused_recorder_by=[{}] refused_detail=[{}] refused_memo_hits={} \
              pending={} deferred={} finished_deferred={} deferred_readback={} \
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
@@ -2385,6 +2385,7 @@ impl GuestRecorder {
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={}",
+            u8::from(self.recorder.decision().features.shader_float16),
             self.scenes_recorded,
             self.draws_recorded,
             self.scenes_refused,

@@ -47,6 +47,28 @@ fn the_default_or_knob_opens_the_recorder() {
 }
 
 #[test]
+fn opening_sets_the_f16_arm_from_the_decision() {
+    let _lock = knob_read_lock();
+    let Ok(recorder) = Recorder::open() else {
+        return;
+    };
+    // The emission arm the linker spells from is the
+    // opened device's own float16 answer, set at open
+    // before any program links: on a device offering
+    // the feature the native narrowing stands, never
+    // the portable arithmetic the 1.0 floor forced.
+    assert_eq!(
+        vitars_shader::wgsl::native_f16(),
+        recorder.decision().features.shader_float16,
+        "f16 arm follows the device decision"
+    );
+    eprintln!(
+        "shader_float16={}",
+        recorder.decision().features.shader_float16
+    );
+}
+
+#[test]
 fn refused_plans_name_their_condition() {
     let limit = 8192;
     assert_eq!(judge_plan(&plan([0.0; 4], vec![]), limit), Ok(()));

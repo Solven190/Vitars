@@ -105,6 +105,11 @@ pub struct Candidate {
     pub api_version: (u32, u32),
     pub queues: Vec<QueueFamily>,
     pub features: FeatureBits,
+    /// `VK_KHR_shader_float16_int8` offered: below the
+    /// 1.2 promotion the float16 gate needs it enabled
+    /// beside the feature struct, so creation reads it
+    /// from the decision, never re-enumerates.
+    pub float16_extension_offered: bool,
     pub limits: DeviceLimits,
     /// Device-local memory, for ranking only.
     pub device_memory_bytes: u64,
@@ -132,6 +137,9 @@ pub struct QueueChoice {
 pub struct EnabledFeatures {
     pub dual_source_blend: bool,
     pub shader_float16: bool,
+    /// Enabling float16 must also enable its extension:
+    /// only below the 1.2 promotion.
+    pub shader_float16_extension: bool,
     pub depth_clamp: bool,
     pub sample_rate_shading: bool,
     /// Anisotropy level to request, clamped to the device
@@ -162,9 +170,18 @@ pub const REQUESTED_ANISOTROPY: f32 = 16.0;
 /// degrades to its fallback spelling; none refuses.
 pub fn judge_features(candidate: &Candidate) -> EnabledFeatures {
     let bits = candidate.features;
+    // The float16 feature struct is core at 1.2 and an
+    // extension below it; the query that filled the bit
+    // already refused where neither stood, and the gate
+    // re-judges it here so a bit read at the 1.0 floor
+    // can never enable what creation cannot spell.
+    let shader_float16 = bits.shader_float16
+        && candidate.api_version >= (1, 1)
+        && (candidate.api_version >= (1, 2) || candidate.float16_extension_offered);
     EnabledFeatures {
         dual_source_blend: bits.dual_source_blend,
-        shader_float16: bits.shader_float16,
+        shader_float16,
+        shader_float16_extension: shader_float16 && candidate.api_version < (1, 2),
         depth_clamp: bits.depth_clamp,
         sample_rate_shading: bits.sample_rate_shading,
         sampler_anisotropy: if bits.sampler_anisotropy {
@@ -296,6 +313,7 @@ mod tests {
                 sample_rate_shading: true,
                 sampler_anisotropy: true,
             },
+            float16_extension_offered: true,
             limits: DeviceLimits {
                 max_sampler_anisotropy: 16.0,
                 max_image_dimension_2d: 8192,
@@ -488,5 +506,29 @@ mod tests {
             "device select x{rounds} over 1024 candidates: {:?} (picked sum {picked})",
             start.elapsed()
         );
+    }
+    #[test]
+    fn float16_needs_its_promotion_or_extension() {
+        // 1.2 core: enabled, no extension beside it.
+        let mut core = candidate(DeviceKind::Integrated);
+        core.api_version = (1, 2);
+        core.float16_extension_offered = false;
+        let features = judge_features(&core);
+        assert!(features.shader_float16);
+        assert!(!features.shader_float16_extension);
+        // 1.1 with the extension offered: enabled, and
+        // creation must enable the extension with it.
+        let mut ext = candidate(DeviceKind::Integrated);
+        ext.api_version = (1, 1);
+        let features = judge_features(&ext);
+        assert!(features.shader_float16);
+        assert!(features.shader_float16_extension);
+        // 1.1 without it, and the 1.0 floor: the bit
+        // alone never enables what creation cannot spell.
+        ext.float16_extension_offered = false;
+        assert!(!judge_features(&ext).shader_float16);
+        ext.api_version = (1, 0);
+        ext.float16_extension_offered = true;
+        assert!(!judge_features(&ext).shader_float16);
     }
 }
