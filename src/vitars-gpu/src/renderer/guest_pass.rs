@@ -32,14 +32,14 @@ use super::super::msaa::{DepthWriteback, colour_attachments, grid_scale, sample_
 use super::super::pipeline::Topology;
 use super::super::retained::{
     ColourKey, DepthKey, MIXED_PLANE_MAX_BYTES, MIXED_PLANE_MAX_SEGMENTS, PlanListPricing,
-    PlaneWriter, descriptor_bytes,
+    PlaneWriter, descriptor_bytes, direct_source_pairing,
 };
 use super::super::state::{
     ColourKind, DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
 };
 use super::super::texture::{
-    Copy, DepthSpelling, RetainedSpelling, SamplerState, UploadFormat, convert_binds_direct,
-    depth_spelling, retained_spelling,
+    Copy, DepthSpelling, RetainedSpelling, SamplerState, UploadFormat, depth_spelling,
+    retained_spelling,
 };
 use super::super::vertex::{FetchFormat, FetchKind, IndexWidth, PackedAttribute};
 use super::guest_surface::{GuestImage, ImageShape};
@@ -1598,8 +1598,8 @@ pub(crate) fn judge_guest_plan(
                 // routings, and a conversion names a
                 // packed spelling over reconstructed
                 // bytes, beside an exact source bound in
-                // place only where its view format decodes
-                // the surface whole.
+                // place only where the pairing spells its
+                // lanes as the attachment's own whole.
                 || match texture.retained {
                     None => false,
                     Some(RetainedSpelling::Routed(selector)) => selector > 3,
@@ -1610,7 +1610,6 @@ pub(crate) fn judge_guest_plan(
                         },
                     ) => {
                         retained_spelling(base_format, selector << 12) != Some(spelling)
-                            || (texture.source.is_some() && !convert_binds_direct(base_format))
                             || (texture.source.is_none()
                                 && texture.crops.is_empty()
                                 && texture.overlay_bytes.is_empty()
@@ -1620,7 +1619,7 @@ pub(crate) fn judge_guest_plan(
                     }
                 }
                 || texture.source.is_some_and(|key| {
-                    key.format != 0
+                    !direct_source_pairing(key, texture.retained)
                         || key.width != texture.width
                         || key.height != texture.height
                         || key.stride_px < texture.width

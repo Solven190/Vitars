@@ -1076,9 +1076,16 @@ impl Recorder {
                 | vk::ImageUsageFlags::TRANSFER_DST
                 | input_usage,
             vk::ImageAspectFlags::COLOR,
+            // Mutable where a later sample binds the
+            // texels through another view whole: the
+            // byte kinds across gamma and signed
+            // reinterpretations, and raw64 through its
+            // half and float word views.
             matches!(
                 plan.colour_kind,
-                super::super::state::ColourKind::Unorm8 | super::super::state::ColourKind::Srgb8
+                super::super::state::ColourKind::Unorm8
+                    | super::super::state::ColourKind::Srgb8
+                    | super::super::state::ColourKind::Raw64
             ),
         )?;
         self.guest_surfaces.colour.push(RetainedColour {

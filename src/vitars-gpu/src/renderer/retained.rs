@@ -65,6 +65,7 @@
 use super::msaa::grid_scale_for_mode;
 use super::state::ColourKind;
 use super::surface_index::GuestRange;
+use super::texture::RetainedSpelling;
 
 /// The most row intervals one reconstruction will walk,
 /// descriptor and surfaces together: past it the scene
@@ -2410,6 +2411,111 @@ pub struct OwnSpelling {
     pub base_format: u32,
     pub selector: u32,
     pub exact: bool,
+}
+
+/// The surface's own texture spelling from the platform
+/// table: base format, selector and exactness whole.
+pub fn own_spelling(key: ColourKey) -> OwnSpelling {
+    let (word, exact) = vitars_platform::gpu::color_format_to_texture_format(key.format);
+    OwnSpelling {
+        base_format: word >> 24,
+        selector: (word >> 12) & 0x7,
+        exact,
+    }
+}
+
+/// Whether one retained spelling's lanes are the
+/// attachment's own over `key`, so the surface binds
+/// through a view whole with no copy, conversion or
+/// patch. The spelling's selector stands normalised as
+/// the texture judgement spells it, and the surface's
+/// own selector must name that same routing: routed
+/// bytes over a plain surface (any routing over the
+/// identity encode, the own routing over a swizzled
+/// encode, identity alone over the signed byte forms
+/// whose encode is the identity), the signed and
+/// two-lane reinterpretations over a plain surface,
+/// the packed floats in their own spelling (lane-exact
+/// against the attachment, as the proven chain binds
+/// them, not guest-bit quantised), and both raw64 word
+/// forms in their own spelling. Anything else keeps
+/// the conversion fallback rather than binding a texel
+/// the guest would not read.
+pub fn direct_source_pairing(key: ColourKey, spelling: Option<RetainedSpelling>) -> bool {
+    let own = own_spelling(key);
+    match spelling {
+        Some(RetainedSpelling::Routed(selector)) => {
+            matches!(key.kind(), ColourKind::Unorm8 | ColourKind::Srgb8)
+                && (key.format == 0
+                    || (key.format & 0xF180_0000 == 0
+                        && own.exact
+                        && own.base_format == 0x0c
+                        && own.selector == selector)
+                    || (selector == 0
+                        && key.format & 0x0030_0000 == 0
+                        && matches!(key.format & 0xF180_0000, 0xD080_0000 | 0xE080_0000)))
+        }
+        Some(RetainedSpelling::Convert {
+            base_format,
+            selector,
+        }) => match base_format {
+            0x0d | 0x10 | 0x11 => key.format == 0,
+            0x19 | 0x1a | 0x9a => {
+                key.kind() == ColourKind::Float16
+                    && !key.gamma
+                    && own.exact
+                    && own.base_format == base_format
+                    && own.selector == selector
+            }
+            0x1b | 0x1e => {
+                key.kind() == ColourKind::Raw64
+                    && own.exact
+                    && own.base_format == base_format
+                    && own.selector == selector
+            }
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether a descriptor names `key` so exactly that
+/// the retained image binds whole: the pairing above,
+/// address and extent the surface's own, the
+/// descriptor's pitch the surface's guest pitch whole,
+/// and gamma as the spelling owes it - a byte surface
+/// sampled across gamma binds the opposite view of the
+/// same texels, a packed float binds only ungammaed,
+/// and a raw64 word form binds at the surface's own
+/// gamma. Geometry and gamma alone stand here; the
+/// caller spells levels, faces and device filtering.
+pub fn direct_exact(
+    key: ColourKey,
+    addr: u32,
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    gamma: bool,
+    spelling: Option<RetainedSpelling>,
+) -> bool {
+    let gamma_ok = match spelling {
+        Some(RetainedSpelling::Convert {
+            base_format: 0x19 | 0x1a | 0x9a,
+            ..
+        }) => !gamma,
+        Some(RetainedSpelling::Convert {
+            base_format: 0x1b | 0x1e,
+            ..
+        }) => gamma == key.gamma,
+        _ => true,
+    };
+    gamma_ok
+        && direct_source_pairing(key, spelling)
+        && key.addr == addr
+        && key.width == width
+        && key.height == height
+        && guest_bytes_per_pixel(key.format)
+            .is_some_and(|bpp| u64::from(row_bytes) == u64::from(key.pitch_px()) * bpp as u64)
 }
 
 /// Whether the descriptor names the surface so exactly

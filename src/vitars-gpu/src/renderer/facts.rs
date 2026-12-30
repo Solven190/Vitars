@@ -76,7 +76,7 @@ use super::msaa::{Setting, StoredGrid, TargetGrid, sample_count};
 use super::recorder::{GuestSeedBytes, GuestTextureCrop, byte_segments_cover, crops_cover};
 use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, HeldDepth, MAX_INTERVALS, RowCoverScratch,
-    SampleDescriptor, Seam, SeedNeed, descriptor_bytes, guest_bytes_per_pixel,
+    SampleDescriptor, Seam, SeedNeed, descriptor_bytes, direct_exact, guest_bytes_per_pixel,
     overlay_covers_scratch, overlay_shape, resolve_depth, seed_need, self_window_may_convert,
     self_window_rect, surface_tight_intersects_descriptor,
 };
@@ -4862,16 +4862,24 @@ fn judge_bound_texture(
         return BoundJudgement::Undecided;
     }
     let routed = matches!(spelling, Some(RetainedSpelling::Routed(_)));
-    let exact_shape = routed
-        && meeting.len() == 1
+    // The exact direct pairing the planner binds
+    // whole, mirrored: own spellings and view
+    // reinterpretations alike decide at one level,
+    // and a routed mip chain over it refuses where
+    // no guest chain stands, as planning refuses it.
+    let exact_shape = meeting.len() == 1
         && meeting.iter().any(|key| {
-            key.addr == tex.data_addr
-                && key.width == tex.width
-                && key.height == tex.height
-                && tex.row_bytes == key.stride_px * 4
-                && key.format == 0
+            direct_exact(
+                *key,
+                tex.data_addr,
+                tex.width,
+                tex.height,
+                tex.row_bytes,
+                tex.gamma,
+                spelling,
+            )
         });
-    if exact_shape && tex.levels > 1 {
+    if routed && exact_shape && tex.levels > 1 {
         if tex.guest_mips.is_none() {
             return BoundJudgement::Refuses(
                 "mip descriptor over an exact retained surface without a guest chain"

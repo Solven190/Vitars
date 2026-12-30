@@ -2189,32 +2189,56 @@ fn an_exact_retained_surface_binds_direct_at_its_stride() {
             .parse()
             .expect("summary count number")
     };
-    for (base, selector) in [
-        (0x0cu32, 0u32),
-        (0x0c, 1),
-        (0x0d, 0),
-        (0x0d, 2),
-        (0x10, 0),
-        (0x10, 3),
-        (0x11, 0),
-        (0x11, 5),
+    // (surface format, surface gamma, descriptor base,
+    // selector, seam, descriptor gamma, row bytes)
+    for (format, gamma, base, selector, seam, tex_gamma, row_bytes) in [
+        (0u32, false, 0x0cu32, 0u32, vitars_platform::gpu::TexelSeam::Rgba8, false, 64u32),
+        (0, false, 0x0c, 1, vitars_platform::gpu::TexelSeam::Rgba8, false, 64),
+        (0, false, 0x0d, 0, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        (0, false, 0x0d, 2, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        (0, false, 0x10, 0, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        (0, false, 0x10, 3, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        (0, false, 0x11, 0, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        (0, false, 0x11, 5, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        // Own spellings: plain under its swizzle, byte
+        // across gamma, the identity-encode byte forms,
+        // the packed floats (alpha one where no lane
+        // stands) and both raw64 word forms.
+        (0x0010_0000, false, 0x0c, 1, vitars_platform::gpu::TexelSeam::Rgba8, false, 64),
+        (0, false, 0x0c, 4, vitars_platform::gpu::TexelSeam::Rgba8, false, 64),
+        (0, true, 0x0c, 0, vitars_platform::gpu::TexelSeam::Rgba8, false, 64),
+        (0, false, 0x0c, 0, vitars_platform::gpu::TexelSeam::Rgba8, true, 64),
+        (0xD080_0000, false, 0x0c, 0, vitars_platform::gpu::TexelSeam::Rgba8, false, 64),
+        (0xE080_0000, false, 0x0c, 0, vitars_platform::gpu::TexelSeam::Rgba8, true, 64),
+        (0x2100_0000, false, 0x1a, 0, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        (0x2110_0000, false, 0x1a, 1, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        (0x3100_0000, false, 0x19, 0, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        (0x4100_0000, false, 0x9a, 0, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 64),
+        (0x0100_0000, false, 0x1b, 0, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 128),
+        (0x0110_0000, false, 0x1b, 1, vitars_platform::gpu::TexelSeam::Rgba16Float, false, 128),
+        (0x1100_0000, false, 0x1e, 0, vitars_platform::gpu::TexelSeam::Rg32Float, false, 128),
     ] {
         let mut writer = at_addr(
-            scene(vec![eligible(textured_draw(2, 0.0, 1.0))]),
+            scene(vec![eligible(draw([0.25, 0.5, 0.75, 0.125]))]),
             0x4000,
         );
-        writer.target.as_mut().expect("target").stride_px = 16;
+        let target = writer.target.as_mut().expect("target");
+        target.stride_px = 16;
+        target.format = format;
+        target.gamma = gamma;
         let mut sample = eligible(textured_draw(2, 0.0, 1.0));
         let tex =
             &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
         tex.data_addr = 0x4000;
         tex.width = 8;
         tex.height = 4;
-        tex.row_bytes = 64;
+        tex.row_bytes = row_bytes;
         tex.base_format = base;
         tex.swizzle = selector << 12;
+        tex.texel = seam;
+        tex.gamma = tex_gamma;
         tex.guest_bytes_unwritten = true;
-        tex.rgba = Texels::ready(vec![0u8; 8 * 4 * 4]);
+        tex.rgba = Texels::ready(vec![0u8; 8 * 4 * seam.bytes_per_texel()]);
         let chain = vec![writer, at_addr(scene(vec![sample]), 0x8000)];
         let targets = guest
             .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)

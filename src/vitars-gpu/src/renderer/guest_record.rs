@@ -3476,9 +3476,14 @@ impl Recorder {
     /// The view format one direct conversion spelling
     /// binds a retained surface through, with the
     /// component mapping its selector routes: signed
-    /// bytes whole, and the two-lane signed and float
-    /// halves under the two-lane routing. `None`
-    /// beside every spelling that still converts.
+    /// bytes whole, the two-lane signed and float
+    /// halves under the two-lane routing, the packed
+    /// floats through the half-float attachment itself
+    /// (the outer lanes swapping at selector one, and
+    /// alpha one where the guest form stores no alpha
+    /// lane), and the raw64 word forms reinterpreted
+    /// as four halves or two floats. `None` beside
+    /// every spelling that still converts.
     fn direct_view(
         base_format: u32,
         selector: u32,
@@ -3486,6 +3491,14 @@ impl Recorder {
         use vk::ComponentSwizzle as Lane;
         let two_lane = |r: Lane, g: Lane, b: Lane, a: Lane| {
             Some(vk::ComponentMapping { r, g, b, a })
+        };
+        let two_lane_routing = match selector {
+            1 => two_lane(Lane::R, Lane::G, Lane::ZERO, Lane::ZERO),
+            2 => two_lane(Lane::R, Lane::R, Lane::R, Lane::G),
+            3 => two_lane(Lane::G, Lane::G, Lane::G, Lane::R),
+            4 => two_lane(Lane::R, Lane::G, Lane::R, Lane::G),
+            5 => two_lane(Lane::G, Lane::R, Lane::ZERO, Lane::ZERO),
+            _ => None,
         };
         match base_format {
             0x0d => Some((
@@ -3498,15 +3511,22 @@ impl Recorder {
                 } else {
                     vk::Format::R16G16_SFLOAT
                 },
-                match selector {
-                    1 => two_lane(Lane::R, Lane::G, Lane::ZERO, Lane::ZERO),
-                    2 => two_lane(Lane::R, Lane::R, Lane::R, Lane::G),
-                    3 => two_lane(Lane::G, Lane::G, Lane::G, Lane::R),
-                    4 => two_lane(Lane::R, Lane::G, Lane::R, Lane::G),
-                    5 => two_lane(Lane::G, Lane::R, Lane::ZERO, Lane::ZERO),
-                    _ => None,
+                two_lane_routing,
+            )),
+            0x19 | 0x1a | 0x9a => Some((
+                vk::Format::R16G16B16A16_SFLOAT,
+                match (base_format, selector) {
+                    (0x9a, 0) => None,
+                    (0x9a, _) => two_lane(Lane::B, Lane::G, Lane::R, Lane::A),
+                    (_, 0) => two_lane(Lane::R, Lane::G, Lane::B, Lane::ONE),
+                    (_, _) => two_lane(Lane::B, Lane::G, Lane::R, Lane::ONE),
                 },
             )),
+            0x1b => Some((
+                vk::Format::R16G16B16A16_SFLOAT,
+                Self::routed_components(selector),
+            )),
+            0x1e => Some((vk::Format::R32G32_SFLOAT, two_lane_routing)),
             _ => None,
         }
     }

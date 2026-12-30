@@ -291,20 +291,6 @@ pub fn convert_is_wide(base_format: u32) -> bool {
     )
 }
 
-/// Whether one conversion spelling binds a retained
-/// surface direct through a reinterpreted view: the
-/// four-byte wide spellings whose lanes a Vulkan
-/// format decodes whole at the same values the
-/// conversion shader writes - signed bytes, signed
-/// halves and float halves - so an exact surface
-/// needs no reconstruction, copy or decode pass.
-/// Every other conversion quantises through the byte
-/// seam or packs lanes no view spells, and keeps
-/// converting.
-pub fn convert_binds_direct(base_format: u32) -> bool {
-    matches!(base_format, 0x0d | 0x10 | 0x11)
-}
-
 /// The conversion shader for one packed spelling: a
 /// fullscreen triangle loading the reconstructed
 /// guest bytes whole - one four-byte word a texel at

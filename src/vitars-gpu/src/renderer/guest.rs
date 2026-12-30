@@ -230,7 +230,7 @@ pub(super) use super::retained::PlanListPricing;
 use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, MixedScratch, PlaneWriter,
     RowIntervals, SampleDescriptor, Seam, SeedNeed, SelfDecision, SelfWindowSource,
-    SurfaceGeometry, TargetFacts, classify_self_window, descriptor_bytes,
+    SurfaceGeometry, TargetFacts, classify_self_window, descriptor_bytes, direct_exact,
     descriptor_tight_intersects_range, guest_bytes_per_pixel, intervals_intersect,
     mixed_overlay_plan_scratch, overlay_covers_scratch, overlay_shape, plane_intersects,
     rect_covers_window, resolve_depth, seed_need, self_window_may_convert, self_window_rect,
@@ -248,7 +248,7 @@ use super::state::{
 use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
     Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing, UploadFormat, anisotropy_cap,
-    convert_binds_direct, convert_is_wide, depth_spelling, filter_linear, guest_span,
+    convert_is_wide, depth_spelling, filter_linear, guest_span,
     judge_descriptor, judge_format, judge_mips, judge_sampler, plan_upload, retained_spelling,
     stage_into,
 };
@@ -5677,22 +5677,30 @@ impl GuestRecorder {
         // descriptor texel reconstructs from the
         // surface's guest bytes whole below.
         let routed = matches!(spelling, Some(RetainedSpelling::Routed(_)));
+        // A conversion binds direct only where a view
+        // format decodes its lanes whole on this device;
+        // where none samples, the exact surface keeps
+        // the conversion fallback below, never a refusal
+        // for the view alone.
         let direct = routed
             || matches!(
                 spelling,
                 Some(RetainedSpelling::Convert { base_format, .. })
-                    if convert_binds_direct(base_format)
-                        && self.recorder.direct_filter_linear(base_format).is_some()
+                    if self.recorder.direct_filter_linear(base_format).is_some()
             );
         // An exact surface binds in place only at one
         // level, through the sRGB view where gamma
         // stands: address and extent the surface's own
         // and the descriptor's pitch the surface's
-        // stride whole, so every descriptor texel
+        // guest pitch whole, so every descriptor texel
         // names the surface texel at its own place
         // however wide the stride pads past the width,
         // the retained image standing at the width
-        // alone. A mip descriptor copies the overlay
+        // alone, in a spelling whose lanes are the
+        // attachment's own - routed bytes, the own
+        // spelling of a plain, packed-float or raw64
+        // surface, or a reinterpretation a view decodes
+        // whole. A mip descriptor copies the overlay
         // out under the guest's own levels where it
         // authored them, and refuses whole under
         // Texture where it did not, as the proven chain
@@ -5701,11 +5709,15 @@ impl GuestRecorder {
         let exact_shape = routed
             && meeting.len() == 1
             && meeting.iter().any(|key| {
-                key.addr == tex.data_addr
-                    && key.width == tex.width
-                    && key.height == tex.height
-                    && tex.row_bytes == key.stride_px * 4
-                    && key.format == 0
+                direct_exact(
+                    *key,
+                    tex.data_addr,
+                    tex.width,
+                    tex.height,
+                    tex.row_bytes,
+                    tex.gamma,
+                    spelling,
+                )
             });
         if exact_shape && shape.levels > 1 && !verdict.guest_chain {
             return Err(plane_refusal(
@@ -5713,14 +5725,22 @@ impl GuestRecorder {
                 "mip descriptor over an exact retained surface without a guest chain",
             ));
         }
-        let exact = meeting.iter().copied().find(|key| {
+        // The latest exact surface stands: an earlier
+        // neighbour under its tight rows was overwritten
+        // there whole, and a later neighbour touching
+        // them keeps the overlay answer below.
+        let exact = meeting.iter().rev().copied().find(|key| {
             direct
                 && shape.levels == 1
-                && key.addr == tex.data_addr
-                && key.width == tex.width
-                && key.height == tex.height
-                && tex.row_bytes == key.stride_px * 4
-                && key.format == 0
+                && direct_exact(
+                    *key,
+                    tex.data_addr,
+                    tex.width,
+                    tex.height,
+                    tex.row_bytes,
+                    tex.gamma,
+                    spelling,
+                )
         });
         // The mixed judgement, where an earlier plane's
         // bytes stand in the descriptor's tight rows: the
@@ -5969,8 +5989,8 @@ impl GuestRecorder {
         // past extraction's count spells its own
         // beside it.
         let mut pricing = PlanListPricing::default();
-        let exact_alone =
-            exact.is_some_and(|key| key != own) && meeting.len() == 1 && injections.is_empty();
+        let exact_alone = exact.is_some_and(|key| key != own && meeting.last() == Some(&key))
+            && injections.is_empty();
         let shared = if meeting.is_empty() || spelling.is_none() || exact_alone {
             None
         } else {
