@@ -64,13 +64,31 @@ pub(super) struct ImageShape {
 }
 
 impl ImageShape {
-    /// Priced bytes at eight a texel, the widest guest
-    /// plane: the pool cap prices whole, never under.
+    /// Priced bytes at the format's own texel size:
+    /// the pool cap prices whole, never under, and a
+    /// byte colour or packed depth image no longer
+    /// prices at twice its backing, which evicted the
+    /// pool's multisample pair before its next chain
+    /// could reuse either. An unlisted format prices
+    /// at eight a texel, the widest guest plane.
     fn bytes(self) -> u64 {
+        let texel = match self.format {
+            vk::Format::R8G8B8A8_UNORM
+            | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::B8G8R8A8_UNORM
+            | vk::Format::B8G8R8A8_SRGB
+            | vk::Format::R16G16_SFLOAT
+            | vk::Format::D32_SFLOAT
+            | vk::Format::D24_UNORM_S8_UINT
+            | vk::Format::X8_D24_UNORM_PACK32 => 4,
+            vk::Format::D16_UNORM => 2,
+            vk::Format::S8_UINT => 1,
+            _ => 8,
+        };
         u64::from(self.width)
             .saturating_mul(u64::from(self.height))
             .saturating_mul(u64::from(self.samples.max(1)))
-            .saturating_mul(8)
+            .saturating_mul(texel)
     }
 }
 
@@ -187,6 +205,9 @@ pub(super) struct GuestSurfaceStore {
     pub(super) pool: Vec<GuestImage>,
     pub(super) pool_created: u64,
     pub(super) pool_reused: u64,
+    /// Images created as transient attachments whole,
+    /// their contents living in the pass alone.
+    pub(super) pool_transient: u64,
     /// A deferred commit is retiring: retirements go
     /// to the graveyard instead of destroying under
     /// the in-flight submission.
@@ -978,11 +999,12 @@ impl Recorder {
 
     /// Pooled images held and the created and reused
     /// counts, for the summary line.
-    pub(crate) fn guest_pool_summary(&self) -> (usize, u64, u64) {
+    pub(crate) fn guest_pool_summary(&self) -> (usize, u64, u64, u64) {
         (
             self.guest_surfaces.pool.len(),
             self.guest_surfaces.pool_created,
             self.guest_surfaces.pool_reused,
+            self.guest_surfaces.pool_transient,
         )
     }
 
@@ -1202,30 +1224,55 @@ impl Recorder {
             let (colour_image, colour_view, colour_layout) = if plan.depth_only {
                 (None, None, vk::ImageLayout::UNDEFINED)
             } else if plan.samples > 1 || plan.scale > 1 || !plan.retain_colour {
+                // A colour attachment nothing reads past
+                // the pass stands transient whole: the
+                // multisample image resolving in-pass
+                // into its retained picture, or a picture
+                // nobody retains or reads back, discards
+                // in tile memory with lazily allocated
+                // backing where the device offers it. A
+                // raw grid the expansion samples, a scaled
+                // image the box resolve samples, a split
+                // scene's copy and continuation, and a
+                // readback of an unretained picture all
+                // read it past the pass, so those keep
+                // sampled and transfer usage whole; a
+                // destination reader in place reads it
+                // inside the pass, as an input attachment
+                // beside the transient usage.
+                let transient_attachment = !plan.raw
+                    && plan.scale == 1
+                    && !plan.segment_split()
+                    && (plan.retain_colour || !readback);
                 let image = self.guest_image(
                     colour_format(plan.colour_kind),
                     plan.width,
                     plan.height,
                     plan.samples,
                     vk::ImageUsageFlags::COLOR_ATTACHMENT
-                        | vk::ImageUsageFlags::SAMPLED
-                        | vk::ImageUsageFlags::TRANSFER_SRC
-                        // A multisampled reader reads the
-                        // samples in place whole, so the
-                        // transient image carries the input
-                        // usage the gate already proved the
-                        // format offers at this count.
+                        | if transient_attachment {
+                            vk::ImageUsageFlags::TRANSIENT_ATTACHMENT
+                        } else {
+                            vk::ImageUsageFlags::SAMPLED
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                        }
+                        // A reader in place reads the
+                        // attachment whole, so the image
+                        // carries the input usage the gate
+                        // already proved the format offers
+                        // at this count.
                         | if plan.dest_input {
                             vk::ImageUsageFlags::INPUT_ATTACHMENT
                         } else {
                             vk::ImageUsageFlags::empty()
                         },
                     vk::ImageAspectFlags::COLOR,
-                    matches!(
-                        plan.colour_kind,
-                        super::super::state::ColourKind::Unorm8
-                            | super::super::state::ColourKind::Srgb8
-                    ),
+                    !transient_attachment
+                        && matches!(
+                            plan.colour_kind,
+                            super::super::state::ColourKind::Unorm8
+                                | super::super::state::ColourKind::Srgb8
+                        ),
                 )?;
                 let named = (
                     Some(image.image),
@@ -1278,15 +1325,36 @@ impl Recorder {
                     )
                 }
                 Some(depth) => {
-                    let sampled = self.depth_sampled_usage(depth.format, plan.samples);
+                    // A depth attachment the pass alone
+                    // touches stands transient whole: no
+                    // served load copies into it, no store
+                    // or writeback copies out of it, and
+                    // no split segment resumes over it, so
+                    // its samples live and die in tile
+                    // memory. Anything handing depth off
+                    // keeps transfer and sampled usage
+                    // whole.
+                    let transient_attachment = !depth.load_served
+                        && depth.store.is_none()
+                        && plan.depth_writeback.is_none()
+                        && !plan.segment_split();
+                    let sampled = if transient_attachment {
+                        vk::ImageUsageFlags::empty()
+                    } else {
+                        self.depth_sampled_usage(depth.format, plan.samples)
+                    };
                     let image = self.guest_image(
                         vk::Format::from_raw(depth.format.word() as i32),
                         plan.width,
                         plan.height,
                         plan.samples,
                         vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                            | vk::ImageUsageFlags::TRANSFER_SRC
-                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | if transient_attachment {
+                                vk::ImageUsageFlags::TRANSIENT_ATTACHMENT
+                            } else {
+                                vk::ImageUsageFlags::TRANSFER_SRC
+                                    | vk::ImageUsageFlags::TRANSFER_DST
+                            }
                             | sampled,
                         vk::ImageAspectFlags::from_raw(depth.format.aspect_word()),
                         false,

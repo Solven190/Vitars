@@ -1987,6 +1987,32 @@ impl Recorder {
         }?)
     }
 
+    /// Allocate preferring one memory kind whole and
+    /// falling back to another where the device offers
+    /// no type of the preferred kind for this
+    /// resource: a transient attachment asks lazily
+    /// allocated first, so a tiler keeps its contents
+    /// in tile memory with no backing allocation, and
+    /// stands device-local where no lazy type stands.
+    /// A preferred allocation that fails for any other
+    /// reason falls back the same way, the fallback's
+    /// own failure answering whole.
+    fn allocate_preferring(
+        &self,
+        requirements: vk::MemoryRequirements,
+        preferred: vk::MemoryPropertyFlags,
+        fallback: vk::MemoryPropertyFlags,
+    ) -> Result<vk::DeviceMemory, RecorderError> {
+        if self
+            .memory_type(requirements.memory_type_bits, preferred)
+            .is_some()
+            && let Ok(memory) = self.allocate(requirements, preferred)
+        {
+            return Ok(memory);
+        }
+        self.allocate(requirements, fallback)
+    }
+
     fn host_buffer(
         &self,
         size: u64,

@@ -1370,6 +1370,10 @@ fn transient_images_recycle_through_the_pool_by_shape() {
     assert_same_targets(&ours, &proven, "pool first");
     let summary = guest.summary();
     assert!(summary.contains("pool_reused=0"), "{summary}");
+    assert!(
+        !summary.contains("pool_transient=0"),
+        "the multisample attachment stands transient whole: {summary}"
+    );
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("second chain");

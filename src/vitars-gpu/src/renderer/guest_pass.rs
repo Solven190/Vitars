@@ -2483,6 +2483,10 @@ impl Recorder {
             return Ok(self.guest_surfaces.pool.swap_remove(at));
         }
         self.guest_surfaces.pool_created += 1;
+        let transient = usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
+        if transient {
+            self.guest_surfaces.pool_transient += 1;
+        }
         let image = unsafe {
             self.device.create_image(
                 &vk::ImageCreateInfo::default()
@@ -2507,10 +2511,16 @@ impl Recorder {
                 None,
             )
         }?;
-        let memory = match self.allocate(
-            unsafe { self.device.get_image_memory_requirements(image) },
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        ) {
+        let requirements = unsafe { self.device.get_image_memory_requirements(image) };
+        let memory = match if transient {
+            self.allocate_preferring(
+                requirements,
+                vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+        } else {
+            self.allocate(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        } {
             Ok(memory) => memory,
             Err(why) => {
                 unsafe { self.device.destroy_image(image, None) };

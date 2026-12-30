@@ -2289,7 +2289,8 @@ impl GuestRecorder {
         let (colour_held, depth_held, surface_bytes) = self.recorder.guest_surfaces_held();
         let (quad_presents, quad_uploads, quad_pipelines) = self.recorder.present_counts();
         let (presented, suboptimal, out_of_date) = self.recorder.present_outcomes();
-        let (pool_held, pool_created, pool_reused) = self.recorder.guest_pool_summary();
+        let (pool_held, pool_created, pool_reused, pool_transient) =
+            self.recorder.guest_pool_summary();
         let (host_held, host_created, host_reused) = self.recorder.guest_host_pool_summary();
         let (
             tex_hits,
@@ -2352,7 +2353,7 @@ impl GuestRecorder {
              refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} refused_recorder_by=[{}] refused_detail=[{}] refused_memo_hits={} \
              pending={} deferred={} finished_deferred={} deferred_readback={} \
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
-             graveyard={} pool={} pool_created={} pool_reused={} \
+             graveyard={} pool={} pool_created={} pool_reused={} pool_transient={} \
              host_pool={} host_created={} host_reused={} body_arenas={} body_arena_bytes={} body_resident={} body_resident_hits={} body_resident_bytes={} dummy_binds={} finish_wait_ms={:.1} \
              record_ms={:.1} gpu_ms={:.1} barriers={} bind_skips={} \
              aux_seed={} aux_expand={} aux_resolve={} aux_convert={} \
@@ -2419,6 +2420,7 @@ impl GuestRecorder {
             pool_held,
             pool_created,
             pool_reused,
+            pool_transient,
             host_held,
             host_created,
             host_reused,
