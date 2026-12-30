@@ -206,7 +206,7 @@ impl RefoundedGfx {
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = (window, width, height, renderer);
+            let _ = (window, width, height, renderer, cache_dir);
             Err("refounded renderer needs an Android window".to_string())
         }
     }
