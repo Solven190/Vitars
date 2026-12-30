@@ -1281,6 +1281,40 @@ fn a_repeated_draw_replays_its_facts_at_its_own_rank() {
     assert_eq!(mixed.facts.blend_state, None);
 }
 #[test]
+fn linked_scans_answer_once_per_program() {
+    // The word scans are a pure function of the linked
+    // words, and the link memo hands every draw over
+    // one program the same allocation: the first ask
+    // scans, every later ask answers from the memo
+    // whole, where extraction rescanned the shader
+    // text up to six times a draw.
+    let scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let gxp = scene.draws[0].gxp.as_ref().expect("gxp");
+    let judgement = linked_judgement(
+        &gxp.vprog,
+        &gxp.fprog,
+        vitars_shader::LinkOptions::default(),
+    );
+    let linked = judgement.linked().expect("linked stands").clone();
+    let first = linked_scans(&linked);
+    assert_eq!(linked_scans(&linked), first);
+    // A distinct allocation spelling other words
+    // answers its own scans whole and moves nothing
+    // beside it.
+    let mut other = (*linked).clone();
+    other.wgsl = "enable f16; discard; out.position = a; out.position = b;".to_string();
+    let other = Arc::new(other);
+    assert_eq!(linked_scans(&other), (true, true, false, 2));
+    assert_eq!(linked_scans(&other), (true, true, false, 2));
+    assert_eq!(linked_scans(&linked), first);
+    // The wrapped clip spelling counts no assignments
+    // beside it, as the judgement spelled it.
+    let mut wrapped = (*linked).clone();
+    wrapped.wgsl = "\n  out.position = a;".to_string();
+    assert_eq!(linked_scans(&Arc::new(wrapped)), (false, false, true, 0));
+}
+
+#[test]
 fn window_answers_decode_once_per_fragment_blob() {
     // A fresh allocation no earlier test memoised: the
     // first ask decodes, every later ask over the same

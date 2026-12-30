@@ -999,22 +999,7 @@ impl LinkedJudgement {
         result: Result<std::sync::Arc<vitars_shader::LinkedProgram>, vitars_shader::LinkError>,
     ) -> Self {
         let (f16, elision_blocked, clip_wrapped, clip_assignments) = match &result {
-            Ok(linked) => {
-                let clip_wrapped = linked.wgsl.contains("\n  out.position = ");
-                (
-                    linked.wgsl.contains("enable f16"),
-                    linked.wgsl.contains("discard")
-                        || linked.wgsl.contains("frag_depth")
-                        || linked.wgsl.contains("gxp_store_word")
-                        || linked.wgsl.contains("gxp_fst"),
-                    clip_wrapped,
-                    if clip_wrapped {
-                        0
-                    } else {
-                        linked.wgsl.matches("out.position =").count()
-                    },
-                )
-            }
+            Ok(linked) => linked_scans(linked),
             Err(_) => (false, false, false, 0),
         };
         Self {
@@ -1095,6 +1080,71 @@ impl LinkedJudgement {
     pub(crate) fn fragment_elided(&self, depth_only: bool, written: u32) -> bool {
         (depth_only || written == 0) && !self.elision_blocked
     }
+}
+
+/// One linked program's word scans, taken once: the
+/// f16 enable, the fragment-elision blockers and the
+/// clip assignment's spelling are pure functions of
+/// the linked words, and the link memo hands every
+/// draw over one program the same allocation whole,
+/// so extraction judging a draw a frame rescanned
+/// the whole shader text up to six times a draw
+/// where one scan a program answers every draw. The
+/// memo holds the program weakly, so a pointer
+/// answer stands only while that allocation lives,
+/// and clears whole at its cap rather than growing
+/// with every program a run meets, as the
+/// destination and window memos beside it do.
+struct LinkedScans {
+    linked: std::sync::Weak<vitars_shader::LinkedProgram>,
+    scans: (bool, bool, bool, usize),
+}
+
+const LINKED_SCANS_CAP: usize = 256;
+
+static LINKED_SCANS: std::sync::Mutex<Option<std::collections::HashMap<usize, LinkedScans>>> =
+    std::sync::Mutex::new(None);
+
+fn linked_scans(linked: &std::sync::Arc<vitars_shader::LinkedProgram>) -> (bool, bool, bool, usize) {
+    let key = std::sync::Arc::as_ptr(linked) as usize;
+    {
+        let held = LINKED_SCANS.lock().unwrap_or_else(|why| why.into_inner());
+        if let Some(entry) = held.as_ref().and_then(|held| held.get(&key)).filter(|entry| {
+            entry
+                .linked
+                .upgrade()
+                .is_some_and(|held| std::sync::Arc::ptr_eq(&held, linked))
+        }) {
+            return entry.scans;
+        }
+    }
+    let clip_wrapped = linked.wgsl.contains("\n  out.position = ");
+    let scans = (
+        linked.wgsl.contains("enable f16"),
+        linked.wgsl.contains("discard")
+            || linked.wgsl.contains("frag_depth")
+            || linked.wgsl.contains("gxp_store_word")
+            || linked.wgsl.contains("gxp_fst"),
+        clip_wrapped,
+        if clip_wrapped {
+            0
+        } else {
+            linked.wgsl.matches("out.position =").count()
+        },
+    );
+    let mut held = LINKED_SCANS.lock().unwrap_or_else(|why| why.into_inner());
+    let held = held.get_or_insert_with(Default::default);
+    if held.len() >= LINKED_SCANS_CAP {
+        held.clear();
+    }
+    held.insert(
+        key,
+        LinkedScans {
+            linked: std::sync::Arc::downgrade(linked),
+            scans,
+        },
+    );
+    scans
 }
 
 /// One draw linked through the memo and judged whole
