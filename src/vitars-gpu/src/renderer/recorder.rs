@@ -928,6 +928,24 @@ pub struct Recorder {
     /// buffers before.
     guest_body_arenas: u64,
     guest_body_arena_bytes: u64,
+    /// Bodies and clip blocks kept resident across
+    /// chains whole, by allocation and by clip bytes,
+    /// with the bodies and clips one chain placed in
+    /// its arena remembered beside them for promotion
+    /// at their next naming. Trimmed only at a chain
+    /// or scene open, where no recorded or submitted
+    /// work names what evicts.
+    guest_body_resident: HashMap<usize, guest_record::ResidentBody>,
+    guest_body_chunks: Vec<guest_record::ResidentChunk>,
+    guest_body_chunk_next: u64,
+    guest_clip_resident: HashMap<[u8; 112], guest_record::ResidentClip>,
+    guest_body_seen: HashMap<usize, guest_record::SeenBody>,
+    guest_clip_seen: HashMap<[u8; 112], u64>,
+    guest_body_resident_bytes: u64,
+    guest_body_clock: u64,
+    guest_body_resident_hits: u64,
+    guest_body_resident_promoted: u64,
+    guest_body_resident_evicted: u64,
     scenes_executed: u64,
     draws_executed: u64,
 }
@@ -1686,6 +1704,17 @@ impl Recorder {
             host_pool_reused: 0,
             guest_body_arenas: 0,
             guest_body_arena_bytes: 0,
+            guest_body_resident: HashMap::new(),
+            guest_body_chunks: Vec::new(),
+            guest_body_chunk_next: 0,
+            guest_clip_resident: HashMap::new(),
+            guest_body_seen: HashMap::new(),
+            guest_clip_seen: HashMap::new(),
+            guest_body_resident_bytes: 0,
+            guest_body_clock: 0,
+            guest_body_resident_hits: 0,
+            guest_body_resident_promoted: 0,
+            guest_body_resident_evicted: 0,
             scenes_executed: 0,
             draws_executed: 0,
         })
@@ -2090,8 +2119,14 @@ impl Recorder {
 
     /// Pass body arenas taken and their bytes whole,
     /// for the summary line.
-    pub(super) fn guest_body_arena_summary(&self) -> (u64, u64) {
-        (self.guest_body_arenas, self.guest_body_arena_bytes)
+    pub(super) fn guest_body_arena_summary(&self) -> (u64, u64, usize, u64, u64) {
+        (
+            self.guest_body_arenas,
+            self.guest_body_arena_bytes,
+            self.guest_body_resident.len() + self.guest_clip_resident.len(),
+            self.guest_body_resident_hits,
+            self.guest_body_resident_bytes,
+        )
     }
 
     fn write_host(&self, memory: vk::DeviceMemory, bytes: &[u8]) -> Result<(), RecorderError> {
@@ -2722,6 +2757,10 @@ impl Drop for Recorder {
                 self.device.destroy_buffer(held.buffer, None);
                 self.device.free_memory(held.memory, None);
             }
+            for chunk in self.guest_body_chunks.drain(..) {
+                self.device.destroy_buffer(chunk.held.buffer, None);
+                self.device.free_memory(chunk.held.memory, None);
+            }
             for held in self.guest_passes.drain(..) {
                 self.device.destroy_render_pass(held.pass, None);
             }
@@ -2814,9 +2853,9 @@ mod present_swapchain;
 pub use guest_pass::{
     GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDirectConvert, GuestDrawPlan,
     GuestPlaneInjection,
-    GuestResidentIdentity, GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop,
-    GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS,
-    ServingProof,
+    GuestResidentIdentity, GuestScenePlan, GuestSeedBytes, GuestSeedDecode,
+    GuestTextureCrop, GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS,
+    MAX_TEXTURE_CROPS, ServingProof,
 };
 pub(crate) use guest_pass::{byte_segments_cover, crops_cover};
 pub use guest_record::{GuestChainRecording, GuestFlight};

@@ -2103,15 +2103,33 @@ fn a_steady_chain_reuses_every_host_buffer_it_created() {
         created_first, 1,
         "many-draw chain creates its one body arena: {after_first}"
     );
+    // The second chain promotes its bodies resident
+    // packed into a chunk or two whole, however many
+    // distinct bodies it names; the third binds them
+    // resident and creates and takes no host buffer
+    // and no arena at all.
+    assert!(
+        count(&after_second, "body_resident=") > 64,
+        "distinct bodies stand resident: {after_second}"
+    );
+    assert!(
+        count(&after_second, "host_created=") - created_first <= 2,
+        "promotion packs into chunks, not a buffer a body: {after_second}"
+    );
+    let third = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("third chain");
+    let after_third = guest.summary();
+    assert_eq!(first[0].rgba, third[0].rgba, "resident chain pixels");
     assert_eq!(
+        count(&after_third, "host_created="),
         count(&after_second, "host_created="),
-        created_first,
-        "second chain creates no host buffer: {after_second}"
+        "resident chain creates no host buffer: {after_third}"
     );
     assert_eq!(
-        count(&after_second, "host_reused=") - count(&after_first, "host_reused="),
-        created_first,
-        "second chain reuses every created buffer: {after_second}"
+        count(&after_third, "body_arenas="),
+        count(&after_second, "body_arenas="),
+        "resident chain takes no body arena: {after_third}"
     );
 }
 
@@ -2895,11 +2913,14 @@ fn descriptor_pools_and_draw_sets_stand_pooled_whole() {
 /// One pass body stands in one host arena whole: a
 /// steady four-pass chain of 64 textured draws a pass
 /// takes one arena a pass for every draw's SA banks,
-/// clip block and geometry together, where every draw
+/// clip block and geometry together where every draw
 /// took three uniform buffers and a geometry buffer of
-/// its own, and a varied pass of distinct strips and
-/// colours still draws pixel-exact against the proven
-/// chain, so no placement aliases its neighbour.
+/// its own, the same bodies a second chain promotes
+/// resident whole so a third chain takes no arena and
+/// copies no body again, and a varied pass of distinct
+/// strips and colours still draws pixel-exact against
+/// the proven chain, so no placement aliases its
+/// neighbour.
 #[test]
 fn a_pass_body_stands_in_one_host_arena_whole() {
     let _knob = knob_read_lock();
@@ -2927,22 +2948,41 @@ fn a_pass_body_stands_in_one_host_arena_whole() {
     guest
         .execute_chain(&chain, clear, 16)
         .expect("warmup chain");
+    let warmup = guest.summary();
+    assert_eq!(
+        count(&warmup, "body_arenas="),
+        1,
+        "one body arena stands the chain's bodies first seen: {warmup}"
+    );
+    // The second chain names the same bodies again and
+    // promotes them resident whole; the third binds
+    // them resident, taking no arena and copying no
+    // body across the CPU again.
+    guest
+        .execute_chain(&chain, clear, 16)
+        .expect("promoting chain");
     let steady = guest.summary();
+    assert!(
+        count(&steady, "body_resident=") > 0,
+        "bodies stand resident after their second chain: {steady}"
+    );
     let targets = guest
         .execute_chain(&chain, clear, 16)
         .expect("steady chain");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "body_arenas=") - count(&steady, "body_arenas="),
-        4,
-        "one body arena a pass: {summary}"
+        0,
+        "a resident chain takes no body arena: {summary}"
     );
-    let taken = count(&summary, "host_created=") - count(&steady, "host_created=")
-        + count(&summary, "host_reused=")
-        - count(&steady, "host_reused=");
+    assert_eq!(
+        count(&summary, "body_arena_bytes=") - count(&steady, "body_arena_bytes="),
+        0,
+        "a resident chain copies no body bytes: {summary}"
+    );
     assert!(
-        taken <= 8,
-        "a steady chain takes its arenas alone, not a buffer a draw: {summary}"
+        count(&summary, "body_resident_hits=") > count(&steady, "body_resident_hits="),
+        "resident bodies bind whole: {summary}"
     );
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
     assert_same_targets(&targets, &proven, "one arena a pass");

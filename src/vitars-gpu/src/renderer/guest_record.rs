@@ -689,6 +689,91 @@ impl GuestBodyMemo {
     }
 }
 
+/// One body kept resident across chains whole: its
+/// bytes stand packed in a resident chunk, written
+/// once at promotion and never rewritten or moved, so
+/// a later chain naming the same allocation binds
+/// that placement with no arena placement and no copy
+/// crossing the CPU again. The allocation stands
+/// held strong, so its address names this body alone
+/// while the entry stands. Eviction drops whole
+/// chunks only where no chain records and no flight
+/// stands submitted, so no recorded or submitted work
+/// ever names a destroyed buffer, and the allocation
+/// count stays the chunk count however many bodies
+/// stand resident.
+pub(super) struct ResidentBody {
+    body: std::sync::Arc<[u8]>,
+    buffer: vk::Buffer,
+    offset: u64,
+    chunk: u64,
+    last_used: u64,
+}
+
+/// One clip block kept resident across chains, keyed
+/// by its bytes whole beside the resident bodies.
+pub(super) struct ResidentClip {
+    buffer: vk::Buffer,
+    offset: u64,
+    chunk: u64,
+    last_used: u64,
+}
+
+/// One resident chunk: bodies and clips packed in
+/// promotion order at their alignments, appended
+/// until the next body no longer fits, then a fresh
+/// chunk stands beside it. A chunk evicts whole with
+/// every body it holds, coldest first, so no
+/// placement ever moves and no hole is ever reused
+/// under a body a recorded chain might name.
+pub(super) struct ResidentChunk {
+    id: u64,
+    pub(super) held: super::HostBuffer,
+    used: u64,
+    last_used: u64,
+}
+
+/// One body a chain placed in its arena, remembered
+/// by allocation so the next chain naming it promotes
+/// it resident instead of copying it again: a body
+/// seen once - dynamic geometry a title rebuilds a
+/// frame - never pays a resident buffer, a map of its
+/// own or a hash entry past the seen cap, and a body
+/// seen twice stops crossing the CPU a chain. The
+/// allocation stands held strong, so its address
+/// cannot be reused by another body while it is
+/// remembered; the bytes pinned are the allocation's
+/// own, shared with the planning fronts that named
+/// it, never a second copy.
+pub(super) struct SeenBody {
+    body: std::sync::Arc<[u8]>,
+    last_used: u64,
+}
+
+/// Resident body bytes kept across chains: past the
+/// cap the coldest bodies evict at the next chain's
+/// open, where nothing recorded names them.
+const BODY_RESIDENT_BYTES: u64 = 48 * 1024 * 1024;
+/// Resident bodies and clips kept, by count beside
+/// the byte cap, so many small SA banks cannot grow
+/// the maps without bound.
+const BODY_RESIDENT_CAP: usize = 4096;
+const CLIP_RESIDENT_CAP: usize = 1024;
+/// The largest body promoted resident: a body past
+/// it stands in the pass arena as it always has, so
+/// one huge geometry cannot pin the whole cap.
+const BODY_RESIDENT_MAX_BODY: usize = 8 * 1024 * 1024;
+/// Bodies and clips remembered for promotion, by
+/// count and by the bytes their allocations pin.
+const BODY_SEEN_CAP: usize = 4096;
+const BODY_SEEN_BYTES: u64 = 64 * 1024 * 1024;
+const CLIP_SEEN_CAP: usize = 2048;
+/// Bytes one resident chunk carries: a handful of
+/// allocations stand for a title's whole body set,
+/// and eviction granularity stays coarse beside the
+/// byte cap.
+const BODY_RESIDENT_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
 pub(crate) struct GuestTextureObjects {
     /// The uploaded image whole, where the texture
     /// uploads; `None` where a retained surface binds in
@@ -5978,6 +6063,7 @@ impl Recorder {
         }
         self.evict_guest_pipelines_over_cap();
         self.trim_guest_samplers();
+        self.trim_resident_bodies();
         self.guest_texture_epoch += 1;
         self.begin_guest_chain_surfaces();
         self.guest_chain_open = true;
@@ -6159,6 +6245,7 @@ impl Recorder {
         }
         self.evict_guest_pipelines_over_cap();
         self.trim_guest_samplers();
+        self.trim_resident_bodies();
         // The resident epoch opened before planning
         // probed it, at `open_guest_texture_epoch` or
         // the chain's open; opening it again here would
@@ -6950,6 +7037,317 @@ impl Recorder {
         Ok(pixels)
     }
 
+    /// Trim the resident and seen bodies to their caps
+    /// whole, coldest chunk first. Called only where a
+    /// chain or scene opens with no flight submitted
+    /// and no chain recording, so no recorded or
+    /// submitted work names an evicted chunk; a chain
+    /// that promoted past the cap trims at its
+    /// successor's open, its hottest chunks refreshed
+    /// by their last naming.
+    fn trim_resident_bodies(&mut self) {
+        // The chain stamp every pass of the opening
+        // chain or scene names its bodies under: a body
+        // remembered under an earlier stamp promotes, a
+        // body remembered under this one stands seen
+        // first however many draws name it here.
+        self.guest_body_clock += 1;
+        while self.guest_body_resident_bytes > BODY_RESIDENT_BYTES
+            || self.guest_body_resident.len() + self.guest_clip_resident.len()
+                > BODY_RESIDENT_CAP + CLIP_RESIDENT_CAP
+        {
+            let Some(at) = self
+                .guest_body_chunks
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, chunk)| (chunk.last_used, chunk.id))
+                .map(|(at, _)| at)
+            else {
+                break;
+            };
+            let chunk = self.guest_body_chunks.remove(at);
+            self.guest_body_resident.retain(|_, entry| {
+                if entry.chunk == chunk.id {
+                    self.guest_body_resident_bytes -= entry.body.len() as u64;
+                    self.guest_body_resident_evicted += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            self.guest_clip_resident.retain(|_, entry| {
+                if entry.chunk == chunk.id {
+                    self.guest_body_resident_evicted += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            self.release_host_buffer(chunk.held);
+        }
+        let seen_bytes: u64 = self
+            .guest_body_seen
+            .values()
+            .map(|seen| seen.body.len() as u64)
+            .sum();
+        if self.guest_body_seen.len() > BODY_SEEN_CAP || seen_bytes > BODY_SEEN_BYTES {
+            let mut order: Vec<(u64, usize, u64)> = self
+                .guest_body_seen
+                .iter()
+                .map(|(key, seen)| (seen.last_used, *key, seen.body.len() as u64))
+                .collect();
+            order.sort_unstable();
+            let mut held = seen_bytes;
+            for (_, key, bytes) in order {
+                if self.guest_body_seen.len() <= BODY_SEEN_CAP && held <= BODY_SEEN_BYTES {
+                    break;
+                }
+                if self.guest_body_seen.remove(&key).is_some() {
+                    held -= bytes;
+                }
+            }
+        }
+        if self.guest_clip_seen.len() > CLIP_SEEN_CAP {
+            let mut order: Vec<(u64, [u8; 112])> = self
+                .guest_clip_seen
+                .iter()
+                .map(|(key, last_used)| (*last_used, *key))
+                .collect();
+            order.sort_unstable();
+            for (_, key) in order {
+                if self.guest_clip_seen.len() <= CLIP_SEEN_CAP {
+                    break;
+                }
+                self.guest_clip_seen.remove(&key);
+            }
+        }
+    }
+
+    /// Refresh one resident chunk's stamp where a body
+    /// or clip it holds is named whole.
+    fn touch_resident_chunk(&mut self, chunk: u64, stamp: u64) {
+        if let Some(held) = self
+            .guest_body_chunks
+            .iter_mut()
+            .find(|held| held.id == chunk)
+        {
+            held.last_used = stamp;
+        }
+    }
+
+    /// The resident placement naming this body whole,
+    /// refreshed at the chain's stamp, where one
+    /// stands: the held allocation proves the address
+    /// names this body alone.
+    fn resident_body(
+        &mut self,
+        body: &std::sync::Arc<[u8]>,
+        stamp: u64,
+    ) -> Option<(vk::Buffer, u64)> {
+        let key = std::sync::Arc::as_ptr(body) as *const u8 as usize;
+        let entry = self.guest_body_resident.get_mut(&key)?;
+        debug_assert!(std::sync::Arc::ptr_eq(&entry.body, body));
+        entry.last_used = stamp;
+        let placed = (entry.buffer, entry.offset);
+        let chunk = entry.chunk;
+        self.guest_body_resident_hits += 1;
+        self.touch_resident_chunk(chunk, stamp);
+        Some(placed)
+    }
+
+    /// Promote every body and clip this pass names a
+    /// second chain into residency whole, before any
+    /// arena placement is priced: seen bodies pack
+    /// into the standing chunk at their alignments,
+    /// each chunk mapping once for every promotion it
+    /// takes, a body seen first stands remembered for
+    /// its next naming, and a resident body stands as
+    /// it is. A promotion failure fails the pass
+    /// whole; promotions already written stay
+    /// resident, their bytes valid whoever names them
+    /// next, and a body whose write never stood stays
+    /// seen for its next naming.
+    fn promote_seen_bodies(
+        &mut self,
+        plan: &GuestScenePlan,
+        stamp: u64,
+    ) -> Result<(), RecorderError> {
+        // One promotion whole: the body or clip, its
+        // alignment, and where it packed.
+        enum Promote {
+            Body(std::sync::Arc<[u8]>),
+            Clip([u8; 112]),
+        }
+        impl Promote {
+            fn bytes(&self) -> &[u8] {
+                match self {
+                    Promote::Body(body) => body,
+                    Promote::Clip(clip) => clip,
+                }
+            }
+        }
+        let mut pending: Vec<(Promote, u64)> = Vec::new();
+        let mut pending_bodies: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        let mut pending_clips: std::collections::HashSet<[u8; 112]> =
+            std::collections::HashSet::new();
+        for draw in &plan.draws {
+            for (body, align) in [
+                (&draw.vert_sa, 256u64),
+                (&draw.frag_sa, 256),
+                (&draw.geometry, 16),
+            ] {
+                if body.is_empty() || body.len() > BODY_RESIDENT_MAX_BODY {
+                    continue;
+                }
+                let key = std::sync::Arc::as_ptr(body) as *const u8 as usize;
+                if self.guest_body_resident.contains_key(&key)
+                    || pending_bodies.contains(&key)
+                {
+                    continue;
+                }
+                if self
+                    .guest_body_seen
+                    .get(&key)
+                    .is_some_and(|seen| seen.last_used != stamp)
+                {
+                    pending_bodies.insert(key);
+                    pending.push((Promote::Body(body.clone()), align));
+                } else {
+                    self.guest_body_seen.insert(
+                        key,
+                        SeenBody {
+                            body: body.clone(),
+                            last_used: stamp,
+                        },
+                    );
+                }
+            }
+            let clip = draw.clip_block;
+            if !self.guest_clip_resident.contains_key(&clip)
+                && !pending_clips.contains(&clip)
+            {
+                if self
+                    .guest_clip_seen
+                    .get(&clip)
+                    .is_some_and(|seen| *seen != stamp)
+                {
+                    pending_clips.insert(clip);
+                    pending.push((Promote::Clip(clip), 256));
+                } else {
+                    self.guest_clip_seen.insert(clip, stamp);
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let usage = vk::BufferUsageFlags::UNIFORM_BUFFER
+            | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER;
+        // Pack and write a chunk at a time: placements
+        // gather until the chunk fills or the pending
+        // list ends, then the chunk maps once and every
+        // placement writes and stands resident whole.
+        let mut at = 0usize;
+        while at < pending.len() {
+            let first_bytes = pending[at].0.bytes().len() as u64;
+            let fits = self.guest_body_chunks.last().is_some_and(|chunk| {
+                let offset = chunk.used.div_ceil(pending[at].1) * pending[at].1;
+                offset + first_bytes <= chunk.held.size
+            });
+            if !fits {
+                let size = BODY_RESIDENT_CHUNK_BYTES.max(first_bytes);
+                let held = self.take_host_buffer(size, usage)?;
+                self.guest_body_chunk_next += 1;
+                self.guest_body_chunks.push(ResidentChunk {
+                    id: self.guest_body_chunk_next,
+                    held,
+                    used: 0,
+                    last_used: stamp,
+                });
+            }
+            let chunk_at = self.guest_body_chunks.len() - 1;
+            let mut placed: Vec<(usize, u64)> = Vec::new();
+            {
+                let chunk = &mut self.guest_body_chunks[chunk_at];
+                chunk.last_used = stamp;
+                while at + placed.len() < pending.len() {
+                    let (item, align) = &pending[at + placed.len()];
+                    let offset = chunk.used.div_ceil(*align) * align;
+                    let bytes = item.bytes().len() as u64;
+                    if offset + bytes > chunk.held.size {
+                        break;
+                    }
+                    chunk.used = offset + bytes;
+                    placed.push((at + placed.len(), offset));
+                }
+            }
+            debug_assert!(!placed.is_empty());
+            let (memory, buffer, chunk_id) = {
+                let chunk = &self.guest_body_chunks[chunk_at];
+                (chunk.held.memory, chunk.held.buffer, chunk.id)
+            };
+            let mapped = unsafe {
+                self.device.map_memory(
+                    memory,
+                    0,
+                    self.guest_body_chunks[chunk_at].held.size,
+                    vk::MemoryMapFlags::empty(),
+                )?
+            };
+            let base = mapped.cast::<u8>();
+            for &(index, offset) in &placed {
+                let bytes = pending[index].0.bytes();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        base.add(offset as usize),
+                        bytes.len(),
+                    );
+                }
+            }
+            unsafe {
+                self.device.unmap_memory(memory);
+            }
+            for (index, offset) in placed {
+                self.guest_body_resident_promoted += 1;
+                match &pending[index].0 {
+                    Promote::Body(body) => {
+                        let key =
+                            std::sync::Arc::as_ptr(body) as *const u8 as usize;
+                        self.guest_body_seen.remove(&key);
+                        self.guest_body_resident_bytes += body.len() as u64;
+                        self.guest_body_resident.insert(
+                            key,
+                            ResidentBody {
+                                body: body.clone(),
+                                buffer,
+                                offset,
+                                chunk: chunk_id,
+                                last_used: stamp,
+                            },
+                        );
+                    }
+                    Promote::Clip(clip) => {
+                        self.guest_clip_seen.remove(clip);
+                        self.guest_clip_resident.insert(
+                            *clip,
+                            ResidentClip {
+                                buffer,
+                                offset,
+                                chunk: chunk_id,
+                                last_used: stamp,
+                            },
+                        );
+                    }
+                }
+                at = index + 1;
+            }
+        }
+        Ok(())
+    }
+
     /// One draw's objects whole on the sets the pass
     /// allocated for it, its descriptor writes gathered
     /// into the pass's one update.
@@ -6982,6 +7380,10 @@ impl Recorder {
             StandingArc(usize, u64),
             StandingClip(usize, u64),
             Fresh(usize, u64),
+            /// A resident body or clip in its own
+            /// buffer whole, at offset zero: no arena
+            /// placement and no copy stands for it.
+            Resident(vk::Buffer, u64),
         }
         struct Layout {
             vert_sa: Option<Piece>,
@@ -6990,6 +7392,12 @@ impl Recorder {
             geometry: Piece,
         }
         let memo_at = memo.lengths();
+        // Bodies this pass names a second chain promote
+        // resident before any placement is priced, so
+        // the arena below carries only first-seen and
+        // over-cap bodies whole.
+        let stamp = self.guest_body_clock;
+        self.promote_seen_bodies(plan, stamp)?;
         let align = |at: u64, to: u64| at.div_ceil(to) * to;
         let mut layouts: Vec<Layout> = Vec::with_capacity(plan.draws.len());
         let mut chunk_bytes: Vec<u64> = Vec::new();
@@ -7004,22 +7412,41 @@ impl Recorder {
             // whole before any stands: a draw past the
             // chunk cap starts a new chunk, its fresh
             // pieces together in one.
-            let arc_fresh = |memo: &GuestBodyMemo, body: &std::sync::Arc<[u8]>| {
+            let arc_fresh = |memo: &GuestBodyMemo,
+                             resident: &std::collections::HashMap<usize, ResidentBody>,
+                             body: &std::sync::Arc<[u8]>| {
                 !body.is_empty()
+                    && !resident.contains_key(&(std::sync::Arc::as_ptr(body) as *const u8 as usize))
                     && !memo
                         .arcs
                         .iter()
                         .any(|(held, _, _)| std::sync::Arc::ptr_eq(held, body))
             };
             let fresh_bytes = [
-                (arc_fresh(memo, &draw.vert_sa), draw.vert_sa.len(), 256u64),
-                (arc_fresh(memo, &draw.frag_sa), draw.frag_sa.len(), 256),
                 (
-                    !memo.clips.iter().any(|(clip, _, _)| *clip == draw.clip_block),
+                    arc_fresh(memo, &self.guest_body_resident, &draw.vert_sa),
+                    draw.vert_sa.len(),
+                    256u64,
+                ),
+                (
+                    arc_fresh(memo, &self.guest_body_resident, &draw.frag_sa),
+                    draw.frag_sa.len(),
+                    256,
+                ),
+                (
+                    !self.guest_clip_resident.contains_key(&draw.clip_block)
+                        && !memo
+                            .clips
+                            .iter()
+                            .any(|(clip, _, _)| *clip == draw.clip_block),
                     draw.clip_block.len(),
                     256,
                 ),
-                (arc_fresh(memo, &draw.geometry), draw.geometry.len(), 16),
+                (
+                    arc_fresh(memo, &self.guest_body_resident, &draw.geometry),
+                    draw.geometry.len(),
+                    16,
+                ),
             ]
             .iter()
             .filter(|(fresh, _, _)| *fresh)
@@ -7051,26 +7478,46 @@ impl Recorder {
                 memo.arcs.push((body.clone(), vk::Buffer::null(), offset));
                 Some(Piece::Fresh(chunk, offset))
             };
-            let vert_sa = place_arc(memo, &draw.vert_sa, 256, &mut at);
-            let frag_sa = place_arc(memo, &draw.frag_sa, 256, &mut at);
-            let clip = match memo
-                .clips
-                .iter()
-                .enumerate()
-                .find(|(_, (clip, _, _))| *clip == draw.clip_block)
-            {
-                Some((index, &(_, _, offset))) => Piece::StandingClip(index, offset),
+            let vert_sa = match self.resident_body(&draw.vert_sa, stamp) {
+                Some((buffer, offset)) => Some(Piece::Resident(buffer, offset)),
+                None => place_arc(memo, &draw.vert_sa, 256, &mut at),
+            };
+            let frag_sa = match self.resident_body(&draw.frag_sa, stamp) {
+                Some((buffer, offset)) => Some(Piece::Resident(buffer, offset)),
+                None => place_arc(memo, &draw.frag_sa, 256, &mut at),
+            };
+            let clip = match self.guest_clip_resident.get_mut(&draw.clip_block) {
+                Some(entry) => {
+                    entry.last_used = stamp;
+                    self.guest_body_resident_hits += 1;
+                    let placed = Piece::Resident(entry.buffer, entry.offset);
+                    let chunk = entry.chunk;
+                    self.touch_resident_chunk(chunk, stamp);
+                    placed
+                }
+                None => match memo
+                    .clips
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (clip, _, _))| *clip == draw.clip_block)
+                {
+                    Some((index, &(_, _, offset))) => Piece::StandingClip(index, offset),
+                    None => {
+                        let offset = align(at, 256);
+                        at = offset + draw.clip_block.len() as u64;
+                        fresh_clips.push((memo.clips.len(), chunk));
+                        memo.clips
+                            .push((draw.clip_block, vk::Buffer::null(), offset));
+                        Piece::Fresh(chunk, offset)
+                    }
+                },
+            };
+            let geometry = match self.resident_body(&draw.geometry, stamp) {
+                Some((buffer, offset)) => Piece::Resident(buffer, offset),
                 None => {
-                    let offset = align(at, 256);
-                    at = offset + draw.clip_block.len() as u64;
-                    fresh_clips.push((memo.clips.len(), chunk));
-                    memo.clips
-                        .push((draw.clip_block, vk::Buffer::null(), offset));
-                    Piece::Fresh(chunk, offset)
+                    place_arc(memo, &draw.geometry, 16, &mut at).expect("geometry stands bytes")
                 }
             };
-            let geometry = place_arc(memo, &draw.geometry, 16, &mut at)
-                .expect("geometry stands bytes");
             layouts.push(Layout {
                 vert_sa,
                 frag_sa,
@@ -7078,7 +7525,7 @@ impl Recorder {
                 geometry,
             });
         }
-        if at > 0 || chunk_bytes.is_empty() && !plan.draws.is_empty() {
+        if at > 0 {
             chunk_bytes.push(at);
         }
         let usage = vk::BufferUsageFlags::UNIFORM_BUFFER
@@ -7135,6 +7582,7 @@ impl Recorder {
                 Piece::StandingArc(index, offset) => (memo.arcs[index].1, offset),
                 Piece::StandingClip(index, offset) => (memo.clips[index].1, offset),
                 Piece::Fresh(chunk, offset) => (arenas[chunk].buffer, offset),
+                Piece::Resident(buffer, offset) => (buffer, offset),
             };
             Ok(layouts
                 .iter()
