@@ -5117,18 +5117,12 @@ impl Recorder {
                         .dst_access_mask(vk::AccessFlags::SHADER_READ)
                 })
                 .collect();
-            if !transitions.is_empty() {
-                self.guest_barriers.set(self.guest_barriers.get() + 1);
-                self.device.cmd_pipeline_barrier(
-                    self.prerender,
-                    layouts_stages(sources.iter().map(|&(_, layout)| layout)),
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &transitions,
-                );
-            }
+            // The zero fill and the source transitions
+            // touch disjoint resources, so one barrier
+            // orders both before the first patch whole:
+            // the fill's transfer write and every
+            // source's last access before the compute
+            // reads and writes.
             self.device.cmd_fill_buffer(
                 self.prerender,
                 patch.scratch.buffer,
@@ -5139,53 +5133,56 @@ impl Recorder {
             self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
-                vk::PipelineStageFlags::TRANSFER,
+                layouts_stages(sources.iter().map(|&(_, layout)| layout))
+                    | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
                 &[vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)],
                 &[],
-                &[],
+                &transitions,
             );
-            for group in &patch.groups {
+            for (at, group) in patch.groups.iter().enumerate() {
+                // Groups paint in record order, so a
+                // barrier stands between groups whole;
+                // the last group's writes order in the
+                // folded barrier below instead.
+                if at > 0 {
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
+                    self.device.cmd_pipeline_barrier(
+                        self.prerender,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(
+                                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                            )],
+                        &[],
+                        &[],
+                    );
+                }
                 self.record_patch(self.prerender, &group.draw);
-                self.guest_barriers.set(self.guest_barriers.get() + 1);
-                self.device.cmd_pipeline_barrier(
-                    self.prerender,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                        .dst_access_mask(
-                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                        )],
-                    &[],
-                    &[],
-                );
             }
-            self.guest_barriers.set(self.guest_barriers.get() + 1);
-            self.device.cmd_pipeline_barrier(
-                self.prerender,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
-                &[],
-                &[],
-            );
+            // One folded barrier orders the last patch's
+            // writes before the copy out and transitions
+            // its destination whole, where the group
+            // barrier, the compute-to-transfer barrier
+            // and the destination transition stood apart.
+            let patch_done = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
             match &patch.decode {
                 Some(decode) => {
                     self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
-                        &[],
+                        &[patch_done],
                         &[],
                         &[barrier(
                             decode.raw_image().expect("seed decode raw rows stand"),
@@ -5234,10 +5231,11 @@ impl Recorder {
                     self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        layout_sync(picture_layout).0,
+                        vk::PipelineStageFlags::COMPUTE_SHADER
+                            | layout_sync(picture_layout).0,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
-                        &[],
+                        &[patch_done],
                         &[],
                         &[barrier(
                             picture,
@@ -5345,7 +5343,7 @@ impl Recorder {
             depth: 1,
         };
         unsafe {
-            let mut transitions: Vec<vk::ImageMemoryBarrier> = sources
+            let transitions: Vec<vk::ImageMemoryBarrier> = sources
                 .iter()
                 .map(|&(image, layout)| {
                     barrier(image, layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -5353,89 +5351,86 @@ impl Recorder {
                         .dst_access_mask(vk::AccessFlags::SHADER_READ)
                 })
                 .collect();
-            transitions.push(
-                barrier(
-                    picture,
-                    picture_layout,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                )
-                .src_access_mask(layout_sync(picture_layout).1)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
-            );
-            self.guest_barriers.set(self.guest_barriers.get() + 1);
-            self.device.cmd_pipeline_barrier(
-                self.prerender,
-                layouts_stages(
-                    sources
-                        .iter()
-                        .map(|&(_, layout)| layout)
-                        .chain([picture_layout]),
-                ),
-                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &transitions,
-            );
             if zero_clear {
-                self.device.cmd_clear_color_image(
+                // The base stands transparent-zero whole,
+                // so the scratch fills zero direct and
+                // the picture never clears, copies out
+                // and copies back for bytes nobody reads:
+                // one barrier orders the fill and the
+                // source transitions before the patches,
+                // and the picture transitions only where
+                // the painted rows land in it below.
+                self.device.cmd_fill_buffer(
                     self.prerender,
-                    picture,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &vk::ClearColorValue { float32: [0.0; 4] },
-                    &[colour_range()],
+                    patch.scratch.buffer,
+                    0,
+                    u64::from(width) * u64::from(height) * 4,
+                    0,
                 );
-            }
-            self.guest_barriers.set(self.guest_barriers.get() + 1);
-            self.device.cmd_pipeline_barrier(
-                self.prerender,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier(
-                    picture,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                )
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
-            );
-            self.device.cmd_copy_image_to_buffer(
-                self.prerender,
-                picture,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                patch.scratch.buffer,
-                &[vk::BufferImageCopy::default()
-                    .image_subresource(layers)
-                    .image_extent(extent)],
-            );
-            self.guest_barriers.set(self.guest_barriers.get() + 1);
-            self.device.cmd_pipeline_barrier(
-                self.prerender,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)],
-                &[],
-                &[],
-            );
-            for group in &patch.groups {
-                self.record_patch(self.prerender, &group.draw);
-                // Groups paint in record order, so a
-                // later surface overwrites an earlier
-                // one where they overlap whole.
                 self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
                     self.prerender,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    layouts_stages(sources.iter().map(|&(_, layout)| layout))
+                        | vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
                     &[vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                        )],
+                    &[],
+                    &transitions,
+                );
+            } else {
+                // The picture's rows cross into the
+                // scratch whole: it transitions straight
+                // to transfer-source beside the sources,
+                // where a destination detour and its own
+                // barrier stood for a clear that never
+                // runs on this arm.
+                let mut transitions = transitions;
+                transitions.push(
+                    barrier(
+                        picture,
+                        picture_layout,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    )
+                    .src_access_mask(layout_sync(picture_layout).1)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+                );
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
+                self.device.cmd_pipeline_barrier(
+                    self.prerender,
+                    layouts_stages(
+                        sources
+                            .iter()
+                            .map(|&(_, layout)| layout)
+                            .chain([picture_layout]),
+                    ),
+                    vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &transitions,
+                );
+                self.device.cmd_copy_image_to_buffer(
+                    self.prerender,
+                    picture,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    patch.scratch.buffer,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(layers)
+                        .image_extent(extent)],
+                );
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
+                self.device.cmd_pipeline_barrier(
+                    self.prerender,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                         .dst_access_mask(
                             vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
                         )],
@@ -5443,32 +5438,64 @@ impl Recorder {
                     &[],
                 );
             }
+            for (at, group) in patch.groups.iter().enumerate() {
+                // Groups paint in record order, so a
+                // later surface overwrites an earlier
+                // one where they overlap whole: a barrier
+                // stands between groups, and the last
+                // group's writes order in the folded
+                // barrier below instead.
+                if at > 0 {
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
+                    self.device.cmd_pipeline_barrier(
+                        self.prerender,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(
+                                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                            )],
+                        &[],
+                        &[],
+                    );
+                }
+                self.record_patch(self.prerender, &group.draw);
+            }
+            // One folded barrier orders the last patch's
+            // writes before the copy back and transitions
+            // the picture to its destination whole, from
+            // wherever the arm above left it.
+            let (picture_from, picture_src_stage, picture_src_access) = if zero_clear {
+                (
+                    picture_layout,
+                    layout_sync(picture_layout).0,
+                    layout_sync(picture_layout).1,
+                )
+            } else {
+                (
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_READ,
+                )
+            };
             self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | picture_src_stage,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
                 &[],
-                &[],
-            );
-            self.guest_barriers.set(self.guest_barriers.get() + 1);
-            self.device.cmd_pipeline_barrier(
-                self.prerender,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
                 &[barrier(
                     picture,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    picture_from,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 )
-                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .src_access_mask(picture_src_access)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
             );
             self.device.cmd_copy_buffer_to_image(
@@ -5590,94 +5617,87 @@ impl Recorder {
                 &[],
                 &[],
             );
-            for group in &patch.groups {
+            for (at, group) in patch.groups.iter().enumerate() {
                 // A plane an earlier patch this pass
                 // already synced for the compute stage
-                // reads again with no barrier whole; a
+                // reads again with no transition whole; a
                 // plane only a fragment conversion read
                 // still transitions, ordering that
-                // pass's access before this read.
-                if patch_synced.contains(&group.source) {
-                    self.record_patch(self.prerender, &group.draw);
+                // pass's access before this read. The
+                // transition folds into the barrier
+                // between groups whole, and the last
+                // group's writes order in the folded
+                // barrier below instead of a group
+                // barrier of their own.
+                let transition = if patch_synced.contains(&group.source) {
+                    None
+                } else {
+                    let from = if converted_depth.contains(&group.source) {
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    } else {
+                        self.guest_depth_image(group.key, group.sample_only)
+                            .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.byte_patch_depth_gone;key={:?};sample_only={}", group.key, group.sample_only))))?
+                            .1
+                    };
+                    if !converted_depth.contains(&group.source) {
+                        converted_depth.push(group.source);
+                    }
+                    patch_synced.push(group.source);
+                    Some(from)
+                };
+                if at > 0 || transition.is_some() {
+                    let mut src_stage = vk::PipelineStageFlags::empty();
+                    let mut memory: Vec<vk::MemoryBarrier> = Vec::new();
+                    let mut images: Vec<vk::ImageMemoryBarrier> = Vec::new();
+                    if at > 0 {
+                        src_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+                        memory.push(
+                            vk::MemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                                .dst_access_mask(
+                                    vk::AccessFlags::SHADER_READ
+                                        | vk::AccessFlags::SHADER_WRITE,
+                                ),
+                        );
+                    }
+                    if let Some(from) = transition {
+                        src_stage |= layout_sync(from).0;
+                        images.push(
+                            barrier(
+                                group.source,
+                                from,
+                                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                                group.aspect,
+                            )
+                            .src_access_mask(layout_sync(from).1)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                        );
+                    }
                     self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        src_stage,
                         vk::PipelineStageFlags::COMPUTE_SHADER,
                         vk::DependencyFlags::empty(),
-                        &[vk::MemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                            .dst_access_mask(
-                                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                            )],
+                        &memory,
                         &[],
-                        &[],
+                        &images,
                     );
-                    continue;
                 }
-                let from = if converted_depth.contains(&group.source) {
-                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                } else {
-                    self.guest_depth_image(group.key, group.sample_only)
-                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.byte_patch_depth_gone;key={:?};sample_only={}", group.key, group.sample_only))))?
-                        .1
-                };
-                self.guest_barriers.set(self.guest_barriers.get() + 1);
-                self.device.cmd_pipeline_barrier(
-                    self.prerender,
-                    layout_sync(from).0,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[barrier(
-                        group.source,
-                        from,
-                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                        group.aspect,
-                    )
-                    .src_access_mask(layout_sync(from).1)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-                );
-                if !converted_depth.contains(&group.source) {
-                    converted_depth.push(group.source);
-                }
-                patch_synced.push(group.source);
                 self.record_patch(self.prerender, &group.draw);
-                self.guest_barriers.set(self.guest_barriers.get() + 1);
-                self.device.cmd_pipeline_barrier(
-                    self.prerender,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                        .dst_access_mask(
-                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                        )],
-                    &[],
-                    &[],
-                );
             }
+            // One folded barrier orders the last patch's
+            // writes before the copy back and transitions
+            // the image to its destination whole.
             self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
-                &[],
-                &[],
-            );
-            self.guest_barriers.set(self.guest_barriers.get() + 1);
-            self.device.cmd_pipeline_barrier(
-                self.prerender,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
                 &[],
                 &[colour_barrier(
                     image,
