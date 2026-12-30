@@ -25,8 +25,8 @@
 use ash::vk;
 
 use super::super::msaa::{
-    MultisampleSpelling, contract_spelling, contract_wgsl, expand_spelling, expand_wgsl,
-    resolve_msaa_wgsl, resolve_wgsl, sample_flag_word,
+    MultisampleSpelling, contract_spelling, contract_wgsl, crop_wgsl, expand_spelling,
+    expand_wgsl, resolve_msaa_wgsl, resolve_wgsl, sample_flag_word,
 };
 use super::super::state::ColourKind;
 use super::super::texture::{
@@ -48,6 +48,12 @@ pub(super) enum AuxKind {
         /// by in exact nearest blocks; 1 beside the
         /// multisample seed it generalises.
         scale: u32,
+    },
+    /// One overlay seed crop painted into the guest
+    /// pass's own attachment samples, over the base
+    /// the pass loads or clears whole.
+    SeedCrop {
+        colour: ColourKind,
     },
     Expand {
         colour: ColourKind,
@@ -115,13 +121,14 @@ pub(super) enum AuxCount {
     Split,
     ConvertDirect,
     SeedDecode,
+    SeedCrop,
     ResolveScaled,
     ResolveReadback,
     ResolvePresent,
 }
 
 impl AuxCount {
-    pub(super) const COUNT: usize = 13;
+    pub(super) const COUNT: usize = 14;
 
     fn index(self) -> usize {
         match self {
@@ -138,12 +145,14 @@ impl AuxCount {
             AuxCount::ResolveScaled => 10,
             AuxCount::ResolveReadback => 11,
             AuxCount::ResolvePresent => 12,
+            AuxCount::SeedCrop => 13,
         }
     }
 
     fn of(kind: AuxKind) -> Self {
         match kind {
             AuxKind::Seed { .. } => AuxCount::Seed,
+            AuxKind::SeedCrop { .. } => AuxCount::SeedCrop,
             AuxKind::Expand { .. } => AuxCount::Expand,
             AuxKind::Resolve { .. } | AuxKind::ResolveMsaa { .. } => AuxCount::Resolve,
             AuxKind::Convert { .. } => AuxCount::Convert,
@@ -370,9 +379,11 @@ pub(super) struct AuxDraw {
     /// destination texel and the render area and
     /// scissor alone bound the work.
     pub(super) area: Option<AuxRect>,
-    /// The window offset a direct conversion pushes
-    /// whole; `None` beside every other auxiliary draw.
-    pub(super) push: Option<[u32; 2]>,
+    /// The words a draw pushes whole and how many of
+    /// them stand: a direct conversion's window offset,
+    /// a seed crop's rectangle; `None` beside every
+    /// other auxiliary draw.
+    pub(super) push: Option<([u32; 6], u32)>,
 }
 
 /// Which guest bytes one patch paints into the
@@ -418,6 +429,9 @@ impl Recorder {
         let mut counts = self.guest_aux_counts.get();
         counts[count.index()] += 1;
         match count {
+            AuxCount::SeedCrop => {
+                counts[AuxCount::Seed.index()] += 1;
+            }
             AuxCount::ConvertDirect | AuxCount::SeedDecode => {
                 counts[AuxCount::Convert.index()] += 1;
             }
@@ -453,6 +467,7 @@ impl Recorder {
         // spelling.
         let format = match kind {
             AuxKind::Seed { colour, .. }
+            | AuxKind::SeedCrop { colour }
             | AuxKind::Expand { colour }
             | AuxKind::Resolve { colour }
             | AuxKind::ResolveMsaa { colour } => colour_format(colour),
@@ -521,6 +536,7 @@ impl Recorder {
                 alpha_fix,
                 scale,
             } => contract_wgsl(samples, raw, colour, alpha_fix, scale),
+            AuxKind::SeedCrop { .. } => crop_wgsl(samples, raw),
             AuxKind::Expand { .. } => expand_wgsl(samples),
             AuxKind::Resolve { .. } => resolve_wgsl(samples),
             AuxKind::ResolveMsaa { .. } => resolve_msaa_wgsl(samples),
@@ -544,7 +560,7 @@ impl Recorder {
             } => depth_convert_wgsl(spelling, source_samples, expand),
         };
         let spelling = match kind {
-            AuxKind::Seed { .. } => contract_spelling(samples, raw),
+            AuxKind::Seed { .. } | AuxKind::SeedCrop { .. } => contract_spelling(samples, raw),
             AuxKind::Expand { .. }
             | AuxKind::Resolve { .. }
             | AuxKind::ResolveMsaa { .. }
@@ -560,7 +576,11 @@ impl Recorder {
             }
             _ => &[0],
         };
-        let push = matches!(kind, AuxKind::DirectConvert { .. });
+        let push = match kind {
+            AuxKind::DirectConvert { .. } => 8,
+            AuxKind::SeedCrop { .. } => 24,
+            _ => 0,
+        };
         let (set_layout, layout, pipeline) =
             self.build_aux_pipeline(&wgsl, spelling, pass, bindings, depth, push)?;
         self.guest_surfaces.aux_pipelines.push(AuxPipeline {
@@ -590,7 +610,7 @@ impl Recorder {
         pass: vk::RenderPass,
         bindings: &[u32],
         depth: bool,
-        push: bool,
+        push: u32,
     ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), RecorderError> {
         let layout_bindings: Vec<vk::DescriptorSetLayoutBinding> = bindings
             .iter()
@@ -611,12 +631,12 @@ impl Recorder {
         let push_ranges = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
-            .size(8)];
+            .size(push)];
         let layout = match unsafe {
             self.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&[set_layout])
-                    .push_constant_ranges(if push { &push_ranges } else { &[] }),
+                    .push_constant_ranges(if push > 0 { &push_ranges } else { &[] }),
                 None,
             )
         } {
@@ -745,7 +765,7 @@ impl Recorder {
         final_layout: vk::ImageLayout,
     ) -> Result<AuxDraw, RecorderError> {
         let pass_samples = match kind {
-            AuxKind::Seed { .. } => samples,
+            AuxKind::Seed { .. } | AuxKind::SeedCrop { .. } => samples,
             AuxKind::Expand { .. }
             | AuxKind::Resolve { .. }
             | AuxKind::ResolveMsaa { .. }
@@ -804,13 +824,14 @@ impl Recorder {
         })
     }
 
-    /// Prepare the seed as the guest pass's first
-    /// draw: the cached pipeline built against that
-    /// pass whole, depth attachment and resolve
-    /// included, and a descriptor set naming the
-    /// retained picture. No framebuffer or pass of
-    /// its own stands: the attachment the seed paints
-    /// is the pass's own, in tile memory.
+    /// Prepare the seed or one seed crop as the guest
+    /// pass's first draws: the cached pipeline built
+    /// against that pass whole, depth attachment and
+    /// resolve included, and a descriptor set naming
+    /// the retained picture or crop source. No
+    /// framebuffer or pass of its own stands: the
+    /// attachment it paints is the pass's own, in tile
+    /// memory, over the rectangle a crop names.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_seed(
         &mut self,
@@ -823,6 +844,8 @@ impl Recorder {
         depth: bool,
         width: u32,
         height: u32,
+        area: Option<AuxRect>,
+        push: Option<([u32; 6], u32)>,
     ) -> Result<AuxDraw, RecorderError> {
         let at = self.aux_pipeline(kind, samples, raw, pass, depth)?;
         let (set_layout, layout, pipeline) = {
@@ -850,7 +873,7 @@ impl Recorder {
             );
         }
         Ok(AuxDraw {
-            count: AuxCount::Seed,
+            count: AuxCount::of(kind),
             pass,
             framebuffer: vk::Framebuffer::null(),
             pipeline,
@@ -858,8 +881,8 @@ impl Recorder {
             set,
             width,
             height,
-            area: None,
-            push: None,
+            area,
+            push,
         })
     }
 
@@ -933,13 +956,21 @@ impl Recorder {
         })
     }
 
-    /// Record the seed inside the open guest pass,
-    /// before every guest draw: one fullscreen
-    /// triangle painting each sample from the
-    /// retained picture, depth neither tested nor
-    /// written by its pipeline spelling.
+    /// Record the seed or one seed crop inside the
+    /// open guest pass, before every guest draw: one
+    /// fullscreen triangle painting each sample from
+    /// the retained picture, or its rectangle alone
+    /// from the crop source over the base standing,
+    /// depth neither tested nor written by its
+    /// pipeline spelling. The viewport stands whole
+    /// either way, so the shader's position names the
+    /// attachment texel and the scissor alone bounds
+    /// a crop's work.
     pub(super) fn record_seed_in_pass(&self, command: vk::CommandBuffer, draw: &AuxDraw) {
         self.note_aux(draw.count);
+        let area = draw
+            .area
+            .unwrap_or(AuxRect::new(0, 0, draw.width, draw.height));
         unsafe {
             self.device.cmd_set_viewport(
                 command,
@@ -957,10 +988,13 @@ impl Recorder {
                 command,
                 0,
                 &[vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
+                    offset: vk::Offset2D {
+                        x: area.x as i32,
+                        y: area.y as i32,
+                    },
                     extent: vk::Extent2D {
-                        width: draw.width,
-                        height: draw.height,
+                        width: area.width,
+                        height: area.height,
                     },
                 }],
             );
@@ -974,7 +1008,28 @@ impl Recorder {
                 &[draw.set],
                 &[],
             );
+            self.record_aux_push(command, draw);
             self.device.cmd_draw(command, 3, 1, 0, 0);
+        }
+    }
+
+    /// Push one auxiliary draw's words whole, where it
+    /// names any.
+    fn record_aux_push(&self, command: vk::CommandBuffer, draw: &AuxDraw) {
+        if let Some((words, count)) = draw.push {
+            let mut bytes = [0u8; 24];
+            for (at, word) in words.iter().enumerate() {
+                bytes[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            unsafe {
+                self.device.cmd_push_constants(
+                    command,
+                    draw.layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &bytes[..count as usize * 4],
+                );
+            }
         }
     }
 
@@ -1045,18 +1100,7 @@ impl Recorder {
                 &[draw.set],
                 &[],
             );
-            if let Some(push) = draw.push {
-                let mut bytes = [0u8; 8];
-                bytes[..4].copy_from_slice(&push[0].to_le_bytes());
-                bytes[4..].copy_from_slice(&push[1].to_le_bytes());
-                self.device.cmd_push_constants(
-                    command,
-                    draw.layout,
-                    vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    &bytes,
-                );
-            }
+            self.record_aux_push(command, draw);
             self.device.cmd_draw(command, 3, 1, 0, 0);
             self.device.cmd_end_render_pass(command);
         }

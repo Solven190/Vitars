@@ -2359,7 +2359,7 @@ impl GuestRecorder {
              record_ms={:.1} gpu_ms={:.1} barriers={} bind_skips={} \
              aux_seed={} aux_expand={} aux_resolve={} aux_convert={} \
              aux_depth_convert={} aux_patch={} aux_depth_readback={} aux_split={} \
-             aux_convert_direct={} aux_seed_decode={} aux_resolve_scaled={} \
+             aux_convert_direct={} aux_seed_decode={} aux_seed_crop={} aux_resolve_scaled={} \
              aux_resolve_readback={} aux_resolve_present={} \
              expand_deferred={} expand_materialised={} expand_partial={} expand_adopted={} \
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
@@ -2449,6 +2449,7 @@ impl GuestRecorder {
             self.recorder.guest_aux_counts()[7],
             self.recorder.guest_aux_counts()[8],
             self.recorder.guest_aux_counts()[9],
+            self.recorder.guest_aux_counts()[13],
             self.recorder.guest_aux_counts()[10],
             self.recorder.guest_aux_counts()[11],
             self.recorder.guest_aux_counts()[12],

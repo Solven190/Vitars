@@ -555,6 +555,50 @@ pub fn contract_wgsl(
     )
 }
 
+/// The seed-crop shader: one earlier surface's
+/// rectangle painted into the attachment samples it
+/// covers, inside the guest pass over the base the
+/// pass already holds - the adopted raw samples, or
+/// the transparent zero a clear stood. A raw crop
+/// names its sample, so each stored grid texel lands
+/// in its own sample and a crop edge crossing a pixel
+/// discards the samples outside it whole; a resolved
+/// crop paints its texel into every sample alike, as
+/// the seed contract it replaces spelled the resolved
+/// picture. The rectangle rides push constants, so one
+/// pipeline paints every crop shape.
+pub fn crop_wgsl(samples: u32, raw: bool) -> String {
+    let (scale_x, scale_y) = grid_scale(samples);
+    let (grid, sample_param) = if raw {
+        (
+            format!(
+                "vec2<u32>(pos.xy) * vec2<u32>({scale_x}u, {scale_y}u) \
+                 + vec2<u32>(sample % {scale_x}u, sample / {scale_x}u)"
+            ),
+            ", @builtin(sample_index) sample: u32",
+        )
+    } else {
+        ("vec2<u32>(pos.xy)".to_string(), "")
+    };
+    format!(
+        "struct Crop {{ src: vec2<u32>, dst: vec2<u32>, size: vec2<u32> }}\n\
+         @group(0) @binding(0) var crop_src: texture_2d<f32>;\n\
+         var<immediate> crop: Crop;\n\
+         @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
+         \x20   let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
+         \x20   return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);\n\
+         }}\n\
+         @fragment fn fs(@builtin(position) pos: vec4<f32>{sample_param}) \
+         -> @location(0) vec4<f32> {{\n\
+         \x20   let grid = {grid};\n\
+         \x20   if (any(grid < crop.dst) || any(grid >= crop.dst + crop.size)) {{\n\
+         \x20       discard;\n\
+         \x20   }}\n\
+         \x20   return textureLoad(crop_src, vec2<i32>(crop.src + grid - crop.dst), 0);\n\
+         }}\n"
+    )
+}
+
 /// One pipeline's multisample spelling: the count it
 /// rasterises at, whether it shades per sample, and
 /// no alpha-to-coverage, which no guest state names.

@@ -1329,6 +1329,132 @@ fn a_raw_float_picture_without_alpha_adopts_its_samples() {
     assert_eq!(summary_count(&summary, "expand_adopted"), 1, "{summary}");
 }
 
+/// An overlay seed crop paints the pass's own samples
+/// whole where its base needs no contract: a raw
+/// compose adopts its pending samples and the crop
+/// overwrites its rectangle alone, and a resolved
+/// compose over the seed's zero grace clears to that
+/// zero and paints its crops, neither materialising a
+/// grid nor contracting a seed between the passes.
+#[test]
+fn seed_crops_paint_the_samples_without_a_contract() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // Raw red standing pending, a plain green surface
+    // written over its grid's first two rows in the
+    // same chain, then half blue composing over both:
+    // the crops paint their rectangles over the loaded
+    // samples whole, byte for byte as the proven chain
+    // seeds the same composition.
+    let raw = |draw: GxmDraw| {
+        let mut shape = at_addr(scene(vec![draw]), 0x8000);
+        let target = shape.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+        shape
+    };
+    let green = [0.0, 1.0, 0.0, 1.0];
+    let quad: Vec<GxmDraw> = [
+        [[-1.0, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0], [-1.0, 1.0, 0.0, 1.0]],
+        [[1.0, -1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0], [-1.0, 1.0, 0.0, 1.0]],
+    ]
+    .into_iter()
+    .map(|positions| {
+        let mut draw = eligible(draw(green));
+        draw.viewport = [2.0, 4.0, 2.0, -4.0, 0.5, 0.5];
+        let gxp = draw.gxp.as_mut().expect("gxp");
+        gxp.viewport = [2.0, 4.0, 2.0, -4.0, 0.5, 0.5];
+        gxp.vertices = vertices_at(positions, green).into();
+        draw
+    })
+    .collect();
+    let mut neighbour = at_addr(scene(quad), 0x8000);
+    {
+        let target = neighbour.target.as_mut().expect("target");
+        target.width = 4;
+        target.height = 8;
+        target.stride_px = 4;
+    }
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let targets = guest
+        .execute_chain(
+            &[
+                raw(eligible(draw([1.0, 0.0, 0.0, 1.0]))),
+                neighbour.clone(),
+                raw(blended([0.0, 0.0, 1.0, 0.5])),
+            ],
+            clear,
+            0,
+        )
+        .expect("raw crop compose");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &[
+            raw(eligible(draw([1.0, 0.0, 0.0, 1.0]))),
+            neighbour.clone(),
+            raw(blended([0.0, 0.0, 1.0, 0.5])),
+        ],
+        clear,
+        64,
+    ));
+    let presented = final_pixels(&mut guest, &targets[2]);
+    assert_eq!(presented, &*proven[2].rgba, "crop compose vs proven");
+    for (at, texel) in presented.chunks_exact(4).enumerate() {
+        let want = if at < 4 {
+            [0, 127, 128, 255]
+        } else if at < 8 {
+            [64, 64, 128, 255]
+        } else {
+            [127, 0, 128, 255]
+        };
+        assert_eq!(texel, want, "crop compose texel {at}: {presented:?}");
+    }
+    let summary = guest.summary();
+    assert!(summary_count(&summary, "aux_seed_crop") >= 1, "{summary}");
+    assert_eq!(
+        summary_count(&summary, "aux_seed"),
+        summary_count(&summary, "aux_seed_crop"),
+        "{summary}"
+    );
+    assert_eq!(summary_count(&summary, "expand_partial"), 1, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_materialised"), 0, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_adopted"), 1, "{summary}");
+
+    // A resolved compose offset into the retained red,
+    // its last row in the seed's zero grace: the crops
+    // paint over a cleared zero base, byte for byte as
+    // the proven chain seeds it, with no contract seed
+    // standing between them.
+    let mut over = at_addr(scene(vec![blended([0.0, 1.0, 0.0, 0.5])]), 0x1010);
+    {
+        let target = over.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    let chain = vec![
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000),
+        over,
+    ];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let ours = guest.execute_chain(&chain, clear, 64).expect("resolved crop");
+    assert_same_targets(&ours, &proven, "resolved crop compose");
+    let summary = guest.summary();
+    assert!(summary_count(&summary, "aux_seed_crop") >= 1, "{summary}");
+    assert_eq!(
+        summary_count(&summary, "aux_seed"),
+        summary_count(&summary, "aux_seed_crop"),
+        "{summary}"
+    );
+    assert_eq!(summary_count(&summary, "aux_expand"), 0, "{summary}");
+}
+
 /// A small reader of a pending raw grid expands only
 /// the rectangle it reads: the pending attachment
 /// stands for a later compose or present, a reader

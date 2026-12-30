@@ -4465,7 +4465,7 @@ impl Recorder {
                                         kind: direct.key.kind(),
                                     },
                                     source_view,
-                                    Some([direct.offset_x, direct.offset_y]),
+                                    Some(([direct.offset_x, direct.offset_y, 0, 0, 0, 0], 2)),
                                 )
                             } else {
                                 let raw_usage = vk::ImageUsageFlags::SAMPLED
@@ -8743,7 +8743,51 @@ impl Recorder {
                 shader_read.push(picture);
                 self.scene.note_prerender_op()?;
             }
-            if !plan.seed_crops.is_empty() {
+            if !attachments.seed_crop_draws.is_empty() {
+                // The crops paint the pass's own samples
+                // whole, so their sources stand shader-read
+                // for the fragment stage and no copy into
+                // the retained picture stands between them.
+                let mut sources: Vec<(vk::Image, vk::ImageLayout)> = Vec::new();
+                for crop in &plan.seed_crops {
+                    let (image, _, layout) = self
+                        .guest_sample_source(crop.key)
+                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.seed_crop_source_gone;key={:?}", crop.key))))?;
+                    if !shader_read.contains(&image)
+                        && !sources.iter().any(|&(held, _)| held == image)
+                    {
+                        sources.push((image, layout));
+                    }
+                }
+                if !sources.is_empty() {
+                    unsafe {
+                        let transitions: Vec<vk::ImageMemoryBarrier> = sources
+                            .iter()
+                            .map(|&(image, layout)| {
+                                colour_barrier(
+                                    image,
+                                    layout,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                )
+                                .src_access_mask(layout_sync(layout).1)
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                            })
+                            .collect();
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
+                        self.device.cmd_pipeline_barrier(
+                            self.prerender,
+                            layouts_stages(sources.iter().map(|&(_, layout)| layout)),
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &transitions,
+                        );
+                    }
+                    shader_read.extend(sources.iter().map(|&(image, _)| image));
+                }
+                self.scene.note_prerender_op()?;
+            } else if !plan.seed_crops.is_empty() {
                 let picture = attachments.picture_image.expect("seed stands colour");
                 let (_, _, picture_layout) = self
                     .guest_sample_source(plan.colour_key)
@@ -9765,26 +9809,38 @@ impl Recorder {
             let mut clears: Vec<vk::ClearValue> = Vec::new();
             if !plan.depth_only {
                 clears.push(vk::ClearValue {
-                    color: match plan.colour_kind {
-                        super::super::state::ColourKind::Raw64 => {
-                            vk::ClearColorValue { uint32: [0; 4] }
-                        }
-                        super::super::state::ColourKind::Srgb8 => vk::ClearColorValue {
-                            float32: [
-                                srgb_decode(plan.clear[0]),
-                                srgb_decode(plan.clear[1]),
-                                srgb_decode(plan.clear[2]),
-                                plan.clear[3],
-                            ],
-                        },
-                        super::super::state::ColourKind::Float16 if plan.alpha_fix => {
-                            vk::ClearColorValue {
-                                float32: [plan.clear[0], plan.clear[1], plan.clear[2], 1.0],
+                    color: if attachments.seed_base_clear {
+                        // The seed crop base is the
+                        // transparent zero whole, never
+                        // the guest clear.
+                        vk::ClearColorValue { float32: [0.0; 4] }
+                    } else {
+                        match plan.colour_kind {
+                            super::super::state::ColourKind::Raw64 => {
+                                vk::ClearColorValue { uint32: [0; 4] }
                             }
+                            super::super::state::ColourKind::Srgb8 => vk::ClearColorValue {
+                                float32: [
+                                    srgb_decode(plan.clear[0]),
+                                    srgb_decode(plan.clear[1]),
+                                    srgb_decode(plan.clear[2]),
+                                    plan.clear[3],
+                                ],
+                            },
+                            super::super::state::ColourKind::Float16 if plan.alpha_fix => {
+                                vk::ClearColorValue {
+                                    float32: [
+                                        plan.clear[0],
+                                        plan.clear[1],
+                                        plan.clear[2],
+                                        1.0,
+                                    ],
+                                }
+                            }
+                            _ => vk::ClearColorValue {
+                                float32: plan.clear,
+                            },
                         }
-                        _ => vk::ClearColorValue {
-                            float32: plan.clear,
-                        },
                     },
                 });
             }
@@ -9812,6 +9868,9 @@ impl Recorder {
             )?;
             if let Some(seed) = &attachments.seed {
                 self.record_seed_in_pass(self.render, seed);
+            }
+            for crop in &attachments.seed_crop_draws {
+                self.record_seed_in_pass(self.render, crop);
             }
             let mut copy_layout = vk::ImageLayout::UNDEFINED;
             // The state the last draw left bound in this

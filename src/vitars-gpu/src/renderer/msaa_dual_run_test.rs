@@ -1040,6 +1040,10 @@ fn expand_contract_and_depth_shaders_compile_whole() {
                     );
                 }
             }
+            assert!(
+                wgsl_to_spirv(&crop_wgsl(samples, raw)).is_ok(),
+                "crop {samples} raw {raw}"
+            );
             let spelling = contract_spelling(samples, raw);
             assert_eq!(spelling.samples, samples);
             assert_eq!(spelling.sample_shading, raw);

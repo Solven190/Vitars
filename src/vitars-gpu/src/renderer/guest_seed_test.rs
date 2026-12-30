@@ -1076,9 +1076,10 @@ fn msaa_seed_in_pass_matches_proven_and_counts_aux_by_kind() {
         assert!(summary.contains(needle), "summary names {needle}: {summary}");
     }
 
-    // Raw covered composition: the seed contracts per
-    // sample inside the pass and the expansion writes
-    // the grid back after it, both counted.
+    // Raw covered composition: the seed crops paint
+    // the samples inside the pass whole, no contract
+    // seed standing, and the expansion writes the grid
+    // back for the final load after it, both counted.
     let mut raw = sized(at_addr(scene(vec![blended(green)]), 0x1000), 4, 4, 8);
     {
         let target = raw.target.as_mut().expect("target");
@@ -1106,7 +1107,11 @@ fn msaa_seed_in_pass_matches_proven_and_counts_aux_by_kind() {
         "raw seed in pass",
     );
     let summary = guest.summary();
-    assert!(summary.contains("aux_seed=1"), "raw seed counted: {summary}");
+    assert!(
+        summary.contains("aux_seed_crop=2"),
+        "raw seed crops counted: {summary}"
+    );
+    assert!(summary.contains("aux_seed=2"), "raw seed counted: {summary}");
     assert!(
         summary.contains("aux_expand=1"),
         "raw expand counted: {summary}"

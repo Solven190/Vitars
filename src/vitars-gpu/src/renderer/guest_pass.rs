@@ -1879,6 +1879,7 @@ pub(super) struct GuestPass {
     pub(super) segment_split: bool,
     pub(super) continuation: bool,
     pub(super) seeded: bool,
+    pub(super) clear_zero: bool,
     pub(super) store_colour: bool,
     pub(super) layouts: GuestPassLayouts,
     pub(super) pass: vk::RenderPass,
@@ -2171,6 +2172,7 @@ impl Recorder {
         readback: bool,
         layouts: GuestPassLayouts,
         adopted_pending: bool,
+        seed_base_clear: bool,
     ) -> Result<vk::RenderPass, RecorderError> {
         let depth_format = plan.depth.map(|depth| depth.format);
         // A continuation segment loads colour and depth
@@ -2187,8 +2189,13 @@ impl Recorder {
         // undefined in tile memory and no stored
         // samples cross to system memory and back. An
         // adopted pending attachment loads its samples
-        // whole instead, with no seed draw standing.
-        let seeded = !continuation && plan.seeds_in_pass() && !adopted_pending;
+        // whole instead, with no seed draw standing,
+        // and a seed crop standing over a transparent
+        // zero base clears to that zero whole, its
+        // crops painting only where they cover.
+        let clear_zero = !continuation && seed_base_clear;
+        let seeded =
+            !continuation && plan.seeds_in_pass() && !adopted_pending && !clear_zero;
         let load_depth = (continuation && depth_format.is_some())
             || plan.depth.is_some_and(|depth| depth.load_served);
         let store_depth = (plan.segment_split() && depth_format.is_some())
@@ -2213,6 +2220,7 @@ impl Recorder {
                 && held.segment_split == plan.segment_split()
                 && held.continuation == continuation
                 && held.seeded == seeded
+                && held.clear_zero == clear_zero
                 && held.store_colour == store_colour
                 && held.layouts == layouts
         }) {
@@ -2228,6 +2236,10 @@ impl Recorder {
         );
         if seeded && let Some(colour) = &mut colour {
             colour.colour.load = LoadOp::DontCare;
+            colour.colour.initial_attachment_layout = false;
+        }
+        if clear_zero && let Some(colour) = &mut colour {
+            colour.colour.load = LoadOp::Clear;
             colour.colour.initial_attachment_layout = false;
         }
         let depth_ops = depth_attachment(&DepthAttachmentFacts {
@@ -2443,6 +2455,7 @@ impl Recorder {
             segment_split: plan.segment_split(),
             continuation,
             seeded,
+            clear_zero,
             store_colour,
             layouts,
             pass,

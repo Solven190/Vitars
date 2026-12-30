@@ -31,7 +31,7 @@ use super::super::retained::{
 };
 use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
-use super::guest_pass::{GuestPassLayouts, GuestScenePlan};
+use super::guest_pass::{GuestPassLayouts, GuestScenePlan, crops_cover};
 use super::guest_surface_aux::{
     AuxDraw, AuxKind, AuxPass, AuxPipeline, AuxRect, PatchPipeline,
 };
@@ -281,6 +281,17 @@ pub(super) struct GuestAttachments {
     pub(super) picture_height: u32,
     pub(super) seed: Option<AuxDraw>,
     pub(super) seed_source: Option<(vk::Image, vk::ImageLayout)>,
+    /// The overlay seed crops painted into the pass's
+    /// own samples as its first draws, where the base
+    /// they stand over needs no seed contract whole;
+    /// empty where the crops copy into the retained
+    /// picture in the prerender as before.
+    pub(super) seed_crop_draws: Vec<AuxDraw>,
+    /// The crop base clears to transparent zero whole
+    /// instead of loading: the seed's zero grace, or
+    /// crops covering the stored extent entire, where
+    /// no loaded sample survives under them.
+    pub(super) seed_base_clear: bool,
     pub(super) expand: Option<AuxDraw>,
     /// Expansions materialising a pending raw grid
     /// this pass reads, recorded in the prerender
@@ -1386,6 +1397,55 @@ impl Recorder {
                         && pending.image.shape.format == colour_format(plan.colour_kind)
                 })
             };
+            // The overlay seed crops paint into the
+            // pass's own samples whole where the base
+            // under them stands without a seed contract:
+            // the adopted raw samples where a pending
+            // attachment stands, or the transparent zero
+            // where the seed's grace answers the rest or
+            // the crops cover the stored extent entire.
+            // No crop copy into the retained picture, no
+            // whole-grid materialisation and no contract
+            // seed stands then; the crops alone paint,
+            // each over its rectangle. A crop source
+            // spelling another gamma keeps the copy whole,
+            // its stored bytes no shader load spells
+            // exact through the other spelling, a raw64
+            // target keeps the copy whole, its integer
+            // lanes no float crop load spells, and a draw
+            // reading its own grid keeps the picture the
+            // crops copied into.
+            let pending_stands =
+                colour_at.is_some_and(|at| pending_shape(&self.guest_surfaces.colour[at]));
+            let mut cover_pricing = PlanListPricing::default();
+            let crops_cover_whole = !plan.seed_crops.is_empty()
+                && crops_cover(
+                    stored_width,
+                    stored_height,
+                    &plan.seed_crops,
+                    &mut cover_pricing,
+                );
+            self.note_row_cover_pricing(
+                cover_pricing.allocs,
+                cover_pricing.bytes,
+                cover_pricing.reused,
+            );
+            let seed_crop_paint = plan.samples > 1
+                && plan.scale == 1
+                && plan.colour_kind != super::super::state::ColourKind::Raw64
+                && !plan.seed_crops.is_empty()
+                && plan.seed_bytes.is_empty()
+                && plan.seed_decode.is_none()
+                && plan
+                    .seed_crops
+                    .iter()
+                    .all(|crop| crop.key.gamma == plan.colour_key.gamma)
+                && !reads.iter().any(|(key, _)| *key == plan.colour_key)
+                && (plan.seed_zero
+                    || crops_cover_whole
+                    || (plan.raw && pending_stands));
+            let seed_base_clear =
+                seed_crop_paint && (plan.seed_zero || crops_cover_whole || !plan.raw);
             // A float target storing no alpha lane
             // adopts whole beside the rest: its alpha
             // stands one in every sample from the clear
@@ -1394,12 +1454,13 @@ impl Recorder {
             // attachment holds are the grid's own.
             let adopt_pending = plan.raw
                 && plan.load_colour
-                && plan.seed_crops.is_empty()
+                && (plan.seed_crops.is_empty() || seed_crop_paint)
                 && plan.seed_bytes.is_empty()
                 && plan.seed_decode.is_none()
                 && !reads.iter().any(|(key, _)| *key == plan.colour_key)
-                && colour_at.is_some_and(|at| pending_shape(&self.guest_surfaces.colour[at]));
+                && pending_stands;
             if !adopt_pending
+                && !seed_crop_paint
                 && (plan.load_colour
                     || !plan.seed_crops.is_empty()
                     || !plan.seed_bytes.is_empty())
@@ -1515,7 +1576,7 @@ impl Recorder {
                 (
                     Some(pending.image.image),
                     Some(pending.image.view),
-                    if adopt_pending {
+                    if adopt_pending && !seed_base_clear {
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                     } else {
                         vk::ImageLayout::UNDEFINED
@@ -1705,7 +1766,7 @@ impl Recorder {
             // spell, and a load resting outside the reader
             // layout keeps its explicit transition whole.
             let layouts = GuestPassLayouts {
-                colour_initial: if adopt_pending
+                colour_initial: if (adopt_pending && !seed_base_clear)
                     || (plan.load_colour
                         && !plan.seeds_in_pass()
                         && colour_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -1759,7 +1820,8 @@ impl Recorder {
                     vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                 },
             };
-            let pass = self.guest_pass(plan, false, readback, layouts, adopt_pending)?;
+            let pass =
+                self.guest_pass(plan, false, readback, layouts, adopt_pending, seed_base_clear)?;
             let mut views = Vec::new();
             if let Some(view) = colour_view {
                 views.push(view);
@@ -1796,6 +1858,7 @@ impl Recorder {
                         depth_final: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                     },
                     false,
+                    false,
                 )?)
             } else {
                 None
@@ -1822,12 +1885,17 @@ impl Recorder {
             };
 
             // The auxiliary pool sizes whole: the seed
-            // where it stands, a set a materialised grid,
-            // the diagnostic expansion and the resolved
-            // readback where they stand, beside a set a
-            // depth plane where a multisample writeback
-            // expands.
-            let aux_sets = u32::from(plan.seeds_in_pass() && !adopt_pending)
+            // where it stands, a set a seed crop and a
+            // materialised grid, the diagnostic expansion
+            // and the resolved readback where they stand,
+            // beside a set a depth plane where a
+            // multisample writeback expands.
+            let aux_sets = u32::from(plan.seeds_in_pass() && !adopt_pending && !seed_crop_paint)
+                + if seed_crop_paint {
+                    plan.seed_crops.len() as u32
+                } else {
+                    0
+                }
                 + materialised_keys.len() as u32
                 + partial_keys.len() as u32
                 + u32::from(plan.raw && plan.diag_grid)
@@ -1855,7 +1923,7 @@ impl Recorder {
             // whole, against its spelling: no auxiliary
             // pass or framebuffer stands between the
             // retained picture and the draws.
-            let seed = if plan.seeds_in_pass() && !adopt_pending {
+            let seed = if plan.seeds_in_pass() && !adopt_pending && !seed_crop_paint {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
                 Some(self.prepare_seed(
                     pool.expect("aux pool"),
@@ -1871,16 +1939,69 @@ impl Recorder {
                     plan.depth.is_some(),
                     plan.width,
                     plan.height,
+                    None,
+                    None,
                 )?)
             } else {
                 None
             };
-            let seed_source = if plan.seeds_in_pass() && !adopt_pending {
+            let seed_source = if plan.seeds_in_pass() && !adopt_pending && !seed_crop_paint {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
                 Some((surface.image.image, surface.layout))
             } else {
                 None
             };
+            // The seed crops as the pass's first draws,
+            // in plan order so a later crop overwrites an
+            // earlier where they overlap, each scissored
+            // to the pixels its rectangle touches and
+            // discarding the samples outside it whole.
+            let mut seed_crop_draws = Vec::new();
+            if seed_crop_paint {
+                let (scale_x, scale_y) = if plan.raw {
+                    grid_scale(plan.samples)
+                } else {
+                    (1, 1)
+                };
+                for crop in &plan.seed_crops {
+                    let (_, source_view, _) = self
+                        .guest_sample_source(crop.key)
+                        .expect("seed crop source stands");
+                    let x = crop.dst_x / scale_x;
+                    let y = crop.dst_y / scale_y;
+                    let area = AuxRect::new(
+                        x,
+                        y,
+                        (crop.dst_x + crop.width).div_ceil(scale_x) - x,
+                        (crop.dst_y + crop.height).div_ceil(scale_y) - y,
+                    );
+                    seed_crop_draws.push(self.prepare_seed(
+                        pool.expect("aux pool"),
+                        AuxKind::SeedCrop {
+                            colour: plan.colour_kind,
+                        },
+                        plan.samples,
+                        plan.raw,
+                        source_view,
+                        pass,
+                        plan.depth.is_some(),
+                        plan.width,
+                        plan.height,
+                        Some(area),
+                        Some((
+                            [
+                                crop.src_x,
+                                crop.src_y,
+                                crop.dst_x,
+                                crop.dst_y,
+                                crop.width,
+                                crop.height,
+                            ],
+                            6,
+                        )),
+                    )?);
+                }
+            }
             // Expand every pending grid this pass
             // reads, in the prerender before its first
             // reader: the expansion the writer deferred
@@ -2104,6 +2225,8 @@ impl Recorder {
                 picture_height: picture.2,
                 seed,
                 seed_source,
+                seed_crop_draws,
+                seed_base_clear,
                 expand,
                 materialise,
                 materialised_keys,
