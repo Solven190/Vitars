@@ -303,6 +303,51 @@ pub fn convert_is_wide(base_format: u32) -> bool {
 /// scaled back and rounded, which is the byte the
 /// surface held; the float lane stands whole.
 pub fn retained_convert_wgsl(base_format: u32, selector: u32, float_output: bool) -> String {
+    convert_wgsl(base_format, selector, float_output, ConvertSource::Raw)
+}
+
+/// The direct conversion shader for one spelling over
+/// one retained surface: a fullscreen triangle loading
+/// the retained texel at the pushed window offset,
+/// encoding it to its guest bytes and decoding the
+/// descriptor spelling whole - encode then decode in
+/// one load, no raw image, crop, patch or buffer
+/// roundtrip between the surface and the owned image.
+/// The surface reads through its plain view whole, so
+/// a gamma surface's stored texels encode as the bytes
+/// they stand, never sRGB-decoded first.
+pub fn direct_convert_wgsl(
+    base_format: u32,
+    selector: u32,
+    float_output: bool,
+    surface_format: u32,
+    kind: ColourKind,
+) -> String {
+    convert_wgsl(
+        base_format,
+        selector,
+        float_output,
+        ConvertSource::Direct {
+            format: surface_format,
+            kind,
+        },
+    )
+}
+
+/// Where a conversion's guest texel stands: the
+/// reconstructed raw rows, or the retained surface
+/// itself at the window offset.
+enum ConvertSource {
+    Raw,
+    Direct { format: u32, kind: ColourKind },
+}
+
+fn convert_wgsl(
+    base_format: u32,
+    selector: u32,
+    float_output: bool,
+    source: ConvertSource,
+) -> String {
     // The lane routings, byte and float spellings of the
     // same selector tables.
     let swizzle1 = |lane: &str| match selector {
@@ -412,16 +457,32 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32, float_output: bool
     // second in `w2` where the texel is eight bytes or
     // three bytes crossing a word; narrower texels read
     // the half or byte they stand on in the word.
-    let (raw_at, word) = match base_format {
-        0x00 | 0x01 => (
+    let direct = matches!(source, ConvertSource::Direct { .. });
+    let (raw_at, word) = match (direct, base_format) {
+        // Direct: the guest word holds this texel alone,
+        // its narrow lanes standing in the low bytes.
+        (true, 0x00 | 0x01) => ("", "(w & 0xffu)".to_string()),
+        (true, 0x02..=0x0b) => ("", "(w & 0xffffu)".to_string()),
+        (true, _) => ("", "w".to_string()),
+        (false, 0x00 | 0x01) => (
             "vec2<i32>(i32(pos.x) / 4, i32(pos.y))",
             "((w >> ((u32(pos.x) % 4u) * 8u)) & 0xffu)".to_string(),
         ),
-        0x02..=0x0b => (
+        (false, 0x02..=0x0b) => (
             "vec2<i32>(i32(pos.x) / 2, i32(pos.y))",
             "((w >> ((u32(pos.x) % 2u) * 16u)) & 0xffffu)".to_string(),
         ),
-        _ => ("vec2<i32>(pos.xy)", "w".to_string()),
+        (false, _) => ("vec2<i32>(pos.xy)", "w".to_string()),
+    };
+    // One byte of a three-byte texel: across the raw
+    // words where the reconstruction stands, the guest
+    // word's own byte where the surface reads direct.
+    let guest_byte = |i: u32| {
+        if direct {
+            format!("((w >> {}u) & 0xffu)", i * 8)
+        } else {
+            format!("guest_byte(u32(pos.x) * 3u + {i}u, i32(pos.y))")
+        }
     };
     let h = word.as_str();
     // Byte decode: the descriptor's lanes reduced to the
@@ -513,9 +574,9 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32, float_output: bool
             // `pos.x * 3 + i` in the tight row.
             let byte = |i: u32| {
                 if base_format == 0x99 {
-                    format!("snorm8_byte(guest_byte(u32(pos.x) * 3u + {i}u, i32(pos.y)))")
+                    format!("snorm8_byte({})", guest_byte(i))
                 } else {
-                    format!("guest_byte(u32(pos.x) * 3u + {i}u, i32(pos.y))")
+                    guest_byte(i)
                 }
             };
             if selector == 1 {
@@ -626,7 +687,7 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32, float_output: bool
             &format!("snorm8({h} >> 8u)"),
         ),
         0x99 => {
-            let byte = |i: u32| format!("snorm8(guest_byte(u32(pos.x) * 3u + {i}u, i32(pos.y)))");
+            let byte = |i: u32| format!("snorm8({})", guest_byte(i));
             if selector == 1 {
                 format!("vec4<f32>({}, {}, {}, 1.0)", byte(2), byte(1), byte(0))
             } else {
@@ -704,46 +765,74 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32, float_output: bool
     } else {
         format!("vec4<f32>({byte_decode}) / 255.0")
     };
-    // The second word stands beside the first where the
-    // texel crosses it: eight-byte texels read it whole,
-    // three-byte texels read the bytes past the first
-    // word through `guest_byte`.
-    let second = match base_format {
-        0x1b..=0x1f => {
-            "let c2 = textureLoad(raw_src, vec2<i32>(i32(pos.x) * 2 + 1, i32(pos.y)), 0);\n\
-             \x20   let g2 = vec4<u32>(floor(c2 * 255.0 + 0.5));\n\
-             \x20   let w2 = g2.x | (g2.y << 8u) | (g2.z << 16u) | (g2.w << 24u);\n"
+    // The guest words stand in `w` and `w2` whole:
+    // loaded from the reconstructed raw rows, the
+    // second word beside the first where the texel
+    // crosses it, or encoded from the retained texel
+    // at the window offset in one load.
+    let (header, load) = match source {
+        ConvertSource::Raw => {
+            let second = match base_format {
+                0x1b..=0x1f => {
+                    "let c2 = textureLoad(raw_src, vec2<i32>(i32(pos.x) * 2 + 1, i32(pos.y)), 0);\n\
+                     \x20   let g2 = vec4<u32>(floor(c2 * 255.0 + 0.5));\n\
+                     \x20   let w2 = g2.x | (g2.y << 8u) | (g2.z << 16u) | (g2.w << 24u);\n"
+                }
+                _ => "let w2 = 0u;\n",
+            };
+            let first = if matches!(base_format, 0x1b..=0x1f) {
+                "vec2<i32>(i32(pos.x) * 2, i32(pos.y))".to_string()
+            } else {
+                raw_at.to_string()
+            };
+            (
+                "@group(0) @binding(0) var raw_src: texture_2d<f32>;\n\
+                 fn guest_byte(at: u32, y: i32) -> u32 {\n\
+                 \x20   let c = textureLoad(raw_src, vec2<i32>(i32(at / 4u), y), 0);\n\
+                 \x20   let g = vec4<u32>(floor(c * 255.0 + 0.5));\n\
+                 \x20   let w = g.x | (g.y << 8u) | (g.z << 16u) | (g.w << 24u);\n\
+                 \x20   return (w >> ((at % 4u) * 8u)) & 0xffu;\n\
+                 }\n"
+                    .to_string(),
+                format!(
+                    "let c = textureLoad(raw_src, {first}, 0);\n\
+                     \x20   let g = vec4<u32>(floor(c * 255.0 + 0.5));\n\
+                     \x20   let w = g.x | (g.y << 8u) | (g.z << 16u) | (g.w << 24u);\n\
+                     \x20   {second}"
+                ),
+            )
         }
-        0x98 | 0x99 => "let w2 = 0u;\n",
-        _ => "let w2 = 0u;\n",
-    };
-    let first = if matches!(base_format, 0x1b..=0x1f) {
-        "vec2<i32>(i32(pos.x) * 2, i32(pos.y))".to_string()
-    } else {
-        raw_at.to_string()
+        ConvertSource::Direct { format, kind } => {
+            let (texel_type, encode, ten_table) = colour_encode_spelling(format, kind);
+            (
+                format!(
+                    "@group(0) @binding(0) var src: {texel_type};\n\
+                     struct Push {{ offset: vec2<i32> }}\n\
+                     var<immediate> push: Push;\n\
+                     {ten_table}{COLOUR_ENCODE_HELPERS}"
+                ),
+                format!(
+                    "let texel = textureLoad(src, vec2<i32>(pos.xy) + push.offset, 0);\n\
+                     \x20   {encode}\n\
+                     \x20   let w = guest.x;\n\
+                     \x20   let w2 = guest.y;\n"
+                ),
+            )
+        }
     };
     format!(
-        "@group(0) @binding(0) var raw_src: texture_2d<f32>;\n\
+        "{header}\
          {helpers}\
          fn snorm5_lane(v: u32) -> f32 {{\n\
          \x20   let s = select(f32(v), f32(v) - 32.0, v >= 16u);\n\
          \x20   return max(s / 15.0, -1.0);\n\
-         }}\n\
-         fn guest_byte(at: u32, y: i32) -> u32 {{\n\
-         \x20   let c = textureLoad(raw_src, vec2<i32>(i32(at / 4u), y), 0);\n\
-         \x20   let g = vec4<u32>(floor(c * 255.0 + 0.5));\n\
-         \x20   let w = g.x | (g.y << 8u) | (g.z << 16u) | (g.w << 24u);\n\
-         \x20   return (w >> ((at % 4u) * 8u)) & 0xffu;\n\
          }}\n\
          @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
          \x20   let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
          \x20   return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);\n\
          }}\n\
          @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
-         \x20   let c = textureLoad(raw_src, {first}, 0);\n\
-         \x20   let g = vec4<u32>(floor(c * 255.0 + 0.5));\n\
-         \x20   let w = g.x | (g.y << 8u) | (g.z << 16u) | (g.w << 24u);\n\
-         \x20   {second}\
+         \x20   {load}\
          \x20   let se5_scale = bitcast<f32>(((w >> 27u) + 103u) << 23u);\n\
          \x20   return {returned};\n\
          }}\n"
@@ -1090,20 +1179,22 @@ fn ten_bit_nearest_table() -> [u32; 256] {
     table
 }
 
-pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
+/// How one retained colour texel encodes into its
+/// guest words: the sampled type its attachment
+/// stands as, the spelling reading `texel` whole and
+/// naming `guest` - `guest.x` the first four guest
+/// bytes little-endian, `guest.y` the next four
+/// where the texel is eight bytes - and the ten-bit
+/// table where the encode reads it. The colour patch
+/// paints those bytes into its scratch and the direct
+/// conversion decodes them in place; both spell the
+/// encode here whole, once.
+fn colour_encode_spelling(
+    format: u32,
+    kind: ColourKind,
+) -> (&'static str, String, String) {
     let base = format & 0xf180_0000;
     let sel = (format >> 20) & 3;
-    let guest_bpp = match base {
-        0x8080_0000 | 0x9080_0000 => 1,
-        0x3000_0000 | 0x4000_0000 | 0x5000_0000 | 0x6000_0000 | 0xf000_0000 | 0x2080_0000
-        | 0x4080_0000 | 0xa080_0000 | 0xb080_0000 | 0xc080_0000 => 2,
-        0x1000_0000 => 3,
-        0x0100_0000 | 0x1100_0000 => 8,
-        _ => 4,
-    };
-    // The texel's guest words: `guest.x` the first four
-    // guest bytes little-endian, `guest.y` the next four
-    // where the texel is eight bytes.
     let (texel_type, encode) = match kind {
         ColourKind::Raw64 => (
             "texture_2d<u32>",
@@ -1311,79 +1402,99 @@ pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
     } else {
         String::new()
     };
+    (texel_type, encode, ten_table)
+}
+
+/// The lane helpers the colour encode spells whole,
+/// shared by every shader encoding a retained texel.
+const COLOUR_ENCODE_HELPERS: &str = "\
+fn quantise(c: u32, max: u32) -> u32 { return (c * max + 127u) / 255u; }\n\
+         fn snorm_lane(c: u32, max: u32) -> u32 { return (c * max + 127u) / 255u; }\n\
+         fn signed5(c: u32) -> u32 {\n\
+         \x20   let s = i32(floor((f32(c) / 255.0 * 2.0 - 1.0) * 15.0 + 0.5));\n\
+         \x20   return u32(clamp(s, -15, 15)) & 0x1fu;\n\
+         }\n\
+         fn half_of_byte(c: u32) -> u32 {\n\
+         \x20   return pack2x16float(vec2<f32>(f32(c) / 255.0, 0.0)) & 0xffffu;\n\
+         }\n\
+         fn lane_keep(h: u32) -> u32 {\n\
+         \x20   return select(0u, 0xffffffffu, h <= 0x7c00u);\n\
+         }\n\
+         fn unsigned_float(h: u32, mant: u32) -> u32 {\n\
+         \x20   let max_finite = (30u << mant) | ((1u << mant) - 1u);\n\
+         \x20   let rounded = (h + (1u << (9u - mant))) >> (10u - mant);\n\
+         \x20   return min(rounded, max_finite) & lane_keep(h);\n\
+         }\n\
+         fn unorm2(h: u32) -> u32 {\n\
+         \x20   let lanes = u32(h >= 0x3156u) + u32(h >= 0x3800u) + u32(h >= 0x3aabu);\n\
+         \x20   return lanes & lane_keep(h);\n\
+         }\n\
+         fn se5_mantissa(h: u32, exp: u32) -> u32 {\n\
+         \x20   if h == 0u { return 0u; }\n\
+         \x20   let e = h >> 10u;\n\
+         \x20   var sig = h & 0x3ffu;\n\
+         \x20   var shift = i32(exp);\n\
+         \x20   if e != 0u {\n\
+         \x20       sig = 1024u + sig;\n\
+         \x20       shift = i32(exp) + 1 - i32(e);\n\
+         \x20   }\n\
+         \x20   if shift < 0 { return sig << u32(-shift); }\n\
+         \x20   if shift >= 12 { return 0u; }\n\
+         \x20   if shift == 0 { return sig; }\n\
+         \x20   return (sig + (1u << u32(shift - 1))) >> u32(shift);\n\
+         }\n\
+         fn halves_to_se5(l0: u32, l1: u32, l2: u32) -> u32 {\n\
+         \x20   if l0 == 0x7c00u || l1 == 0x7c00u || l2 == 0x7c00u {\n\
+         \x20       return (31u << 27u) | (0x1ffu << 18u) | (0x1ffu << 9u) | 0x1ffu;\n\
+         \x20   }\n\
+         \x20   let c0 = select(0u, l0, l0 < 0x7c00u);\n\
+         \x20   let c1 = select(0u, l1, l1 < 0x7c00u);\n\
+         \x20   let c2 = select(0u, l2, l2 < 0x7c00u);\n\
+         \x20   let top = max(c0, max(c1, c2));\n\
+         \x20   if top == 0u { return 0u; }\n\
+         \x20   let top_exp = top >> 10u;\n\
+         \x20   var exp = top_exp + 1u;\n\
+         \x20   if top_exp == 0u {\n\
+         \x20       exp = (31u - firstLeadingBit(top)) - 8u;\n\
+         \x20   }\n\
+         \x20   if se5_mantissa(top, exp) > 0x1ffu {\n\
+         \x20       if exp == 31u {\n\
+         \x20           return (31u << 27u) | (0x1ffu << 18u) | (0x1ffu << 9u) | 0x1ffu;\n\
+         \x20       }\n\
+         \x20       exp += 1u;\n\
+         \x20   }\n\
+         \x20   return (exp << 27u) | (se5_mantissa(c2, exp) << 18u) \
+         | (se5_mantissa(c1, exp) << 9u) | se5_mantissa(c0, exp);\n\
+         }\n\
+         fn bytes_to_se5(l0: u32, l1: u32, l2: u32) -> u32 {\n\
+         \x20   let top = max(l0, max(l1, l2));\n\
+         \x20   if top == 0u { return 0u; }\n\
+         \x20   var exp = (31u - firstLeadingBit(top)) + 8u;\n\
+         \x20   if ((top << (24u - exp)) + 127u) / 255u > 0x1ffu { exp += 1u; }\n\
+         \x20   let m0 = ((l0 << (24u - exp)) + 127u) / 255u;\n\
+         \x20   let m1 = ((l1 << (24u - exp)) + 127u) / 255u;\n\
+         \x20   let m2 = ((l2 << (24u - exp)) + 127u) / 255u;\n\
+         \x20   return (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;\n\
+         }\n\
+         ";
+
+pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
+    let base = format & 0xf180_0000;
+    let guest_bpp = match base {
+        0x8080_0000 | 0x9080_0000 => 1,
+        0x3000_0000 | 0x4000_0000 | 0x5000_0000 | 0x6000_0000 | 0xf000_0000 | 0x2080_0000
+        | 0x4080_0000 | 0xa080_0000 | 0xb080_0000 | 0xc080_0000 => 2,
+        0x1000_0000 => 3,
+        0x0100_0000 | 0x1100_0000 => 8,
+        _ => 4,
+    };
+    let (texel_type, encode, ten_table) = colour_encode_spelling(format, kind);
     format!(
         "{ten_table}\
          @group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
          @group(0) @binding(1) var<storage, read> entries: array<vec4<u32>>;\n\
          @group(0) @binding(2) var colour_tex: {texel_type};\n\
-         fn quantise(c: u32, max: u32) -> u32 {{ return (c * max + 127u) / 255u; }}\n\
-         fn snorm_lane(c: u32, max: u32) -> u32 {{ return (c * max + 127u) / 255u; }}\n\
-         fn signed5(c: u32) -> u32 {{\n\
-         \x20   let s = i32(floor((f32(c) / 255.0 * 2.0 - 1.0) * 15.0 + 0.5));\n\
-         \x20   return u32(clamp(s, -15, 15)) & 0x1fu;\n\
-         }}\n\
-         fn half_of_byte(c: u32) -> u32 {{\n\
-         \x20   return pack2x16float(vec2<f32>(f32(c) / 255.0, 0.0)) & 0xffffu;\n\
-         }}\n\
-         fn lane_keep(h: u32) -> u32 {{\n\
-         \x20   return select(0u, 0xffffffffu, h <= 0x7c00u);\n\
-         }}\n\
-         fn unsigned_float(h: u32, mant: u32) -> u32 {{\n\
-         \x20   let max_finite = (30u << mant) | ((1u << mant) - 1u);\n\
-         \x20   let rounded = (h + (1u << (9u - mant))) >> (10u - mant);\n\
-         \x20   return min(rounded, max_finite) & lane_keep(h);\n\
-         }}\n\
-         fn unorm2(h: u32) -> u32 {{\n\
-         \x20   let lanes = u32(h >= 0x3156u) + u32(h >= 0x3800u) + u32(h >= 0x3aabu);\n\
-         \x20   return lanes & lane_keep(h);\n\
-         }}\n\
-         fn se5_mantissa(h: u32, exp: u32) -> u32 {{\n\
-         \x20   if h == 0u {{ return 0u; }}\n\
-         \x20   let e = h >> 10u;\n\
-         \x20   var sig = h & 0x3ffu;\n\
-         \x20   var shift = i32(exp);\n\
-         \x20   if e != 0u {{\n\
-         \x20       sig = 1024u + sig;\n\
-         \x20       shift = i32(exp) + 1 - i32(e);\n\
-         \x20   }}\n\
-         \x20   if shift < 0 {{ return sig << u32(-shift); }}\n\
-         \x20   if shift >= 12 {{ return 0u; }}\n\
-         \x20   if shift == 0 {{ return sig; }}\n\
-         \x20   return (sig + (1u << u32(shift - 1))) >> u32(shift);\n\
-         }}\n\
-         fn halves_to_se5(l0: u32, l1: u32, l2: u32) -> u32 {{\n\
-         \x20   if l0 == 0x7c00u || l1 == 0x7c00u || l2 == 0x7c00u {{\n\
-         \x20       return (31u << 27u) | (0x1ffu << 18u) | (0x1ffu << 9u) | 0x1ffu;\n\
-         \x20   }}\n\
-         \x20   let c0 = select(0u, l0, l0 < 0x7c00u);\n\
-         \x20   let c1 = select(0u, l1, l1 < 0x7c00u);\n\
-         \x20   let c2 = select(0u, l2, l2 < 0x7c00u);\n\
-         \x20   let top = max(c0, max(c1, c2));\n\
-         \x20   if top == 0u {{ return 0u; }}\n\
-         \x20   let top_exp = top >> 10u;\n\
-         \x20   var exp = top_exp + 1u;\n\
-         \x20   if top_exp == 0u {{\n\
-         \x20       exp = (31u - firstLeadingBit(top)) - 8u;\n\
-         \x20   }}\n\
-         \x20   if se5_mantissa(top, exp) > 0x1ffu {{\n\
-         \x20       if exp == 31u {{\n\
-         \x20           return (31u << 27u) | (0x1ffu << 18u) | (0x1ffu << 9u) | 0x1ffu;\n\
-         \x20       }}\n\
-         \x20       exp += 1u;\n\
-         \x20   }}\n\
-         \x20   return (exp << 27u) | (se5_mantissa(c2, exp) << 18u) \
-         | (se5_mantissa(c1, exp) << 9u) | se5_mantissa(c0, exp);\n\
-         }}\n\
-         fn bytes_to_se5(l0: u32, l1: u32, l2: u32) -> u32 {{\n\
-         \x20   let top = max(l0, max(l1, l2));\n\
-         \x20   if top == 0u {{ return 0u; }}\n\
-         \x20   var exp = (31u - firstLeadingBit(top)) + 8u;\n\
-         \x20   if ((top << (24u - exp)) + 127u) / 255u > 0x1ffu {{ exp += 1u; }}\n\
-         \x20   let m0 = ((l0 << (24u - exp)) + 127u) / 255u;\n\
-         \x20   let m1 = ((l1 << (24u - exp)) + 127u) / 255u;\n\
-         \x20   let m2 = ((l2 << (24u - exp)) + 127u) / 255u;\n\
-         \x20   return (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;\n\
-         }}\n\
+         {COLOUR_ENCODE_HELPERS}\
          @compute @workgroup_size(64) fn cs(\n\
          \x20   @builtin(global_invocation_id) id: vec3<u32>) {{\n\
          \x20   if (id.x >= arrayLength(&entries)) {{ return; }}\n\

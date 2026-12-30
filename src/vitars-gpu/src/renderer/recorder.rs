@@ -2721,7 +2721,8 @@ mod present_quad;
 mod present_swapchain;
 
 pub use guest_pass::{
-    GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
+    GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDirectConvert, GuestDrawPlan,
+    GuestPlaneInjection,
     GuestResidentIdentity, GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop,
     GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS,
     ServingProof,

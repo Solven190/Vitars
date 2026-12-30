@@ -221,7 +221,7 @@ use super::msaa::{
 };
 use super::pipeline::topology;
 use super::recorder::{
-    GuestDepthPlan, GuestDepthSample, GuestDrawPlan, GuestPlaneInjection,
+    GuestDepthPlan, GuestDepthSample, GuestDirectConvert, GuestDrawPlan, GuestPlaneInjection,
     GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop,
     GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS,
     PlanRefusal, Recorder, RecorderError, ServingProof, byte_segments_cover, crops_cover,
@@ -230,8 +230,8 @@ pub(super) use super::retained::PlanListPricing;
 use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, MixedScratch, PlaneWriter,
     RowIntervals, SampleDescriptor, Seam, SeedNeed, SelfDecision, SelfWindowSource,
-    SurfaceGeometry, TargetFacts, classify_self_window, descriptor_bytes, direct_exact,
-    descriptor_tight_intersects_range, guest_bytes_per_pixel, intervals_intersect,
+    SurfaceGeometry, TargetFacts, classify_self_window, descriptor_bytes, direct_convert_window,
+    direct_exact, descriptor_tight_intersects_range, guest_bytes_per_pixel, intervals_intersect,
     mixed_overlay_plan_scratch, overlay_covers_scratch, overlay_shape, plane_intersects,
     rect_covers_window, resolve_depth, seed_need, self_window_may_convert, self_window_rect,
     self_window_wins, surface_tight_intersects_descriptor, tight_intervals,
@@ -4887,6 +4887,7 @@ impl GuestRecorder {
                 serving_stage: 0,
                 proof: None,
                 serving_builds: false,
+                direct_convert: None,
             });
         }
         // Miss path only: the upload reads these bytes
@@ -4973,6 +4974,7 @@ impl GuestRecorder {
             serving_stage: 0,
             proof: None,
             serving_builds: false,
+            direct_convert: None,
         })
     }
 
@@ -5531,6 +5533,7 @@ impl GuestRecorder {
                     serving_stage: 0,
                     proof: None,
                     serving_builds: false,
+                    direct_convert: None,
                 }));
             }
             recycled_plane = true;
@@ -6286,7 +6289,8 @@ impl GuestRecorder {
             row_cover_pricing.bytes,
             row_cover_pricing.reused,
         );
-        let (source, crops, overlay_bytes, zero_base) = match (exact, crops, byte_groups) {
+        let (source, mut crops, mut overlay_bytes, zero_base) =
+            match (exact, crops, byte_groups) {
             (Some(key), Some(crops), _)
                 if key != own && crops.len() <= 1 && injections.is_empty() =>
             {
@@ -6361,8 +6365,47 @@ impl GuestRecorder {
                 return Err(unsupported("texture meets a retained surface inexactly"));
             }
         };
-        let retained =
-            source.is_some() || !crops.is_empty() || !overlay_bytes.is_empty() || zero_base;
+        // One surface tight-covering the descriptor
+        // whole at its own texel width and pitch
+        // converts direct from that surface: the cover
+        // proof above stands, and no injection, zero
+        // base or composite stands beside it, so the
+        // crop, byte-overlay and raw roundtrip the
+        // reconstruction spelled all drop whole.
+        let direct_convert = if source.is_none()
+            && !zero_base
+            && injections.is_empty()
+            && meeting.len() == 1
+            && (crops_covered || groups_covered)
+        {
+            direct_convert_window(
+                meeting[0],
+                tex.data_addr,
+                tex.width,
+                tex.height,
+                tex.row_bytes,
+                spelling,
+            )
+            .map(|(offset_x, offset_y)| GuestDirectConvert {
+                key: meeting[0],
+                base_format: tex.base_format,
+                offset_x,
+                offset_y,
+            })
+        } else {
+            None
+        };
+        if direct_convert.is_some() {
+            self.recorder
+                .return_plan_crop_shell(std::mem::take(&mut crops));
+            self.recorder
+                .return_plan_group_shell(std::mem::take(&mut overlay_bytes));
+        }
+        let retained = source.is_some()
+            || direct_convert.is_some()
+            || !crops.is_empty()
+            || !overlay_bytes.is_empty()
+            || zero_base;
         // A zero base never paints over a retained depth
         // plane's bytes: where a plane wrote last and no
         // mixed plan injected it, the grace refuses there
@@ -6550,6 +6593,7 @@ impl GuestRecorder {
             serving_stage: 0,
             proof: None,
             serving_builds: false,
+            direct_convert,
         };
         if zero_len == 0 && !guest_chain {
             return Ok(judged(plan));
@@ -6772,6 +6816,7 @@ impl GuestRecorder {
             serving_stage: 0,
             proof: None,
             serving_builds: false,
+            direct_convert: None,
         };
         let Some(proof) = clear_proof else {
             return Ok(plan);
@@ -6848,6 +6893,7 @@ impl GuestRecorder {
             serving_stage: 0,
             proof: None,
             serving_builds: false,
+            direct_convert: None,
         }
     }
 

@@ -30,7 +30,8 @@ use super::super::msaa::{
 };
 use super::super::state::ColourKind;
 use super::super::texture::{
-    DepthSpelling, colour_patch_wgsl, depth_convert_wgsl, plane_patch_wgsl, retained_convert_wgsl,
+    DepthSpelling, colour_patch_wgsl, depth_convert_wgsl, direct_convert_wgsl, plane_patch_wgsl,
+    retained_convert_wgsl,
 };
 use super::{Recorder, RecorderError, colour_format};
 
@@ -61,6 +62,17 @@ pub(super) enum AuxKind {
         /// sample, a float seed) rather than the byte
         /// reduction a byte attachment or sample takes.
         float_output: bool,
+    },
+    /// A conversion reading one retained surface
+    /// direct: the descriptor spelling, the surface's
+    /// guest format and kind its texels encode from,
+    /// and the window offset pushed at record.
+    DirectConvert {
+        base_format: u32,
+        selector: u32,
+        float_output: bool,
+        surface_format: u32,
+        kind: ColourKind,
     },
     /// A retained plane converted exact: its spelling,
     /// the source sample count and stored-grid
@@ -114,7 +126,7 @@ impl AuxCount {
             AuxKind::Seed { .. } => AuxCount::Seed,
             AuxKind::Expand { .. } => AuxCount::Expand,
             AuxKind::Resolve { .. } => AuxCount::Resolve,
-            AuxKind::Convert { .. } => AuxCount::Convert,
+            AuxKind::Convert { .. } | AuxKind::DirectConvert { .. } => AuxCount::Convert,
             AuxKind::DepthConvert { .. } => AuxCount::DepthConvert,
         }
     }
@@ -213,6 +225,9 @@ pub(super) struct AuxDraw {
     pub(super) set: vk::DescriptorSet,
     pub(super) width: u32,
     pub(super) height: u32,
+    /// The window offset a direct conversion pushes
+    /// whole; `None` beside every other auxiliary draw.
+    pub(super) push: Option<[u32; 2]>,
 }
 
 /// Which guest bytes one patch paints into the
@@ -281,8 +296,14 @@ impl Recorder {
             | AuxKind::Resolve { colour } => colour_format(colour),
             AuxKind::Convert {
                 float_output: true, ..
+            }
+            | AuxKind::DirectConvert {
+                float_output: true, ..
             } => vk::Format::R16G16B16A16_SFLOAT,
             AuxKind::Convert {
+                base_format: 0x1e, ..
+            }
+            | AuxKind::DirectConvert {
                 base_format: 0x1e, ..
             } => vk::Format::R32G32_SFLOAT,
             _ => super::FORMAT,
@@ -345,6 +366,13 @@ impl Recorder {
                 selector,
                 float_output,
             } => retained_convert_wgsl(base_format, selector, float_output),
+            AuxKind::DirectConvert {
+                base_format,
+                selector,
+                float_output,
+                surface_format,
+                kind,
+            } => direct_convert_wgsl(base_format, selector, float_output, surface_format, kind),
             AuxKind::DepthConvert {
                 spelling,
                 samples: source_samples,
@@ -357,6 +385,7 @@ impl Recorder {
             AuxKind::Expand { .. }
             | AuxKind::Resolve { .. }
             | AuxKind::Convert { .. }
+            | AuxKind::DirectConvert { .. }
             | AuxKind::DepthConvert { .. } => expand_spelling(),
         };
         let bindings: &[u32] = match kind {
@@ -367,8 +396,9 @@ impl Recorder {
             }
             _ => &[0],
         };
+        let push = matches!(kind, AuxKind::DirectConvert { .. });
         let (set_layout, layout, pipeline) =
-            self.build_aux_pipeline(&wgsl, spelling, pass, bindings, depth)?;
+            self.build_aux_pipeline(&wgsl, spelling, pass, bindings, depth, push)?;
         self.guest_surfaces.aux_pipelines.push(AuxPipeline {
             kind,
             samples,
@@ -396,6 +426,7 @@ impl Recorder {
         pass: vk::RenderPass,
         bindings: &[u32],
         depth: bool,
+        push: bool,
     ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), RecorderError> {
         let layout_bindings: Vec<vk::DescriptorSetLayoutBinding> = bindings
             .iter()
@@ -413,9 +444,15 @@ impl Recorder {
                 None,
             )
         }?;
+        let push_ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(8)];
         let layout = match unsafe {
             self.device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]),
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[set_layout])
+                    .push_constant_ranges(if push { &push_ranges } else { &[] }),
                 None,
             )
         } {
@@ -548,6 +585,7 @@ impl Recorder {
             AuxKind::Expand { .. }
             | AuxKind::Resolve { .. }
             | AuxKind::Convert { .. }
+            | AuxKind::DirectConvert { .. }
             | AuxKind::DepthConvert { .. } => 1,
         };
         let pass = self.aux_pass(kind, pass_samples, final_layout)?;
@@ -596,6 +634,7 @@ impl Recorder {
             set,
             width,
             height,
+            push: None,
         })
     }
 
@@ -653,6 +692,7 @@ impl Recorder {
             set,
             width,
             height,
+            push: None,
         })
     }
 
@@ -721,6 +761,7 @@ impl Recorder {
             set,
             width,
             height,
+            push: None,
         })
     }
 
@@ -821,6 +862,18 @@ impl Recorder {
                 &[draw.set],
                 &[],
             );
+            if let Some(push) = draw.push {
+                let mut bytes = [0u8; 8];
+                bytes[..4].copy_from_slice(&push[0].to_le_bytes());
+                bytes[4..].copy_from_slice(&push[1].to_le_bytes());
+                self.device.cmd_push_constants(
+                    command,
+                    draw.layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &bytes,
+                );
+            }
             self.device.cmd_draw(command, 3, 1, 0, 0);
             self.device.cmd_end_render_pass(command);
         }

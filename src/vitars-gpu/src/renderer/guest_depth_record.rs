@@ -234,6 +234,7 @@ impl Recorder {
             pass,
             if depth { &[0] } else { &[1] },
             false,
+            false,
         )?;
         self.guest_surfaces
             .depth_aux_pipelines
@@ -397,6 +398,7 @@ impl Recorder {
                     set,
                     width: writeback.width,
                     height: writeback.height,
+                    push: None,
                 },
             ));
         }

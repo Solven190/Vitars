@@ -2518,6 +2518,57 @@ pub fn direct_exact(
             .is_some_and(|bpp| u64::from(row_bytes) == u64::from(key.pitch_px()) * bpp as u64)
 }
 
+/// The window one descriptor names inside `key` where
+/// a conversion reads the surface direct, as its
+/// texel offset: the descriptor texel stands at the
+/// surface texel's own width, its pitch is the
+/// surface's guest pitch whole, its address stands
+/// texel-aligned inside the surface's tight rows,
+/// and the attachment encodes into the surface's
+/// guest bytes whole. The caller spells the rest:
+/// one meeting surface whose tight rows cover the
+/// descriptor whole, no injections, zero base or
+/// composite beside it, and no exact source binding
+/// in its place. A routed spelling over a plain
+/// surface keeps its crop copy, which already moves
+/// the texels whole with no roundtrip to remove.
+pub fn direct_convert_window(
+    key: ColourKey,
+    addr: u32,
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    spelling: Option<RetainedSpelling>,
+) -> Option<(u32, u32)> {
+    let desc_bpp = match spelling {
+        Some(RetainedSpelling::Routed(_)) if key.format != 0 => 4,
+        Some(RetainedSpelling::Convert { base_format, .. }) => descriptor_bytes(base_format)?,
+        _ => return None,
+    };
+    let guest_bpp = guest_bytes_per_pixel(key.format)?;
+    if desc_bpp != guest_bpp
+        || width == 0
+        || height == 0
+        || !encode_supported(key.kind(), key.format)
+        || u64::from(row_bytes) != u64::from(key.pitch_px()) * guest_bpp as u64
+    {
+        return None;
+    }
+    let pitch_bytes = u64::from(key.pitch_px()) * guest_bpp as u64;
+    let offset = u64::from(addr.checked_sub(key.addr)?);
+    if !offset.is_multiple_of(guest_bpp as u64) {
+        return None;
+    }
+    let offset_y = offset / pitch_bytes;
+    let offset_x = (offset % pitch_bytes) / guest_bpp as u64;
+    if offset_x + u64::from(width) > u64::from(key.width)
+        || offset_y + u64::from(height) > u64::from(key.height)
+    {
+        return None;
+    }
+    Some((offset_x as u32, offset_y as u32))
+}
+
 /// Whether the descriptor names the surface so exactly
 /// that the retained GPU image binds as the texture
 /// whole: same base, extent and pitch, one face and no

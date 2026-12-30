@@ -32,7 +32,7 @@ use super::super::msaa::{DepthWriteback, colour_attachments, grid_scale, sample_
 use super::super::pipeline::Topology;
 use super::super::retained::{
     ColourKey, DepthKey, MIXED_PLANE_MAX_BYTES, MIXED_PLANE_MAX_SEGMENTS, PlanListPricing,
-    PlaneWriter, descriptor_bytes, direct_source_pairing,
+    PlaneWriter, descriptor_bytes, direct_source_pairing, guest_bytes_per_pixel,
 };
 use super::super::state::{
     ColourKind, DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
@@ -114,6 +114,23 @@ pub struct GuestDepthSample {
     pub expand: bool,
     pub format_word: u32,
     pub direct: bool,
+}
+
+/// One retained colour surface a conversion reads
+/// direct: the surface by its key, the descriptor
+/// base format its guest texels decode under, and
+/// the window's texel offset inside the surface.
+/// The conversion shader loads the retained texel,
+/// encodes it to its guest bytes and decodes the
+/// descriptor spelling whole, so no raw image, crop
+/// copy, patch or buffer roundtrip stands between
+/// the surface and the owned image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestDirectConvert {
+    pub key: ColourKey,
+    pub base_format: u32,
+    pub offset_x: u32,
+    pub offset_y: u32,
 }
 
 /// One retained plane's bytes injected over a mixed
@@ -409,6 +426,12 @@ pub struct GuestTexturePlan {
     /// base builds from a GPU clear with no staged
     /// texels, so emptiness alone cannot spell it.
     pub serving_builds: bool,
+    /// The single retained surface this conversion
+    /// reads direct, where it stands; no source,
+    /// crops, overlay bytes, injections or zero base
+    /// stand beside it, and the guest levels below
+    /// level 0 stage or generate as a conversion's do.
+    pub direct_convert: Option<GuestDirectConvert>,
 }
 
 impl GuestTexturePlan {
@@ -447,6 +470,7 @@ impl GuestTexturePlan {
     pub fn retained_keys(&self) -> impl Iterator<Item = ColourKey> + '_ {
         self.source
             .into_iter()
+            .chain(self.direct_convert.iter().map(|direct| direct.key))
             .chain(self.crops.iter().map(|crop| crop.key))
             .chain(self.overlay_bytes.iter().map(|group| group.key))
     }
@@ -488,6 +512,7 @@ impl GuestTexturePlan {
             && self.cube == plan.cube
             && self.dummy == plan.dummy
             && self.resident == plan.resident
+            && self.direct_convert == plan.direct_convert
             && if plan.serving_deduped() {
                 self.serving_stage == plan.serving_stage
             } else {
@@ -1368,6 +1393,7 @@ pub(crate) fn judge_guest_plan(
             .checked_mul(u64::from(texture.height))
             .and_then(|count| count.checked_mul(4));
             let retained = texture.source.is_some()
+                || texture.direct_convert.is_some()
                 || !texture.crops.is_empty()
                 || !texture.overlay_bytes.is_empty()
                 || texture.depth.is_some()
@@ -1611,6 +1637,7 @@ pub(crate) fn judge_guest_plan(
                     ) => {
                         retained_spelling(base_format, selector << 12) != Some(spelling)
                             || (texture.source.is_none()
+                                && texture.direct_convert.is_none()
                                 && texture.crops.is_empty()
                                 && texture.overlay_bytes.is_empty()
                                 && texture.texels.is_empty()
@@ -1623,6 +1650,41 @@ pub(crate) fn judge_guest_plan(
                         || key.width != texture.width
                         || key.height != texture.height
                         || key.stride_px < texture.width
+                })
+                // A direct conversion stands alone: one
+                // surface, its window whole inside the
+                // tight extent at the descriptor's own
+                // texel width, the spelling naming its
+                // base whole, and nothing beside it.
+                || texture.direct_convert.is_some_and(|direct| {
+                    texture.source.is_some()
+                        || !texture.crops.is_empty()
+                        || !texture.overlay_bytes.is_empty()
+                        || !texture.injections.is_empty()
+                        || texture.depth.is_some()
+                        || texture.zero_base
+                        || texture.self_live
+                        || texture.resident.is_some()
+                        || texture.cube
+                        || texture.layers != 1
+                        || direct.offset_x.checked_add(texture.width).is_none_or(|end| {
+                            end > direct.key.width
+                        })
+                        || direct.offset_y.checked_add(texture.height).is_none_or(|end| {
+                            end > direct.key.height
+                        })
+                        || descriptor_bytes(direct.base_format)
+                            != guest_bytes_per_pixel(direct.key.format)
+                        || match texture.retained {
+                            Some(RetainedSpelling::Convert { base_format, .. }) => {
+                                base_format != direct.base_format
+                            }
+                            Some(RetainedSpelling::Routed(_)) => {
+                                !matches!(direct.base_format, 0x0c | 0x14 | 0x16)
+                                    || direct.key.format == 0
+                            }
+                            None => true,
+                        }
                 })
                 // Every crop stands whole inside its
                 // source's tight extent and the texture,

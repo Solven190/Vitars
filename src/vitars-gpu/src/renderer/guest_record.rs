@@ -740,9 +740,15 @@ pub(crate) struct GuestTextureObjects {
 /// the raw reconstructed image and the draw decoding
 /// it. Both die after the fence with the texture.
 struct GuestTextureConvert {
-    raw_image: vk::Image,
-    raw_memory: vk::DeviceMemory,
-    raw_view: vk::ImageView,
+    /// The reconstructed raw rows the decode reads,
+    /// where the reconstruction spells them; a direct
+    /// conversion reads its retained surface whole and
+    /// stands no raw image at all.
+    raw: Option<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    /// The retained surface a direct conversion reads,
+    /// named for its layout alone; never destroyed
+    /// with the conversion.
+    source: Option<vk::Image>,
     /// The owned image's level-0 view the decode
     /// renders into: the plain spelling under a gamma
     /// image, whose sRGB view the sampler reads, and
@@ -750,6 +756,12 @@ struct GuestTextureConvert {
     /// a chain below it.
     dest_view: vk::ImageView,
     draw: AuxDraw,
+}
+
+impl GuestTextureConvert {
+    fn raw_image(&self) -> Option<vk::Image> {
+        self.raw.map(|(image, _, _)| image)
+    }
 }
 
 /// One retained-plane conversion's per-scene objects:
@@ -2078,6 +2090,7 @@ impl Recorder {
             serving_stage: plan.serving_stage,
             proof: plan.proof.clone(),
             serving_builds: plan.serving_builds,
+            direct_convert: plan.direct_convert,
         }
     }
 
@@ -4227,11 +4240,17 @@ impl Recorder {
         // staging buffer.
         let built = (|| -> Result<GuestTextureObjects, RecorderError> {
             let sampler = self.guest_sampler(plan.sampler)?;
-            let convert_spelling = match plan.retained {
-                Some(RetainedSpelling::Convert {
-                    base_format,
-                    selector,
-                }) => Some((base_format, selector)),
+            let convert_spelling = match (plan.retained, plan.direct_convert) {
+                (
+                    Some(RetainedSpelling::Convert {
+                        base_format,
+                        selector,
+                    }),
+                    _,
+                ) => Some((base_format, selector)),
+                (Some(RetainedSpelling::Routed(selector)), Some(direct)) => {
+                    Some((direct.base_format, selector))
+                }
                 _ => None,
             };
             let owned_usage = vk::ImageUsageFlags::SAMPLED
@@ -4271,23 +4290,6 @@ impl Recorder {
                 None => None,
                 Some((base_format, selector)) => {
                     let built = (|| -> Result<GuestTextureConvert, RecorderError> {
-                        let raw_usage = vk::ImageUsageFlags::SAMPLED
-                            | vk::ImageUsageFlags::TRANSFER_DST
-                            | if plan.injections.is_empty() && plan.overlay_bytes.is_empty() {
-                                vk::ImageUsageFlags::empty()
-                            } else {
-                                vk::ImageUsageFlags::TRANSFER_SRC
-                            };
-                        let (raw_image, raw_memory, raw_view) = self.guest_texture_image(
-                            plan.raw_width(),
-                            plan.height,
-                            1,
-                            1,
-                            false,
-                            super::FORMAT,
-                            raw_usage,
-                            None,
-                        )?;
                         // The decode renders level 0 through
                         // its own view: the plain spelling
                         // under a gamma image, one level
@@ -4297,7 +4299,7 @@ impl Recorder {
                         } else {
                             vk_upload_format(plan.format)
                         };
-                        let dest_view = match unsafe {
+                        let dest_view = unsafe {
                             self.device.create_image_view(
                                 &vk::ImageViewCreateInfo::default()
                                     .image(image)
@@ -4306,23 +4308,89 @@ impl Recorder {
                                     .subresource_range(colour_range()),
                                 None,
                             )
-                        } {
-                            Ok(dest_view) => dest_view,
-                            Err(why) => {
-                                self.destroy_texture_image(raw_image, raw_memory, raw_view);
-                                return Err(why.into());
-                            }
-                        };
-                        let draw = match self.prepare_aux(
+                        }?;
+                        // A direct conversion reads its
+                        // retained surface through the plain
+                        // view whole - mandatory, so a gamma
+                        // surface encodes its stored texels,
+                        // never sRGB-decoded lanes - and
+                        // stands no raw image; the
+                        // reconstruction spells its raw rows
+                        // beside it otherwise.
+                        let (raw, source, kind, source_view, push) =
+                            if let Some(direct) = plan.direct_convert {
+                                let Some((source, source_view, _)) =
+                                    self.guest_plain_source(direct.key)
+                                else {
+                                    unsafe {
+                                        self.device.destroy_image_view(dest_view, None)
+                                    };
+                                    return Err(RecorderError::Refused(
+                                        PlanRefusal::GuestShape(format!(
+                                            "record.direct_convert_source_gone;key={:?}",
+                                            direct.key
+                                        )),
+                                    ));
+                                };
+                                (
+                                    None,
+                                    Some(source),
+                                    AuxKind::DirectConvert {
+                                        base_format,
+                                        selector,
+                                        float_output: convert_is_wide(base_format),
+                                        surface_format: direct.key.format,
+                                        kind: direct.key.kind(),
+                                    },
+                                    source_view,
+                                    Some([direct.offset_x, direct.offset_y]),
+                                )
+                            } else {
+                                let raw_usage = vk::ImageUsageFlags::SAMPLED
+                                    | vk::ImageUsageFlags::TRANSFER_DST
+                                    | if plan.injections.is_empty()
+                                        && plan.overlay_bytes.is_empty()
+                                    {
+                                        vk::ImageUsageFlags::empty()
+                                    } else {
+                                        vk::ImageUsageFlags::TRANSFER_SRC
+                                    };
+                                let raw = match self.guest_texture_image(
+                                    plan.raw_width(),
+                                    plan.height,
+                                    1,
+                                    1,
+                                    false,
+                                    super::FORMAT,
+                                    raw_usage,
+                                    None,
+                                ) {
+                                    Ok(raw) => raw,
+                                    Err(why) => {
+                                        unsafe {
+                                            self.device.destroy_image_view(dest_view, None)
+                                        };
+                                        return Err(why);
+                                    }
+                                };
+                                (
+                                    Some(raw),
+                                    None,
+                                    AuxKind::Convert {
+                                        base_format,
+                                        selector,
+                                        float_output: convert_is_wide(base_format),
+                                    },
+                                    raw.2,
+                                    None,
+                                )
+                            };
+                        let mut draw = match self.prepare_aux(
                             pool,
-                            AuxKind::Convert {
-                                base_format,
-                                selector,
-                                float_output: convert_is_wide(base_format),
-                            },
+                            kind,
                             1,
                             false,
-                            raw_view,
+                            source_view,
                             dest_view,
                             plan.width,
                             plan.height,
@@ -4331,14 +4399,18 @@ impl Recorder {
                             Ok(draw) => draw,
                             Err(why) => {
                                 unsafe { self.device.destroy_image_view(dest_view, None) };
-                                self.destroy_texture_image(raw_image, raw_memory, raw_view);
+                                if let Some((raw_image, raw_memory, raw_view)) = raw {
+                                    self.destroy_texture_image(
+                                        raw_image, raw_memory, raw_view,
+                                    );
+                                }
                                 return Err(why);
                             }
                         };
+                        draw.push = push;
                         Ok(GuestTextureConvert {
-                            raw_image,
-                            raw_memory,
-                            raw_view,
+                            raw,
+                            source,
                             dest_view,
                             draw,
                         })
@@ -4356,16 +4428,7 @@ impl Recorder {
                 Ok(patch) => patch,
                 Err(why) => {
                     if let Some(convert) = convert {
-                        unsafe {
-                            self.device
-                                .destroy_framebuffer(convert.draw.framebuffer, None);
-                            self.device.destroy_image_view(convert.dest_view, None);
-                        }
-                        self.destroy_texture_image(
-                            convert.raw_image,
-                            convert.raw_memory,
-                            convert.raw_view,
-                        );
+                        self.destroy_guest_convert(convert);
                     }
                     self.destroy_texture_image(image, image_memory, view);
                     return Err(why);
@@ -4384,16 +4447,7 @@ impl Recorder {
                         self.destroy_guest_patch(patch);
                     }
                     if let Some(convert) = convert {
-                        unsafe {
-                            self.device
-                                .destroy_framebuffer(convert.draw.framebuffer, None);
-                            self.device.destroy_image_view(convert.dest_view, None);
-                        }
-                        self.destroy_texture_image(
-                            convert.raw_image,
-                            convert.raw_memory,
-                            convert.raw_view,
-                        );
+                        self.destroy_guest_convert(convert);
                     }
                     self.destroy_texture_image(image, image_memory, view);
                     return Err(why);
@@ -4872,9 +4926,8 @@ impl Recorder {
                         }
                     };
                     Ok(GuestTextureConvert {
-                        raw_image,
-                        raw_memory,
-                        raw_view,
+                        raw: Some((raw_image, raw_memory, raw_view)),
+                        source: None,
                         dest_view,
                         draw,
                     })
@@ -4916,12 +4969,7 @@ impl Recorder {
             GUEST_GROUP_SHELL_CAPACITY,
         );
         if let Some(decode) = patch.decode {
-            unsafe {
-                self.device
-                    .destroy_framebuffer(decode.draw.framebuffer, None);
-                self.device.destroy_image_view(decode.dest_view, None);
-            }
-            self.destroy_texture_image(decode.raw_image, decode.raw_memory, decode.raw_view);
+            self.destroy_guest_convert(decode);
         }
         self.release_host_buffer(patch.scratch);
     }
@@ -5057,7 +5105,7 @@ impl Recorder {
                         &[],
                         &[],
                         &[barrier(
-                            decode.raw_image,
+                            decode.raw_image().expect("seed decode raw rows stand"),
                             vk::ImageLayout::UNDEFINED,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         )
@@ -5066,7 +5114,7 @@ impl Recorder {
                     self.device.cmd_copy_buffer_to_image(
                         self.prerender,
                         patch.scratch.buffer,
-                        decode.raw_image,
+                        decode.raw_image().expect("seed decode raw rows stand"),
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         &[vk::BufferImageCopy::default()
                             .image_subresource(layers)
@@ -5085,7 +5133,7 @@ impl Recorder {
                         &[],
                         &[],
                         &[barrier(
-                            decode.raw_image,
+                            decode.raw_image().expect("seed decode raw rows stand"),
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         )
@@ -5854,16 +5902,28 @@ impl Recorder {
         self.record_aux(command, &convert.draw);
     }
 
+    /// Destroy one conversion whole: its framebuffer
+    /// and destination view, and its raw rows where
+    /// they stand; a direct conversion's retained
+    /// source stands untouched.
+    fn destroy_guest_convert(&mut self, convert: GuestTextureConvert) {
+        unsafe {
+            self.device
+                .destroy_framebuffer(convert.draw.framebuffer, None);
+            self.device.destroy_image_view(convert.dest_view, None);
+        }
+        if let Some((raw_image, raw_memory, raw_view)) = convert.raw {
+            self.destroy_texture_image(raw_image, raw_memory, raw_view);
+        }
+    }
+
     fn destroy_guest_texture(&mut self, mut texture: GuestTextureObjects) {
         unsafe {
             if let Some(view) = texture.owned_view {
                 self.device.destroy_image_view(view, None);
             }
             if let Some(convert) = texture.convert {
-                self.device
-                    .destroy_framebuffer(convert.draw.framebuffer, None);
-                self.device.destroy_image_view(convert.dest_view, None);
-                self.destroy_texture_image(convert.raw_image, convert.raw_memory, convert.raw_view);
+                self.destroy_guest_convert(convert);
             }
             if let Some(mut convert) = texture.depth_convert.take() {
                 self.device
@@ -7599,7 +7659,8 @@ impl Recorder {
                 let copy_image = texture
                     .convert
                     .as_ref()
-                    .map_or(image, |convert| convert.raw_image);
+                    .and_then(|convert| convert.raw_image())
+                            .unwrap_or(image);
                 let raw_width = texture_plan.raw_width();
                 unsafe {
                     self.guest_barriers.set(self.guest_barriers.get() + 1);
@@ -7742,7 +7803,8 @@ impl Recorder {
             let copy_image = texture
                 .convert
                 .as_ref()
-                .map_or(image, |convert| convert.raw_image);
+                .and_then(|convert| convert.raw_image())
+                            .unwrap_or(image);
             unsafe {
                 self.guest_barriers.set(self.guest_barriers.get() + 1);
                 self.device.cmd_pipeline_barrier(
@@ -8502,6 +8564,69 @@ impl Recorder {
                             self.scene.note_prerender_op()?;
                             continue;
                         }
+                        // A direct conversion reads its
+                        // retained surface whole in the
+                        // shader-read layout, decoding into
+                        // the owned image in one pass; the
+                        // guest levels below it copy, or
+                        // generation blits down, after the
+                        // decode as the reconstruction's
+                        // chain does.
+                        if let Some(direct) = texture_plan.direct_convert {
+                            let convert = texture
+                                .convert
+                                .as_ref()
+                                .expect("direct conversion stands");
+                            if let Some(source) = convert.source
+                                && !shader_read.contains(&source)
+                            {
+                                let from = self
+                                    .guest_plain_source(direct.key)
+                                    .map(|(_, _, layout)| layout)
+                                    .unwrap_or(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                                self.guest_barriers.set(self.guest_barriers.get() + 1);
+                                self.device.cmd_pipeline_barrier(
+                                    self.prerender,
+                                    layout_sync(from).0,
+                                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                    vk::DependencyFlags::empty(),
+                                    &[],
+                                    &[],
+                                    &[colour_barrier(
+                                        source,
+                                        from,
+                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    )
+                                    .src_access_mask(layout_sync(from).1)
+                                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                                );
+                                shader_read.push(source);
+                            }
+                            self.record_guest_convert(self.prerender, convert);
+                            self.scene.note_prerender_op()?;
+                            if !texture_plan.upload_copies.is_empty()
+                                && let Some(staging) = staging
+                            {
+                                self.record_guest_levels(
+                                    image,
+                                    staging.buffer,
+                                    &texture_plan.upload_copies,
+                                );
+                                self.scene.note_prerender_op()?;
+                            }
+                            if texture_plan.generate_mips {
+                                self.record_mip_generation(
+                                    image,
+                                    texture_plan.width,
+                                    texture_plan.height,
+                                    texture_plan.levels,
+                                    texture_plan.layers,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                );
+                                self.scene.note_prerender_op()?;
+                            }
+                            continue;
+                        }
                         // The reconstruction lands in the
                         // raw image where a packed spelling
                         // converts it, and in the owned
@@ -8509,7 +8634,8 @@ impl Recorder {
                         let copy_image = texture
                             .convert
                             .as_ref()
-                            .map_or(image, |convert| convert.raw_image);
+                            .and_then(|convert| convert.raw_image())
+                            .unwrap_or(image);
                         if !texture.crops.is_empty() || texture.overlay_patch.is_some() {
                             // The window copies its overlay
                             // rectangles out of their retained

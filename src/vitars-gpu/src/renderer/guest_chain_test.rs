@@ -2260,6 +2260,102 @@ fn an_exact_retained_surface_binds_direct_at_its_stride() {
     assert_eq!(count(&summary, "aux_patch="), 0, "{summary}");
 }
 
+/// A conversion one retained surface tight-covers at
+/// the descriptor's own texel width and pitch decodes
+/// straight from that surface - encode then decode in
+/// one shader load - with no raw image, crop copy,
+/// patch or buffer roundtrip rebuilding the serving,
+/// pixel-exact against the proven chain. The writer
+/// rewrites the surface before every reader, so no
+/// pooled serving answers in the direct convert's
+/// place.
+#[test]
+fn a_tight_single_source_conversion_reads_the_surface_direct() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    // (surface format, surface gamma, descriptor addr,
+    // width, height, row bytes, base, seam, gamma)
+    let cases = [
+        // Packed window at an offset inside the surface.
+        (0x3000_0000u32, false, 0x4024u32, 4u32, 2u32, 32u32, 0x05u32,
+         vitars_platform::gpu::TexelSeam::Rgba8, false),
+        // Plain exact extent in a packed spelling.
+        (0, false, 0x4000, 8, 4, 64, 0x0e,
+         vitars_platform::gpu::TexelSeam::Rgba8, false),
+        // Packed-float window read as bytes.
+        (0x2100_0000, false, 0x4048, 4, 2, 64, 0x0c,
+         vitars_platform::gpu::TexelSeam::Rgba8, false),
+        // Raw64 window read as four unorm halves.
+        (0x0100_0000, false, 0x4090, 4, 2, 128, 0x1c,
+         vitars_platform::gpu::TexelSeam::Rgba8, false),
+        // Gamma surface through its plain view whole.
+        (0, true, 0x4000, 8, 4, 64, 0x0e,
+         vitars_platform::gpu::TexelSeam::Rgba8, true),
+        // Plain window in a signed spelling.
+        (0, false, 0x4048, 4, 2, 64, 0x0d,
+         vitars_platform::gpu::TexelSeam::Rgba16Float, false),
+    ];
+    for (index, (format, gamma, addr, width, height, row_bytes, base, seam, tex_gamma)) in
+        cases.into_iter().enumerate()
+    {
+        // Each case stands at its own address whole, so
+        // one surface alone meets the descriptor.
+        let base_addr = 0x4000 + index as u32 * 0x1_0000;
+        let mut writer = at_addr(
+            scene(vec![eligible(draw([0.25, 0.5, 0.75, 0.125]))]),
+            base_addr,
+        );
+        let target = writer.target.as_mut().expect("target");
+        target.stride_px = 16;
+        target.format = format;
+        target.gamma = gamma;
+        let mut sample = eligible(textured_draw(2, 0.0, 1.0));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = base_addr + (addr - 0x4000);
+        tex.width = width;
+        tex.height = height;
+        tex.row_bytes = row_bytes;
+        tex.base_format = base;
+        tex.texel = seam;
+        tex.gamma = tex_gamma;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; (width * height) as usize * seam.bytes_per_texel()]);
+        let chain = vec![writer, at_addr(scene(vec![sample]), base_addr + 0x4000)];
+        let targets = guest
+            .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+            .expect("direct convert chain");
+        let proven = drawn(proven_chain(
+            &mut renderer,
+            &device,
+            &chain,
+            [0.0, 0.0, 0.0, 1.0],
+            16,
+        ));
+        assert_eq!(
+            targets[1].rgba, &*proven[1].rgba,
+            "direct convert {format:#x}/{base:#x} pixels"
+        );
+    }
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "aux_patch="), 0, "{summary}");
+    assert_eq!(
+        count(&summary, "aux_convert="),
+        cases.len() as u64,
+        "{summary}"
+    );
+}
+
 /// A float depth lane binds the retained depth aspect
 /// direct under its selectors, linear filtering
 /// included, with no conversion pass rebuilding the
