@@ -210,6 +210,11 @@ fn layouts_stages(layouts: impl IntoIterator<Item = vk::ImageLayout>) -> vk::Pip
 /// the layout the store still names for them is the
 /// one that pass began in, not the one it leaves.
 pub(super) struct GuestServing {
+    /// This serving's descriptor identity, minted at
+    /// its building and standing through the pool, so
+    /// a descriptor naming its view proves the same
+    /// serving and not a recycled view handle.
+    id: u64,
     plan: GuestTexturePlan,
     view: vk::ImageView,
     colour: Vec<(ColourKey, Option<vk::Image>)>,
@@ -552,6 +557,11 @@ impl ResidentSource {
 /// texels under one identity upload fresh instead of
 /// sampling stale pixels.
 pub(super) struct ResidentTexture {
+    /// This entry's descriptor identity, minted at
+    /// its upload and standing while the entry
+    /// stands, so a descriptor naming its view proves
+    /// the same entry and not a recycled view handle.
+    id: u64,
     key: ResidentKey,
     addr: u32,
     span: u64,
@@ -647,10 +657,10 @@ pub(crate) struct GuestObjects {
 /// its own buffer stood empty before.
 #[derive(Clone, Copy)]
 struct DrawBodyPlacement {
-    vert_sa: Option<(vk::Buffer, u64)>,
-    frag_sa: Option<(vk::Buffer, u64)>,
-    clip: (vk::Buffer, u64),
-    geometry: (vk::Buffer, u64),
+    vert_sa: Option<(vk::Buffer, u64, u64)>,
+    frag_sa: Option<(vk::Buffer, u64, u64)>,
+    clip: (vk::Buffer, u64, u64),
+    geometry: (vk::Buffer, u64, u64),
 }
 
 /// The most bytes one body arena chunk carries: a
@@ -675,8 +685,8 @@ pub(super) struct GuestBodyMemo {
     /// The bodies stand held strong, so no address
     /// can be reused by another body while the chain
     /// records.
-    arcs: Vec<(std::sync::Arc<[u8]>, vk::Buffer, u64)>,
-    clips: Vec<([u8; 112], vk::Buffer, u64)>,
+    arcs: Vec<(std::sync::Arc<[u8]>, vk::Buffer, u64, u64)>,
+    clips: Vec<([u8; 112], vk::Buffer, u64, u64)>,
 }
 
 impl GuestBodyMemo {
@@ -814,6 +824,13 @@ pub(crate) struct GuestTextureObjects {
     /// whole; `None` where crops serve.
     overlay_patch: Option<GuestBytePatch>,
     view: vk::ImageView,
+    /// The view's descriptor identity where a standing
+    /// owner names it whole - a resident entry, a
+    /// pooled serving or a retained surface bound in
+    /// place - and zero where the view dies with this
+    /// pass, so its descriptor writes every pass
+    /// rather than trusting a recycled handle.
+    view_identity: u64,
     sampler: vk::Sampler,
     /// The owned image is the resident cache's, pending
     /// its fence: this scene uploads it and only its
@@ -950,19 +967,60 @@ const GUEST_DESCRIPTOR_POOL_CAP: usize = 16;
 /// sequence they were allocated for: a later pass
 /// spelling that sequence binds these again instead
 /// of allocating its sets whole, as the proven pooled
-/// resources hold their sets across scenes. Their
-/// contents rewrite whole in the pass's one update
-/// before recording, every binding the layouts spell,
-/// so nothing a previous pass named is read through
-/// them. A bundle stands with its pass until the
-/// finish fence, the idle or the unsubmitted abort
-/// proves nothing submitted names it, so passes
-/// recorded beside each other in one chain each take
-/// their own bundle and never rewrite a sibling's.
+/// resources hold their sets across scenes. The last
+/// spec written into every binding stands beside the
+/// sets, so the pass's one update before recording
+/// spells only the bindings whose desired spec moved
+/// whole, and a binding standing already as desired
+/// is never rewritten a chain. A bundle stands with
+/// its pass until the finish fence, the idle or the
+/// unsubmitted abort proves nothing submitted names
+/// it, so passes recorded beside each other in one
+/// chain each take their own bundle and never
+/// rewrite a sibling's, and no set is ever updated
+/// while submitted work still names it.
 pub(super) struct GuestDescriptorSets {
     pool: vk::DescriptorPool,
     layouts: Vec<vk::DescriptorSetLayout>,
     sets: Vec<[vk::DescriptorSet; 4]>,
+    /// The spec last written into each binding, in
+    /// the order the passes desired them whole: one
+    /// entry a binding the layout sequence spells.
+    written: Vec<GuestWrittenDescriptor>,
+}
+
+/// One descriptor as a bundle last wrote it whole:
+/// the set and binding it stands in, its kind, the
+/// identity of the object it names and the info
+/// spelled for it. A desired write standing equal
+/// whole, identity included, already stands in the
+/// set and skips; the identity proves the handle
+/// names the same living object, where a handle
+/// alone could name a recycled one whose descriptor
+/// contents the driver spelled for its predecessor.
+/// Zero identity - a view dying with its pass, a
+/// retained source bound in place - never skips.
+#[derive(Clone, Copy, PartialEq)]
+struct GuestWrittenDescriptor {
+    set: vk::DescriptorSet,
+    binding: u32,
+    ty: vk::DescriptorType,
+    identity: u64,
+    info: GuestWrittenInfo,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GuestWrittenInfo {
+    Buffer {
+        buffer: vk::Buffer,
+        offset: u64,
+        range: u64,
+    },
+    Image {
+        sampler: vk::Sampler,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+    },
 }
 
 impl GuestDescriptorSets {
@@ -983,9 +1041,10 @@ const GUEST_DESCRIPTOR_SET_CAP: usize = 16384;
 /// in the recorder's standing scratch: the infos stand
 /// owned beside the write specs naming them by place,
 /// the flush list beside those, and one update call
-/// spells every draw's sets before recording, as the
-/// proven scene writes its sets in one call, where
-/// every draw updated its own sets alone. The lists
+/// spells the bindings whose desired spec moved from
+/// the bundle's last-written whole before recording,
+/// as the proven scene writes its sets in one call,
+/// where every draw updated its own sets alone. The lists
 /// reserve the pass's exact write count once and stand
 /// cleared between passes, so a later pass of the same
 /// shape gathers and flushes in the standing capacity
@@ -1163,6 +1222,7 @@ struct GuestDescriptorWrite {
     set: vk::DescriptorSet,
     binding: u32,
     ty: vk::DescriptorType,
+    identity: u64,
     info: GuestDescriptorInfo,
 }
 
@@ -1236,12 +1296,14 @@ impl GuestDescriptorWrites {
         set: vk::DescriptorSet,
         binding: u32,
         ty: vk::DescriptorType,
+        identity: u64,
         info: vk::DescriptorBufferInfo,
     ) {
         let spec = GuestDescriptorWrite {
             set,
             binding,
             ty,
+            identity,
             info: GuestDescriptorInfo::Buffer(self.buffers.len()),
         };
         push_priced(&mut self.specs, spec, &mut self.allocs, &mut self.bytes);
@@ -1253,39 +1315,115 @@ impl GuestDescriptorWrites {
         set: vk::DescriptorSet,
         binding: u32,
         ty: vk::DescriptorType,
+        identity: u64,
         info: vk::DescriptorImageInfo,
     ) {
         let spec = GuestDescriptorWrite {
             set,
             binding,
             ty,
+            identity,
             info: GuestDescriptorInfo::Image(self.images.len()),
         };
         push_priced(&mut self.specs, spec, &mut self.allocs, &mut self.bytes);
         push_priced(&mut self.images, info, &mut self.allocs, &mut self.bytes);
     }
 
-    /// Spell every gathered write and update the sets
-    /// in one call; answers whether a call stood. The
-    /// flush list stands in the scratch beside the
-    /// infos its writes name by place, cleared at the
-    /// pass's end before either moves.
-    fn flush(&mut self, device: &ash::Device) -> bool {
+    /// Spell the gathered writes the bundle does not
+    /// already stand spelling whole and update the
+    /// sets in one call, the bundle's last-written
+    /// specs moving to the desired ones beside it;
+    /// answers whether a call stood and the desired,
+    /// written and skipped counts whole. The caller
+    /// proved the bundle names no submitted work: it
+    /// left the held bundles when its pass took it and
+    /// returns only past that pass's fence, so neither
+    /// a written nor a skipped binding is ever touched
+    /// under a submission. A skipped binding's object
+    /// stands held by this pass or its caches until
+    /// the fence, as a written one's does, its
+    /// identity proving the standing descriptor names
+    /// that same object. The flush list stands in the
+    /// scratch beside the infos its writes name by
+    /// place, cleared at the pass's end before either
+    /// moves.
+    fn flush(
+        &mut self,
+        device: &ash::Device,
+        written: Option<&mut Vec<GuestWrittenDescriptor>>,
+    ) -> (bool, u64, u64, u64) {
         if self.specs.is_empty() {
-            return false;
+            return (false, 0, 0, 0);
         }
+        let desired = self.specs.len() as u64;
+        let mut spelled = 0u64;
+        let mut skipped = 0u64;
         self.writes.clear();
+        let mut written = written;
+        if let Some(written) = written.as_deref_mut() {
+            reserve_priced(written, self.specs.len(), &mut self.allocs, &mut self.bytes);
+        }
         for at in 0..self.specs.len() {
+            let spec = &self.specs[at];
+            let standing = GuestWrittenDescriptor {
+                set: spec.set,
+                binding: spec.binding,
+                ty: spec.ty,
+                identity: spec.identity,
+                info: match spec.info {
+                    GuestDescriptorInfo::Buffer(info) => {
+                        let info = self.buffers[info];
+                        GuestWrittenInfo::Buffer {
+                            buffer: info.buffer,
+                            offset: info.offset,
+                            range: info.range,
+                        }
+                    }
+                    GuestDescriptorInfo::Image(info) => {
+                        let info = self.images[info];
+                        GuestWrittenInfo::Image {
+                            sampler: info.sampler,
+                            view: info.image_view,
+                            layout: info.image_layout,
+                        }
+                    }
+                },
+            };
+            // The desired order stands as the bundle
+            // last desired it where the layout sequence
+            // stands, so the entry at this place answers
+            // whole; a moved order searches by set and
+            // binding instead of trusting the place.
+            let held = written.as_deref_mut().and_then(|written| {
+                let place = if written.get(at).is_some_and(|held| {
+                    held.set == standing.set && held.binding == standing.binding
+                }) {
+                    Some(at)
+                } else {
+                    written.iter().position(|held| {
+                        held.set == standing.set && held.binding == standing.binding
+                    })
+                };
+                place.map(|place| (written, place))
+            });
+            if standing.identity != 0
+                && held
+                    .as_ref()
+                    .is_some_and(|(written, place)| written[*place] == standing)
+            {
+                skipped += 1;
+                continue;
+            }
             // The write names an info in this scratch by
             // place; both stand until the clear past the
             // update call below, and neither list moves
             // between the spelling and that call, so the
             // place stands whole for the call reading it.
             let mut write = vk::WriteDescriptorSet::default();
-            write.dst_set = self.specs[at].set;
-            write.dst_binding = self.specs[at].binding;
+            write.dst_set = standing.set;
+            write.dst_binding = standing.binding;
             write.descriptor_count = 1;
-            write.descriptor_type = self.specs[at].ty;
+            write.descriptor_type = standing.ty;
             match self.specs[at].info {
                 GuestDescriptorInfo::Buffer(info) => {
                     write.p_buffer_info = &self.buffers[info];
@@ -1295,11 +1433,20 @@ impl GuestDescriptorWrites {
                 }
             }
             push_priced(&mut self.writes, write, &mut self.allocs, &mut self.bytes);
+            spelled += 1;
+            if let Some((written, place)) = held {
+                written[place] = standing;
+            } else if let Some(written) = written.as_deref_mut() {
+                push_priced(written, standing, &mut self.allocs, &mut self.bytes);
+            }
+        }
+        if self.writes.is_empty() {
+            return (false, desired, spelled, skipped);
         }
         unsafe {
             device.update_descriptor_sets(&self.writes, &[]);
         }
-        true
+        (true, desired, spelled, skipped)
     }
 }
 
@@ -1431,9 +1578,11 @@ impl Recorder {
     /// the summary line: pools held, created and
     /// reused, the draw-set allocation and update
     /// calls, the draw-set bundles and sets held,
-    /// reused and allocated whole, and the write lists'
+    /// reused and allocated whole, the write lists'
     /// allocation events, allocated capacity bytes and
-    /// passes a standing capacity answered whole.
+    /// passes a standing capacity answered whole, and
+    /// the descriptor writes desired, written and
+    /// skipped whole beside them.
     pub(crate) fn guest_descriptor_summary(
         &self,
     ) -> (
@@ -1444,6 +1593,9 @@ impl Recorder {
         u64,
         usize,
         usize,
+        u64,
+        u64,
+        u64,
         u64,
         u64,
         u64,
@@ -1466,6 +1618,9 @@ impl Recorder {
             self.guest_desc_write_allocs,
             self.guest_desc_write_bytes,
             self.guest_desc_write_reused,
+            self.guest_desc_writes_desired,
+            self.guest_desc_writes_written,
+            self.guest_desc_writes_skipped,
         )
     }
 
@@ -2500,7 +2655,8 @@ impl Recorder {
     /// layout sequence whole stands on: a held bundle
     /// of that exact sequence, compared in place
     /// against each pipeline's standing layouts, its
-    /// contents to rewrite in the pass's one update,
+    /// moved contents to rewrite in the pass's one
+    /// update beside the specs it already stands,
     /// or a fresh bundle allocated in one call from
     /// its own pool sized by `pool_sizes`, spelling
     /// the layout list once to stand under it. A held
@@ -2565,6 +2721,7 @@ impl Recorder {
         Ok(GuestDescriptorSets {
             pool,
             layouts,
+            written: Vec::new(),
             sets: sets
                 .chunks_exact(4)
                 .map(|sets| [sets[0], sets[1], sets[2], sets[3]])
@@ -3012,8 +3169,23 @@ impl Recorder {
                 None,
             )
         }?;
-        self.guest_samplers.push((sampler, created, clock));
+        let identity = self.next_desc_identity();
+        self.guest_samplers
+            .push((sampler, created, clock, identity));
         Ok(created)
+    }
+
+    /// The descriptor identity of the cached sampler
+    /// one exact state spells, zero where no entry
+    /// stands: an evicted sampler recreated under a
+    /// recycled handle mints a fresh identity, so its
+    /// descriptor writes whole instead of standing on
+    /// the spelling its predecessor left.
+    fn guest_sampler_identity(&self, sampler: super::super::texture::SamplerState) -> u64 {
+        self.guest_samplers
+            .iter()
+            .find(|entry| entry.0 == sampler)
+            .map_or(0, |entry| entry.3)
     }
 
     /// Evict the least recently used quarter of the
@@ -3469,7 +3641,12 @@ impl Recorder {
     /// the plan that built it, the view later draws
     /// bind, and every retained colour and plane source
     /// it read.
-    fn guest_serving(&mut self, plan: GuestTexturePlan, view: vk::ImageView) -> GuestServing {
+    fn guest_serving(
+        &mut self,
+        plan: GuestTexturePlan,
+        view: vk::ImageView,
+        view_identity: u64,
+    ) -> GuestServing {
         // The source lists stand in pooled shells
         // reserving their exact counts once, priced
         // beside the held plan lists, where each
@@ -3516,7 +3693,18 @@ impl Recorder {
         }
         pricing.stood(&depth, stood);
         self.note_serving_plan_pricing(pricing);
+        // A serving binding a standing owner's view
+        // whole stands under that owner's identity, so
+        // its descriptor skips across chains beside the
+        // owner's own binds; an owned serving mints its
+        // own and keeps it through the pool.
+        let id = if view_identity != 0 {
+            view_identity
+        } else {
+            self.next_desc_identity()
+        };
         GuestServing {
+            id,
             plan,
             view,
             colour,
@@ -3936,6 +4124,7 @@ impl Recorder {
                     }
                 }
                 let view = self.guest_textures[at].view;
+                let view_identity = self.guest_textures[at].id;
                 let sampler = self.guest_sampler(plan.sampler)?;
                 self.guest_texture_hits += 1;
                 return Ok(GuestTextureObjects {
@@ -3947,6 +4136,7 @@ impl Recorder {
                     patch: None,
                     overlay_patch: None,
                     view,
+                    view_identity,
                     sampler,
                     resident: false,
                 });
@@ -3963,11 +4153,11 @@ impl Recorder {
                 // serves nothing: the scene refuses whole
                 // rather than sampling contents that no
                 // longer stand.
-                let Some(view) = self
+                let Some((view, view_identity)) = self
                     .guest_texture_graveyard
                     .iter()
                     .find(|entry| entry.key == key && !entry.invalidated && entry.proves(identity))
-                    .map(|entry| entry.view)
+                    .map(|entry| (entry.view, entry.id))
                 else {
                     return Err(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.resident_planned_hit_gone;identity={:#x};decode={:#x};mips_decode={:#x};addr={:#x};extent={}x{};levels={};layers={};spelling={};staged_len={};graveyard={}", identity.identity, identity.decode_id, identity.mips_decode_id, identity.addr, plan.width, plan.height, plan.levels, plan.layers, identity.spelling, identity.staged_len, self.guest_texture_graveyard.len()))));
                 };
@@ -3982,6 +4172,7 @@ impl Recorder {
                     patch: None,
                     overlay_patch: None,
                     view,
+                    view_identity,
                     sampler,
                     resident: false,
                 });
@@ -4030,7 +4221,9 @@ impl Recorder {
                 let pinned = (identity.decode_id == 0
                     || (identity.spelling == 2 && identity.mips_decode_id == 0))
                     .then(|| plan.texels.clone());
+                let view_identity = self.next_desc_identity();
                 self.guest_textures.push(ResidentTexture {
+                    id: view_identity,
                     key,
                     addr: identity.addr,
                     span: identity.span,
@@ -4060,6 +4253,7 @@ impl Recorder {
                     patch: None,
                     overlay_patch: None,
                     view,
+                    view_identity,
                     sampler,
                     resident: true,
                 });
@@ -4131,6 +4325,7 @@ impl Recorder {
                     patch: None,
                     overlay_patch: None,
                     view,
+                    view_identity: 0,
                     sampler,
                     resident: false,
                 });
@@ -4305,6 +4500,7 @@ impl Recorder {
                         patch: None,
                         overlay_patch: None,
                         view,
+                        view_identity: 0,
                         sampler,
                         resident: false,
                     }),
@@ -4384,6 +4580,11 @@ impl Recorder {
                 patch: None,
                 overlay_patch: None,
                 view,
+                view_identity: if owned_view.is_none() {
+                    self.guest_sample_identity(key)
+                } else {
+                    0
+                },
                 sampler,
                 resident: false,
             });
@@ -4731,6 +4932,7 @@ impl Recorder {
                 patch,
                 overlay_patch,
                 view,
+                view_identity: 0,
                 sampler,
                 resident: false,
             })
@@ -6985,8 +7187,15 @@ impl Recorder {
             GUEST_OBJECTS_SHELL_CAP,
             GUEST_OBJECTS_SHELL_CAPACITY,
         );
-        if built.is_ok() && writes.flush(&self.device) {
-            self.guest_desc_set_updates += 1;
+        if built.is_ok() {
+            let held = draw_sets.as_mut().map(|held| &mut held.written);
+            let (called, desired, spelled, skipped) = writes.flush(&self.device, held);
+            if called {
+                self.guest_desc_set_updates += 1;
+            }
+            self.guest_desc_writes_desired += desired;
+            self.guest_desc_writes_written += spelled;
+            self.guest_desc_writes_skipped += skipped;
         }
         self.guest_desc_write_allocs += writes.allocs;
         self.guest_desc_write_bytes += writes.bytes;
@@ -7471,14 +7680,18 @@ impl Recorder {
     }
 
     /// Refresh one resident chunk's stamp where a body
-    /// or clip it holds is named whole.
-    fn touch_resident_chunk(&mut self, chunk: u64, stamp: u64) {
+    /// or clip it holds is named whole, answering the
+    /// chunk buffer's descriptor identity beside it.
+    fn touch_resident_chunk(&mut self, chunk: u64, stamp: u64) -> u64 {
         if let Some(held) = self
             .guest_body_chunks
             .iter_mut()
             .find(|held| held.id == chunk)
         {
             held.last_used = stamp;
+            held.held.id
+        } else {
+            0
         }
     }
 
@@ -7490,16 +7703,15 @@ impl Recorder {
         &mut self,
         body: &std::sync::Arc<[u8]>,
         stamp: u64,
-    ) -> Option<(vk::Buffer, u64)> {
+    ) -> Option<(vk::Buffer, u64, u64)> {
         let key = std::sync::Arc::as_ptr(body) as *const u8 as usize;
         let entry = self.guest_body_resident.get_mut(&key)?;
         debug_assert!(std::sync::Arc::ptr_eq(&entry.body, body));
         entry.last_used = stamp;
-        let placed = (entry.buffer, entry.offset);
-        let chunk = entry.chunk;
+        let (buffer, offset, chunk) = (entry.buffer, entry.offset, entry.chunk);
         self.guest_body_resident_hits += 1;
-        self.touch_resident_chunk(chunk, stamp);
-        Some(placed)
+        let identity = self.touch_resident_chunk(chunk, stamp);
+        Some((buffer, offset, identity))
     }
 
     /// Promote every body and clip this pass names a
@@ -7730,7 +7942,7 @@ impl Recorder {
             /// A resident body or clip in its own
             /// buffer whole, at offset zero: no arena
             /// placement and no copy stands for it.
-            Resident(vk::Buffer, u64),
+            Resident(vk::Buffer, u64, u64),
         }
         struct Layout {
             vert_sa: Option<Piece>,
@@ -7767,7 +7979,7 @@ impl Recorder {
                     && !memo
                         .arcs
                         .iter()
-                        .any(|(held, _, _)| std::sync::Arc::ptr_eq(held, body))
+                        .any(|(held, _, _, _)| std::sync::Arc::ptr_eq(held, body))
             };
             let fresh_bytes = [
                 (
@@ -7785,7 +7997,7 @@ impl Recorder {
                         && !memo
                             .clips
                             .iter()
-                            .any(|(clip, _, _)| *clip == draw.clip_block),
+                            .any(|(clip, _, _, _)| *clip == draw.clip_block),
                     draw.clip_block.len(),
                     256,
                 ),
@@ -7811,56 +8023,56 @@ impl Recorder {
                 if body.is_empty() {
                     return None;
                 }
-                if let Some((index, &(_, _, offset))) = memo
+                if let Some((index, &(_, _, offset, _))) = memo
                     .arcs
                     .iter()
                     .enumerate()
-                    .find(|(_, (held, _, _))| std::sync::Arc::ptr_eq(held, body))
+                    .find(|(_, (held, _, _, _))| std::sync::Arc::ptr_eq(held, body))
                 {
                     return Some(Piece::StandingArc(index, offset));
                 }
                 let offset = align(*at, to);
                 *at = offset + body.len() as u64;
                 fresh_arcs.push((memo.arcs.len(), chunk));
-                memo.arcs.push((body.clone(), vk::Buffer::null(), offset));
+                memo.arcs
+                    .push((body.clone(), vk::Buffer::null(), offset, 0));
                 Some(Piece::Fresh(chunk, offset))
             };
             let vert_sa = match self.resident_body(&draw.vert_sa, stamp) {
-                Some((buffer, offset)) => Some(Piece::Resident(buffer, offset)),
+                Some((buffer, offset, identity)) => Some(Piece::Resident(buffer, offset, identity)),
                 None => place_arc(memo, &draw.vert_sa, 256, &mut at),
             };
             let frag_sa = match self.resident_body(&draw.frag_sa, stamp) {
-                Some((buffer, offset)) => Some(Piece::Resident(buffer, offset)),
+                Some((buffer, offset, identity)) => Some(Piece::Resident(buffer, offset, identity)),
                 None => place_arc(memo, &draw.frag_sa, 256, &mut at),
             };
             let clip = match self.guest_clip_resident.get_mut(&draw.clip_block) {
                 Some(entry) => {
                     entry.last_used = stamp;
                     self.guest_body_resident_hits += 1;
-                    let placed = Piece::Resident(entry.buffer, entry.offset);
-                    let chunk = entry.chunk;
-                    self.touch_resident_chunk(chunk, stamp);
-                    placed
+                    let (buffer, offset, chunk) = (entry.buffer, entry.offset, entry.chunk);
+                    let identity = self.touch_resident_chunk(chunk, stamp);
+                    Piece::Resident(buffer, offset, identity)
                 }
                 None => match memo
                     .clips
                     .iter()
                     .enumerate()
-                    .find(|(_, (clip, _, _))| *clip == draw.clip_block)
+                    .find(|(_, (clip, _, _, _))| *clip == draw.clip_block)
                 {
-                    Some((index, &(_, _, offset))) => Piece::StandingClip(index, offset),
+                    Some((index, &(_, _, offset, _))) => Piece::StandingClip(index, offset),
                     None => {
                         let offset = align(at, 256);
                         at = offset + draw.clip_block.len() as u64;
                         fresh_clips.push((memo.clips.len(), chunk));
                         memo.clips
-                            .push((draw.clip_block, vk::Buffer::null(), offset));
+                            .push((draw.clip_block, vk::Buffer::null(), offset, 0));
                         Piece::Fresh(chunk, offset)
                     }
                 },
             };
             let geometry = match self.resident_body(&draw.geometry, stamp) {
-                Some((buffer, offset)) => Piece::Resident(buffer, offset),
+                Some((buffer, offset, identity)) => Piece::Resident(buffer, offset, identity),
                 None => {
                     place_arc(memo, &draw.geometry, 16, &mut at).expect("geometry stands bytes")
                 }
@@ -7885,9 +8097,11 @@ impl Recorder {
             }
             for &(index, chunk) in &fresh_arcs {
                 memo.arcs[index].1 = arenas[chunk].buffer;
+                memo.arcs[index].3 = arenas[chunk].id;
             }
             for &(index, chunk) in &fresh_clips {
                 memo.clips[index].1 = arenas[chunk].buffer;
+                memo.clips[index].3 = arenas[chunk].id;
             }
             // One map a chunk, every fresh placement of
             // its draws written under it whole; a
@@ -7926,10 +8140,14 @@ impl Recorder {
                 }
             }
             let placed = |piece: Piece| match piece {
-                Piece::StandingArc(index, offset) => (memo.arcs[index].1, offset),
-                Piece::StandingClip(index, offset) => (memo.clips[index].1, offset),
-                Piece::Fresh(chunk, offset) => (arenas[chunk].buffer, offset),
-                Piece::Resident(buffer, offset) => (buffer, offset),
+                Piece::StandingArc(index, offset) => {
+                    (memo.arcs[index].1, offset, memo.arcs[index].3)
+                }
+                Piece::StandingClip(index, offset) => {
+                    (memo.clips[index].1, offset, memo.clips[index].3)
+                }
+                Piece::Fresh(chunk, offset) => (arenas[chunk].buffer, offset, arenas[chunk].id),
+                Piece::Resident(buffer, offset, identity) => (buffer, offset, identity),
             };
             Ok(layouts
                 .iter()
@@ -7987,14 +8205,14 @@ impl Recorder {
             (sets[1], &draw.frag_sa[..], placement.frag_sa),
             (sets[3], draw.clip_block.as_slice(), Some(placement.clip)),
         ] {
-            let Some((buffer, offset)) = placed else {
+            let Some((buffer, offset, identity)) = placed else {
                 continue;
             };
             let info = vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(offset)
                 .range(bytes.len() as u64);
-            writes.buffer(set, 0, vk::DescriptorType::UNIFORM_BUFFER, info);
+            writes.buffer(set, 0, vk::DescriptorType::UNIFORM_BUFFER, identity, info);
         }
         // The memory window beside each SA bank, at
         // binding 1, in the kind the window judgement
@@ -8022,6 +8240,7 @@ impl Recorder {
             } | vk::BufferUsageFlags::TRANSFER_DST;
             let held = self.take_host_buffer(block.bytes.len() as u64, usage)?;
             let buffer = held.buffer;
+            let identity = held.id;
             self.write_host(held.memory, &block.bytes)?;
             push_priced(
                 &mut buffers,
@@ -8034,7 +8253,7 @@ impl Recorder {
                 .buffer(buffer)
                 .offset(0)
                 .range(block.bytes.len() as u64);
-            writes.buffer(set, 1, kind, info);
+            writes.buffer(set, 1, kind, identity, info);
         }
         if draw.needs_dest {
             // The destination as the plan serves it: in
@@ -8063,14 +8282,14 @@ impl Recorder {
             let image_info = vk::DescriptorImageInfo::default()
                 .image_view(view)
                 .image_layout(layout);
-            writes.image(sets[3], 1, kind, image_info);
+            writes.image(sets[3], 1, kind, 0, image_info);
         }
         // Geometry stands in the pass body arena whole:
         // packed vertices at the placement, clamped
         // indices after them, the index offset the
         // vertex byte count from there, four-aligned by
         // the row stride judgement.
-        let (geometry, geometry_offset) = placement.geometry;
+        let (geometry, geometry_offset, _) = placement.geometry;
 
         // The sampler pairs in binding order, every
         // fragment pair first and every vertex pair after
@@ -8123,7 +8342,7 @@ impl Recorder {
                         if plan.serving_stage != 0 {
                             servings[at].plan.serving_stage = plan.serving_stage;
                         }
-                        Some(servings[at].view)
+                        Some((servings[at].view, servings[at].id))
                     }
                     Some(at) if !plan.serving_deduped() => {
                         // A source no longer stands as the
@@ -8137,7 +8356,7 @@ impl Recorder {
                     _ => None,
                 };
                 match hit {
-                    Some(view) => match self.guest_sampler(plan.sampler) {
+                    Some((view, view_identity)) => match self.guest_sampler(plan.sampler) {
                         Ok(sampler) => {
                             self.guest_texture_serving_dedup += 1;
                             Ok(GuestTextureObjects {
@@ -8149,6 +8368,7 @@ impl Recorder {
                                 patch: None,
                                 overlay_patch: None,
                                 view,
+                                view_identity,
                                 sampler,
                                 resident: false,
                             })
@@ -8217,17 +8437,19 @@ impl Recorder {
                 sets[2],
                 pair * 2,
                 vk::DescriptorType::SAMPLED_IMAGE,
+                objects.view_identity,
                 image_info,
             );
             writes.image(
                 sets[2],
                 pair * 2 + 1,
                 vk::DescriptorType::SAMPLER,
+                self.guest_sampler_identity(plan.sampler),
                 sampler_info,
             );
             if let Some(key) = normalized {
                 self.guest_texture_servings += 1;
-                let serving = self.guest_serving(key, objects.view);
+                let serving = self.guest_serving(key, objects.view, objects.view_identity);
                 servings.push(serving);
             }
             push_priced(

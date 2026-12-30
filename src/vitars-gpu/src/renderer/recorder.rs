@@ -533,6 +533,12 @@ struct TextureObjects {
 /// fence that last named it: a steady scene allocates
 /// none, however many draws it carries.
 pub(super) struct HostBuffer {
+    /// The buffer object's own identity, minted once
+    /// at creation and standing through every pool
+    /// round trip, so a descriptor naming it can prove
+    /// it names this same living buffer and not a
+    /// recycled handle; zero never stands.
+    pub id: u64,
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub size: u64,
@@ -686,8 +692,9 @@ pub struct Recorder {
     guest_timestamp_period_ns: f32,
     guest_gpu_ms_total: f64,
     /// Samplers kept by their exact state, with the
-    /// clock of their last use for the cap's eviction.
-    guest_samplers: Vec<(super::texture::SamplerState, vk::Sampler, u64)>,
+    /// clock of their last use for the cap's eviction
+    /// and the descriptor identity each entry minted.
+    guest_samplers: Vec<(super::texture::SamplerState, vk::Sampler, u64, u64)>,
     present: Option<present_swapchain::PresentState>,
     present_quad: Option<present_quad::PresentQuad>,
     present_offscreen: Option<present_offscreen::PresentOffscreen>,
@@ -739,6 +746,20 @@ pub struct Recorder {
     guest_desc_write_allocs: u64,
     guest_desc_write_bytes: u64,
     guest_desc_write_reused: u64,
+    /// Descriptor writes the passes desired whole,
+    /// the writes the update calls actually spelled,
+    /// and the desired writes skipped where the
+    /// retained bundle already stood spelling them
+    /// whole, beside the identity mint below.
+    guest_desc_writes_desired: u64,
+    guest_desc_writes_written: u64,
+    guest_desc_writes_skipped: u64,
+    /// The next descriptor identity to mint: one
+    /// counter names every buffer, sampler, resident
+    /// texture and serving a descriptor may name, so
+    /// no identity ever names two objects and a
+    /// skipped write proves the same living object.
+    guest_desc_identity_next: u64,
     /// Per-draw object list shells finished passes
     /// returned empty, held for a later draw of the
     /// same shape: each draw's host-buffer list and
@@ -1636,6 +1657,10 @@ impl Recorder {
             guest_desc_write_allocs: 0,
             guest_desc_write_bytes: 0,
             guest_desc_write_reused: 0,
+            guest_desc_writes_desired: 0,
+            guest_desc_writes_written: 0,
+            guest_desc_writes_skipped: 0,
+            guest_desc_identity_next: 0,
             guest_object_buffer_shells: Vec::new(),
             guest_object_texture_shells: Vec::new(),
             guest_objects_shells: Vec::new(),
@@ -2052,6 +2077,15 @@ impl Recorder {
         Ok((buffer, memory))
     }
 
+    /// Mint one descriptor identity whole: the count
+    /// only ever rises, so an identity names one
+    /// object for the recorder's whole life and zero
+    /// stands for no identity at all.
+    pub(super) fn next_desc_identity(&mut self) -> u64 {
+        self.guest_desc_identity_next += 1;
+        self.guest_desc_identity_next
+    }
+
     /// A host buffer of the exact shape, from the pool
     /// where one stands retired and created otherwise.
     /// The caller owns it until it releases it past the
@@ -2085,7 +2119,9 @@ impl Recorder {
         }
         let (buffer, memory) = self.host_buffer(size, usage)?;
         self.host_pool_created += 1;
+        let id = self.next_desc_identity();
         Ok(HostBuffer {
+            id,
             buffer,
             memory,
             size,
@@ -2822,7 +2858,7 @@ impl Drop for Recorder {
                 self.device
                     .destroy_query_pool(self.guest_timestamp_pool, None);
             }
-            for (_, sampler, _) in self.guest_samplers.drain(..) {
+            for (_, sampler, _, _) in self.guest_samplers.drain(..) {
                 self.device.destroy_sampler(sampler, None);
             }
             for entry in self.guest_pipelines.drain(..) {

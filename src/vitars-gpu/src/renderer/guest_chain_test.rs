@@ -3626,8 +3626,9 @@ fn the_pipeline_cache_evicts_its_coldest_quarter_whole() {
 
 /// Descriptor sets stand pooled whole: a steady
 /// chain creates no descriptor pool, allocates no
-/// draw set and writes its retained sets in one
-/// update a pass, however many draws the pass
+/// draw set and writes none of its retained sets'
+/// bindings whole, every desired spec already
+/// standing in them, however many draws the pass
 /// carries, pixel-exact against the proven chain,
 /// where every pass allocated its sets whole and
 /// its pool reset freed them at the finish. A pass
@@ -3705,8 +3706,22 @@ fn descriptor_pools_and_draw_sets_stand_pooled_whole() {
     );
     assert_eq!(
         count(&summary, "desc_set_updates=") - count(&steady, "desc_set_updates="),
-        2,
-        "one draw-set update a pass, not a draw: {summary}"
+        0,
+        "a steady chain spells no draw-set update at all: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_writes=") - count(&steady, "desc_writes="),
+        0,
+        "a steady chain writes no binding whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_writes_skipped=") - count(&steady, "desc_writes_skipped="),
+        count(&summary, "desc_writes_desired=") - count(&steady, "desc_writes_desired="),
+        "every desired steady write already stands spelled: {summary}"
+    );
+    assert!(
+        count(&summary, "desc_writes_desired=") > count(&steady, "desc_writes_desired="),
+        "the steady chain still desires its writes whole: {summary}"
     );
     // A new layout sequence allocates its own bundle
     // beside the held ones; the steady chain after it
@@ -8148,7 +8163,7 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     );
     assert_eq!(
         count(&summary, "inner_list_bytes="),
-        288,
+        304,
         "inner list bytes reserved exact: {summary}"
     );
     assert_eq!(
@@ -8270,7 +8285,7 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     );
     assert_eq!(
         count(&summary, "inner_list_bytes="),
-        288,
+        304,
         "no second inner list allocation bytes: {summary}"
     );
     assert_eq!(

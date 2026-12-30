@@ -136,6 +136,11 @@ pub(super) struct PendingMsaa {
 }
 
 pub(super) struct RetainedColour {
+    /// This surface's descriptor identity, minted at
+    /// its standing and never reused, so a descriptor
+    /// naming its view proves the same surface and
+    /// not a recycled view handle.
+    pub(super) id: u64,
     pub(super) key: ColourKey,
     pub(super) image: GuestImage,
     pub(super) pending: Option<PendingMsaa>,
@@ -811,6 +816,16 @@ impl Recorder {
             .map(|surface| (surface.image.image, surface.image.view, surface.layout))
     }
 
+    /// The descriptor identity of the retained colour
+    /// surface under one key, zero where none stands.
+    pub(super) fn guest_sample_identity(&self, key: ColourKey) -> u64 {
+        self.guest_surfaces
+            .colour
+            .iter()
+            .find(|surface| surface.key == key)
+            .map_or(0, |surface| surface.id)
+    }
+
     /// The retained colour image under its plain view:
     /// byte work reads stored texels whole, never the
     /// gamma decode its own view spells.
@@ -1195,7 +1210,9 @@ impl Recorder {
                     | super::super::state::ColourKind::Raw64
             ),
         )?;
+        let id = self.next_desc_identity();
         self.guest_surfaces.colour.push(RetainedColour {
+            id,
             key: plan.colour_key,
             image,
             pending: None,

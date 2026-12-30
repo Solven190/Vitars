@@ -2350,6 +2350,9 @@ impl GuestRecorder {
             desc_write_allocs,
             desc_write_bytes,
             desc_write_reused,
+            desc_writes_desired,
+            desc_writes,
+            desc_writes_skipped,
         ) = self.recorder.guest_descriptor_summary();
         let (object_allocs, object_bytes, object_reused) = self.recorder.guest_object_summary();
         let (pass_list_allocs, pass_list_bytes, pass_list_reused) =
@@ -2405,7 +2408,8 @@ impl GuestRecorder {
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
              desc_sets_allocated={} desc_write_allocs={} \
-             desc_write_bytes={} desc_write_reused={} object_allocs={} \
+             desc_write_bytes={} desc_write_reused={} desc_writes_desired={} \
+             desc_writes={} desc_writes_skipped={} object_allocs={} \
              object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
@@ -2563,6 +2567,9 @@ impl GuestRecorder {
             desc_write_allocs,
             desc_write_bytes,
             desc_write_reused,
+            desc_writes_desired,
+            desc_writes,
+            desc_writes_skipped,
             object_allocs,
             object_bytes,
             object_reused,

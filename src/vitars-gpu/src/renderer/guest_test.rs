@@ -1078,8 +1078,11 @@ fn pipeline_attributes_spell_once_across_recorded_draws() {
 /// once, and a later pass of the same shape answers
 /// from that capacity with no allocation beside it,
 /// instead of four lists growing from empty and dying
-/// a pass. Pixels stand exact against the proven chain
-/// either way.
+/// a pass. The retained bundle stands its last-written
+/// specs beside them, so a steady pass desires every
+/// write whole and spells none of them, the sets
+/// already standing as desired. Pixels stand exact
+/// against the proven chain either way.
 #[test]
 fn descriptor_writes_stand_in_one_scratch_across_passes() {
     let _knob = knob_read_lock();
@@ -1103,8 +1106,23 @@ fn descriptor_writes_stand_in_one_scratch_across_passes() {
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "desc_write_allocs="),
-        4,
-        "four write lists reserve once for 64 draws: {summary}"
+        5,
+        "four write lists and the bundle's last-written specs reserve once for 64 draws: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_writes_desired="),
+        320,
+        "five writes a draw desired whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_writes="),
+        320,
+        "a fresh bundle writes every binding whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_writes_skipped="),
+        0,
+        "no standing spec answers the first pass: {summary}"
     );
     assert_eq!(
         count(&summary, "desc_write_reused="),
@@ -1112,13 +1130,15 @@ fn descriptor_writes_stand_in_one_scratch_across_passes() {
         "no standing capacity answers the first pass: {summary}"
     );
     // Three buffer writes and the sampler pair a draw:
-    // 192 buffer infos, 128 image infos, and 320 specs
-    // and flush writes beside them, each list reserved
-    // exact once. The spec stands 32 bytes whole.
+    // 192 buffer infos, 128 image infos, and 320 specs,
+    // flush writes and last-written specs beside them,
+    // each list reserved exact once. The spec stands
+    // 40 bytes whole, the last-written spec 56.
     let bytes = (192 * std::mem::size_of::<ash::vk::DescriptorBufferInfo>()
         + 128 * std::mem::size_of::<ash::vk::DescriptorImageInfo>()
-        + 320 * 32
-        + 320 * std::mem::size_of::<ash::vk::WriteDescriptorSet>()) as u64;
+        + 320 * 40
+        + 320 * std::mem::size_of::<ash::vk::WriteDescriptorSet>()
+        + 320 * 56) as u64;
     assert_eq!(
         count(&summary, "desc_write_bytes="),
         bytes,
@@ -1137,7 +1157,7 @@ fn descriptor_writes_stand_in_one_scratch_across_passes() {
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "desc_write_allocs="),
-        4,
+        5,
         "the scratch stands across scenes: {summary}"
     );
     assert_eq!(
@@ -1149,6 +1169,60 @@ fn descriptor_writes_stand_in_one_scratch_across_passes() {
         count(&summary, "desc_write_reused="),
         1,
         "the later pass reuses the scratch whole: {summary}"
+    );
+    // The sampler pair a draw stands already as desired
+    // whole - the resident texture and cached sampler
+    // name the same living objects - so those writes
+    // skip beside the buffer writes the body residency
+    // moved; every desired write stands written or
+    // skipped, none dropped whole.
+    assert_eq!(count(&summary, "desc_writes_desired="), 640, "{summary}");
+    assert!(
+        count(&summary, "desc_writes_skipped=") >= 128,
+        "the standing sampler pairs skip whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_writes=") + count(&summary, "desc_writes_skipped="),
+        640,
+        "every desired write stands written or skipped: {summary}"
+    );
+
+    // Steady passes beside it: once the bodies stand
+    // resident and the bundle returns whole, a pass
+    // desires its 320 writes and spells none of them,
+    // no update call standing at all, and the pixels
+    // the standing descriptors name stay exact.
+    guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain steady");
+    let steady = guest.summary();
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain steady again");
+    assert_eq!(
+        ours[0].rgba, proven,
+        "steady pixels through standing descriptors"
+    );
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "desc_writes_desired=") - count(&steady, "desc_writes_desired="),
+        320,
+        "the steady pass desires every write whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_writes=") - count(&steady, "desc_writes="),
+        0,
+        "the steady pass writes no binding whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_writes_skipped=") - count(&steady, "desc_writes_skipped="),
+        320,
+        "every steady write stands already spelled: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "desc_set_updates="),
+        count(&steady, "desc_set_updates="),
+        "no update call stands for a fully standing pass: {summary}"
     );
 }
 
