@@ -55,6 +55,22 @@ use crate::gfx::{
     release_window, render_gxm_frame, retained_skip_allowed, sampled_addrs,
 };
 
+/// Admit one refusal line to the log: once per
+/// distinct detail under its family, not once per
+/// family, so a later site under the same family
+/// still names itself. The set stands capped, so a
+/// detail spelling an address per frame cannot fill
+/// the log or the set without bound.
+fn refusal_log_admit(logged: &mut HashSet<String>, shape: &str, what: &str) -> bool {
+    const CAP: usize = 64;
+    let key = format!("{shape}\u{1}{what}");
+    if logged.contains(&key) || logged.len() >= CAP {
+        return false;
+    }
+    logged.insert(key);
+    true
+}
+
 /// Whether the refounded backend may attempt the
 /// window: the Vulkan presentation setting on and no
 /// explicit proven opt-out. Vulkan off keeps wgpu.
@@ -123,9 +139,10 @@ pub(crate) struct RefoundedGfx {
     /// must leave it there, never clear over it.
     panel_has_picture: bool,
     drawn_logged: bool,
-    /// Refusal shapes already logged: one line per
-    /// shape, so a title that never qualifies cannot
-    /// fill the log per frame.
+    /// Refusal details already logged: one line per
+    /// distinct detail under its family, capped, so a
+    /// title that never qualifies cannot fill the log
+    /// per frame and a later site still names itself.
     refusal_logged: HashSet<String>,
     pub(crate) pending_error: Option<String>,
     /// A resize failure waiting for the next present to
@@ -654,7 +671,7 @@ impl RefoundedGfx {
     }
 
     fn note_refusal(&mut self, shape: &str, what: &str) {
-        if self.refusal_logged.insert(shape.to_string()) {
+        if refusal_log_admit(&mut self.refusal_logged, shape, what) {
             tracing::info!(
                 target: "vitars::gxm",
                 "refounded Vulkan renderer: {what} ({shape}); \
@@ -831,6 +848,34 @@ fn select_writebacks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_refusal_detail_logs_once_under_its_family() {
+        let mut logged = HashSet::new();
+        assert!(refusal_log_admit(
+            &mut logged,
+            "texture",
+            "chain refused whole (first site)"
+        ));
+        // The same family at a second site still names
+        // itself; the same detail again does not.
+        assert!(refusal_log_admit(
+            &mut logged,
+            "texture",
+            "chain refused whole (second site)"
+        ));
+        assert!(!refusal_log_admit(
+            &mut logged,
+            "texture",
+            "chain refused whole (first site)"
+        ));
+        // The cap bounds address-spelling details.
+        for at in 0..128 {
+            refusal_log_admit(&mut logged, "texture", &format!("site {at:#x}"));
+        }
+        assert_eq!(logged.len(), 64);
+        assert!(!refusal_log_admit(&mut logged, "texture", "one site more"));
+    }
 
     #[test]
     fn vulkan_on_selects_the_refounded_default_unless_opted_out() {
