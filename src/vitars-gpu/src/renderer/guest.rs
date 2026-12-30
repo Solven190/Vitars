@@ -1186,6 +1186,18 @@ fn plane_refusal(reason: IneligibleReason, detail: &'static str) -> GuestError {
     }
 }
 
+fn record_shape(shapes: &mut Vec<(String, u64)>, shape: String) {
+    if let Some(at) = shapes.iter().position(|(held, _)| *held == shape) {
+        shapes[at].1 += 1;
+    } else if shapes.len() < 16 {
+        shapes.push((shape, 1));
+    } else if let Some(at) = shapes.iter().position(|(held, _)| held == "other") {
+        shapes[at].1 += 1;
+    } else {
+        shapes.push(("other".to_string(), 1));
+    }
+}
+
 /// The recovered destination blend the linker named, in
 /// the `state` judgement's spelling.
 fn dest_blend_of(linked: Option<vitars_shader::module::DestBlend>) -> Option<DestBlend> {
@@ -2268,6 +2280,8 @@ pub struct GuestRecorder {
     /// its plane direct.
     direct_convert_fail: u64,
     depth_direct_miss: u64,
+    convert_shapes: Vec<(String, u64)>,
+    depth_shapes: Vec<(String, u64)>,
 }
 
 impl GuestRecorder {
@@ -2392,6 +2406,8 @@ impl GuestRecorder {
             submit_total: std::time::Duration::ZERO,
             direct_convert_fail: 0,
             depth_direct_miss: 0,
+            convert_shapes: Vec::new(),
+            depth_shapes: Vec::new(),
         }
     }
 
@@ -2649,7 +2665,7 @@ impl GuestRecorder {
              object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
-             presented={} suboptimal={} out_of_date={}",
+             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}]",
             u8::from(self.recorder.decision().features.shader_float16),
             self.scenes_recorded,
             self.draws_recorded,
@@ -2851,6 +2867,16 @@ impl GuestRecorder {
             presented,
             suboptimal,
             out_of_date,
+            self.convert_shapes
+                .iter()
+                .map(|(shape, count)| format!("{shape}:{count}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            self.depth_shapes
+                .iter()
+                .map(|(shape, count)| format!("{shape}:{count}"))
+                .collect::<Vec<_>>()
+                .join(","),
         )
     }
 
@@ -5826,6 +5852,20 @@ impl GuestRecorder {
                 if matches!(spelling.base_format, 0x09 | 0x12 | 0x13) && !direct {
                     self.depth_direct_miss += 1;
                 }
+                if !direct {
+                    record_shape(
+                        &mut self.depth_shapes,
+                        format!(
+                            "{:#04x}:{}x{}:s{}:e{}:l{}",
+                            spelling.base_format,
+                            tex.width,
+                            tex.height,
+                            key.samples,
+                            u8::from(expand),
+                            u8::from(linear)
+                        ),
+                    );
+                }
                 return Ok(judged(GuestTexturePlan {
                     width: tex.width,
                     height: tex.height,
@@ -6758,6 +6798,21 @@ impl GuestRecorder {
         };
         if direct_candidate && direct_convert.is_none() {
             self.direct_convert_fail += 1;
+        }
+        if let Some(convert) = &direct_convert {
+            record_shape(
+                &mut self.convert_shapes,
+                format!(
+                    "{:#04x}:{}x{}:src{}:a{}:l{}:g{}",
+                    tex.base_format,
+                    tex.width,
+                    tex.height,
+                    convert.count,
+                    u8::from(convert.aligned),
+                    u8::from(tex.min_filter_linear || tex.mag_filter_linear),
+                    u8::from(tex.gamma)
+                ),
+            );
         }
         if direct_convert.is_some() {
             self.recorder
