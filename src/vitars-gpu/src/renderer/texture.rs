@@ -1016,13 +1016,15 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool) -> String {
 /// chunk of a byte segment -
 /// destination byte, source byte in the surface's
 /// tight rows, length, and the source tight row's
-/// bytes - walking the segment byte for byte, so a
+/// bytes - walking the segment texel for texel, so a
 /// texel-unaligned composition seeds byte-shifted
 /// exactly as guest memory lies and an overlay past
 /// the crop cap spells whole as segments instead of
 /// rectangles. The surface reads through its plain
-/// view, each lane's byte recovered whole from the
-/// normalised value, and writes under atomics, so
+/// view once a texel, each lane's byte recovered
+/// whole from the normalised value, and the bytes
+/// one destination word takes land under one masked
+/// atomic pair, a whole word under one store, so
 /// bytes of one word written by neighbouring threads
 /// land whole beside each other. The scratch stands
 /// at binding 0, the segment entries at 1 and the
@@ -1400,18 +1402,44 @@ pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
          \x20   @builtin(global_invocation_id) id: vec3<u32>) {{\n\
          \x20   if (id.x >= arrayLength(&entries)) {{ return; }}\n\
          \x20   let entry = entries[id.x];\n\
-         \x20   for (var at = 0u; at < entry.z; at += 1u) {{\n\
+         \x20   var at = 0u;\n\
+         \x20   while (at < entry.z) {{\n\
          \x20       let src = entry.y + at;\n\
+         \x20       let lane0 = src % {guest_bpp}u;\n\
          \x20       let texel = textureLoad(colour_tex,\n\
          \x20           vec2<i32>(i32((src % entry.w) / {guest_bpp}u), i32(src / entry.w)), 0);\n\
          \x20       {encode}\n\
-         \x20       let lane = src % {guest_bpp}u;\n\
-         \x20       let word = select(guest.x, guest.y, lane >= 4u);\n\
-         \x20       let byte = (word >> ((lane & 3u) * 8u)) & 0xffu;\n\
-         \x20       let dst = entry.x + at;\n\
-         \x20       let shift = (dst & 3u) * 8u;\n\
-         \x20       atomicAnd(&scratch[dst >> 2u], ~(0xffu << shift));\n\
-         \x20       atomicOr(&scratch[dst >> 2u], byte << shift);\n\
+         \x20       var run_word = 0u;\n\
+         \x20       var run_mask = 0u;\n\
+         \x20       var run_value = 0u;\n\
+         \x20       for (var lane = lane0; lane < {guest_bpp}u; lane += 1u) {{\n\
+         \x20           let offset = at + (lane - lane0);\n\
+         \x20           if (offset >= entry.z) {{ break; }}\n\
+         \x20           let word = select(guest.x, guest.y, lane >= 4u);\n\
+         \x20           let byte = (word >> ((lane & 3u) * 8u)) & 0xffu;\n\
+         \x20           let dst = entry.x + offset;\n\
+         \x20           let shift = (dst & 3u) * 8u;\n\
+         \x20           if (run_mask != 0u && (dst >> 2u) != run_word) {{\n\
+         \x20               if (run_mask == 0xffffffffu) {{\n\
+         \x20                   atomicStore(&scratch[run_word], run_value);\n\
+         \x20               }} else {{\n\
+         \x20                   atomicAnd(&scratch[run_word], ~run_mask);\n\
+         \x20                   atomicOr(&scratch[run_word], run_value);\n\
+         \x20               }}\n\
+         \x20               run_mask = 0u;\n\
+         \x20               run_value = 0u;\n\
+         \x20           }}\n\
+         \x20           run_word = dst >> 2u;\n\
+         \x20           run_mask = run_mask | (0xffu << shift);\n\
+         \x20           run_value = run_value | (byte << shift);\n\
+         \x20       }}\n\
+         \x20       if (run_mask == 0xffffffffu) {{\n\
+         \x20           atomicStore(&scratch[run_word], run_value);\n\
+         \x20       }} else if (run_mask != 0u) {{\n\
+         \x20           atomicAnd(&scratch[run_word], ~run_mask);\n\
+         \x20           atomicOr(&scratch[run_word], run_value);\n\
+         \x20       }}\n\
+         \x20       at += {guest_bpp}u - lane0;\n\
          \x20   }}\n\
          }}\n"
     )
