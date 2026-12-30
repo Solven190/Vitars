@@ -142,10 +142,12 @@ pub(super) enum AuxCount {
     ResolveScaled,
     ResolveReadback,
     ResolvePresent,
+    PatchPlane,
+    PatchColour,
 }
 
 impl AuxCount {
-    pub(super) const COUNT: usize = 15;
+    pub(super) const COUNT: usize = 17;
 
     fn index(self) -> usize {
         match self {
@@ -164,6 +166,8 @@ impl AuxCount {
             AuxCount::ResolvePresent => 12,
             AuxCount::SeedCrop => 13,
             AuxCount::SeedDirect => 14,
+            AuxCount::PatchPlane => 15,
+            AuxCount::PatchColour => 16,
         }
     }
 
@@ -435,6 +439,7 @@ pub(super) struct PatchPipeline {
 /// a thread a destination word for a plane, a thread
 /// a segment chunk for colour.
 pub(super) struct PatchDraw {
+    pub(super) kind: PatchKind,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
     pub(super) set: vk::DescriptorSet,
@@ -457,6 +462,9 @@ impl Recorder {
             }
             AuxCount::ResolveScaled | AuxCount::ResolveReadback | AuxCount::ResolvePresent => {
                 counts[AuxCount::Resolve.index()] += 1;
+            }
+            AuxCount::PatchPlane | AuxCount::PatchColour => {
+                counts[AuxCount::Patch.index()] += 1;
             }
             _ => {}
         }
@@ -1348,6 +1356,7 @@ impl Recorder {
             }
         }
         Ok(PatchDraw {
+            kind,
             layout,
             pipeline,
             set,
@@ -1471,7 +1480,10 @@ impl Recorder {
     /// Record one patch into the open command buffer:
     /// a thread an entry.
     pub(super) fn record_patch(&self, command: vk::CommandBuffer, draw: &PatchDraw) {
-        self.note_aux(AuxCount::Patch);
+        self.note_aux(match draw.kind {
+            PatchKind::Plane { .. } => AuxCount::PatchPlane,
+            PatchKind::Colour { .. } => AuxCount::PatchColour,
+        });
         unsafe {
             self.device
                 .cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, draw.pipeline);

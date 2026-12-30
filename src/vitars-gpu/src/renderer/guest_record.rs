@@ -3241,6 +3241,15 @@ impl Recorder {
         self.guest_gpu_ms_total
     }
 
+    /// Guest pass build and record CPU time in
+    /// milliseconds whole, for the summary line.
+    pub(crate) fn guest_build_record_ms(&self) -> (f64, f64) {
+        (
+            self.guest_build_total.as_secs_f64() * 1000.0,
+            self.guest_record_pass_total.as_secs_f64() * 1000.0,
+        )
+    }
+
     /// The two timestamp stamp buffers bracketing one
     /// guest submission, created once where the queue
     /// supports timestamps: the start resets the pool
@@ -6619,6 +6628,7 @@ impl Recorder {
         servings: &mut Vec<GuestServing>,
         body: &mut GuestBodyMemo,
     ) -> Result<GuestPassFlight, RecorderError> {
+        let build_at = std::time::Instant::now();
         let mut row_cover_pricing = PlanListPricing::default();
         let judged = judge_guest_plan(&plan, self.max_image_dimension_2d, &mut row_cover_pricing);
         self.note_row_cover_pricing(
@@ -6987,6 +6997,7 @@ impl Recorder {
         if writes.capacity_bytes() <= GUEST_DESCRIPTOR_WRITE_SCRATCH_CAP_BYTES {
             self.guest_desc_writes = writes;
         }
+        self.guest_build_total += build_at.elapsed();
         let outcome = built.and_then(|()| {
             // Recording names the standing pair whole;
             // a chain pass swaps its own pair in for the
@@ -6998,7 +7009,9 @@ impl Recorder {
                 self.prerender = pair.0;
                 self.render = pair.1;
             }
+            let record_at = std::time::Instant::now();
             let recorded = self.record_guest(&plan, &attachments, &objects, seed_patch.as_ref());
+            self.guest_record_pass_total += record_at.elapsed();
             self.prerender = standing.0;
             self.render = standing.1;
             recorded

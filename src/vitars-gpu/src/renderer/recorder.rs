@@ -671,6 +671,12 @@ pub struct Recorder {
     /// at each record site whole, in `AuxCount`
     /// order beside the barrier count.
     guest_aux_counts: std::cell::Cell<[u64; guest_surface_aux::AuxCount::COUNT]>,
+    /// CPU time building guest passes whole -
+    /// attachments, objects, pipelines - and recording
+    /// their command pairs, split at the record call
+    /// inside the build, for the summary line.
+    guest_build_total: std::time::Duration,
+    guest_record_pass_total: std::time::Duration,
     /// GPU timestamp state: the query pool and its
     /// two stamp buffers where the queue supports
     /// timestamps, the period in nanoseconds, and the
@@ -1602,6 +1608,8 @@ impl Recorder {
             guest_barriers: std::cell::Cell::new(0),
             guest_bind_skips: std::cell::Cell::new(0),
             guest_aux_counts: std::cell::Cell::new([0; guest_surface_aux::AuxCount::COUNT]),
+            guest_build_total: std::time::Duration::ZERO,
+            guest_record_pass_total: std::time::Duration::ZERO,
             guest_timestamp_pool: vk::QueryPool::null(),
             guest_timestamp_buffers: None,
             guest_timestamp_period_ns: 0.0,

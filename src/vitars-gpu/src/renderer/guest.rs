@@ -2042,6 +2042,21 @@ pub struct GuestRecorder {
     /// a phone log needs between recording cost and
     /// GPU execution cost.
     chain_record_total: std::time::Duration,
+    /// That whole split by site: the previous present's
+    /// fence wait at the chain head, planning each
+    /// pass, and the one submission, beside the
+    /// recorder's own build and record totals, so a
+    /// phone log names which site a slow chain paid.
+    wait_present_total: std::time::Duration,
+    plan_total: std::time::Duration,
+    submit_total: std::time::Duration,
+    /// Direct answers that stood as candidates and
+    /// fell back whole: a tight-covering surface the
+    /// direct conversion window refused, and a float
+    /// depth lane that converted instead of binding
+    /// its plane direct.
+    direct_convert_fail: u64,
+    depth_direct_miss: u64,
 }
 
 impl GuestRecorder {
@@ -2161,6 +2176,11 @@ impl GuestRecorder {
             depth_writeback_held: 0,
             finish_wait_total: std::time::Duration::ZERO,
             chain_record_total: std::time::Duration::ZERO,
+            wait_present_total: std::time::Duration::ZERO,
+            plan_total: std::time::Duration::ZERO,
+            submit_total: std::time::Duration::ZERO,
+            direct_convert_fail: 0,
+            depth_direct_miss: 0,
         }
     }
 
@@ -2356,10 +2376,10 @@ impl GuestRecorder {
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
              graveyard={} pool={} pool_created={} pool_reused={} pool_transient={} \
              host_pool={} host_created={} host_reused={} body_arenas={} body_arena_bytes={} body_resident={} body_resident_hits={} body_resident_bytes={} dummy_binds={} finish_wait_ms={:.1} \
-             record_ms={:.1} gpu_ms={:.1} barriers={} bind_skips={} \
+             record_ms={:.1} wait_present_ms={:.1} plan_ms={:.1} build_ms={:.1} record_pass_ms={:.1} submit_ms={:.1} gpu_ms={:.1} barriers={} bind_skips={} \
              aux_seed={} aux_expand={} aux_resolve={} aux_convert={} \
-             aux_depth_convert={} aux_patch={} aux_depth_readback={} aux_split={} \
-             aux_convert_direct={} aux_seed_decode={} aux_seed_crop={} aux_seed_direct={} aux_resolve_scaled={} \
+             aux_depth_convert={} aux_patch={} aux_patch_plane={} aux_patch_colour={} aux_depth_readback={} aux_split={} \
+             aux_convert_direct={} direct_convert_fail={} depth_direct_miss={} aux_seed_decode={} aux_seed_crop={} aux_seed_direct={} aux_resolve_scaled={} \
              aux_resolve_readback={} aux_resolve_present={} \
              expand_deferred={} expand_materialised={} expand_partial={} expand_adopted={} \
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
@@ -2436,6 +2456,11 @@ impl GuestRecorder {
             self.dummy_binds,
             self.finish_wait_total.as_secs_f64() * 1000.0,
             self.chain_record_total.as_secs_f64() * 1000.0,
+            self.wait_present_total.as_secs_f64() * 1000.0,
+            self.plan_total.as_secs_f64() * 1000.0,
+            self.recorder.guest_build_record_ms().0,
+            self.recorder.guest_build_record_ms().1,
+            self.submit_total.as_secs_f64() * 1000.0,
             self.recorder.guest_gpu_ms_total(),
             self.recorder.guest_barriers(),
             self.recorder.guest_bind_skips(),
@@ -2445,9 +2470,13 @@ impl GuestRecorder {
             self.recorder.guest_aux_counts()[3],
             self.recorder.guest_aux_counts()[4],
             self.recorder.guest_aux_counts()[5],
+            self.recorder.guest_aux_counts()[15],
+            self.recorder.guest_aux_counts()[16],
             self.recorder.guest_aux_counts()[6],
             self.recorder.guest_aux_counts()[7],
             self.recorder.guest_aux_counts()[8],
+            self.direct_convert_fail,
+            self.depth_direct_miss,
             self.recorder.guest_aux_counts()[9],
             self.recorder.guest_aux_counts()[13],
             self.recorder.guest_aux_counts()[14],
@@ -2826,7 +2855,10 @@ impl GuestRecorder {
         // final image this chain overwrites, samples or
         // invalidates: its fence waits before any of
         // that, as the proven loop waits before submit.
-        self.wait_presented()?;
+        let wait_at = std::time::Instant::now();
+        let waited = self.wait_presented();
+        self.wait_present_total += wait_at.elapsed();
+        waited?;
         // The refused-shape memo whole before any pass
         // plans: the same exact chain shape the recorder
         // refused under `GuestShape` refuses here, under
@@ -3174,6 +3206,7 @@ impl GuestRecorder {
                 1
             };
             let depth_writeback = depth_plans.plans[at];
+            let plan_at = std::time::Instant::now();
             let planned = self.plan_scene(
                 scene,
                 scene_clear,
@@ -3186,6 +3219,7 @@ impl GuestRecorder {
                 requested_scale,
                 Some(passes[at]),
             );
+            self.plan_total += plan_at.elapsed();
             let (presentable, named) = match &planned {
                 Ok(plan) => {
                     let presentable = presentable && plan.scale == 1;
@@ -3344,6 +3378,7 @@ impl GuestRecorder {
         self.depth_writeback_held += depth_plans.held_back;
         // The one submission: every recorded pair in
         // guest order behind the one fence.
+        let submit_at = std::time::Instant::now();
         let flight = match self.recorder.submit_guest_chain(recording) {
             Ok(flight) => flight,
             Err(why) => {
@@ -3355,10 +3390,12 @@ impl GuestRecorder {
                     self.invalidate_scene(scene);
                 }
                 let why = GuestError::from(why);
+                self.submit_total += submit_at.elapsed();
                 self.note_chain_refused(&why);
                 return Err(why);
             }
         };
+        self.submit_total += submit_at.elapsed();
         if memo_matched {
             // The retry planned and recorded whole: the
             // shape stands eligible and the memo dies.
@@ -5521,6 +5558,9 @@ impl GuestRecorder {
                     && anisotropy <= 1
                     && (!linear || depth_filter)
                     && ranges.depth.iter().all(|&(addr, _)| addr != tex.data_addr);
+                if matches!(spelling.base_format, 0x09 | 0x12 | 0x13) && !direct {
+                    self.depth_direct_miss += 1;
+                }
                 return Ok(judged(GuestTexturePlan {
                     width: tex.width,
                     height: tex.height,
@@ -6408,11 +6448,11 @@ impl GuestRecorder {
         // either side spells, and the crop, byte-overlay
         // and raw roundtrip the reconstruction spelled
         // all drop whole.
-        let direct_convert = if source.is_none()
+        let direct_candidate = source.is_none()
             && !zero_base
             && injections.is_empty()
-            && (crops_covered || groups_covered)
-        {
+            && (crops_covered || groups_covered);
+        let direct_convert = if direct_candidate {
             direct_convert_window(
                 &meeting,
                 tex.data_addr,
@@ -6431,6 +6471,9 @@ impl GuestRecorder {
         } else {
             None
         };
+        if direct_candidate && direct_convert.is_none() {
+            self.direct_convert_fail += 1;
+        }
         if direct_convert.is_some() {
             self.recorder
                 .return_plan_crop_shell(std::mem::take(&mut crops));

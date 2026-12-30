@@ -1071,7 +1071,16 @@ fn msaa_seed_in_pass_matches_proven_and_counts_aux_by_kind() {
         "aux_convert=0",
         "aux_depth_convert=0",
         "aux_patch=0",
+        "aux_patch_plane=0",
+        "aux_patch_colour=0",
         "aux_depth_readback=0",
+        "wait_present_ms=",
+        "plan_ms=",
+        "build_ms=",
+        "record_pass_ms=",
+        "submit_ms=",
+        "direct_convert_fail=",
+        "depth_direct_miss=",
     ] {
         assert!(summary.contains(needle), "summary names {needle}: {summary}");
     }
