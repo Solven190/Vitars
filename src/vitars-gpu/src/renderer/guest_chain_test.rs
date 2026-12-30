@@ -7523,7 +7523,7 @@ fn extraction_judges_one_distinct_draw_once_a_scene() {
     assert_same_targets(&ours, &proven, "extraction replay");
 }
 
-/// A bound texture judges once a scene: 64 identical
+/// A bound texture judges once a chain: 64 identical
 /// textured draws in each of four passes replay the
 /// first resident plan whole beside the one upload
 /// scene staging its texels, a draw differing in one
@@ -7552,19 +7552,18 @@ fn a_bound_texture_judges_once_a_scene() {
     let mut guest = GuestRecorder::open().expect("guest opens");
     let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("chain");
     let summary = guest.summary();
-    // The first scene stages the upload once and
-    // replays its stripped plan for the other 63
-    // draws; each later scene judges its first draw
-    // and replays the other 63 resident plans whole.
+    // The first scene stages the upload once; its
+    // resident plan then replays across every later
+    // scene in the chain after identity re-proof.
     assert_eq!(
         count(&summary, "tex_plan_hits="),
-        252,
+        255,
         "identical draws replay the texture plan: {summary}"
     );
     assert_eq!(
         count(&summary, "tex_plan_misses="),
-        4,
-        "one judgement a scene: {summary}"
+        1,
+        "one judgement a chain: {summary}"
     );
     assert_eq!(
         count(&summary, "tex_staged="),

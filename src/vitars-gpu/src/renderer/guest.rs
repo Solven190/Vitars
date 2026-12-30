@@ -3097,6 +3097,7 @@ impl GuestRecorder {
         writeback_texels: u32,
     ) -> Result<GuestPendingChain, GuestError> {
         self.refuse_while_pending()?;
+        self.texture_plans.clear();
         let submitted = std::time::Instant::now();
         // The previous present may still sample the
         // final image this chain overwrites, samples or
@@ -3897,6 +3898,7 @@ impl GuestRecorder {
         // probes it, so a planned hit stands protected
         // while this scene records, as a chain's does.
         self.recorder.open_guest_texture_epoch();
+        self.texture_plans.clear();
         let plan = match self.plan_scene(
             scene, clear, in_chain, false, false, true, None, false, 1, None,
         ) {
@@ -4094,7 +4096,23 @@ impl GuestRecorder {
         requested_scale: u32,
         disposition: Option<PassDisposition>,
     ) -> Result<GuestScenePlan, GuestError> {
-        self.texture_plans.clear();
+        // Resident upload plans stand across scenes in
+        // one chain: their identity is re-proved on
+        // replay, while retained, crop, overlay, depth
+        // and pending answers depend on the scene store
+        // and judge fresh. This removes repeated misses
+        // for the same resident textures in every scene.
+        self.texture_plans.retain_mut(|memo| {
+            memo.pending = false;
+            memo.plan.resident.is_some()
+                && memo.plan.source.is_none()
+                && memo.plan.crops.is_empty()
+                && memo.plan.overlay_bytes.is_empty()
+                && memo.plan.retained.is_none()
+                && memo.plan.depth.is_none()
+                && memo.plan.injections.is_empty()
+                && !memo.plan.self_live
+        });
         // The serving staged dedup stands for this scene's plan
         // alone: an earlier scene recorded before this
         // one plans, so its uploads answer from the
