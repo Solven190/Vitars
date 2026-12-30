@@ -47,6 +47,9 @@ pub(super) struct PresentResolved {
     extent: (u32, u32),
     samples: u32,
     kind: ColourKind,
+    /// The resolve reads the pending multisample
+    /// attachment itself, not its stored grid.
+    msaa: bool,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
@@ -108,7 +111,7 @@ impl Recorder {
         &mut self,
         key: ColourKey,
         picture: (u32, u32),
-        views: (vk::ImageView, vk::ImageView),
+        views: (vk::ImageView, vk::ImageView, Option<(vk::ImageView, u32)>),
     ) -> Result<(vk::ImageView, Option<AuxDraw>), RecorderError> {
         if (key.width, key.height) == picture {
             return Ok((views.0, None));
@@ -121,26 +124,25 @@ impl Recorder {
             }
         };
         let kind = key.kind();
-        let pass = self.aux_pass(
-            AuxKind::Resolve { colour: kind },
-            1,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        )?;
-        let at = self.aux_pipeline(
-            AuxKind::Resolve { colour: kind },
-            samples,
-            true,
-            pass,
-            false,
-        )?;
+        // A pending raw picture resolves from its
+        // samples direct, its grid never standing; a
+        // materialised grid averages whole as before.
+        let (aux_kind, source_view, msaa) = match views.2 {
+            Some((view, pending_samples)) if pending_samples == samples => {
+                (AuxKind::ResolveMsaa { colour: kind }, view, true)
+            }
+            _ => (AuxKind::Resolve { colour: kind }, views.1, false),
+        };
+        let pass = self.aux_pass(aux_kind, 1, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        let at = self.aux_pipeline(aux_kind, samples, true, pass, false)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)
         };
-        self.ensure_present_resolved(picture, samples, kind, pass, set_layout)?;
+        self.ensure_present_resolved(picture, samples, kind, msaa, pass, set_layout)?;
         let resolved = self.present_resolved.as_ref().expect("ensured");
         let image_info = [vk::DescriptorImageInfo::default()
-            .image_view(views.1)
+            .image_view(source_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         // SAFETY: the caller waited the present fence,
         // so nothing submitted reads the set this
@@ -177,11 +179,15 @@ impl Recorder {
         extent: (u32, u32),
         samples: u32,
         kind: ColourKind,
+        msaa: bool,
         pass: vk::RenderPass,
         set_layout: vk::DescriptorSetLayout,
     ) -> Result<(), RecorderError> {
         if self.present_resolved.as_ref().is_some_and(|resolved| {
-            resolved.extent == extent && resolved.samples == samples && resolved.kind == kind
+            resolved.extent == extent
+                && resolved.samples == samples
+                && resolved.kind == kind
+                && resolved.msaa == msaa
         }) {
             return Ok(());
         }
@@ -326,6 +332,7 @@ impl Recorder {
                     extent,
                     samples,
                     kind,
+                    msaa,
                     image,
                     memory,
                     view,
@@ -438,7 +445,7 @@ impl Recorder {
         &self,
         key: ColourKey,
         generation: u64,
-    ) -> Option<(vk::ImageView, vk::ImageView)> {
+    ) -> Option<(vk::ImageView, vk::ImageView, Option<(vk::ImageView, u32)>)> {
         self.guest_surfaces
             .colour
             .iter()
@@ -451,6 +458,10 @@ impl Recorder {
                 (
                     surface.image.present_view.unwrap_or(surface.image.view),
                     surface.image.view,
+                    surface
+                        .pending
+                        .as_ref()
+                        .map(|pending| (pending.image.view, pending.samples)),
                 )
             })
     }

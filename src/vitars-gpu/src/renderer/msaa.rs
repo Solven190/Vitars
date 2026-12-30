@@ -461,6 +461,31 @@ pub fn resolve_wgsl(samples: u32) -> String {
     )
 }
 
+/// The multisample resolve shader: a fullscreen
+/// triangle over the raster extent averaging the
+/// attachment's own samples whole, so a raw picture
+/// nobody reads per sample resolves without standing
+/// its stored grid first. Gamma samples decode on
+/// the load and encode on the store, as the grid
+/// resolve spells them.
+pub fn resolve_msaa_wgsl(samples: u32) -> String {
+    let loads = (0..samples)
+        .map(|sample| format!("textureLoad(grid_src, texel, {sample})"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    format!(
+        "@group(0) @binding(0) var grid_src: texture_multisampled_2d<f32>;\n\
+         @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
+         \x20   let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
+         \x20   return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);\n\
+         }}\n\
+         @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
+         \x20   let texel = vec2<i32>(pos.xy);\n\
+         \x20   return ({loads}) / {samples}.0;\n\
+         }}\n"
+    )
+}
+
 /// The composition-seed shader: a fullscreen triangle
 /// over the raster extent loading the retained texel
 /// exactly, no filtering inventing a colour the

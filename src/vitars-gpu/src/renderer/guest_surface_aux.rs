@@ -26,7 +26,7 @@ use ash::vk;
 
 use super::super::msaa::{
     MultisampleSpelling, contract_spelling, contract_wgsl, expand_spelling, expand_wgsl,
-    resolve_wgsl, sample_flag_word,
+    resolve_msaa_wgsl, resolve_wgsl, sample_flag_word,
 };
 use super::super::state::ColourKind;
 use super::super::texture::{
@@ -53,6 +53,11 @@ pub(super) enum AuxKind {
         colour: ColourKind,
     },
     Resolve {
+        colour: ColourKind,
+    },
+    /// A resolve averaging the multisample attachment
+    /// itself, where its stored grid never stood.
+    ResolveMsaa {
         colour: ColourKind,
     },
     Convert {
@@ -140,7 +145,7 @@ impl AuxCount {
         match kind {
             AuxKind::Seed { .. } => AuxCount::Seed,
             AuxKind::Expand { .. } => AuxCount::Expand,
-            AuxKind::Resolve { .. } => AuxCount::Resolve,
+            AuxKind::Resolve { .. } | AuxKind::ResolveMsaa { .. } => AuxCount::Resolve,
             AuxKind::Convert { .. } => AuxCount::Convert,
             AuxKind::DirectConvert { .. } => AuxCount::ConvertDirect,
             AuxKind::DepthConvert { .. } => AuxCount::DepthConvert,
@@ -325,7 +330,8 @@ impl Recorder {
         let format = match kind {
             AuxKind::Seed { colour, .. }
             | AuxKind::Expand { colour }
-            | AuxKind::Resolve { colour } => colour_format(colour),
+            | AuxKind::Resolve { colour }
+            | AuxKind::ResolveMsaa { colour } => colour_format(colour),
             AuxKind::Convert {
                 float_output: true, ..
             }
@@ -393,6 +399,7 @@ impl Recorder {
             } => contract_wgsl(samples, raw, colour, alpha_fix, scale),
             AuxKind::Expand { .. } => expand_wgsl(samples),
             AuxKind::Resolve { .. } => resolve_wgsl(samples),
+            AuxKind::ResolveMsaa { .. } => resolve_msaa_wgsl(samples),
             AuxKind::Convert {
                 base_format,
                 selector,
@@ -416,6 +423,7 @@ impl Recorder {
             AuxKind::Seed { .. } => contract_spelling(samples, raw),
             AuxKind::Expand { .. }
             | AuxKind::Resolve { .. }
+            | AuxKind::ResolveMsaa { .. }
             | AuxKind::Convert { .. }
             | AuxKind::DirectConvert { .. }
             | AuxKind::DepthConvert { .. } => expand_spelling(),
@@ -616,6 +624,7 @@ impl Recorder {
             AuxKind::Seed { .. } => samples,
             AuxKind::Expand { .. }
             | AuxKind::Resolve { .. }
+            | AuxKind::ResolveMsaa { .. }
             | AuxKind::Convert { .. }
             | AuxKind::DirectConvert { .. }
             | AuxKind::DepthConvert { .. } => 1,

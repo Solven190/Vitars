@@ -2170,6 +2170,7 @@ impl Recorder {
         continuation: bool,
         readback: bool,
         layouts: GuestPassLayouts,
+        adopted_pending: bool,
     ) -> Result<vk::RenderPass, RecorderError> {
         let depth_format = plan.depth.map(|depth| depth.format);
         // A continuation segment loads colour and depth
@@ -2184,8 +2185,10 @@ impl Recorder {
         // first draw paints every sample from the
         // retained picture, so the attachment starts
         // undefined in tile memory and no stored
-        // samples cross to system memory and back.
-        let seeded = !continuation && plan.seeds_in_pass();
+        // samples cross to system memory and back. An
+        // adopted pending attachment loads its samples
+        // whole instead, with no seed draw standing.
+        let seeded = !continuation && plan.seeds_in_pass() && !adopted_pending;
         let load_depth = (continuation && depth_format.is_some())
             || plan.depth.is_some_and(|depth| depth.load_served);
         let store_depth = (plan.segment_split() && depth_format.is_some())

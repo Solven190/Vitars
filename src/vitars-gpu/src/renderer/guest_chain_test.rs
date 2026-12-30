@@ -1138,10 +1138,11 @@ fn resting_reader_layout_presents_without_flip_flop() {
     // explicit barrier at all.
     assert_eq!(depth_barriers, 0, "resting depth barrier count");
 
-    // A raw final grid: the expansion leaves it
-    // shader-read whole, the present resolve averages
-    // it and the quad samples the resolved picture,
-    // no barrier flipping either image.
+    // A raw final picture: its pending attachment
+    // rests shader-read whole, the present resolve
+    // averages its samples direct and the quad
+    // samples the resolved picture, no expansion or
+    // barrier flipping either image.
     let mut raw = at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x8000);
     {
         let target = raw.target.as_mut().expect("target");
@@ -1172,7 +1173,91 @@ fn resting_reader_layout_presents_without_flip_flop() {
     );
     let raw_barriers = summary_count(&guest.summary(), "barriers") - before;
     eprintln!("resting raw chain plus present barriers: {raw_barriers}");
-    assert_eq!(raw_barriers, 1, "resting raw barrier count");
+    assert_eq!(raw_barriers, 0, "resting raw barrier count");
+}
+
+/// A raw picture stands in its pending attachment
+/// alone until a grid reader names it: presenting
+/// resolves its samples direct with no expansion, a
+/// composing pass adopts the attachment with no seed,
+/// and sampling the stored grid materialises the
+/// expansion once, in the reader's prerender.
+#[test]
+fn raw_expand_defers_until_a_grid_reader_names_it() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let raw = |draw: GxmDraw| {
+        let mut shape = at_addr(scene(vec![draw]), 0x8000);
+        let target = shape.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+        shape
+    };
+
+    let targets = guest
+        .execute_chain(&[raw(eligible(draw([1.0, 0.0, 0.0, 1.0])))], clear, 0)
+        .expect("raw chain");
+    let presented = final_pixels(&mut guest, &targets[0]);
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [255, 0, 0, 255]),
+        "pending raw presents exact"
+    );
+    let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "aux_expand"), 0, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_deferred"), 1, "{summary}");
+    assert_eq!(summary_count(&summary, "aux_resolve_present"), 1, "{summary}");
+
+    // Compose over the pending picture: the attachment
+    // loads whole, no seed contracts a grid first.
+    let targets = guest
+        .execute_chain(&[raw(blended([0.0, 0.0, 1.0, 0.5]))], clear, 0)
+        .expect("raw compose chain");
+    let presented = final_pixels(&mut guest, &targets[0]);
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [127, 0, 128, 255]),
+        "adopted raw composes exact: {presented:?}"
+    );
+    let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "aux_expand"), 0, "{summary}");
+    assert_eq!(summary_count(&summary, "aux_seed"), 0, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_adopted"), 1, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_deferred"), 2, "{summary}");
+
+    // Sample the stored grid exact: the expansion
+    // materialises once before the reader, and the
+    // stale captured texels never paint.
+    let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x8000;
+        tex.width = 16;
+        tex.height = 8;
+        tex.row_bytes = 64;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([0, 255, 0, 255].repeat(128));
+    }
+    let targets = guest
+        .execute_chain(&[at_addr(scene(vec![sample]), 0x9000)], clear, 0)
+        .expect("grid sample chain");
+    let presented = final_pixels(&mut guest, &targets[0]);
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [127, 0, 128, 255]),
+        "materialised grid samples exact: {presented:?}"
+    );
+    let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "aux_expand"), 1, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_materialised"), 1, "{summary}");
 }
 
 #[test]

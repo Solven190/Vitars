@@ -8671,6 +8671,15 @@ impl Recorder {
                 self.device
                     .begin_command_buffer(self.prerender, &vk::CommandBufferBeginInfo::default())?;
             }
+            // Pending raw grids this pass reads
+            // materialise whole before any reader: the
+            // expansion their writer deferred stands
+            // here, and the grids rest shader-read for
+            // the fills, seeds and samples below.
+            for draw in &attachments.materialise {
+                self.record_aux(self.prerender, draw);
+                self.scene.note_prerender_op()?;
+            }
             if self.record_window_fills(plan, objects)? {
                 self.scene.note_prerender_op()?;
             }
@@ -8684,7 +8693,11 @@ impl Recorder {
             // the sources already standing there so a
             // window over one transitions from it, not from
             // the layout recording began in.
-            let mut shader_read: Vec<vk::Image> = Vec::new();
+            let mut shader_read: Vec<vk::Image> = attachments
+                .materialised_keys
+                .iter()
+                .filter_map(|key| self.guest_sample_source(*key).map(|(image, _, _)| image))
+                .collect();
             // The overlay seed first whole, before any
             // texture or window reads the picture as the
             // pass found it: the earlier surfaces' crops
@@ -10060,18 +10073,20 @@ impl Recorder {
                 // the grid, which rests shader-read
                 // beside it whole.
                 if let Some(resolve) = &attachments.resolve_readback {
-                    // The scaled attachment stands apart
-                    // from the picture and transitions to
-                    // shader-read whole; the raw grid
-                    // stands in the picture already
-                    // shader-read behind its expansion, so
-                    // the resolve reads it with no barrier
-                    // between the two passes.
-                    if plan.scale > 1
+                    // The scaled attachment and a raw
+                    // pending attachment stand apart from
+                    // the picture and transition to
+                    // shader-read whole where a split left
+                    // them in the attachment layout; the
+                    // diagnostic grid stands in the
+                    // picture already shader-read behind
+                    // its expansion, so that resolve reads
+                    // it with no barrier between the passes.
+                    if (plan.scale > 1 || (plan.raw && attachments.expand.is_none()))
                         && attachments.layouts.colour_final
                             == vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
                     {
-                        let source = attachments.colour_image.expect("scaled colour");
+                        let source = attachments.colour_image.expect("resolve colour");
                         self.guest_barriers.set(self.guest_barriers.get() + 1);
                         self.device.cmd_pipeline_barrier(
                             self.render,
@@ -10090,6 +10105,36 @@ impl Recorder {
                         );
                     }
                     self.record_aux(self.render, resolve);
+                }
+                // A deferred raw picture rests
+                // shader-read whole: where a split left
+                // its pending attachment in the
+                // attachment layout and no resolve read
+                // it there, it transitions here, and its
+                // stale grid stands untouched beside it.
+                if plan.raw
+                    && attachments.expand.is_none()
+                    && attachments.resolve_readback.is_none()
+                    && attachments.layouts.colour_final == vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                    && let Some(colour_image) = attachments.colour_image
+                {
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
+                    self.device.cmd_pipeline_barrier(
+                        self.render,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::VERTEX_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[colour_barrier(
+                            colour_image,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        )
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    );
                 }
                 // The named depth planes copy out whole
                 // in this submission, harvesting at the
