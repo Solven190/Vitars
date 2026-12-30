@@ -9,8 +9,12 @@ desktop app are two shells over the same Rust core in `src/`: the
 same HLE runtime, the same GXM renderer, and the same Dynarmic CPU
 engine on both. There is no browser build.
 
-**Early days.** Some commercial games boot and play. Many do not.
-Some homebrew works. See the FAQ before expecting much.
+**Early days.** Some commercial games boot and play, and some
+homebrew works. Many titles do not run correctly yet, demanding
+scenes can run below full speed on a phone, and graphics errors are
+still being fixed. The [compatibility list](docs/compatibility.md)
+records what has been observed; it is not a promise that a listed
+game is playable from start to finish.
 
 ## Android
 
@@ -24,8 +28,20 @@ build.
 
 Import accepts a package with its licence, a game folder, a `.zip`,
 or a `.vpk`. Encrypted retail executables are refused; games must be
-decrypted dumps from your own console. Games you add are stored on
-the device and stay there.
+decrypted dumps from your own console, or homebrew. Vitars provides
+no games and downloads nothing. Games, saves, and settings stay on
+the device.
+
+Add-ons can be added from a game's page and switched on or off
+there. Game updates are not supported yet. rePatch-style overlays
+are supported as a folder or `.zip`, and can be switched off or
+removed without changing the game.
+
+The Android interface is available in English and Arabic. Graphics
+settings include scaling, present filter, internal resolution,
+anti-aliasing, texture filtering, VSync, frame-rate limit, and
+Direct Vulkan presentation. Parallel CPU threads (SMP) are an
+opt-in System setting and are off by default.
 
 ## Desktop
 
@@ -34,61 +50,6 @@ the same core, with code for Windows, macOS, and Linux. Android is
 the primary target, and the Windows build is not yet proven to link
 and run on a real Windows machine. Desktop is built from source; see
 [Build](#build) below.
-
-## FAQ
-
-#### How do I load my games?
-
-Vitars only works with games you own, from your own console, or with
-homebrew. It provides no games and downloads nothing. Pirated games
-are not supported. The "Add games" screen lists what it accepts.
-
-#### What about add-ons and game updates?
-
-Add-ons work: add them from the game's own page, and switch each one
-on or off there. Game updates are not supported yet, and the importer
-refuses one rather than letting it replace the game.
-
-#### Can I use mods?
-
-Yes, the same overlays the console's rePatch plugin uses: decrypted or
-modified files laid over a game without changing it. Add one from the
-game's page as a folder or a `.zip`, in any of these shapes:
-
-- the console's own folders, `rePatch/<title id>/...` and
-  `reAddcont/<title id>/<add-on>/...`
-- a folder named for the title id with nothing above it, or just its
-  contents
-
-In the last two shapes, a folder the game has goes over the game and a
-folder named like an add-on goes over that add-on. The game's page
-says which it inferred. Anything nothing would read, or an executable
-that is still encrypted, is refused with the reason. An overlay can be
-switched off or removed at any time.
-
-#### Can I file an issue?
-
-Yes, and they get read. There is no promise that any of them get
-fixed. Reports about one specific game are the least likely to,
-because most of them need that game to investigate.
-
-#### Which games work?
-
-The [compatibility list](docs/compatibility.md) records games and the
-furthest point each one reached. It is a record of what was observed,
-not a promise that a listed game is playable from start to finish.
-
-#### Why is it slow on my phone?
-
-Many games run below full speed today, and graphics correctness is
-still being worked on. Performance is a later stage of the plan;
-demanding scenes give out first, because a phone does the same work
-as a desktop with roughly a third of the CPU.
-
-#### Does anything get uploaded?
-
-No. There is no server side to this project at all. The emulator runs
-entirely on your device. Games, saves, and settings never leave it.
 
 ## How it works
 
@@ -104,12 +65,14 @@ supply only their window, input, audio, and storage.
   [the Dynarmic engine](#dynarmic-engine) below.
 - **A GXP shader recompiler.** The Vita's shaders are compiled SGX543
   USSE microcode. There is no public compiler for it, so Vitars
-  decodes the instruction set and recompiles each shader pair to WGSL
-  at runtime.
-- **GXM to wgpu.** The whole graphics command stream is captured and
-  replayed as wgpu render passes over the native graphics API
-  (Vulkan, Metal, or DirectX), including render targets, blending
-  baked into shader epilogues, and swizzled and compressed textures.
+  decodes the instruction set and recompiles each shader pair at
+  runtime, through WGSL and, for direct Vulkan, SPIR-V.
+- **Direct Vulkan graphics on Android.** With Direct Vulkan enabled,
+  the current Vulkan renderer is the Android default. It records GXM
+  scenes directly, including render targets, blending, and swizzled
+  and compressed textures. If it cannot open or present, Vitars
+  falls back to the previous Vulkan renderer and then to wgpu.
+  Desktop uses wgpu over the native graphics API.
 - **Audio.** ATRAC9 decoding and an NGS voice mixer. A movie's AAC
   sound track goes through the platform decoder (MediaCodec on
   Android, Media Foundation on Windows).
@@ -120,8 +83,9 @@ supply only their window, input, audio, and storage.
   streams from the file into on-device storage in bounded chunks and
   never holds it in memory.
 - **A cooperative scheduler** with an emulated vblank clock. Guest
-  threads run on the deterministic baton; asking for parallel guest
-  threads is warned about and ignored.
+  threads run on the deterministic baton by default. Android can opt
+  in to parallel guest threads (SMP), which may help some games and
+  cause glitches or crashes in others.
 - **Archive mounting.** A title's data is one large compressed
   archive, mounted read-only and read on demand rather than unpacked
   to disk first.
@@ -179,16 +143,14 @@ and ignored.
 
 Dynarmic is included as a Git submodule at `third_party/dynarmic`,
 pointing to [Solven190/Vitaks](https://github.com/Solven190/Vitaks),
-our fork of [Vita3K/dynarmic](https://github.com/Vita3K/dynarmic).
-The submodule is pinned to commit
+the fork maintained for Vitars. The submodule is pinned to commit
 `430868df13df9d7e305d84424b280cb9ffc5b8ff`, which adds unprivileged
 load/store forms, NEON gaps, fault-precision, FPSCR, ARM64 halt-read,
-RSB cache-clear, VQRSHL shift-sign, linked-block halt and remaining
-engine-defect fixes on top of the Vita3K fork. Dynarmic is licensed
-under 0BSD; see `third_party/dynarmic/LICENSE.txt` after initializing the
-submodule and `src/vitars-dynarmic/THIRD_PARTY_NOTICES.md` for
-dependency notices. Vita3K and VitaSharp are references only; no code
-is copied from either project.
+RSB cache-clear, VQRSHL shift-sign, linked-block halt, and other
+engine-defect fixes. Dynarmic is licensed under 0BSD; see
+`third_party/dynarmic/LICENSE.txt` after initializing the submodule
+and `src/vitars-dynarmic/THIRD_PARTY_NOTICES.md` for dependency
+notices.
 
 Initialize the submodule when building Android, desktop, the playbook
 tools, or anything else that links the engine:
