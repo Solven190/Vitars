@@ -9162,6 +9162,7 @@ impl Recorder {
                     .chain(&draw.vertex_textures)
                     .any(|texture| texture.self_live);
                 if dest_copy || live {
+                    self.note_aux(super::guest_surface_aux::AuxCount::Split);
                     // The segment split: end the segment,
                     // copy what this reader reads - the
                     // destination whole, each live self

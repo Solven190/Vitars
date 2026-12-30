@@ -2356,7 +2356,7 @@ impl GuestRecorder {
              host_pool={} host_created={} host_reused={} body_arenas={} body_arena_bytes={} dummy_binds={} finish_wait_ms={:.1} \
              record_ms={:.1} gpu_ms={:.1} barriers={} \
              aux_seed={} aux_expand={} aux_resolve={} aux_convert={} \
-             aux_depth_convert={} aux_patch={} aux_depth_readback={} \
+             aux_depth_convert={} aux_patch={} aux_depth_readback={} aux_split={} \
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
@@ -2435,6 +2435,7 @@ impl GuestRecorder {
             self.recorder.guest_aux_counts()[4],
             self.recorder.guest_aux_counts()[5],
             self.recorder.guest_aux_counts()[6],
+            self.recorder.guest_aux_counts()[7],
             tex_hits,
             tex_misses,
             tex_uploads,

@@ -90,10 +90,11 @@ pub(super) enum AuxCount {
     DepthConvert,
     Patch,
     DepthReadback,
+    Split,
 }
 
 impl AuxCount {
-    pub(super) const COUNT: usize = 7;
+    pub(super) const COUNT: usize = 8;
 
     fn index(self) -> usize {
         match self {
@@ -104,6 +105,7 @@ impl AuxCount {
             AuxCount::DepthConvert => 4,
             AuxCount::Patch => 5,
             AuxCount::DepthReadback => 6,
+            AuxCount::Split => 7,
         }
     }
 
