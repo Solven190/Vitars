@@ -4185,7 +4185,7 @@ impl Recorder {
                     plan.texels.len() as u64,
                     vk::BufferUsageFlags::TRANSFER_SRC,
                 )?;
-                if let Err(why) = self.write_host(staging.memory, &plan.texels) {
+                if let Err(why) = self.write_host(staging.mapped, staging.memory, &plan.texels) {
                     self.release_host_buffer(staging);
                     return Err(why);
                 }
@@ -4644,7 +4644,7 @@ impl Recorder {
                     return Err(why);
                 }
             };
-            if let Err(why) = self.write_host(staging.memory, &plan.texels) {
+            if let Err(why) = self.write_host(staging.mapped, staging.memory, &plan.texels) {
                 self.release_host_buffer(staging);
                 return_shell(
                     &mut self.guest_crop_shells,
@@ -5025,7 +5025,7 @@ impl Recorder {
                             return Err(why);
                         }
                     };
-                    let written = self.write_host(entries.memory, &bytes);
+                    let written = self.write_host(entries.mapped, entries.memory, &bytes);
                     self.return_guest_patch_entry_scratch(bytes);
                     if let Err(why) = written {
                         self.release_host_buffer(entries);
@@ -5260,7 +5260,7 @@ impl Recorder {
                             return Err(why);
                         }
                     };
-                    let written = self.write_host(entries.memory, &bytes);
+                    let written = self.write_host(entries.mapped, entries.memory, &bytes);
                     self.return_guest_patch_entry_scratch(bytes);
                     if let Err(why) = written {
                         self.release_host_buffer(entries);
@@ -7531,10 +7531,9 @@ impl Recorder {
         }
     }
 
-    /// The readback bytes one finished scene queued,
-    /// mapped exact; empty where no bytes were named.
-    /// The sampled diagnostic's stored-grid bytes,
-    /// mapped exact; empty off the sampled chain.
+    /// The sampled diagnostic's stored-grid bytes
+    /// through its standing map; empty off the
+    /// sampled chain.
     fn harvest_diag_grid(
         &self,
         plan: &GuestScenePlan,
@@ -7546,18 +7545,7 @@ impl Recorder {
         let (stored_width, stored_height) = plan.stored_extent();
         let bytes = (u64::from(stored_width) * u64::from(stored_height) * plan.colour_kind.bytes())
             as usize;
-        let grid = unsafe {
-            let mapped = self.device.map_memory(
-                diag_grid.memory,
-                0,
-                bytes as u64,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            let grid = std::slice::from_raw_parts(mapped.cast::<u8>(), bytes).to_vec();
-            self.device.unmap_memory(diag_grid.memory);
-            grid
-        };
-        Ok(grid)
+        self.read_host(diag_grid.mapped, diag_grid.memory, bytes)
     }
 
     fn harvest_guest_readback(
@@ -7571,17 +7559,7 @@ impl Recorder {
         let size = (u64::from(attachments.picture_width)
             * u64::from(attachments.picture_height)
             * plan.colour_kind.bytes()) as usize;
-        let mut pixels = unsafe {
-            let mapped = self.device.map_memory(
-                readback.memory,
-                0,
-                size as u64,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            let pixels = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
-            self.device.unmap_memory(readback.memory);
-            pixels
-        };
+        let mut pixels = self.read_host(readback.mapped, readback.memory, size)?;
         if plan.alpha_fix {
             // The guest format stores no alpha lane: the
             // half-float lane reads one whole.
@@ -7718,8 +7696,8 @@ impl Recorder {
     /// second chain into residency whole, before any
     /// arena placement is priced: seen bodies pack
     /// into the standing chunk at their alignments,
-    /// each chunk mapping once for every promotion it
-    /// takes, a body seen first stands remembered for
+    /// each chunk written through its standing map
+    /// whole, a body seen first stands remembered for
     /// its next naming, and a resident body stands as
     /// it is. A promotion failure fails the pass
     /// whole; promotions already written stay
@@ -7806,8 +7784,9 @@ impl Recorder {
             | vk::BufferUsageFlags::INDEX_BUFFER;
         // Pack and write a chunk at a time: placements
         // gather until the chunk fills or the pending
-        // list ends, then the chunk maps once and every
-        // placement writes and stands resident whole.
+        // list ends, then the chunk writes through its
+        // standing map and every placement stands
+        // resident whole.
         let mut at = 0usize;
         while at < pending.len() {
             let first_bytes = pending[at].0.bytes().len() as u64;
@@ -7843,19 +7822,17 @@ impl Recorder {
                 }
             }
             debug_assert!(!placed.is_empty());
-            let (memory, buffer, chunk_id) = {
+            let (mapped, memory, buffer, chunk_id) = {
                 let chunk = &self.guest_body_chunks[chunk_at];
-                (chunk.held.memory, chunk.held.buffer, chunk.id)
+                (
+                    chunk.held.mapped,
+                    chunk.held.memory,
+                    chunk.held.buffer,
+                    chunk.id,
+                )
             };
-            let mapped = unsafe {
-                self.device.map_memory(
-                    memory,
-                    0,
-                    self.guest_body_chunks[chunk_at].held.size,
-                    vk::MemoryMapFlags::empty(),
-                )?
-            };
-            let base = mapped.cast::<u8>();
+            let (base, transient) =
+                self.map_host(mapped, memory, self.guest_body_chunks[chunk_at].held.size)?;
             for &(index, offset) in &placed {
                 let bytes = pending[index].0.bytes();
                 unsafe {
@@ -7866,9 +7843,8 @@ impl Recorder {
                     );
                 }
             }
-            unsafe {
-                self.device.unmap_memory(memory);
-            }
+            self.unmap_transient_host(memory, transient);
+            self.host_writes.set(self.host_writes.get() + 1);
             for (index, offset) in placed {
                 self.guest_body_resident_promoted += 1;
                 match &pending[index].0 {
@@ -7916,11 +7892,10 @@ impl Recorder {
     /// device spells), its geometry sixteen-aligned
     /// beside them, chunked between draws at the chunk
     /// cap so one draw's pieces never split. Each chunk
-    /// maps once and every placement writes under that
-    /// map, indices spelled straight into it, where
-    /// every draw cloned its geometry whole and took,
-    /// mapped and unmapped four buffers of its own. A
-    /// drawless pass takes no arena. A failure releases
+    /// writes through its standing map whole, indices
+    /// spelled straight into it, where every draw
+    /// cloned its geometry whole and took four buffers
+    /// of its own. A drawless pass takes no arena. A failure releases
     /// every chunk taken, so nothing stands held by a
     /// pass that never records.
     fn build_body_arena(
@@ -8103,19 +8078,11 @@ impl Recorder {
                 memo.clips[index].1 = arenas[chunk].buffer;
                 memo.clips[index].3 = arenas[chunk].id;
             }
-            // One map a chunk, every fresh placement of
-            // its draws written under it whole; a
+            // The standing map a chunk, every fresh
+            // placement of its draws written under it; a
             // standing piece writes nothing again.
             for (chunk, arena) in arenas.iter().enumerate() {
-                let mapped = unsafe {
-                    self.device.map_memory(
-                        arena.memory,
-                        0,
-                        arena.size,
-                        vk::MemoryMapFlags::empty(),
-                    )?
-                };
-                let base = mapped.cast::<u8>();
+                let (base, transient) = self.map_host(arena.mapped, arena.memory, arena.size)?;
                 for (draw, layout) in plan.draws.iter().zip(&layouts) {
                     let write = |piece: Option<Piece>, bytes: &[u8]| {
                         if let Some(Piece::Fresh(at_chunk, offset)) = piece
@@ -8135,9 +8102,8 @@ impl Recorder {
                     write(Some(layout.clip), &draw.clip_block);
                     write(Some(layout.geometry), &draw.geometry);
                 }
-                unsafe {
-                    self.device.unmap_memory(arena.memory);
-                }
+                self.unmap_transient_host(arena.memory, transient);
+                self.host_writes.set(self.host_writes.get() + 1);
             }
             let placed = |piece: Piece| match piece {
                 Piece::StandingArc(index, offset) => {
@@ -8241,7 +8207,7 @@ impl Recorder {
             let held = self.take_host_buffer(block.bytes.len() as u64, usage)?;
             let buffer = held.buffer;
             let identity = held.id;
-            self.write_host(held.memory, &block.bytes)?;
+            self.write_host(held.mapped, held.memory, &block.bytes)?;
             push_priced(
                 &mut buffers,
                 held,

@@ -32,6 +32,7 @@ pub(super) struct PresentOffscreen {
     framebuffer: vk::Framebuffer,
     readback: vk::Buffer,
     readback_memory: vk::DeviceMemory,
+    readback_mapped: usize,
 }
 
 impl Recorder {
@@ -297,7 +298,7 @@ impl Recorder {
                     return Err(why.into());
                 }
             };
-            let (readback, readback_memory) = match self.host_buffer(
+            let (readback, readback_memory, readback_mapped) = match self.host_buffer(
                 u64::from(extent.0) * u64::from(extent.1) * 4,
                 vk::BufferUsageFlags::TRANSFER_DST,
             ) {
@@ -323,6 +324,7 @@ impl Recorder {
                 framebuffer,
                 readback,
                 readback_memory,
+                readback_mapped,
             })
         })()?;
         if let Some(target) = self.present_offscreen.replace(built) {
@@ -390,11 +392,12 @@ impl Recorder {
         }
         let (command, fence) = self.present_command.expect("present command ensured");
         let target = self.present_offscreen.as_ref().expect("ensured");
-        let (extent, image, readback, readback_memory) = (
+        let (extent, image, readback, readback_memory, readback_mapped) = (
             target.extent,
             target.image,
             target.readback,
             target.readback_memory,
+            target.readback_mapped,
         );
         let outcome = (|| -> Result<(), RecorderError> {
             unsafe {
@@ -454,21 +457,11 @@ impl Recorder {
         }
         outcome?;
         let size = (extent.0 * extent.1 * 4) as usize;
-        let pixels = unsafe {
-            let mapped = self.device.map_memory(
-                readback_memory,
-                0,
-                size as u64,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            let pixels = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
-            self.device.unmap_memory(readback_memory);
-            pixels
-        };
-        Ok(pixels)
+        self.read_host(readback_mapped, readback_memory, size)
     }
 
     fn destroy_present_offscreen(&self, target: PresentOffscreen) {
+        self.unmap_host(target.readback_memory, target.readback_mapped);
         unsafe {
             self.device.destroy_framebuffer(target.framebuffer, None);
             self.device.destroy_render_pass(target.pass, None);

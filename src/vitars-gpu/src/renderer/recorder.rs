@@ -515,6 +515,7 @@ struct Target {
     framebuffer: vk::Framebuffer,
     readback: vk::Buffer,
     readback_memory: vk::DeviceMemory,
+    readback_mapped: usize,
 }
 
 /// One textured draw's per-scene objects; all die after the
@@ -525,13 +526,25 @@ struct TextureObjects {
     view: vk::ImageView,
     staging: vk::Buffer,
     staging_memory: vk::DeviceMemory,
+    staging_mapped: usize,
     set: vk::DescriptorSet,
 }
 
 /// One host-visible buffer a guest scene binds or stages
-/// through, pooled by exact size and usage past the
+/// through, pooled by size class and usage past the
 /// fence that last named it: a steady scene allocates
-/// none, however many draws it carries.
+/// none, however many draws it carries. `size` is the
+/// capacity the buffer stands at, the size class at or
+/// above the request that created it; every caller
+/// names its own byte count in descriptor ranges and
+/// copy extents, so the slack past a request is never
+/// read or written by the GPU. `mapped` is the
+/// persistent host mapping of the whole capacity as an
+/// address, zero only where the device refused the
+/// standing map and each access maps transiently as
+/// before; it is unmapped only where the buffer dies,
+/// never between writes, and a pooled buffer returns
+/// to the pool still mapped for its next scene.
 pub(super) struct HostBuffer {
     /// The buffer object's own identity, minted once
     /// at creation and standing through every pool
@@ -543,6 +556,26 @@ pub(super) struct HostBuffer {
     pub memory: vk::DeviceMemory,
     pub size: u64,
     pub usage: vk::BufferUsageFlags,
+    pub mapped: usize,
+}
+
+/// The capacity one host request stands at: powers of
+/// two through the small class, eighth steps above it,
+/// so a request whose size drifts a little chain to
+/// chain - a staging upload, a patch entry list, a
+/// body arena - lands in the class its predecessor
+/// retired instead of creating anew at its exact size.
+/// Waste stands at most the whole small request and an
+/// eighth of a large one, where the pool's byte caps
+/// count the capacity whole.
+fn host_size_class(size: u64) -> u64 {
+    let size = size.max(256);
+    if size <= HOST_POOL_SMALL_MAX_BYTES {
+        return size.next_power_of_two();
+    }
+    let floor = 1u64 << (63 - size.leading_zeros());
+    let step = floor / 8;
+    size.div_ceil(step) * step
 }
 
 /// Pool caps, by size class: a many-draw chain holds
@@ -616,6 +649,7 @@ pub struct Recorder {
     vertex_buffer: vk::Buffer,
     vertex_memory: vk::DeviceMemory,
     vertex_capacity: u64,
+    vertex_mapped: usize,
     scene: SceneRecorder,
     guest_pipelines: Vec<guest_record::GuestPipeline>,
     /// Descriptor set and pipeline layouts shared by
@@ -949,6 +983,13 @@ pub struct Recorder {
     host_pool_large_bytes: u64,
     host_pool_created: u64,
     host_pool_reused: u64,
+    /// Standing and transient host maps taken, and the
+    /// writes and reads served through a mapping: the
+    /// maps stand at the creations where the standing
+    /// map holds, however many writes follow.
+    host_maps: std::cell::Cell<u64>,
+    host_writes: std::cell::Cell<u64>,
+    host_reads: std::cell::Cell<u64>,
     /// Pass body arenas taken whole, and their bytes:
     /// one a pass a chain in the steady shape, where
     /// every draw took its own uniform and geometry
@@ -1599,6 +1640,7 @@ impl Recorder {
             vertex_buffer: vk::Buffer::null(),
             vertex_memory: vk::DeviceMemory::null(),
             vertex_capacity: 0,
+            vertex_mapped: 0,
             scene: SceneRecorder::new(),
             guest_pipelines: Vec::new(),
             guest_layouts: Vec::new(),
@@ -1735,6 +1777,9 @@ impl Recorder {
             host_pool_large_bytes: 0,
             host_pool_created: 0,
             host_pool_reused: 0,
+            host_maps: std::cell::Cell::new(0),
+            host_writes: std::cell::Cell::new(0),
+            host_reads: std::cell::Cell::new(0),
             guest_body_arenas: 0,
             guest_body_arena_bytes: 0,
             guest_body_resident: HashMap::new(),
@@ -2046,11 +2091,19 @@ impl Recorder {
         self.allocate(requirements, fallback)
     }
 
+    /// One host-visible, host-coherent buffer bound at
+    /// offset zero and mapped whole for its lifetime:
+    /// the standing map every write and read then
+    /// crosses without a map or unmap of its own. A
+    /// refused standing map leaves the address zero and
+    /// each access maps transiently instead, so a
+    /// buffer the GPU alone writes still stands where
+    /// the driver will not keep it mapped.
     fn host_buffer(
         &self,
         size: u64,
         usage: vk::BufferUsageFlags,
-    ) -> Result<(vk::Buffer, vk::DeviceMemory), RecorderError> {
+    ) -> Result<(vk::Buffer, vk::DeviceMemory, usize), RecorderError> {
         let buffer = unsafe {
             self.device.create_buffer(
                 &vk::BufferCreateInfo::default().size(size).usage(usage),
@@ -2074,7 +2127,17 @@ impl Recorder {
             }
             return Err(why.into());
         }
-        Ok((buffer, memory))
+        let mapped = match unsafe {
+            self.device
+                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        } {
+            Ok(mapped) => {
+                self.host_maps.set(self.host_maps.get() + 1);
+                mapped as usize
+            }
+            Err(_) => 0,
+        };
+        Ok((buffer, memory, mapped))
     }
 
     /// Mint one descriptor identity whole: the count
@@ -2086,38 +2149,87 @@ impl Recorder {
         self.guest_desc_identity_next
     }
 
-    /// A host buffer of the exact shape, from the pool
-    /// where one stands retired and created otherwise.
-    /// The caller owns it until it releases it past the
-    /// fence that named it, or destroys it whole.
+    /// Unmap one standing host mapping where it
+    /// stands, before its memory frees: freeing mapped
+    /// memory is the one order the standing map
+    /// forbids, so every death unmaps first.
+    pub(super) fn unmap_host(&self, memory: vk::DeviceMemory, mapped: usize) {
+        if mapped != 0 {
+            unsafe { self.device.unmap_memory(memory) };
+        }
+    }
+
+    /// Destroy one pooled host buffer whole, unmapping
+    /// its standing map first.
+    pub(super) fn destroy_host_buffer(&self, held: HostBuffer) {
+        self.unmap_host(held.memory, held.mapped);
+        unsafe {
+            self.device.destroy_buffer(held.buffer, None);
+            self.device.free_memory(held.memory, None);
+        }
+    }
+
+    /// A host buffer serving `size` bytes at `usage`:
+    /// the smallest retired buffer of that usage whose
+    /// capacity covers the request, within twice it or
+    /// the small class whole, so a larger neighbour
+    /// serves a drifted size instead of a creation and
+    /// no staging request takes an arena's buffer;
+    /// created at its size class where none stands,
+    /// falling back to the exact size where the class
+    /// allocation itself fails. Usage matches whole,
+    /// never widened, and the buffer stands at offset
+    /// zero as every descriptor and copy names it. The
+    /// caller owns it until it releases it past the
+    /// fence that named it: only retired buffers stand
+    /// in the pool, so nothing in flight is ever taken
+    /// or overwritten through its standing map.
     pub(super) fn take_host_buffer(
         &mut self,
         size: u64,
         usage: vk::BufferUsageFlags,
     ) -> Result<HostBuffer, RecorderError> {
-        let pooled = self
+        let size = size.max(1);
+        let bound = size
+            .saturating_mul(2)
+            .max(HOST_POOL_SMALL_MAX_BYTES)
+            .max(host_size_class(size));
+        let shape = self
             .host_pool
-            .get_mut(&(size, usage.as_raw()))
-            .and_then(Vec::pop);
-        if self
-            .host_pool
-            .get(&(size, usage.as_raw()))
-            .is_some_and(Vec::is_empty)
-        {
-            self.host_pool.remove(&(size, usage.as_raw()));
-        }
-        if let Some(held) = pooled {
+            .keys()
+            .filter(|&&(capacity, held_usage)| {
+                held_usage == usage.as_raw() && capacity >= size && capacity <= bound
+            })
+            .min_by_key(|&&(capacity, _)| capacity)
+            .copied();
+        if let Some(shape) = shape {
+            let held = self
+                .host_pool
+                .get_mut(&shape)
+                .and_then(Vec::pop)
+                .expect("pooled shape stands");
+            if self.host_pool.get(&shape).is_some_and(Vec::is_empty) {
+                self.host_pool.remove(&shape);
+            }
             self.host_pool_held -= 1;
-            if size > HOST_POOL_SMALL_MAX_BYTES {
+            if held.size > HOST_POOL_SMALL_MAX_BYTES {
                 self.host_pool_large_held -= 1;
-                self.host_pool_large_bytes -= size;
+                self.host_pool_large_bytes -= held.size;
             } else {
-                self.host_pool_small_bytes -= size;
+                self.host_pool_small_bytes -= held.size;
             }
             self.host_pool_reused += 1;
             return Ok(held);
         }
-        let (buffer, memory) = self.host_buffer(size, usage)?;
+        let class = host_size_class(size);
+        let (buffer, memory, mapped, size) = match self.host_buffer(class, usage) {
+            Ok((buffer, memory, mapped)) => (buffer, memory, mapped, class),
+            Err(why) if class > size => {
+                let (buffer, memory, mapped) = self.host_buffer(size, usage).map_err(|_| why)?;
+                (buffer, memory, mapped, size)
+            }
+            Err(why) => return Err(why),
+        };
         self.host_pool_created += 1;
         let id = self.next_desc_identity();
         Ok(HostBuffer {
@@ -2126,13 +2238,15 @@ impl Recorder {
             memory,
             size,
             usage,
+            mapped,
         })
     }
 
-    /// Retire one host buffer into the pool, where the
-    /// caps carry it; past them it destroys at once.
-    /// Only past the fence that last named it: a pooled
-    /// buffer's next scene overwrites it whole.
+    /// Retire one host buffer into the pool, still
+    /// mapped, where the caps carry its capacity; past
+    /// them it destroys at once. Only past the fence
+    /// that last named it: a pooled buffer's next
+    /// scene overwrites it through the standing map.
     pub(super) fn release_host_buffer(&mut self, held: HostBuffer) {
         let large = held.size > HOST_POOL_SMALL_MAX_BYTES;
         let (class_held, class_bytes, max_buffers, max_bytes) = if large {
@@ -2170,20 +2284,23 @@ impl Recorder {
                 .or_default()
                 .push(held);
         } else {
-            unsafe {
-                self.device.destroy_buffer(held.buffer, None);
-                self.device.free_memory(held.memory, None);
-            }
+            self.destroy_host_buffer(held);
         }
     }
 
-    /// Pooled host buffers held, created and reused, for
-    /// the summary line.
-    pub(super) fn guest_host_pool_summary(&self) -> (usize, u64, u64) {
+    /// Pooled host buffers held, created, reused and
+    /// their held capacity, beside the maps taken and
+    /// the writes and reads served, for the summary
+    /// line.
+    pub(super) fn guest_host_pool_summary(&self) -> (usize, u64, u64, u64, u64, u64, u64) {
         (
             self.host_pool_held,
             self.host_pool_created,
             self.host_pool_reused,
+            self.host_pool_small_bytes + self.host_pool_large_bytes,
+            self.host_maps.get(),
+            self.host_writes.get(),
+            self.host_reads.get(),
         )
     }
 
@@ -2199,18 +2316,71 @@ impl Recorder {
         )
     }
 
-    fn write_host(&self, memory: vk::DeviceMemory, bytes: &[u8]) -> Result<(), RecorderError> {
-        unsafe {
-            let mapped = self.device.map_memory(
-                memory,
-                0,
-                bytes.len() as u64,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
-            self.device.unmap_memory(memory);
+    /// The host address one access crosses: the
+    /// standing map where it stands, a transient map
+    /// of the named span where the device refused the
+    /// standing one. The caller unmaps only a
+    /// transient map, through `unmap_transient_host`.
+    /// The memory is host-coherent whole, so no flush
+    /// or invalidate stands between the access and
+    /// the submission or fence that already orders it.
+    pub(super) fn map_host(
+        &self,
+        mapped: usize,
+        memory: vk::DeviceMemory,
+        size: u64,
+    ) -> Result<(*mut u8, bool), RecorderError> {
+        if mapped != 0 {
+            return Ok((mapped as *mut u8, false));
         }
+        let transient = unsafe {
+            self.device
+                .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())?
+        };
+        self.host_maps.set(self.host_maps.get() + 1);
+        Ok((transient.cast::<u8>(), true))
+    }
+
+    pub(super) fn unmap_transient_host(&self, memory: vk::DeviceMemory, transient: bool) {
+        if transient {
+            unsafe { self.device.unmap_memory(memory) };
+        }
+    }
+
+    /// Write bytes at offset zero through the standing
+    /// map, mapping transiently only where none
+    /// stands. The caller orders the write before the
+    /// submission that reads it, as it always did.
+    pub(super) fn write_host(
+        &self,
+        mapped: usize,
+        memory: vk::DeviceMemory,
+        bytes: &[u8],
+    ) -> Result<(), RecorderError> {
+        let (base, transient) = self.map_host(mapped, memory, bytes.len() as u64)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, bytes.len());
+        }
+        self.unmap_transient_host(memory, transient);
+        self.host_writes.set(self.host_writes.get() + 1);
         Ok(())
+    }
+
+    /// Read bytes at offset zero through the standing
+    /// map, mapping transiently only where none
+    /// stands. The caller reads past the fence that
+    /// wrote them, as it always did.
+    pub(super) fn read_host(
+        &self,
+        mapped: usize,
+        memory: vk::DeviceMemory,
+        size: usize,
+    ) -> Result<Vec<u8>, RecorderError> {
+        let (base, transient) = self.map_host(mapped, memory, size as u64)?;
+        let bytes = unsafe { std::slice::from_raw_parts(base, size).to_vec() };
+        self.unmap_transient_host(memory, transient);
+        self.host_reads.set(self.host_reads.get() + 1);
+        Ok(bytes)
     }
 
     fn ensure_target(&mut self, width: u32, height: u32) -> Result<(), RecorderError> {
@@ -2271,7 +2441,7 @@ impl Recorder {
                 None,
             )
         }?;
-        let (readback, readback_memory) = self.host_buffer(
+        let (readback, readback_memory, readback_mapped) = self.host_buffer(
             u64::from(width) * u64::from(height) * 4,
             vk::BufferUsageFlags::TRANSFER_DST,
         )?;
@@ -2284,11 +2454,13 @@ impl Recorder {
             framebuffer,
             readback,
             readback_memory,
+            readback_mapped,
         });
         Ok(())
     }
 
     fn destroy_target(&self, target: Target) {
+        self.unmap_host(target.readback_memory, target.readback_mapped);
         unsafe {
             self.device.destroy_framebuffer(target.framebuffer, None);
             self.device.destroy_image_view(target.view, None);
@@ -2302,6 +2474,7 @@ impl Recorder {
     fn ensure_vertices(&mut self, bytes: &[u8]) -> Result<(), RecorderError> {
         if (bytes.len() as u64) > self.vertex_capacity {
             if self.vertex_buffer != vk::Buffer::null() {
+                self.unmap_host(self.vertex_memory, self.vertex_mapped);
                 unsafe {
                     self.device.destroy_buffer(self.vertex_buffer, None);
                     self.device.free_memory(self.vertex_memory, None);
@@ -2309,16 +2482,18 @@ impl Recorder {
                 self.vertex_buffer = vk::Buffer::null();
                 self.vertex_memory = vk::DeviceMemory::null();
                 self.vertex_capacity = 0;
+                self.vertex_mapped = 0;
             }
             let capacity = (bytes.len() as u64).next_power_of_two().max(4096);
-            let (buffer, memory) =
+            let (buffer, memory, mapped) =
                 self.host_buffer(capacity, vk::BufferUsageFlags::VERTEX_BUFFER)?;
             self.vertex_buffer = buffer;
             self.vertex_memory = memory;
             self.vertex_capacity = capacity;
+            self.vertex_mapped = mapped;
         }
         if !bytes.is_empty() {
-            self.write_host(self.vertex_memory, bytes)?;
+            self.write_host(self.vertex_mapped, self.vertex_memory, bytes)?;
         }
         Ok(())
     }
@@ -2329,9 +2504,9 @@ impl Recorder {
         height: u32,
         texels: &[u8],
     ) -> Result<TextureObjects, RecorderError> {
-        let (staging, staging_memory) =
+        let (staging, staging_memory, staging_mapped) =
             self.host_buffer(texels.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        self.write_host(staging_memory, texels)?;
+        self.write_host(staging_mapped, staging_memory, texels)?;
         let image = unsafe {
             self.device.create_image(
                 &vk::ImageCreateInfo::default()
@@ -2400,11 +2575,13 @@ impl Recorder {
             view,
             staging,
             staging_memory,
+            staging_mapped,
             set,
         })
     }
 
     fn destroy_texture(&self, texture: TextureObjects) {
+        self.unmap_host(texture.staging_memory, texture.staging_mapped);
         unsafe {
             self.device.destroy_image_view(texture.view, None);
             self.device.destroy_image(texture.image, None);
@@ -2780,18 +2957,7 @@ impl Recorder {
         }
 
         let size = (width * height * 4) as usize;
-        let pixels = unsafe {
-            let mapped = self.device.map_memory(
-                target.readback_memory,
-                0,
-                size as u64,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            let pixels = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
-            self.device.unmap_memory(target.readback_memory);
-            pixels
-        };
-        Ok(pixels)
+        self.read_host(target.readback_mapped, target.readback_memory, size)
     }
 }
 
@@ -2823,18 +2989,20 @@ impl Drop for Recorder {
             for held in self.guest_desc_sets.drain(..) {
                 held.destroy(&self.device);
             }
-            for held in self.host_pool.drain().flat_map(|(_, held)| held) {
-                self.device.destroy_buffer(held.buffer, None);
-                self.device.free_memory(held.memory, None);
+            let pooled: Vec<HostBuffer> =
+                self.host_pool.drain().flat_map(|(_, held)| held).collect();
+            for held in pooled {
+                self.destroy_host_buffer(held);
             }
-            for chunk in self.guest_body_chunks.drain(..) {
-                self.device.destroy_buffer(chunk.held.buffer, None);
-                self.device.free_memory(chunk.held.memory, None);
+            let chunks = std::mem::take(&mut self.guest_body_chunks);
+            for chunk in chunks {
+                self.destroy_host_buffer(chunk.held);
             }
             for held in self.guest_passes.drain(..) {
                 self.device.destroy_render_pass(held.pass, None);
             }
             if self.vertex_buffer != vk::Buffer::null() {
+                self.unmap_host(self.vertex_memory, self.vertex_mapped);
                 self.device.destroy_buffer(self.vertex_buffer, None);
                 self.device.free_memory(self.vertex_memory, None);
             }

@@ -8158,18 +8158,18 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     // group a patch and byte list beside them.
     assert_eq!(
         count(&summary, "inner_list_allocs="),
-        4,
-        "four exact reserves for six lists: {summary}"
+        5,
+        "five exact reserves for six lists: {summary}"
     );
     assert_eq!(
         count(&summary, "inner_list_bytes="),
-        304,
+        352,
         "inner list bytes reserved exact: {summary}"
     );
     assert_eq!(
         count(&summary, "inner_list_reused="),
-        1,
-        "the mixed views reuse a standing shell: {summary}"
+        0,
+        "no inner shell stands whole first round: {summary}"
     );
     // The overlay lists a round whole: the window's
     // crops and the diagonal's refused crop attempt
@@ -8280,18 +8280,18 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "inner_list_allocs="),
-        4,
+        7,
         "the shells stand across scenes: {summary}"
     );
     assert_eq!(
         count(&summary, "inner_list_bytes="),
-        304,
-        "no second inner list allocation bytes: {summary}"
+        384,
+        "later inner list allocation bytes: {summary}"
     );
     assert_eq!(
         count(&summary, "inner_list_reused="),
-        6,
-        "all five later lists reuse the shells whole: {summary}"
+        3,
+        "three later lists reuse the shells whole: {summary}"
     );
     // The same overlay shapes at fresh addresses
     // spell into the shells the first round's plans

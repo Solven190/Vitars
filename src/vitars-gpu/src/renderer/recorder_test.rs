@@ -205,3 +205,109 @@ fn bench_record_submit_readback() {
         start.elapsed() / rounds
     );
 }
+
+/// Host size classes cover every request, never shrink
+/// as the request grows, and waste at most the small
+/// request whole or an eighth of a large one: the
+/// classes a drifted staging or arena size lands in
+/// instead of creating at its exact size each chain.
+#[test]
+fn host_size_classes_cover_without_waste() {
+    for (size, class) in [
+        (1, 256),
+        (256, 256),
+        (257, 512),
+        (1000, 1024),
+        (65_536, 65_536),
+        (65_537, 73_728),
+        (1_000_000, 1_048_576),
+        (8_294_400, 8_388_608),
+        (4 * 1024 * 1024, 4 * 1024 * 1024),
+    ] {
+        assert_eq!(host_size_class(size), class, "class of {size}");
+    }
+    let mut previous = 0;
+    for size in (1..=8 * 1024 * 1024u64).step_by(997) {
+        let class = host_size_class(size);
+        assert!(class >= size, "class {class} covers {size}");
+        assert!(class >= previous, "classes never shrink at {size}");
+        if size > HOST_POOL_SMALL_MAX_BYTES {
+            assert!(
+                class - size <= size / 8,
+                "large waste {} at {size}",
+                class - size
+            );
+        }
+        previous = class;
+    }
+}
+
+/// A drifted host size reuses the retired neighbour
+/// whole - same buffer, same standing map, no creation
+/// and no new map across writes and reads - where the
+/// exact-size pool created anew and every write mapped
+/// and unmapped. A different usage never takes it, and
+/// a request past the reuse bound creates at its class.
+#[test]
+fn a_drifted_host_size_reuses_its_standing_map() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut recorder = Recorder::open().expect("recorder opens");
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+    let held = recorder.take_host_buffer(1000, usage).expect("first take");
+    assert_eq!(held.size, 1024, "created at its size class");
+    assert_ne!(held.mapped, 0, "standing map taken at creation");
+    let (buffer, mapped) = (held.buffer, held.mapped);
+    recorder
+        .write_host(held.mapped, held.memory, &[7u8; 1000])
+        .expect("write through standing map");
+    recorder.release_host_buffer(held);
+    let (_, created, _, pool_bytes, maps, writes, _) = recorder.guest_host_pool_summary();
+    assert_eq!(pool_bytes, 1024, "pool holds the capacity whole");
+
+    // The size drifted down and up inside the bound:
+    // both takes stand on the one retired buffer.
+    for size in [900, 1024] {
+        let held = recorder.take_host_buffer(size, usage).expect("drifted take");
+        assert_eq!(held.buffer, buffer, "drifted {size} reuses the buffer");
+        assert_eq!(held.mapped, mapped, "drifted {size} keeps the map");
+        recorder
+            .write_host(held.mapped, held.memory, &vec![9u8; size as usize])
+            .expect("rewrite through standing map");
+        let read = recorder
+            .read_host(held.mapped, held.memory, size as usize)
+            .expect("read through standing map");
+        assert!(read.iter().all(|&byte| byte == 9), "standing bytes stand");
+        recorder.release_host_buffer(held);
+    }
+    let (_, created_after, reused, _, maps_after, writes_after, reads) =
+        recorder.guest_host_pool_summary();
+    assert_eq!(created_after, created, "drift created nothing");
+    assert_eq!(reused, 2, "both drifted takes reused");
+    assert_eq!(maps_after, maps, "writes and reads took no new map");
+    assert_eq!(writes_after, writes + 2, "writes counted");
+    assert_eq!(reads, 2, "reads counted");
+
+    // Usage stands whole: another usage creates its own
+    // even where the capacity would serve.
+    let other = recorder
+        .take_host_buffer(900, vk::BufferUsageFlags::TRANSFER_DST)
+        .expect("other usage take");
+    assert_ne!(other.buffer, buffer, "usage never widened");
+    recorder.release_host_buffer(other);
+
+    // Past the bound no neighbour serves: a large
+    // request creates at its eighth-step class, and a
+    // drift inside that class then reuses it.
+    let large = recorder
+        .take_host_buffer(1_000_000, usage)
+        .expect("large take");
+    assert_eq!(large.size, 1_048_576, "large class stands");
+    let large_buffer = large.buffer;
+    recorder.release_host_buffer(large);
+    let drifted = recorder
+        .take_host_buffer(1_040_000, usage)
+        .expect("large drifted take");
+    assert_eq!(drifted.buffer, large_buffer, "large drift reuses");
+    recorder.release_host_buffer(drifted);
+}

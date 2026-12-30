@@ -605,18 +605,11 @@ impl Recorder {
         let Some(readback) = &attachments.depth_readback else {
             return Ok(None);
         };
-        let copied = unsafe {
-            let mapped = self.device.map_memory(
-                readback.held.memory,
-                0,
-                readback.total,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            let bytes =
-                std::slice::from_raw_parts(mapped.cast::<u8>(), readback.total as usize).to_vec();
-            self.device.unmap_memory(readback.held.memory);
-            bytes
-        };
+        let copied = self.read_host(
+            readback.held.mapped,
+            readback.held.memory,
+            readback.total as usize,
+        )?;
         let plan = readback.plan;
         let texels = (plan.width * plan.height) as usize;
         let (copied_depth, copied_stencil, source) = match &readback.expand {

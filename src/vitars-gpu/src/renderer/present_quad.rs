@@ -166,6 +166,7 @@ pub(super) struct PresentQuad {
     vertex_buffer: vk::Buffer,
     vertex_memory: vk::DeviceMemory,
     vertex_capacity: u64,
+    vertex_mapped: usize,
     texture: vk::Image,
     texture_memory: vk::DeviceMemory,
     texture_view: vk::ImageView,
@@ -173,6 +174,7 @@ pub(super) struct PresentQuad {
     staging: vk::Buffer,
     staging_memory: vk::DeviceMemory,
     staging_capacity: u64,
+    staging_mapped: usize,
     held: Option<u64>,
     pipelines: Vec<QuadPipeline>,
     uploads: u64,
@@ -388,6 +390,7 @@ impl Recorder {
                 vertex_buffer: vk::Buffer::null(),
                 vertex_memory: vk::DeviceMemory::null(),
                 vertex_capacity: 0,
+                vertex_mapped: 0,
                 texture,
                 texture_memory,
                 texture_view,
@@ -395,6 +398,7 @@ impl Recorder {
                 staging: vk::Buffer::null(),
                 staging_memory: vk::DeviceMemory::null(),
                 staging_capacity: 0,
+                staging_mapped: 0,
                 held: None,
                 pipelines: Vec::new(),
                 uploads: 0,
@@ -495,10 +499,13 @@ impl Recorder {
             // the retained buffer and its capacity
             // naming each other still.
             let capacity = (bytes.len() as u64).next_power_of_two().max(4096);
-            let (buffer, memory) =
+            let (buffer, memory, mapped) =
                 self.host_buffer(capacity, vk::BufferUsageFlags::VERTEX_BUFFER)?;
             let quad = self.present_quad.as_mut().expect("quad");
             if quad.vertex_buffer != vk::Buffer::null() {
+                if quad.vertex_mapped != 0 {
+                    unsafe { self.device.unmap_memory(quad.vertex_memory) };
+                }
                 unsafe {
                     self.device.destroy_buffer(quad.vertex_buffer, None);
                     self.device.free_memory(quad.vertex_memory, None);
@@ -507,9 +514,11 @@ impl Recorder {
             quad.vertex_buffer = buffer;
             quad.vertex_memory = memory;
             quad.vertex_capacity = capacity;
+            quad.vertex_mapped = mapped;
         }
-        let memory = self.present_quad.as_ref().expect("quad").vertex_memory;
-        self.write_host(memory, bytes)
+        let quad = self.present_quad.as_ref().expect("quad");
+        let (mapped, memory) = (quad.vertex_mapped, quad.vertex_memory);
+        self.write_host(mapped, memory, bytes)
     }
 
 
@@ -520,10 +529,13 @@ impl Recorder {
             // the retained buffer and its capacity
             // naming each other still.
             let capacity = (bytes.len() as u64).next_power_of_two().max(4096);
-            let (buffer, memory) =
+            let (buffer, memory, mapped) =
                 self.host_buffer(capacity, vk::BufferUsageFlags::TRANSFER_SRC)?;
             let quad = self.present_quad.as_mut().expect("quad");
             if quad.staging != vk::Buffer::null() {
+                if quad.staging_mapped != 0 {
+                    unsafe { self.device.unmap_memory(quad.staging_memory) };
+                }
                 unsafe {
                     self.device.destroy_buffer(quad.staging, None);
                     self.device.free_memory(quad.staging_memory, None);
@@ -532,9 +544,11 @@ impl Recorder {
             quad.staging = buffer;
             quad.staging_memory = memory;
             quad.staging_capacity = capacity;
+            quad.staging_mapped = mapped;
         }
-        let memory = self.present_quad.as_ref().expect("quad").staging_memory;
-        self.write_host(memory, bytes)
+        let quad = self.present_quad.as_ref().expect("quad");
+        let (mapped, memory) = (quad.staging_mapped, quad.staging_memory);
+        self.write_host(mapped, memory, bytes)
     }
 
 
@@ -949,10 +963,12 @@ impl Recorder {
                     self.device.destroy_pipeline_layout(cached.layout, None);
                 }
                 if quad.vertex_buffer != vk::Buffer::null() {
+                    self.unmap_host(quad.vertex_memory, quad.vertex_mapped);
                     self.device.destroy_buffer(quad.vertex_buffer, None);
                     self.device.free_memory(quad.vertex_memory, None);
                 }
                 if quad.staging != vk::Buffer::null() {
+                    self.unmap_host(quad.staging_memory, quad.staging_mapped);
                     self.device.destroy_buffer(quad.staging, None);
                     self.device.free_memory(quad.staging_memory, None);
                 }

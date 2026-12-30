@@ -2312,7 +2312,15 @@ impl GuestRecorder {
         let (presented, suboptimal, out_of_date) = self.recorder.present_outcomes();
         let (pool_held, pool_created, pool_reused, pool_transient) =
             self.recorder.guest_pool_summary();
-        let (host_held, host_created, host_reused) = self.recorder.guest_host_pool_summary();
+        let (
+            host_held,
+            host_created,
+            host_reused,
+            host_pool_bytes,
+            host_maps,
+            host_writes,
+            host_reads,
+        ) = self.recorder.guest_host_pool_summary();
         let (
             tex_hits,
             tex_misses,
@@ -2378,7 +2386,7 @@ impl GuestRecorder {
              pending={} deferred={} finished_deferred={} deferred_readback={} \
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
              graveyard={} pool={} pool_created={} pool_reused={} pool_transient={} \
-             host_pool={} host_created={} host_reused={} body_arenas={} body_arena_bytes={} body_resident={} body_resident_hits={} body_resident_bytes={} dummy_binds={} finish_wait_ms={:.1} \
+             host_pool={} host_created={} host_reused={} host_pool_bytes={} host_maps={} host_writes={} host_reads={} body_arenas={} body_arena_bytes={} body_resident={} body_resident_hits={} body_resident_bytes={} dummy_binds={} finish_wait_ms={:.1} \
              record_ms={:.1} wait_present_ms={:.1} plan_ms={:.1} build_ms={:.1} record_pass_ms={:.1} submit_ms={:.1} gpu_ms={:.1} barriers={} bind_skips={} \
              aux_seed={} aux_expand={} aux_resolve={} aux_convert={} \
              aux_depth_convert={} aux_patch={} aux_patch_plane={} aux_patch_colour={} aux_depth_readback={} aux_split={} \
@@ -2452,6 +2460,10 @@ impl GuestRecorder {
             host_held,
             host_created,
             host_reused,
+            host_pool_bytes,
+            host_maps,
+            host_writes,
+            host_reads,
             self.recorder.guest_body_arena_summary().0,
             self.recorder.guest_body_arena_summary().1,
             self.recorder.guest_body_arena_summary().2,
