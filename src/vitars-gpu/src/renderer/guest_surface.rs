@@ -27,12 +27,14 @@ use super::super::msaa::grid_scale;
 use super::super::retained::PlanListPricing;
 use super::super::retained::{
     ByteWriter, ColourKey, ColourStart, DepthKey, HeldColour, HeldDepth, PlaneWriter, colour_start,
-    depth_store_retires, invalidate_colour, invalidate_depth,
+    depth_store_retires, guest_bytes_per_pixel, invalidate_colour, invalidate_depth,
 };
 use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
 use super::guest_pass::{GuestPassLayouts, GuestScenePlan};
-use super::guest_surface_aux::{AuxDraw, AuxKind, AuxPass, AuxPipeline, PatchPipeline};
+use super::guest_surface_aux::{
+    AuxDraw, AuxKind, AuxPass, AuxPipeline, AuxRect, PatchPipeline,
+};
 use super::{HostBuffer, Recorder, RecorderError, colour_format};
 
 /// The retained store as fact extraction reads it at
@@ -122,6 +124,14 @@ const IMAGE_POOL_BYTES: u64 = 32 << 20;
 pub(super) struct PendingMsaa {
     pub(super) image: GuestImage,
     pub(super) samples: u32,
+    /// The grid rectangle a partial expansion has
+    /// written standing, where a small reader named
+    /// one: those texels read exact from the grid
+    /// and every texel outside it is stale until a
+    /// wider reader expands its bounding rectangle
+    /// or the whole grid materialises. `None` where
+    /// no partial expansion stands.
+    pub(super) materialised: Option<AuxRect>,
 }
 
 pub(super) struct RetainedColour {
@@ -227,6 +237,7 @@ pub(super) struct GuestSurfaceStore {
     /// instead of seeding from its grid.
     pub(super) expand_deferred: u64,
     pub(super) expand_materialised: u64,
+    pub(super) expand_partial: u64,
     pub(super) expand_adopted: u64,
     /// A deferred commit is retiring: retirements go
     /// to the graveyard instead of destroying under
@@ -276,6 +287,12 @@ pub(super) struct GuestAttachments {
     /// before any reader, with the keys they settle.
     pub(super) materialise: Vec<AuxDraw>,
     pub(super) materialised_keys: Vec<ColourKey>,
+    /// Partial expansions in the same prerender, by
+    /// the key and rectangle each writes standing:
+    /// the pending attachment stays for the texels
+    /// outside the rectangle, beside the whole
+    /// materialisations above whose pending retires.
+    pub(super) partial_keys: Vec<(ColourKey, AuxRect)>,
     /// This pass adopted its pending attachment whole
     /// as its load, with no seed standing.
     pub(super) adopted_pending: bool,
@@ -1039,12 +1056,13 @@ impl Recorder {
         )
     }
 
-    /// Deferred, materialised and adopted raw
-    /// expansions, for the summary line.
-    pub(crate) fn guest_expand_summary(&self) -> (u64, u64, u64) {
+    /// Deferred, materialised, partial and adopted
+    /// raw expansions, for the summary line.
+    pub(crate) fn guest_expand_summary(&self) -> (u64, u64, u64, u64) {
         (
             self.guest_surfaces.expand_deferred,
             self.guest_surfaces.expand_materialised,
+            self.guest_surfaces.expand_partial,
             self.guest_surfaces.expand_adopted,
         )
     }
@@ -1257,30 +1275,107 @@ impl Recorder {
             let depth_at = self.retained_depth_at(plan)?;
             let (stored_width, stored_height) = plan.stored_extent();
 
-            // The retained grids this pass reads whole:
-            // seed sources, texture sources and window
-            // fills. A pending raw picture among them
-            // materialises its grid in the prerender,
-            // unless this pass adopts its own pending
-            // attachment as its load whole, where no
-            // seed, overlay or own-window read stands
-            // between the samples and the draws.
-            let mut read_keys: Vec<ColourKey> = Vec::new();
-            for key in plan
-                .seed_crops
-                .iter()
-                .map(|crop| crop.key)
-                .chain(plan.seed_bytes.iter().map(|group| group.key))
-                .chain(plan.draws.iter().flat_map(|draw| {
-                    draw.fragment_textures
-                        .iter()
-                        .chain(&draw.vertex_textures)
-                        .flat_map(|texture| texture.retained_keys())
-                        .chain(draw.window_fills.iter().map(|fill| fill.key))
-                }))
-            {
-                if !read_keys.contains(&key) {
-                    read_keys.push(key);
+            // The retained grids this pass reads, each
+            // by the rectangle it names where the reader
+            // spells one - a seed or texture crop, a
+            // direct conversion's window, a window fill
+            // - a byte overlay by the rows its segments
+            // name - and whole where it names none: an
+            // exact source binding the grid, the seed
+            // picture itself.
+            // A live self window reads the attachment
+            // the draws leave, never the grid, so it
+            // names no read here. A pending raw picture
+            // among the reads expands in the prerender:
+            // its rectangle alone where every reader is
+            // small, the whole grid where a reader
+            // names it whole or the rectangle grows
+            // past half the grid, and nothing where an
+            // earlier partial expansion already wrote
+            // the rectangle standing. This pass adopts
+            // its own pending attachment as its load
+            // whole instead, where no seed, overlay or
+            // own-grid read stands between the samples
+            // and the draws.
+            let mut reads: Vec<(ColourKey, Option<AuxRect>)> = Vec::new();
+            let note_read = |reads: &mut Vec<(ColourKey, Option<AuxRect>)>,
+                                 key: ColourKey,
+                                 rect: Option<AuxRect>| {
+                match reads.iter_mut().find(|(held, _)| *held == key) {
+                    Some((_, held)) => {
+                        *held = match (*held, rect) {
+                            (Some(held), Some(rect)) => Some(held.bounding(rect)),
+                            _ => None,
+                        };
+                    }
+                    None => reads.push((key, rect)),
+                }
+            };
+            for crop in &plan.seed_crops {
+                note_read(
+                    &mut reads,
+                    crop.key,
+                    Some(AuxRect::new(crop.src_x, crop.src_y, crop.width, crop.height)),
+                );
+            }
+            for group in &plan.seed_bytes {
+                note_read(
+                    &mut reads,
+                    group.key,
+                    AuxRect::from_byte_segments(
+                        group.key.width,
+                        guest_bytes_per_pixel(group.key.format).unwrap_or(4),
+                        &group.segments,
+                    ),
+                );
+            }
+            for draw in &plan.draws {
+                for texture in draw.fragment_textures.iter().chain(&draw.vertex_textures) {
+                    if texture.self_live {
+                        continue;
+                    }
+                    if let Some(key) = texture.source {
+                        note_read(&mut reads, key, None);
+                    }
+                    if let Some(direct) = texture.direct_convert {
+                        note_read(
+                            &mut reads,
+                            direct.key,
+                            Some(AuxRect::new(
+                                direct.offset_x,
+                                direct.offset_y,
+                                texture.width,
+                                texture.height,
+                            )),
+                        );
+                    }
+                    for crop in &texture.crops {
+                        note_read(
+                            &mut reads,
+                            crop.key,
+                            Some(AuxRect::new(
+                                crop.src_x, crop.src_y, crop.width, crop.height,
+                            )),
+                        );
+                    }
+                    for group in &texture.overlay_bytes {
+                        note_read(
+                            &mut reads,
+                            group.key,
+                            AuxRect::from_byte_segments(
+                                group.key.width,
+                                guest_bytes_per_pixel(group.key.format).unwrap_or(4),
+                                &group.segments,
+                            ),
+                        );
+                    }
+                }
+                for fill in &draw.window_fills {
+                    note_read(
+                        &mut reads,
+                        fill.key,
+                        Some(AuxRect::new(fill.x, fill.y, fill.width, fill.rows)),
+                    );
                 }
             }
             let pending_shape = |surface: &RetainedColour| {
@@ -1297,30 +1392,67 @@ impl Recorder {
                 && plan.seed_crops.is_empty()
                 && plan.seed_bytes.is_empty()
                 && plan.seed_decode.is_none()
-                && !read_keys.contains(&plan.colour_key)
+                && !reads.iter().any(|(key, _)| *key == plan.colour_key)
                 && colour_at.is_some_and(|at| pending_shape(&self.guest_surfaces.colour[at]));
-            let mut materialised_keys: Vec<ColourKey> = read_keys
-                .iter()
-                .copied()
-                .filter(|key| {
-                    !(adopt_pending && *key == plan.colour_key)
-                        && self
-                            .guest_surfaces
-                            .colour
-                            .iter()
-                            .any(|surface| surface.key == *key && surface.pending.is_some())
-                })
-                .collect();
             if !adopt_pending
                 && (plan.load_colour
                     || !plan.seed_crops.is_empty()
                     || !plan.seed_bytes.is_empty())
-                && !materialised_keys.contains(&plan.colour_key)
                 && colour_at.is_some_and(|at| self.guest_surfaces.colour[at].pending.is_some())
             {
-                materialised_keys.push(plan.colour_key);
+                note_read(&mut reads, plan.colour_key, None);
             }
-
+            let mut materialised_keys: Vec<ColourKey> = Vec::new();
+            let mut partial_keys: Vec<(ColourKey, AuxRect)> = Vec::new();
+            for (key, rect) in &reads {
+                if adopt_pending && *key == plan.colour_key {
+                    continue;
+                }
+                let Some(surface) = self
+                    .guest_surfaces
+                    .colour
+                    .iter()
+                    .find(|surface| surface.key == *key)
+                else {
+                    continue;
+                };
+                let Some(pending) = surface.pending.as_ref() else {
+                    continue;
+                };
+                let Some(rect) = rect else {
+                    materialised_keys.push(*key);
+                    continue;
+                };
+                let rect = rect.clamped(key.width, key.height);
+                if rect.width == 0 || rect.height == 0 {
+                    continue;
+                }
+                if pending
+                    .materialised
+                    .is_some_and(|standing| standing.contains(rect))
+                {
+                    continue;
+                }
+                // The expansion writes the bounding
+                // rectangle of what stands and what this
+                // pass reads whole, so the standing
+                // rectangle it leaves is exact; past
+                // half the grid the whole materialisation
+                // stands instead, retiring the pending
+                // attachment for every later reader
+                // rather than paying a large partial
+                // expansion and the whole one after it.
+                let target = pending
+                    .materialised
+                    .map_or(rect, |standing| standing.bounding(rect));
+                if target.area().saturating_mul(2)
+                    > AuxRect::new(0, 0, key.width, key.height).area()
+                {
+                    materialised_keys.push(*key);
+                } else {
+                    partial_keys.push((*key, target));
+                }
+            }
             // The colour attachment: the retained picture
             // itself single-sample, a transient multisample
             // image resolving into it or expanding onto its
@@ -1368,6 +1500,7 @@ impl Recorder {
                     self.guest_surfaces.colour[at].pending = Some(PendingMsaa {
                         image,
                         samples: plan.samples,
+                        materialised: None,
                     });
                 }
                 let pending = self.guest_surfaces.colour[at]
@@ -1691,6 +1824,7 @@ impl Recorder {
             // expands.
             let aux_sets = u32::from(plan.seeds_in_pass() && !adopt_pending)
                 + materialised_keys.len() as u32
+                + partial_keys.len() as u32
                 + u32::from(plan.raw && plan.diag_grid)
                 + u32::from((plan.raw && readback) || plan.scale > 1)
                 + plan
@@ -1742,23 +1876,29 @@ impl Recorder {
             } else {
                 None
             };
-            // Materialise every pending grid this pass
+            // Expand every pending grid this pass
             // reads, in the prerender before its first
             // reader: the expansion the writer deferred
-            // stands here whole, once a reader.
+            // stands here, whole where a reader names
+            // the grid whole and over its rectangle
+            // alone where every reader is small.
             let mut materialise = Vec::new();
-            for key in &materialised_keys {
+            for (key, area) in materialised_keys
+                .iter()
+                .map(|key| (*key, None))
+                .chain(partial_keys.iter().map(|(key, rect)| (*key, Some(*rect))))
+            {
                 let (samples, source_view, dest_view) = {
                     let surface = self
                         .guest_surfaces
                         .colour
                         .iter()
-                        .find(|surface| surface.key == *key)
+                        .find(|surface| surface.key == key)
                         .expect("materialised surface stands");
                     let pending = surface.pending.as_ref().expect("pending stands");
                     (pending.samples, pending.image.view, surface.image.view)
                 };
-                let draw = self.prepare_aux(
+                let mut draw = self.prepare_aux(
                     pool.expect("aux pool"),
                     AuxKind::Expand { colour: key.kind() },
                     samples,
@@ -1769,6 +1909,7 @@ impl Recorder {
                     key.height,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 )?;
+                draw.area = area;
                 framebuffers.push(draw.framebuffer);
                 materialise.push(draw);
                 // The grid rests shader-read behind the
@@ -1778,7 +1919,7 @@ impl Recorder {
                     .guest_surfaces
                     .colour
                     .iter_mut()
-                    .find(|surface| surface.key == *key)
+                    .find(|surface| surface.key == key)
                 {
                     surface.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
                 }
@@ -1961,6 +2102,7 @@ impl Recorder {
                 expand,
                 materialise,
                 materialised_keys,
+                partial_keys,
                 adopted_pending: adopt_pending,
                 resolve_readback,
                 resolved_image,
@@ -2059,12 +2201,16 @@ impl Recorder {
         // The pending raw pictures this pass settled:
         // a grid materialised for its readers stands
         // shader-read and its pending attachment
-        // retires, beside the pass's own raw picture,
-        // whose pending attachment the pass rewrote
-        // whole and keeps. A raw pass standing no
-        // expansion deferred it, and an adopted load
-        // seeded nothing.
+        // retires, a rectangle expanded for a small
+        // reader stands in the grid with its pending
+        // attachment kept for the texels outside it,
+        // beside the pass's own raw picture, whose
+        // pending attachment the pass rewrote whole
+        // and keeps. A raw pass standing no expansion
+        // deferred it, and an adopted load seeded
+        // nothing.
         self.guest_surfaces.expand_materialised += attachments.materialised_keys.len() as u64;
+        self.guest_surfaces.expand_partial += attachments.partial_keys.len() as u64;
         if plan.raw && attachments.expand.is_none() {
             self.guest_surfaces.expand_deferred += 1;
         }
@@ -2086,6 +2232,23 @@ impl Recorder {
                 }
                 self.guest_surfaces.colour[at].layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
                 self.guest_surfaces.colour[at].last_used = self.guest_surfaces.sequence;
+            }
+        }
+        for (key, rect) in &attachments.partial_keys {
+            if plan.raw && *key == plan.colour_key {
+                continue;
+            }
+            if let Some(surface) = self
+                .guest_surfaces
+                .colour
+                .iter_mut()
+                .find(|surface| surface.key == *key)
+            {
+                if let Some(pending) = surface.pending.as_mut() {
+                    pending.materialised = Some(*rect);
+                }
+                surface.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                surface.last_used = self.guest_surfaces.sequence;
             }
         }
         // The planes this pass named claim against a
@@ -2220,6 +2383,27 @@ impl Recorder {
             surface.written = sequence;
             surface.written_chain = self.guest_surfaces.chain;
             surface.chain_written = self.guest_chain_open;
+            // The picture this pass wrote stands over
+            // whatever grid rectangle an earlier
+            // picture expanded: a raw pass rewrote its
+            // pending samples whole, so no grid texel
+            // stands for them until a reader expands
+            // one - the diagnostic tail alone, which
+            // expanded the new grid whole - and a
+            // resolved or single-sample pass wrote the
+            // grid image itself, so a pending attachment
+            // an earlier raw picture left is stale and
+            // retires rather than presenting samples
+            // this pass replaced.
+            if plan.raw {
+                if let Some(pending) = surface.pending.as_mut() {
+                    pending.materialised = attachments.expand.is_some().then(|| {
+                        AuxRect::new(0, 0, plan.colour_key.width, plan.colour_key.height)
+                    });
+                }
+            } else if let Some(pending) = surface.pending.take() {
+                self.retire_guest_image(pending.image);
+            }
             self.guest_surfaces.colour.push(surface);
         }
         if let Some(depth) = plan.depth {

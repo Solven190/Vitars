@@ -169,6 +169,7 @@ impl Recorder {
                 set: resolved.set,
                 width: picture.0,
                 height: picture.1,
+                area: None,
                 push: None,
             }),
         ))

@@ -1260,6 +1260,178 @@ fn raw_expand_defers_until_a_grid_reader_names_it() {
     assert_eq!(summary_count(&summary, "expand_materialised"), 1, "{summary}");
 }
 
+/// A small reader of a pending raw grid expands only
+/// the rectangle it reads: the pending attachment
+/// stands for a later compose or present, a reader
+/// inside the expanded rectangle expands nothing, and
+/// a whole-grid reader still materialises the rest
+/// once. The grid's right half is green and its left
+/// red, so a partial expansion painting the wrong
+/// samples shows in the small reader's pixels.
+#[test]
+fn a_small_grid_reader_expands_only_its_rectangle() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut left = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    left.region_clip = vitars_platform::gpu::RegionClip {
+        mode: vitars_platform::gpu::RegionClip::INSIDE,
+        rect: [0, 0, 3, 3],
+    };
+    let mut raw = at_addr(
+        scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0])), left]),
+        0x8000,
+    );
+    {
+        let target = raw.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+    }
+    guest.execute_chain(&[raw], clear, 0).expect("raw chain");
+    let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "aux_expand"), 0, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_deferred"), 1, "{summary}");
+
+    // A 4x2 window over the grid's green right half:
+    // one partial expansion, no whole materialisation.
+    let sample = |addr: u32, width: u32, height: u32| {
+        let mut sample = eligible(textured_draw(2, 0.25, 0.75));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = width;
+        tex.height = height;
+        tex.row_bytes = 64;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; (width * height * 4) as usize]);
+        sample
+    };
+    let targets = guest
+        .execute_chain(
+            &[at_addr(scene(vec![sample(0x8020, 4, 2)]), 0x9000)],
+            clear,
+            0,
+        )
+        .expect("small grid reader");
+    let presented = final_pixels(&mut guest, &targets[0]);
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [0, 255, 0, 255]),
+        "small reader reads its green rectangle: {presented:?}"
+    );
+    let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "aux_expand"), 1, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_partial"), 1, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_materialised"), 0, "{summary}");
+
+    // A narrower window inside the expanded rectangle
+    // reads the standing grid texels: no second
+    // expansion stands between it and its pixels.
+    let targets = guest
+        .execute_chain(
+            &[at_addr(scene(vec![sample(0x8028, 2, 2)]), 0xa000)],
+            clear,
+            0,
+        )
+        .expect("contained grid reader");
+    let presented = final_pixels(&mut guest, &targets[0]);
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [0, 255, 0, 255]),
+        "contained reader reads the standing rectangle: {presented:?}"
+    );
+    let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "aux_expand"), 1, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_partial"), 1, "{summary}");
+
+    // Composing over the picture adopts the pending
+    // attachment the partial expansion kept, with no
+    // seed and no further expansion between them.
+    let mut compose = at_addr(scene(vec![blended([0.0, 0.0, 1.0, 0.5])]), 0x8000);
+    {
+        let target = compose.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+    }
+    guest
+        .execute_chain(&[compose], clear, 0)
+        .expect("raw compose after partial");
+    let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "aux_expand"), 1, "{summary}");
+    assert_eq!(summary_count(&summary, "aux_seed"), 0, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_adopted"), 1, "{summary}");
+
+    // The whole grid exact materialises once, and the
+    // red left half the partial expansion never wrote
+    // paints from the pending samples whole, composed
+    // blue over both halves alike.
+    let targets = guest
+        .execute_chain(
+            &[at_addr(scene(vec![sample(0x8000, 16, 8)]), 0xb000)],
+            clear,
+            0,
+        )
+        .expect("whole grid reader");
+    let presented = final_pixels(&mut guest, &targets[0]);
+    for (at, texel) in presented.chunks_exact(4).enumerate() {
+        if at % 8 < 4 {
+            assert_eq!(texel, [127, 0, 128, 255], "whole grid texel {at}");
+        } else {
+            assert!(
+                texel[0] == 0 && texel[1] >= 127 && texel[2] == 128 && texel[3] == 255,
+                "whole grid texel {at}: {presented:?}"
+            );
+        }
+    }
+    let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "aux_expand"), 2, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_materialised"), 1, "{summary}");
+
+    // A single-sample pass at the grid extent loads
+    // the pending picture whole: the grid
+    // materialises for its load, its blue paints
+    // where the draw stands, and the loaded red
+    // stands everywhere the draw does not reach.
+    let mut raw = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x8000);
+    {
+        let target = raw.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+    }
+    guest.execute_chain(&[raw], clear, 0).expect("raw again");
+    let mut plain = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x8000);
+    {
+        let target = plain.target.as_mut().expect("target");
+        target.width = 16;
+        target.height = 8;
+        target.stride_px = 16;
+    }
+    let targets = guest
+        .execute_chain(&[plain], clear, 0)
+        .expect("plain over grid extent");
+    let presented = final_pixels(&mut guest, &targets[0]);
+    let red = presented
+        .chunks_exact(4)
+        .filter(|texel| texel[0] == 255 && texel[1] == 0 && texel[2] == 0)
+        .count();
+    assert!(
+        presented.chunks_exact(4).all(|texel| {
+            (texel[0] == 0 && texel[1] == 0 && texel[2] == 255)
+                || (texel[0] == 255 && texel[1] == 0 && texel[2] == 0)
+        }) && red > 0 && red < presented.len() / 4,
+        "loaded red stands only where the draw leaves it ({red}): {presented:?}"
+    );
+    let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "expand_materialised"), 2, "{summary}");
+}
+
 #[test]
 fn final_image_presents_in_place_and_refuses_stale() {
     let _knob = knob_read_lock();

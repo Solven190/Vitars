@@ -8671,8 +8671,9 @@ impl Recorder {
                 self.device
                     .begin_command_buffer(self.prerender, &vk::CommandBufferBeginInfo::default())?;
             }
-            // Pending raw grids this pass reads
-            // materialise whole before any reader: the
+            // Pending raw grids this pass reads expand
+            // before any reader, whole or over the
+            // rectangle a small reader names: the
             // expansion their writer deferred stands
             // here, and the grids rest shader-read for
             // the fills, seeds and samples below.
@@ -8696,6 +8697,7 @@ impl Recorder {
             let mut shader_read: Vec<vk::Image> = attachments
                 .materialised_keys
                 .iter()
+                .chain(attachments.partial_keys.iter().map(|(key, _)| key))
                 .filter_map(|key| self.guest_sample_source(*key).map(|(image, _, _)| image))
                 .collect();
             // The overlay seed first whole, before any

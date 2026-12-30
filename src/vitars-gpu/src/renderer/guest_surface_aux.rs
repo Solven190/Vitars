@@ -234,6 +234,122 @@ pub(super) struct AuxPipeline {
     pub(super) pipeline: vk::Pipeline,
 }
 
+/// One rectangle of a stored grid, in texels: the
+/// part a small reader names, and the part an
+/// expansion has written into the grid standing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AuxRect {
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
+impl AuxRect {
+    pub(super) fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn right(self) -> u32 {
+        self.x.saturating_add(self.width)
+    }
+
+    fn bottom(self) -> u32 {
+        self.y.saturating_add(self.height)
+    }
+
+    pub(super) fn area(self) -> u64 {
+        u64::from(self.width).saturating_mul(u64::from(self.height))
+    }
+
+    /// The rectangle inside a `width` by `height`
+    /// grid whole; empty where it names no texel
+    /// the grid holds.
+    pub(super) fn clamped(self, width: u32, height: u32) -> Self {
+        let x = self.x.min(width);
+        let y = self.y.min(height);
+        Self {
+            x,
+            y,
+            width: self.right().min(width).saturating_sub(x),
+            height: self.bottom().min(height).saturating_sub(y),
+        }
+    }
+
+    pub(super) fn contains(self, other: Self) -> bool {
+        other.width > 0
+            && other.height > 0
+            && self.x <= other.x
+            && self.y <= other.y
+            && other.right() <= self.right()
+            && other.bottom() <= self.bottom()
+    }
+
+    /// The rectangle one byte overlay's segments
+    /// read from a surface `width` texels wide at
+    /// `bpp` guest bytes a texel, in tight rows:
+    /// each segment's first and last byte name its
+    /// rows, a segment crossing rows reads the
+    /// whole width between them, and the bounding
+    /// rectangle stands whole. `None` where no
+    /// segment stands or so many stand that walking
+    /// them costs more than the expansion saves,
+    /// and the caller reads the grid whole instead.
+    pub(super) fn from_byte_segments(
+        width: u32,
+        bpp: usize,
+        segments: &[(usize, usize, usize)],
+    ) -> Option<Self> {
+        if width == 0 || bpp == 0 || segments.is_empty() || segments.len() > 8192 {
+            return None;
+        }
+        let row = width as usize * bpp;
+        let mut rect: Option<Self> = None;
+        for &(_, src, len) in segments {
+            if len == 0 {
+                continue;
+            }
+            let last = src.saturating_add(len - 1);
+            let (y0, y1) = (src / row, last / row);
+            let segment = if y0 == y1 {
+                let x0 = (src % row) / bpp;
+                let x1 = (last % row) / bpp + 1;
+                Self::new(
+                    x0 as u32,
+                    y0 as u32,
+                    (x1 - x0) as u32,
+                    1,
+                )
+            } else {
+                Self::new(0, y0 as u32, width, (y1 - y0 + 1) as u32)
+            };
+            rect = Some(rect.map_or(segment, |held| held.bounding(segment)));
+        }
+        rect
+    }
+
+    /// The smallest rectangle holding both whole: a
+    /// partial expansion writes it entire, so every
+    /// texel it claims standing was written by that
+    /// one draw and no gap between two readers is
+    /// ever claimed from bounding alone.
+    pub(super) fn bounding(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self {
+            x,
+            y,
+            width: self.right().max(other.right()).saturating_sub(x),
+            height: self.bottom().max(other.bottom()).saturating_sub(y),
+        }
+    }
+}
+
 /// One auxiliary draw prepared for a scene: its pass,
 /// framebuffer, pipeline and descriptor set, and the
 /// extent it rasterises at.
@@ -246,6 +362,14 @@ pub(super) struct AuxDraw {
     pub(super) set: vk::DescriptorSet,
     pub(super) width: u32,
     pub(super) height: u32,
+    /// The part of the destination this draw writes,
+    /// where a small grid reader expands its
+    /// rectangle alone; `None` where the whole extent
+    /// stands. The viewport stays the whole extent
+    /// either way, so the shader's position names the
+    /// destination texel and the render area and
+    /// scissor alone bound the work.
+    pub(super) area: Option<AuxRect>,
     /// The window offset a direct conversion pushes
     /// whole; `None` beside every other auxiliary draw.
     pub(super) push: Option<[u32; 2]>,
@@ -675,6 +799,7 @@ impl Recorder {
             set,
             width,
             height,
+            area: None,
             push: None,
         })
     }
@@ -733,6 +858,7 @@ impl Recorder {
             set,
             width,
             height,
+            area: None,
             push: None,
         })
     }
@@ -802,6 +928,7 @@ impl Recorder {
             set,
             width,
             height,
+            area: None,
             push: None,
         })
     }
@@ -855,6 +982,15 @@ impl Recorder {
     /// open command buffer.
     pub(super) fn record_aux(&self, command: vk::CommandBuffer, draw: &AuxDraw) {
         self.note_aux(draw.count);
+        // A partial draw writes its rectangle alone:
+        // the pass loads nothing and stores the render
+        // area, so texels outside it keep no promise
+        // and none is read - the rectangle stands
+        // whole from this draw, bounding every texel
+        // an earlier partial draw claimed.
+        let area = draw
+            .area
+            .unwrap_or(AuxRect::new(0, 0, draw.width, draw.height));
         unsafe {
             self.device.cmd_begin_render_pass(
                 command,
@@ -862,10 +998,13 @@ impl Recorder {
                     .render_pass(draw.pass)
                     .framebuffer(draw.framebuffer)
                     .render_area(vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: 0 },
+                        offset: vk::Offset2D {
+                            x: area.x as i32,
+                            y: area.y as i32,
+                        },
                         extent: vk::Extent2D {
-                            width: draw.width,
-                            height: draw.height,
+                            width: area.width,
+                            height: area.height,
                         },
                     }),
                 vk::SubpassContents::INLINE,
@@ -886,10 +1025,13 @@ impl Recorder {
                 command,
                 0,
                 &[vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
+                    offset: vk::Offset2D {
+                        x: area.x as i32,
+                        y: area.y as i32,
+                    },
                     extent: vk::Extent2D {
-                        width: draw.width,
-                        height: draw.height,
+                        width: area.width,
+                        height: area.height,
                     },
                 }],
             );
@@ -1164,5 +1306,37 @@ impl Recorder {
                     .destroy_descriptor_set_layout(held.set_layout, None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AuxRect;
+
+    #[test]
+    fn byte_segments_bound_the_rows_they_read() {
+        // One segment inside one tight row: its texels
+        // alone, the partial texel at its tail whole.
+        assert_eq!(
+            AuxRect::from_byte_segments(16, 4, &[(0, 64 + 8, 10)]),
+            Some(AuxRect::new(2, 1, 3, 1))
+        );
+        // A segment crossing rows reads the whole
+        // width between its first and last row.
+        assert_eq!(
+            AuxRect::from_byte_segments(16, 4, &[(0, 60, 16)]),
+            Some(AuxRect::new(0, 0, 16, 2))
+        );
+        // Segments apart bound together whole, and no
+        // segment or too many name no rectangle.
+        assert_eq!(
+            AuxRect::from_byte_segments(16, 4, &[(0, 0, 4), (0, 64 * 3 + 40, 4)]),
+            Some(AuxRect::new(0, 0, 11, 4))
+        );
+        assert_eq!(AuxRect::from_byte_segments(16, 4, &[]), None);
+        assert_eq!(
+            AuxRect::from_byte_segments(16, 4, &vec![(0, 0, 4); 8193]),
+            None
+        );
     }
 }

@@ -398,6 +398,7 @@ impl Recorder {
                     set,
                     width: writeback.width,
                     height: writeback.height,
+                    area: None,
                     push: None,
                 },
             ));
