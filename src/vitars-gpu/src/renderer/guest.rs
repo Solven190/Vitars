@@ -2420,8 +2420,23 @@ impl GuestRecorder {
     fn note_chain_refused(&mut self, why: &GuestError) {
         self.chains_refused += 1;
         match why {
-            GuestError::Refused { reason, .. } => {
+            GuestError::Refused { reason, detail } => {
                 record_refusal(&mut self.refusals_by_reason, *reason);
+                self.refusals_last_detail = format!(
+                    "{};{}",
+                    reason.as_str().replace(' ', "_"),
+                    detail
+                        .chars()
+                        .map(|ch| {
+                            if ch.is_whitespace() || matches!(ch, '[' | ']' | '=') {
+                                '_'
+                            } else {
+                                ch
+                            }
+                        })
+                        .take(160)
+                        .collect::<String>()
+                );
             }
             GuestError::Unsupported(what) => {
                 self.refusals_unsupported += 1;
@@ -2433,6 +2448,8 @@ impl GuestRecorder {
                     Some((_, count)) => *count += 1,
                     None => self.refusals_unsupported_by.push((what, 1)),
                 }
+                self.refusals_last_detail =
+                    format!("unsupported;{}", what.replace(' ', "_"));
             }
             GuestError::Recorder(why) => {
                 self.refusals_recorder += 1;
