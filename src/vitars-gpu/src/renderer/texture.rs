@@ -68,6 +68,7 @@
 
 use vitars_platform::gpu::TexelSeam;
 
+use super::msaa::grid_scale;
 use super::state::ColourKind;
 use super::vertex::{Refusal, refuse};
 use crate::vulkan::refusal::IneligibleReason;
@@ -334,12 +335,60 @@ pub fn direct_convert_wgsl(
     )
 }
 
+/// The direct seed shader for one spelling: a
+/// fullscreen triangle inside the guest pass painting
+/// every attachment sample from the scratch rows its
+/// byte groups painted, decoding the target's own
+/// descriptor spelling whole - the plain word where
+/// `base_format` names the four byte lanes, the raw
+/// word pair where it names no descriptor at all. A
+/// raw seed names its sample, so each stored grid
+/// texel lands in its own sample; a resolved seed
+/// paints its texel into every sample alike, as the
+/// contract seed it replaces spelled the picture. The
+/// scratch row's word width rides push constants, so
+/// one pipeline paints every extent. A gamma picture
+/// decodes its stored bytes through the exact sRGB
+/// table below, the linear values its sRGB view load
+/// spelled, and an alpha fix forces the lane its
+/// guest format never stored.
+pub fn seed_direct_wgsl(
+    base_format: u32,
+    selector: u32,
+    colour: ColourKind,
+    alpha_fix: bool,
+    samples: u32,
+    raw: bool,
+) -> String {
+    convert_wgsl(
+        base_format,
+        selector,
+        colour == ColourKind::Float16,
+        ConvertSource::Seed {
+            colour,
+            alpha_fix,
+            samples,
+            raw,
+        },
+    )
+}
+
 /// Where a conversion's guest texel stands: the
-/// reconstructed raw rows, or the retained surface
-/// itself at the window offset.
+/// reconstructed raw rows, the retained surface
+/// itself at the window offset, or the seed scratch
+/// rows a direct seed paints its samples from.
 enum ConvertSource {
     Raw,
-    Direct { format: u32, kind: ColourKind },
+    Direct {
+        format: u32,
+        kind: ColourKind,
+    },
+    Seed {
+        colour: ColourKind,
+        alpha_fix: bool,
+        samples: u32,
+        raw: bool,
+    },
 }
 
 fn convert_wgsl(
@@ -756,21 +805,45 @@ fn convert_wgsl(
         0x1e => swizzle2f("bitcast<f32>(w)", "bitcast<f32>(w2)"),
         _ => format!("vec4<f32>({byte_decode}) / 255.0"),
     };
-    let returned = if float_output {
-        float_decode
-    } else if base_format == 0x1e {
-        // The word-pair seam: the two float lanes whole
-        // into the pair image, routed as declared.
-        swizzle2f("bitcast<f32>(w)", "bitcast<f32>(w2)")
-    } else {
-        format!("vec4<f32>({byte_decode}) / 255.0")
+    let returned = match &source {
+        // The direct seed stands the decoded texel in
+        // the attachment whole: the raw words as they
+        // lie, the float lanes with the alpha fix the
+        // contract seed spelled, the gamma bytes
+        // decoded to linear, the plain bytes as they
+        // stand.
+        ConvertSource::Seed {
+            colour: ColourKind::Raw64,
+            ..
+        } => "vec2<u32>(w, w2)".to_string(),
+        ConvertSource::Seed {
+            colour: ColourKind::Float16,
+            alpha_fix: true,
+            ..
+        } => format!("vec4<f32>(seed_half({float_decode}).rgb, 1.0)"),
+        ConvertSource::Seed {
+            colour: ColourKind::Float16,
+            ..
+        } => format!("seed_half({float_decode})"),
+        ConvertSource::Seed {
+            colour: ColourKind::Srgb8,
+            ..
+        } => format!("seed_gamma({byte_decode})"),
+        ConvertSource::Seed { .. } => format!("vec4<f32>({byte_decode}) / 255.0"),
+        _ if float_output => float_decode,
+        _ if base_format == 0x1e => {
+            // The word-pair seam: the two float lanes whole
+            // into the pair image, routed as declared.
+            swizzle2f("bitcast<f32>(w)", "bitcast<f32>(w2)")
+        }
+        _ => format!("vec4<f32>({byte_decode}) / 255.0"),
     };
     // The guest words stand in `w` and `w2` whole:
     // loaded from the reconstructed raw rows, the
     // second word beside the first where the texel
     // crosses it, or encoded from the retained texel
     // at the window offset in one load.
-    let (header, load) = match source {
+    let (header, load) = match &source {
         ConvertSource::Raw => {
             let second = match base_format {
                 0x1b..=0x1f => {
@@ -803,7 +876,7 @@ fn convert_wgsl(
             )
         }
         ConvertSource::Direct { format, kind } => {
-            let (texel_type, encode, ten_table) = colour_encode_spelling(format, kind);
+            let (texel_type, encode, ten_table) = colour_encode_spelling(*format, *kind);
             (
                 format!(
                     "@group(0) @binding(0) var src: {texel_type};\n\
@@ -819,6 +892,112 @@ fn convert_wgsl(
                 ),
             )
         }
+        ConvertSource::Seed {
+            colour,
+            samples,
+            raw,
+            ..
+        } => {
+            let (scale_x, scale_y) = grid_scale(*samples);
+            let stored = if *raw {
+                format!(
+                    "vec2<u32>(frag_pos.xy) * vec2<u32>({scale_x}u, {scale_y}u) \
+                     + vec2<u32>(sample % {scale_x}u, sample / {scale_x}u)"
+                )
+            } else {
+                "vec2<u32>(frag_pos.xy)".to_string()
+            };
+            let word_x = match base_format {
+                0x00 | 0x01 => "stored.x / 4u",
+                0x02..=0x0b => "stored.x / 2u",
+                0x1b..=0x1f | u32::MAX => "stored.x * 2u",
+                _ => "stored.x",
+            };
+            let second = if matches!(base_format, 0x1b..=0x1f | u32::MAX) {
+                "let w2 = seed_rows[word_at + 1u];\n"
+            } else {
+                "let w2 = 0u;\n"
+            };
+            // The gamma bytes decode through the exact
+            // sRGB table, one entry a stored byte at
+            // its true linear value, so no shader pow
+            // approximation stands between the seed and
+            // the attachment's own encode. The float
+            // lanes quantise to the half picture they
+            // stood in, so a blend over the seed reads
+            // the stored texel whole, never the wider
+            // decode a tile may hold between draws.
+            let gamma = if *colour == ColourKind::Float16 {
+                "fn seed_half_lane(v: f32) -> f32 {\n\
+                 \x20   let inf = bitcast<f32>(0x7f800000u);\n\
+                 \x20   return select(v, select(-inf, inf, v > 0.0), abs(v) >= 65520.0);\n\
+                 }\n\
+                 fn seed_half(v: vec4<f32>) -> vec4<f32> {\n\
+                 \x20   let q = vec4<f32>(seed_half_lane(v.x), seed_half_lane(v.y), \
+                 seed_half_lane(v.z), seed_half_lane(v.w));\n\
+                 \x20   return vec4<f32>(unpack2x16float(pack2x16float(q.xy)), \
+                 unpack2x16float(pack2x16float(q.zw)));\n\
+                 }\n"
+                    .to_string()
+            } else if *colour == ColourKind::Srgb8 {
+                let table = (0..=255u32)
+                    .map(|byte| {
+                        let encoded = f64::from(byte) / 255.0;
+                        let linear = if encoded <= 0.04045 {
+                            encoded / 12.92
+                        } else {
+                            ((encoded + 0.055) / 1.055).powf(2.4)
+                        };
+                        format!("{:?}", linear as f32)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "const SRGB_DECODE: array<f32, 256> = array<f32, 256>({table});\n\
+                     fn seed_gamma(b: vec4<u32>) -> vec4<f32> {{\n\
+                     \x20   return vec4<f32>(SRGB_DECODE[b.x], SRGB_DECODE[b.y], \
+                     SRGB_DECODE[b.z], f32(b.w) / 255.0);\n\
+                     }}\n"
+                )
+            } else {
+                String::new()
+            };
+            (
+                format!(
+                    "struct Push {{ word_width: u32 }}\n\
+                     @group(0) @binding(0) var<storage, read> seed_rows: array<u32>;\n\
+                     var<immediate> push: Push;\n\
+                     fn guest_byte(at: u32, y: i32) -> u32 {{\n\
+                     \x20   let w = seed_rows[u32(y) * push.word_width + at / 4u];\n\
+                     \x20   return (w >> ((at % 4u) * 8u)) & 0xffu;\n\
+                     }}\n\
+                     {gamma}"
+                ),
+                format!(
+                    "let stored = {stored};\n\
+                     \x20   let pos = vec4<f32>(f32(stored.x), f32(stored.y), 0.0, 1.0);\n\
+                     \x20   let word_at = stored.y * push.word_width + {word_x};\n\
+                     \x20   let w = seed_rows[word_at];\n\
+                     \x20   {second}"
+                ),
+            )
+        }
+    };
+    let (fragment_param, out_ty) = match &source {
+        ConvertSource::Seed { colour, raw, .. } => (
+            if *raw {
+                "@builtin(position) frag_pos: vec4<f32>, \
+                 @builtin(sample_index) sample: u32"
+            } else {
+                "@builtin(position) frag_pos: vec4<f32>"
+            },
+            if *colour == ColourKind::Raw64 {
+                "vec2<u32>"
+            } else {
+                "vec4<f32>"
+            },
+        ),
+        _ => ("@builtin(position) pos: vec4<f32>", "vec4<f32>"),
     };
     format!(
         "{header}\
@@ -831,7 +1010,7 @@ fn convert_wgsl(
          \x20   let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
          \x20   return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);\n\
          }}\n\
-         @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
+         @fragment fn fs({fragment_param}) -> @location(0) {out_ty} {{\n\
          \x20   {load}\
          \x20   let se5_scale = bitcast<f32>(((w >> 27u) + 103u) << 23u);\n\
          \x20   return {returned};\n\

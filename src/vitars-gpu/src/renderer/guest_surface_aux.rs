@@ -31,7 +31,7 @@ use super::super::msaa::{
 use super::super::state::ColourKind;
 use super::super::texture::{
     DepthSpelling, colour_patch_wgsl, depth_convert_wgsl, direct_convert_wgsl, plane_patch_wgsl,
-    retained_convert_wgsl,
+    retained_convert_wgsl, seed_direct_wgsl,
 };
 use super::{Recorder, RecorderError, colour_format};
 
@@ -54,6 +54,18 @@ pub(super) enum AuxKind {
     /// the pass loads or clears whole.
     SeedCrop {
         colour: ColourKind,
+    },
+    /// The byte or decode seed painted into the guest
+    /// pass's own attachment samples direct from the
+    /// scratch rows its groups painted, decoding the
+    /// target's descriptor spelling whole: the plain
+    /// word, a packed or float spelling, or the raw
+    /// word pair where no descriptor stands.
+    SeedDirect {
+        colour: ColourKind,
+        alpha_fix: bool,
+        base_format: u32,
+        selector: u32,
     },
     Expand {
         colour: ColourKind,
@@ -122,13 +134,14 @@ pub(super) enum AuxCount {
     ConvertDirect,
     SeedDecode,
     SeedCrop,
+    SeedDirect,
     ResolveScaled,
     ResolveReadback,
     ResolvePresent,
 }
 
 impl AuxCount {
-    pub(super) const COUNT: usize = 14;
+    pub(super) const COUNT: usize = 15;
 
     fn index(self) -> usize {
         match self {
@@ -146,6 +159,7 @@ impl AuxCount {
             AuxCount::ResolveReadback => 11,
             AuxCount::ResolvePresent => 12,
             AuxCount::SeedCrop => 13,
+            AuxCount::SeedDirect => 14,
         }
     }
 
@@ -153,6 +167,7 @@ impl AuxCount {
         match kind {
             AuxKind::Seed { .. } => AuxCount::Seed,
             AuxKind::SeedCrop { .. } => AuxCount::SeedCrop,
+            AuxKind::SeedDirect { .. } => AuxCount::SeedDirect,
             AuxKind::Expand { .. } => AuxCount::Expand,
             AuxKind::Resolve { .. } | AuxKind::ResolveMsaa { .. } => AuxCount::Resolve,
             AuxKind::Convert { .. } => AuxCount::Convert,
@@ -429,7 +444,7 @@ impl Recorder {
         let mut counts = self.guest_aux_counts.get();
         counts[count.index()] += 1;
         match count {
-            AuxCount::SeedCrop => {
+            AuxCount::SeedCrop | AuxCount::SeedDirect => {
                 counts[AuxCount::Seed.index()] += 1;
             }
             AuxCount::ConvertDirect | AuxCount::SeedDecode => {
@@ -468,6 +483,7 @@ impl Recorder {
         let format = match kind {
             AuxKind::Seed { colour, .. }
             | AuxKind::SeedCrop { colour }
+            | AuxKind::SeedDirect { colour, .. }
             | AuxKind::Expand { colour }
             | AuxKind::Resolve { colour }
             | AuxKind::ResolveMsaa { colour } => colour_format(colour),
@@ -537,6 +553,12 @@ impl Recorder {
                 scale,
             } => contract_wgsl(samples, raw, colour, alpha_fix, scale),
             AuxKind::SeedCrop { .. } => crop_wgsl(samples, raw),
+            AuxKind::SeedDirect {
+                colour,
+                alpha_fix,
+                base_format,
+                selector,
+            } => seed_direct_wgsl(base_format, selector, colour, alpha_fix, samples, raw),
             AuxKind::Expand { .. } => expand_wgsl(samples),
             AuxKind::Resolve { .. } => resolve_wgsl(samples),
             AuxKind::ResolveMsaa { .. } => resolve_msaa_wgsl(samples),
@@ -560,7 +582,9 @@ impl Recorder {
             } => depth_convert_wgsl(spelling, source_samples, expand),
         };
         let spelling = match kind {
-            AuxKind::Seed { .. } | AuxKind::SeedCrop { .. } => contract_spelling(samples, raw),
+            AuxKind::Seed { .. } | AuxKind::SeedCrop { .. } | AuxKind::SeedDirect { .. } => {
+                contract_spelling(samples, raw)
+            }
             AuxKind::Expand { .. }
             | AuxKind::Resolve { .. }
             | AuxKind::ResolveMsaa { .. }
@@ -579,10 +603,22 @@ impl Recorder {
         let push = match kind {
             AuxKind::DirectConvert { .. } => 8,
             AuxKind::SeedCrop { .. } => 24,
+            AuxKind::SeedDirect { .. } => 4,
             _ => 0,
         };
-        let (set_layout, layout, pipeline) =
-            self.build_aux_pipeline(&wgsl, spelling, pass, bindings, depth, push)?;
+        let binding_type = match kind {
+            AuxKind::SeedDirect { .. } => vk::DescriptorType::STORAGE_BUFFER,
+            _ => vk::DescriptorType::SAMPLED_IMAGE,
+        };
+        let (set_layout, layout, pipeline) = self.build_aux_pipeline(
+            &wgsl,
+            spelling,
+            pass,
+            bindings,
+            binding_type,
+            depth,
+            push,
+        )?;
         self.guest_surfaces.aux_pipelines.push(AuxPipeline {
             kind,
             samples,
@@ -596,11 +632,13 @@ impl Recorder {
     }
 
     /// Build one auxiliary fullscreen pipeline whole:
-    /// sampled images at `bindings` in the fragment
-    /// stage, no vertex input, dynamic viewport and
-    /// scissor, the multisample spelling judged by the
-    /// caller. Shared by the colour seed and expansion
-    /// and the depth plane expansion and conversion,
+    /// descriptors of `binding_type` at `bindings` in
+    /// the fragment stage - sampled images, or the
+    /// seed scratch's storage buffer - no vertex
+    /// input, dynamic viewport and scissor, the
+    /// multisample spelling judged by the caller.
+    /// Shared by the colour seed and expansion and
+    /// the depth plane expansion and conversion,
     /// whose shaders declare their planes at their own
     /// bindings.
     pub(super) fn build_aux_pipeline(
@@ -609,6 +647,7 @@ impl Recorder {
         spelling: MultisampleSpelling,
         pass: vk::RenderPass,
         bindings: &[u32],
+        binding_type: vk::DescriptorType,
         depth: bool,
         push: u32,
     ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), RecorderError> {
@@ -617,7 +656,7 @@ impl Recorder {
             .map(|binding| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(*binding)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_type(binding_type)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT)
             })
@@ -765,7 +804,9 @@ impl Recorder {
         final_layout: vk::ImageLayout,
     ) -> Result<AuxDraw, RecorderError> {
         let pass_samples = match kind {
-            AuxKind::Seed { .. } | AuxKind::SeedCrop { .. } => samples,
+            AuxKind::Seed { .. } | AuxKind::SeedCrop { .. } | AuxKind::SeedDirect { .. } => {
+                samples
+            }
             AuxKind::Expand { .. }
             | AuxKind::Resolve { .. }
             | AuxKind::ResolveMsaa { .. }
@@ -883,6 +924,69 @@ impl Recorder {
             height,
             area,
             push,
+        })
+    }
+
+    /// Prepare the direct seed as the guest pass's
+    /// first draw: the cached pipeline built against
+    /// that pass whole, depth attachment and resolve
+    /// included, and a descriptor set naming the
+    /// scratch rows its byte groups painted, the row's
+    /// word width pushed whole. No framebuffer or pass
+    /// of its own stands: the attachment it paints is
+    /// the pass's own, in tile memory.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_seed_direct(
+        &mut self,
+        pool: vk::DescriptorPool,
+        kind: AuxKind,
+        samples: u32,
+        raw: bool,
+        scratch: vk::Buffer,
+        scratch_bytes: u64,
+        pass: vk::RenderPass,
+        depth: bool,
+        width: u32,
+        height: u32,
+        word_width: u32,
+    ) -> Result<AuxDraw, RecorderError> {
+        let at = self.aux_pipeline(kind, samples, raw, pass, depth)?;
+        let (set_layout, layout, pipeline) = {
+            let held = &self.guest_surfaces.aux_pipelines[at];
+            (held.set_layout, held.layout, held.pipeline)
+        };
+        let set = unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&[set_layout]),
+            )
+        }?[0];
+        let buffer_info = [vk::DescriptorBufferInfo::default()
+            .buffer(scratch)
+            .offset(0)
+            .range(scratch_bytes)];
+        unsafe {
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buffer_info)],
+                &[],
+            );
+        }
+        Ok(AuxDraw {
+            count: AuxCount::SeedDirect,
+            pass,
+            framebuffer: vk::Framebuffer::null(),
+            pipeline,
+            layout,
+            set,
+            width,
+            height,
+            area: None,
+            push: Some(([word_width, 0, 0, 0, 0, 0], 1)),
         })
     }
 

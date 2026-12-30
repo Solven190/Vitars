@@ -31,7 +31,7 @@ use super::super::retained::{
 };
 use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
-use super::guest_pass::{GuestPassLayouts, GuestScenePlan, crops_cover};
+use super::guest_pass::{GuestPassLayouts, GuestScenePlan, byte_segments_cover, crops_cover};
 use super::guest_surface_aux::{
     AuxDraw, AuxKind, AuxPass, AuxPipeline, AuxRect, PatchPipeline,
 };
@@ -292,6 +292,20 @@ pub(super) struct GuestAttachments {
     /// crops covering the stored extent entire, where
     /// no loaded sample survives under them.
     pub(super) seed_base_clear: bool,
+    /// The byte or decode seed paints the pass's own
+    /// samples direct from its scratch rows as its
+    /// first draw, where no draw reads the retained
+    /// picture the seed would have written; `false`
+    /// where the seed stands in the picture and
+    /// contracts into the samples as before.
+    pub(super) seed_direct: bool,
+    /// The direct seed's scratch stands complete over
+    /// a transparent-zero base - a decode seed whole,
+    /// the seed's zero grace, or byte segments
+    /// covering the stored extent entire - so the
+    /// retained picture is no base under it and only
+    /// a seed group's own rectangle reads it.
+    pub(super) seed_direct_zero: bool,
     pub(super) expand: Option<AuxDraw>,
     /// Expansions materialising a pending raw grid
     /// this pass reads, recorded in the prerender
@@ -1329,7 +1343,10 @@ impl Recorder {
                     Some(AuxRect::new(crop.src_x, crop.src_y, crop.width, crop.height)),
                 );
             }
-            for group in &plan.seed_bytes {
+            // A group naming no segment reads no texel
+            // whole: its neighbours covered it, so it
+            // names no rectangle here either.
+            for group in plan.seed_bytes.iter().filter(|group| !group.segments.is_empty()) {
                 note_read(
                     &mut reads,
                     group.key,
@@ -1369,7 +1386,11 @@ impl Recorder {
                             )),
                         );
                     }
-                    for group in &texture.overlay_bytes {
+                    for group in texture
+                        .overlay_bytes
+                        .iter()
+                        .filter(|group| !group.segments.is_empty())
+                    {
                         note_read(
                             &mut reads,
                             group.key,
@@ -1446,6 +1467,78 @@ impl Recorder {
                     || (plan.raw && pending_stands));
             let seed_base_clear =
                 seed_crop_paint && (plan.seed_zero || crops_cover_whole || !plan.raw);
+            // The byte or decode seed paints the pass's
+            // own samples direct from the scratch rows
+            // its groups paint whole, where no draw
+            // reads the retained picture the seed would
+            // have written - a texture source, crop,
+            // overlay, conversion or window fill naming
+            // this pass's own grid keeps the picture the
+            // seed stood in. No copy back into the
+            // picture, no decode conversion into it and
+            // no contract seed stands then; the scratch
+            // alone paints, each stored texel decoding
+            // as the target spells it. The scratch
+            // stands complete over zero where a decode
+            // seed paints it whole, the seed's grace
+            // answers the rest, or the byte segments
+            // cover the stored extent entire, so the
+            // picture is no base under it; a plain seed
+            // short of that copies the picture out as
+            // its base whole, as before, and paints
+            // direct from there.
+            let draw_reads_own = plan.draws.iter().any(|draw| {
+                draw.fragment_textures
+                    .iter()
+                    .chain(&draw.vertex_textures)
+                    .any(|texture| {
+                        texture.source == Some(plan.colour_key)
+                            || texture
+                                .direct_convert
+                                .is_some_and(|direct| direct.key == plan.colour_key)
+                            || texture.crops.iter().any(|crop| crop.key == plan.colour_key)
+                            || texture
+                                .overlay_bytes
+                                .iter()
+                                .any(|group| group.key == plan.colour_key)
+                    })
+                    || draw
+                        .window_fills
+                        .iter()
+                        .any(|fill| fill.key == plan.colour_key)
+            });
+            let mut segment_cover_pricing = PlanListPricing::default();
+            let segments_cover_whole = plan.seed_decode.is_none()
+                && !plan.seed_zero
+                && !plan.seed_bytes.is_empty()
+                && byte_segments_cover(
+                    stored_width.saturating_mul(4),
+                    stored_width.saturating_mul(4),
+                    stored_height,
+                    &plan.seed_bytes,
+                    &mut segment_cover_pricing,
+                );
+            self.note_row_cover_pricing(
+                segment_cover_pricing.allocs,
+                segment_cover_pricing.bytes,
+                segment_cover_pricing.reused,
+            );
+            let seed_direct = plan.samples > 1
+                && plan.scale == 1
+                && !plan.seed_bytes.is_empty()
+                && plan.seed_crops.is_empty()
+                && !draw_reads_own;
+            let seed_direct_zero =
+                plan.seed_decode.is_some() || plan.seed_zero || segments_cover_whole;
+            // A seed whose scratch or crops stand
+            // complete over zero overwrites the retained
+            // picture whole, so materialising a pending
+            // grid into it first is work the seed
+            // discards: only the rectangle a seed group
+            // itself reads expands, as any small grid
+            // reader's does.
+            let seed_complete = (!plan.seed_bytes.is_empty() && seed_direct_zero)
+                || (!plan.seed_crops.is_empty() && (plan.seed_zero || crops_cover_whole));
             // A float target storing no alpha lane
             // adopts whole beside the rest: its alpha
             // stands one in every sample from the clear
@@ -1461,6 +1554,7 @@ impl Recorder {
                 && pending_stands;
             if !adopt_pending
                 && !seed_crop_paint
+                && !seed_complete
                 && (plan.load_colour
                     || !plan.seed_crops.is_empty()
                     || !plan.seed_bytes.is_empty())
@@ -1890,7 +1984,9 @@ impl Recorder {
             // and the resolved readback where they stand,
             // beside a set a depth plane where a
             // multisample writeback expands.
-            let aux_sets = u32::from(plan.seeds_in_pass() && !adopt_pending && !seed_crop_paint)
+            let aux_sets = u32::from(
+                    plan.seeds_in_pass() && !adopt_pending && !seed_crop_paint && !seed_direct,
+                )
                 + if seed_crop_paint {
                     plan.seed_crops.len() as u32
                 } else {
@@ -1923,7 +2019,7 @@ impl Recorder {
             // whole, against its spelling: no auxiliary
             // pass or framebuffer stands between the
             // retained picture and the draws.
-            let seed = if plan.seeds_in_pass() && !adopt_pending && !seed_crop_paint {
+            let seed = if plan.seeds_in_pass() && !adopt_pending && !seed_crop_paint && !seed_direct {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
                 Some(self.prepare_seed(
                     pool.expect("aux pool"),
@@ -1945,7 +2041,7 @@ impl Recorder {
             } else {
                 None
             };
-            let seed_source = if plan.seeds_in_pass() && !adopt_pending && !seed_crop_paint {
+            let seed_source = if plan.seeds_in_pass() && !adopt_pending && !seed_crop_paint && !seed_direct {
                 let surface = &self.guest_surfaces.colour[colour_at.expect("retained colour")];
                 Some((surface.image.image, surface.layout))
             } else {
@@ -2227,6 +2323,8 @@ impl Recorder {
                 seed_source,
                 seed_crop_draws,
                 seed_base_clear,
+                seed_direct,
+                seed_direct_zero,
                 expand,
                 materialise,
                 materialised_keys,

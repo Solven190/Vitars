@@ -233,6 +233,7 @@ impl Recorder {
             expand_spelling(),
             pass,
             if depth { &[0] } else { &[1] },
+            vk::DescriptorType::SAMPLED_IMAGE,
             false,
             0,
         )?;

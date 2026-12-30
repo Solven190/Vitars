@@ -902,6 +902,11 @@ struct GuestBytePatch {
     /// or nothing beside the raw copy the scratch
     /// makes straight into a raw picture.
     decode: Option<GuestTextureConvert>,
+    /// The direct seed draw painting the pass's own
+    /// samples from the scratch rows whole, where the
+    /// seed stands direct; its descriptor set dies
+    /// with the pass pool, no framebuffer standing.
+    direct: Option<AuxDraw>,
 }
 
 /// One byte group's objects: the retained image it
@@ -5071,6 +5076,7 @@ impl Recorder {
             scratch,
             groups,
             decode,
+            direct: None,
         }))
     }
 
@@ -5109,6 +5115,7 @@ impl Recorder {
         picture_layout: vk::ImageLayout,
         patch: &GuestBytePatch,
         shader_read: &[vk::Image],
+        direct: bool,
     ) -> Result<Vec<vk::Image>, RecorderError> {
         let mut sources: Vec<(vk::Image, vk::ImageLayout)> = Vec::new();
         for group in &patch.groups {
@@ -5208,6 +5215,47 @@ impl Recorder {
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
             match &patch.decode {
+                None if direct => {
+                    // The scratch rows paint the pass's
+                    // own samples direct in its first
+                    // draw: one barrier orders the last
+                    // patch's writes before that fragment
+                    // read, and a raw picture no group
+                    // read rests shader-read whole, the
+                    // layout commit records, where it did
+                    // not already stand there. A resolved
+                    // picture the resolve overwrites whole
+                    // transitions nowhere here.
+                    let picture_from = if plan.raw
+                        && !sources.iter().any(|&(image, _)| image == picture)
+                        && picture_layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    {
+                        Some(picture_layout)
+                    } else {
+                        None
+                    };
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
+                    self.device.cmd_pipeline_barrier(
+                        self.prerender,
+                        vk::PipelineStageFlags::COMPUTE_SHADER
+                            | picture_from.map_or(vk::PipelineStageFlags::empty(), |from| {
+                                layout_sync(from).0
+                            }),
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                        &[],
+                        &picture_from.map_or_else(Vec::new, |from| {
+                            vec![
+                                barrier(picture, from, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                                    .src_access_mask(layout_sync(from).1)
+                                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                            ]
+                        }),
+                    );
+                }
                 Some(decode) => {
                     self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
@@ -5340,6 +5388,8 @@ impl Recorder {
         zero_clear: bool,
         patch: &GuestBytePatch,
         shader_read: &[vk::Image],
+        direct: bool,
+        raw: bool,
     ) -> Result<Vec<vk::Image>, RecorderError> {
         let mut sources: Vec<(vk::Image, vk::ImageLayout)> = Vec::new();
         for group in &patch.groups {
@@ -5495,6 +5545,49 @@ impl Recorder {
                     );
                 }
                 self.record_patch(self.prerender, &group.draw);
+            }
+            if direct {
+                // The scratch rows paint the pass's own
+                // samples direct in its first draw: one
+                // barrier orders the last patch's writes
+                // before that fragment read, and a raw
+                // picture rests shader-read whole, the
+                // layout commit records, from wherever
+                // the arm above left it. A resolved
+                // picture the resolve overwrites whole
+                // transitions nowhere here, and no copy
+                // back into either stands.
+                let picture_from = if raw {
+                    Some(if zero_clear {
+                        picture_layout
+                    } else {
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                    })
+                    .filter(|from| *from != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                } else {
+                    None
+                };
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
+                self.device.cmd_pipeline_barrier(
+                    self.prerender,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | picture_from
+                            .map_or(vk::PipelineStageFlags::empty(), |from| layout_sync(from).0),
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    &[],
+                    &picture_from.map_or_else(Vec::new, |from| {
+                        vec![
+                            barrier(picture, from, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                                .src_access_mask(layout_sync(from).1)
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                        ]
+                    }),
+                );
+                return Ok(sources.iter().map(|&(image, _)| image).collect());
             }
             // One folded barrier orders the last patch's
             // writes before the copy back and transitions
@@ -6428,12 +6521,13 @@ impl Recorder {
             .unwrap_or(0) as u32;
         // One auxiliary set a packed-format conversion,
         // a plane patch group or a byte seed group,
-        // beside the draws' own sets whole.
+        // beside the draws' own sets whole; a direct
+        // seed's own set stands where its decode
+        // conversion's stood, binding the scratch
+        // buffer whole instead of a raw image.
+        let seed_convert = matches!(plan.seed_decode, Some(GuestSeedDecode::Convert { .. }));
         let seed_groups = plan.seed_bytes.len() as u32
-            + u32::from(matches!(
-                plan.seed_decode,
-                Some(GuestSeedDecode::Convert { .. })
-            ));
+            + u32::from(attachments.seed_direct || seed_convert);
         let conversions = seed_groups
             + plan
                 .draws
@@ -6477,7 +6571,8 @@ impl Recorder {
                 converted + patched + texture.overlay_bytes.len() as u32
             })
             .sum::<u32>()
-            + seed_groups;
+            + plan.seed_bytes.len() as u32
+            + u32::from(seed_convert && !attachments.seed_direct);
         // A patch group binds its scratch and entry
         // buffers beside the draws' own storage; a byte
         // seed group binds the same pair.
@@ -6487,7 +6582,8 @@ impl Recorder {
             .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
             .map(|texture| (texture.injections.len() + texture.overlay_bytes.len()) as u32 * 2)
             .sum::<u32>()
-            + seed_groups * 2;
+            + plan.seed_bytes.len() as u32 * 2
+            + u32::from(attachments.seed_direct);
         // The auxiliary sets alone stand in the pass
         // pool: conversions and patches bind sampled
         // images and storage buffers, and the pool
@@ -6530,14 +6626,17 @@ impl Recorder {
             &plan.seed_bytes,
             plan.seed_word_width(),
             plan.colour_key.height,
-            plan.seed_decode.map(|decode| {
-                (
-                    decode,
-                    attachments.picture_image.expect("seed stands colour"),
-                    plan.colour_kind,
-                    plan.colour_key.width,
-                )
-            }),
+            (!attachments.seed_direct)
+                .then_some(plan.seed_decode)
+                .flatten()
+                .map(|decode| {
+                    (
+                        decode,
+                        attachments.picture_image.expect("seed stands colour"),
+                        plan.colour_kind,
+                        plan.colour_key.width,
+                    )
+                }),
         ) {
             Ok(built_seed) => {
                 seed_patch = built_seed;
@@ -6545,6 +6644,50 @@ impl Recorder {
             }
             Err(why) => Err(why),
         };
+        if built.is_ok() && attachments.seed_direct {
+            // The direct seed's draw whole, against the
+            // guest pass it paints inside: the scratch
+            // its groups painted binds as storage, and
+            // the target's descriptor spelling decodes
+            // in the fragment whole - the plain word, a
+            // packed or float spelling, or the raw word
+            // pair where no descriptor stands.
+            let (base_format, selector) = match plan.seed_decode {
+                Some(GuestSeedDecode::Convert {
+                    base_format,
+                    selector,
+                }) => (base_format, selector),
+                Some(GuestSeedDecode::Raw64) => (u32::MAX, 0),
+                None => (0x0c, 0),
+            };
+            let patch = seed_patch.as_ref().expect("direct seed patch stands");
+            match self.prepare_seed_direct(
+                pool.pool,
+                AuxKind::SeedDirect {
+                    colour: plan.colour_kind,
+                    alpha_fix: plan.alpha_fix,
+                    base_format,
+                    selector,
+                },
+                plan.samples,
+                plan.raw,
+                patch.scratch.buffer,
+                u64::from(plan.seed_word_width()) * u64::from(plan.colour_key.height) * 4,
+                pass,
+                plan.depth.is_some(),
+                plan.width,
+                plan.height,
+                plan.seed_word_width(),
+            ) {
+                Ok(draw) => {
+                    seed_patch
+                        .as_mut()
+                        .expect("direct seed patch stands")
+                        .direct = Some(draw);
+                }
+                Err(why) => built = Err(why),
+            }
+        }
         // Every draw's pipeline stands before its sets:
         // the pass takes the retained bundle spelling
         // its layout sequence whole, or allocates all
@@ -8727,6 +8870,7 @@ impl Recorder {
                         picture_layout,
                         seed_patch,
                         &shader_read,
+                        attachments.seed_direct,
                     )?
                 } else {
                     self.record_byte_patch(
@@ -8734,13 +8878,22 @@ impl Recorder {
                         picture_layout,
                         plan.colour_key.width,
                         plan.colour_key.height,
-                        plan.seed_zero,
+                        plan.seed_zero || attachments.seed_direct_zero,
                         seed_patch,
                         &shader_read,
+                        attachments.seed_direct,
+                        plan.raw,
                     )?
                 };
                 shader_read.extend(sources);
-                shader_read.push(picture);
+                // A direct resolved seed leaves the
+                // picture to its resolve whole, standing
+                // in no reader layout here; every other
+                // seed leaves it shader-read, a direct
+                // raw seed resting its grid there.
+                if !attachments.seed_direct || plan.raw {
+                    shader_read.push(picture);
+                }
                 self.scene.note_prerender_op()?;
             }
             if !attachments.seed_crop_draws.is_empty() {
@@ -9396,6 +9549,8 @@ impl Recorder {
                                     false,
                                     patch,
                                     &shader_read,
+                                    false,
+                                    false,
                                 )?;
                                 for source in sources {
                                     if !shader_read.contains(&source) {
@@ -9871,6 +10026,9 @@ impl Recorder {
             }
             for crop in &attachments.seed_crop_draws {
                 self.record_seed_in_pass(self.render, crop);
+            }
+            if let Some(direct) = seed_patch.and_then(|patch| patch.direct.as_ref()) {
+                self.record_seed_in_pass(self.render, direct);
             }
             let mut copy_layout = vk::ImageLayout::UNDEFINED;
             // The state the last draw left bound in this

@@ -1208,6 +1208,7 @@ fn raw_expand_defers_until_a_grid_reader_names_it() {
         "pending raw presents exact"
     );
     let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "expand_partial"), 0, "{summary}");
     assert_eq!(summary_count(&summary, "aux_expand"), 0, "{summary}");
     assert_eq!(summary_count(&summary, "expand_deferred"), 1, "{summary}");
     assert_eq!(summary_count(&summary, "aux_resolve_present"), 1, "{summary}");
@@ -1452,6 +1453,170 @@ fn seed_crops_paint_the_samples_without_a_contract() {
         summary_count(&summary, "aux_seed_crop"),
         "{summary}"
     );
+    assert_eq!(summary_count(&summary, "aux_expand"), 0, "{summary}");
+}
+
+/// A byte or decode seed paints the pass's own
+/// samples direct from the scratch its groups painted:
+/// no copy back into the retained picture, no decode
+/// conversion into it and no contract seed stands
+/// between the groups and the draws, plain, gamma,
+/// packed and float alike, resolved and raw.
+/// Every shape compares byte for byte against the
+/// proven chain, and the summary counts the direct
+/// seed beside the seed family total.
+#[test]
+fn seed_bytes_and_decode_paint_the_samples_direct() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let green = [0.0, 1.0, 0.0, 0.5];
+    // Two tones, so a byte shift or a wrong stored
+    // texel shows in the seeded picture whole.
+    let writer = |gamma: bool| {
+        let mut left = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+        left.region_clip = vitars_platform::gpu::RegionClip {
+            mode: vitars_platform::gpu::RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        let mut shape = at_addr(
+            scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0])), left]),
+            0x1000,
+        );
+        shape.target.as_mut().expect("target").gamma = gamma;
+        shape
+    };
+    let over = |addr: u32, format: u32, gamma: bool, raw: bool| {
+        let mut shape = at_addr(scene(vec![blended(green)]), addr);
+        let target = shape.target.as_mut().expect("target");
+        target.format = format;
+        target.gamma = gamma;
+        target.multisample = 2;
+        target.msaa_downscale = !raw;
+        if raw {
+            target.width = 4;
+            target.height = 4;
+            target.stride_px = 8;
+        }
+        shape
+    };
+    // A wider writer whose bytes cover a narrow or
+    // wide target's whole seed rows.
+    let wide_writer = {
+        let mut shape = writer(false);
+        let target = shape.target.as_mut().expect("target");
+        target.width = 16;
+        target.height = 8;
+        target.stride_px = 16;
+        shape
+    };
+    let mut plain = over(0x1002, 0, false, false);
+    plain.depth_addr = 0x14000;
+    plain.zls_control = 0x4;
+    let shapes: Vec<(&str, Vec<RenderScene>)> = vec![
+        ("plain byte seed direct", vec![writer(false), plain]),
+        (
+            "gamma byte seed direct",
+            vec![writer(true), over(0x1002, 0, true, false)],
+        ),
+        (
+            "float decode seed direct",
+            vec![writer(false), over(0x1010, 0x2100_0000, false, false)],
+        ),
+        (
+            "packed decode seed direct",
+            vec![wide_writer, over(0x1010, 0x3000_0000, false, false)],
+        ),
+        (
+            "raw byte seed direct",
+            vec![
+                writer(false),
+                at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1080),
+                over(0x1002, 0, false, true),
+            ],
+        ),
+    ];
+    for (what, chain) in &shapes {
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, chain, clear, 64));
+        let ours = guest
+            .execute_chain(chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+        let summary = guest.summary();
+        assert_eq!(
+            summary_count(&summary, "aux_seed_direct"),
+            1,
+            "{what}: {summary}"
+        );
+        assert_eq!(summary_count(&summary, "aux_seed"), 1, "{what}: {summary}");
+        assert_eq!(
+            summary_count(&summary, "aux_seed_decode"),
+            0,
+            "{what}: {summary}"
+        );
+        assert_eq!(
+            summary_count(&summary, "aux_convert"),
+            0,
+            "{what}: {summary}"
+        );
+        assert_eq!(
+            summary_count(&summary, "expand_materialised"),
+            0,
+            "{what}: {summary}"
+        );
+    }
+
+    // A complete decode seed over a pending raw grid
+    // materialises nothing whole: the grid stands
+    // from an earlier chain, the plain writers over
+    // its bytes stand as the seed's only groups, so
+    // the pending samples the seed overwrites never
+    // expand into the picture first.
+    let raw_float = |draw: GxmDraw| {
+        let mut shape = at_addr(scene(vec![draw]), 0x8000);
+        let target = shape.target.as_mut().expect("target");
+        target.format = 0x2100_0000;
+        target.multisample = 2;
+        target.msaa_downscale = false;
+        target.stride_px = 16;
+        shape
+    };
+    let mut covering = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x8000);
+    {
+        let target = covering.target.as_mut().expect("target");
+        target.width = 16;
+        target.height = 8;
+        target.stride_px = 16;
+    }
+    let mut neighbour = at_addr(scene(vec![eligible(draw(green))]), 0x8030);
+    {
+        let target = neighbour.target.as_mut().expect("target");
+        target.width = 4;
+        target.height = 8;
+        target.stride_px = 16;
+    }
+    let first = vec![raw_float(eligible(draw([1.0, 0.0, 0.0, 1.0])))];
+    let chain = vec![covering, neighbour, raw_float(blended(green))];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    drawn(proven_chain(&mut renderer, &device, &first, clear, 64));
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    guest
+        .execute_chain(&first, clear, 64)
+        .expect("pending grid stands");
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("complete seed over pending grid");
+    assert_eq!(
+        ours[2].rgba.as_slice(),
+        &*proven[2].rgba,
+        "complete seed over pending grid pixels"
+    );
+    let summary = guest.summary();
+    assert_eq!(summary_count(&summary, "aux_seed_direct"), 1, "{summary}");
+    assert_eq!(summary_count(&summary, "expand_materialised"), 0, "{summary}");
     assert_eq!(summary_count(&summary, "aux_expand"), 0, "{summary}");
 }
 
