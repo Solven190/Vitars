@@ -3141,6 +3141,10 @@ impl Recorder {
         self.guest_barriers.get()
     }
 
+    pub(crate) fn guest_bind_skips(&self) -> u64 {
+        self.guest_bind_skips.get()
+    }
+
     pub(crate) fn guest_gpu_ms_total(&self) -> f64 {
         self.guest_gpu_ms_total
     }
@@ -9294,6 +9298,26 @@ impl Recorder {
                 self.record_seed_in_pass(self.render, seed);
             }
             let mut copy_layout = vk::ImageLayout::UNDEFINED;
+            // The state the last draw left bound in this
+            // segment, whole: viewport and scissor bits,
+            // stencil references, pipeline and layout,
+            // the four descriptor sets, and the vertex
+            // and index placements. A draw whose state
+            // already stands skips the bind; consecutive
+            // guest draws share most of it, and rebinding
+            // all of it a draw was pure record and driver
+            // work. A segment split resets it: the seed
+            // recorded in the new segment binds its own.
+            let mut bound: Option<(
+                [u32; 4],
+                [i32; 4],
+                Option<(u32, u32)>,
+                u64,
+                u64,
+                [u64; 4],
+                (u64, u64),
+                (u64, u64, i32),
+            )> = None;
             for (draw, object) in plan.draws.iter().zip(objects) {
                 let dest_copy = draw.needs_dest && !plan.dest_input;
                 let live = draw
@@ -9333,6 +9357,7 @@ impl Recorder {
                         height,
                         &clears,
                     )?;
+                    bound = None;
                 }
                 if let Some(barrier) = reader_barrier(draw.needs_dest, plan.dest_input) {
                     // The colour earlier draws wrote, in
@@ -9362,75 +9387,135 @@ impl Recorder {
                 let entry = &self.guest_pipelines[object.pipeline];
                 let geometry = object.geometry;
                 let geometry_offset = object.geometry_offset;
+                use ash::vk::Handle as _;
+                let index_type = match draw.index_width {
+                    IndexWidth::U16 => vk::IndexType::UINT16,
+                    IndexWidth::U32 => vk::IndexType::UINT32,
+                };
+                let state = (
+                    draw.viewport.map(f32::to_bits),
+                    draw.scissor,
+                    plan.depth
+                        .is_some()
+                        .then_some(draw.state.stencil.references),
+                    entry.pipeline.as_raw(),
+                    entry.layout.as_raw(),
+                    object.sets.map(|set| set.as_raw()),
+                    (geometry.as_raw(), geometry_offset),
+                    (
+                        geometry.as_raw(),
+                        geometry_offset + draw.vertex_bytes as u64,
+                        index_type.as_raw(),
+                    ),
+                );
+                let last = bound.replace(state);
+                let mut skips = 0u64;
                 unsafe {
-                    self.device.cmd_set_viewport(
-                        self.render,
-                        0,
-                        &[vk::Viewport {
-                            x: draw.viewport[0],
-                            y: draw.viewport[1],
-                            width: draw.viewport[2],
-                            height: draw.viewport[3],
-                            min_depth: 0.0,
-                            max_depth: 1.0,
-                        }],
-                    );
-                    self.device.cmd_set_scissor(
-                        self.render,
-                        0,
-                        &[vk::Rect2D {
-                            offset: vk::Offset2D {
-                                x: draw.scissor[0],
-                                y: draw.scissor[1],
-                            },
-                            extent: vk::Extent2D {
-                                width: draw.scissor[2] as u32,
-                                height: draw.scissor[3] as u32,
-                            },
-                        }],
-                    );
-                    if plan.depth.is_some() {
-                        self.device.cmd_set_stencil_reference(
+                    if last.as_ref().map(|last| last.0) == Some(state.0) {
+                        skips += 1;
+                    } else {
+                        self.device.cmd_set_viewport(
                             self.render,
-                            vk::StencilFaceFlags::FRONT,
-                            draw.state.stencil.references.0,
-                        );
-                        self.device.cmd_set_stencil_reference(
-                            self.render,
-                            vk::StencilFaceFlags::BACK,
-                            draw.state.stencil.references.1,
+                            0,
+                            &[vk::Viewport {
+                                x: draw.viewport[0],
+                                y: draw.viewport[1],
+                                width: draw.viewport[2],
+                                height: draw.viewport[3],
+                                min_depth: 0.0,
+                                max_depth: 1.0,
+                            }],
                         );
                     }
-                    self.device.cmd_bind_pipeline(
-                        self.render,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        entry.pipeline,
-                    );
-                    self.device.cmd_bind_descriptor_sets(
-                        self.render,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        entry.layout,
-                        0,
-                        &object.sets,
-                        &[],
-                    );
-                    self.device.cmd_bind_vertex_buffers(
-                        self.render,
-                        0,
-                        &[geometry],
-                        &[geometry_offset],
-                    );
-                    self.device.cmd_bind_index_buffer(
-                        self.render,
-                        geometry,
-                        geometry_offset + draw.vertex_bytes as u64,
-                        match draw.index_width {
-                            IndexWidth::U16 => vk::IndexType::UINT16,
-                            IndexWidth::U32 => vk::IndexType::UINT32,
-                        },
-                    );
+                    if last.as_ref().map(|last| last.1) == Some(state.1) {
+                        skips += 1;
+                    } else {
+                        self.device.cmd_set_scissor(
+                            self.render,
+                            0,
+                            &[vk::Rect2D {
+                                offset: vk::Offset2D {
+                                    x: draw.scissor[0],
+                                    y: draw.scissor[1],
+                                },
+                                extent: vk::Extent2D {
+                                    width: draw.scissor[2] as u32,
+                                    height: draw.scissor[3] as u32,
+                                },
+                            }],
+                        );
+                    }
+                    if let Some(references) = state.2 {
+                        if last.as_ref().and_then(|last| last.2) == Some(references) {
+                            skips += 1;
+                        } else {
+                            self.device.cmd_set_stencil_reference(
+                                self.render,
+                                vk::StencilFaceFlags::FRONT,
+                                references.0,
+                            );
+                            self.device.cmd_set_stencil_reference(
+                                self.render,
+                                vk::StencilFaceFlags::BACK,
+                                references.1,
+                            );
+                        }
+                    }
+                    if last.as_ref().map(|last| last.3) == Some(state.3) {
+                        skips += 1;
+                    } else {
+                        self.device.cmd_bind_pipeline(
+                            self.render,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            entry.pipeline,
+                        );
+                    }
+                    // Descriptor sets bind against the
+                    // layout: a pipeline change under one
+                    // layout keeps them, a layout change
+                    // disturbs them even where the set
+                    // handles stand the same.
+                    if last
+                        .as_ref()
+                        .is_some_and(|last| last.4 == state.4 && last.5 == state.5)
+                    {
+                        skips += 1;
+                    } else {
+                        self.device.cmd_bind_descriptor_sets(
+                            self.render,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            entry.layout,
+                            0,
+                            &object.sets,
+                            &[],
+                        );
+                    }
+                    if last.as_ref().map(|last| last.6) == Some(state.6) {
+                        skips += 1;
+                    } else {
+                        self.device.cmd_bind_vertex_buffers(
+                            self.render,
+                            0,
+                            &[geometry],
+                            &[geometry_offset],
+                        );
+                    }
+                    if last.as_ref().map(|last| last.7) == Some(state.7) {
+                        skips += 1;
+                    } else {
+                        self.device.cmd_bind_index_buffer(
+                            self.render,
+                            geometry,
+                            geometry_offset + draw.vertex_bytes as u64,
+                            index_type,
+                        );
+                    }
                     self.device
                         .cmd_draw_indexed(self.render, draw.index_count, 1, 0, 0, 0);
+                }
+                if skips > 0 {
+                    self.guest_bind_skips
+                        .set(self.guest_bind_skips.get() + skips);
                 }
                 self.scene.note_draw()?;
             }

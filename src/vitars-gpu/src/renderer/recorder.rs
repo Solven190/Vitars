@@ -663,6 +663,10 @@ pub struct Recorder {
     /// Pipeline barriers recorded on the guest path,
     /// counted at each site whole.
     guest_barriers: std::cell::Cell<u64>,
+    /// Per-draw state binds skipped because the state
+    /// already stood bound from the draw before, in
+    /// the guest draw loop whole.
+    guest_bind_skips: std::cell::Cell<u64>,
     /// Auxiliary draws recorded by family, counted
     /// at each record site whole, in `AuxCount`
     /// order beside the barrier count.
@@ -1578,6 +1582,7 @@ impl Recorder {
             guest_serving_hits: 0,
             guest_serving_evicted: 0,
             guest_barriers: std::cell::Cell::new(0),
+            guest_bind_skips: std::cell::Cell::new(0),
             guest_aux_counts: std::cell::Cell::new([0; guest_surface_aux::AuxCount::COUNT]),
             guest_timestamp_pool: vk::QueryPool::null(),
             guest_timestamp_buffers: None,
