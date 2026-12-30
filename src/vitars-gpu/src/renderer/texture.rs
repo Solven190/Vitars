@@ -1142,6 +1142,16 @@ impl DepthSpelling {
         self.stencil_plane || self.base_format == 0x15
     }
 
+    /// Lanes the converted image stores: the packed
+    /// X8U24 word's depth and stencil pair, one lane
+    /// for every other spelling. The selector routing
+    /// stands in the sampled view's component mapping,
+    /// never in stored lanes, so no converted texel
+    /// carries a routed copy or a constant.
+    pub fn convert_lanes(self) -> u32 {
+        if self.base_format == 0x15 { 2 } else { 1 }
+    }
+
     /// Guest bytes one tight descriptor row names: the
     /// pitch floor an exact plane descriptor stands at
     /// or past, a wider pitch being the surface's own
@@ -1178,9 +1188,15 @@ pub fn depth_spelling(base_format: u32, swizzle: u32) -> Option<DepthSpelling> {
 /// The conversion shader for one plane spelling: a
 /// fullscreen triangle loading each texel of the
 /// retained surface's depth and stencil aspects and
-/// writing the guest texel the descriptor declares,
-/// whole in float so linear filtering interpolates
-/// the lane the guest named. The stored depth is
+/// writing only the lanes the spelling stores - one
+/// lane, or X8U24's depth and stencil pair in that
+/// order - whole in float so linear filtering
+/// interpolates the lane the guest named. The
+/// selector routing stands in the sampled view's
+/// component mapping, which filters each stored lane
+/// once and routes it after, exact where the routed
+/// copies and constants a four-lane image stored
+/// filtered to themselves. The stored depth is
 /// already the guest's window depth, so no re-encoding
 /// stands between the attachment and the sample; the
 /// packed spellings quantise to the bits their texel
@@ -1189,25 +1205,14 @@ pub fn depth_spelling(base_format: u32, swizzle: u32) -> Option<DepthSpelling> {
 /// sample where the descriptor names it, sample zero
 /// at the raster extent otherwise.
 pub fn depth_convert_wgsl(spelling: DepthSpelling, samples: u32, expand: bool) -> String {
-    let swizzle1 = |lane: &str| match spelling.selector {
-        0 => format!("vec4<f32>({lane}, 0.0, 0.0, 1.0)"),
-        1 => format!("vec4<f32>({lane}, 0.0, 0.0, 0.0)"),
-        2 => format!("vec4<f32>({lane}, 1.0, 1.0, 1.0)"),
-        3 => format!("vec4<f32>({lane}, {lane}, {lane}, {lane})"),
-        4 => format!("vec4<f32>({lane}, {lane}, {lane}, 0.0)"),
-        5 => format!("vec4<f32>({lane}, {lane}, {lane}, 1.0)"),
-        6 => format!("vec4<f32>(0.0, 0.0, 0.0, {lane})"),
-        _ => format!("vec4<f32>(1.0, 1.0, 1.0, {lane})"),
-    };
-    let routing = match (spelling.stencil_plane, spelling.base_format) {
-        (true, _) => swizzle1("s"),
+    let (out_ty, routing) = match (spelling.stencil_plane, spelling.base_format) {
+        (true, _) => ("f32", "s"),
         // F32M's sign bit is a flag over the magnitude;
         // a stored depth is never negative, so the lane
         // is the value either way.
-        (false, 0x12 | 0x13) => swizzle1("d"),
-        (false, 0x09) => swizzle1("d16"),
-        (false, _) if spelling.selector == 1 => "vec4<f32>(d24, s, 0.0, 1.0)".to_string(),
-        (false, _) => "vec4<f32>(s, d24, 0.0, 1.0)".to_string(),
+        (false, 0x12 | 0x13) => ("f32", "d"),
+        (false, 0x09) => ("f32", "d16"),
+        (false, _) => ("vec2<f32>", "vec2<f32>(d24, s)"),
     };
     let (scale_x, scale_y) = super::msaa::grid_scale(samples);
     let mut wgsl = String::new();
@@ -1229,13 +1234,13 @@ pub fn depth_convert_wgsl(spelling: DepthSpelling, samples: u32, expand: bool) -
             }
         ));
     }
-    wgsl.push_str(
-        "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {\n\
+    wgsl.push_str(&format!(
+        "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
          \x20   let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
          \x20   return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);\n\
-         }\n\
-         @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {\n",
-    );
+         }}\n\
+         @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) {out_ty} {{\n"
+    ));
     if expand && samples > 1 {
         wgsl.push_str(&format!(
             "\x20   let grid = vec2<u32>(pos.xy);\n\
@@ -3199,6 +3204,40 @@ mod tests {
         assert_eq!(address_mode(8), None);
         assert_eq!(address_mode(5), Some(AddressMode::ClampToBorder));
         assert_eq!(address_mode(3), Some(AddressMode::MirrorClampToEdge));
+    }
+
+    #[test]
+    fn depth_conversion_stores_only_its_lanes() {
+        // (base format, stored lanes, shader output)
+        for (base, lanes, out) in [
+            (0x00, 1, "@location(0) f32"),
+            (0x09, 1, "@location(0) f32"),
+            (0x12, 1, "@location(0) f32"),
+            (0x13, 1, "@location(0) f32"),
+            (0x15, 2, "@location(0) vec2<f32>"),
+        ] {
+            for selector in 0..8 {
+                let Some(spelling) = depth_spelling(base, selector << 12) else {
+                    continue;
+                };
+                assert_eq!(spelling.convert_lanes(), lanes, "base {base:#x}");
+                let wgsl = depth_convert_wgsl(spelling, 1, false);
+                assert!(wgsl.contains(out), "base {base:#x} selector {selector}: {wgsl}");
+                assert!(
+                    !wgsl.contains("vec4<f32>(s") && !wgsl.contains("vec4<f32>(d"),
+                    "no routed four-lane store stands: {wgsl}"
+                );
+            }
+        }
+        // X8U24 stores its pair depth-first whichever
+        // selector routes the sampled view.
+        for selector in 0..2 {
+            let spelling = depth_spelling(0x15, selector << 12).expect("x8u24");
+            assert!(
+                depth_convert_wgsl(spelling, 1, false).contains("return vec2<f32>(d24, s);"),
+                "selector {selector}"
+            );
+        }
     }
 
     #[test]

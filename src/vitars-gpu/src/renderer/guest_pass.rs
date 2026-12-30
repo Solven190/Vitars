@@ -1633,8 +1633,15 @@ pub(crate) fn judge_guest_plan(
                                 || want_height != Some(texture.height)
                                 || (depth.expand && depth.key.samples == 1)
                         }
-                        || !matches!(depth.format_word, 37 | 97 | 109)
-                        || (depth.spelling.stencil_plane && depth.format_word != 37)
+                        // The converted image stores only
+                        // the spelling's lanes: R8 for a
+                        // stencil byte, R32F/R16F for one
+                        // depth lane, RG32F/RG16F for
+                        // X8U24's pair.
+                        || !matches!(
+                            (depth.spelling.stencil_plane, depth.spelling.base_format, depth.format_word),
+                            (true, _, 9) | (false, 0x15, 83 | 103) | (false, _, 76 | 100)
+                        )
                         || (depth.direct
                             && (!matches!(depth.spelling.base_format, 0x09 | 0x12 | 0x13)
                                 || depth.key.samples != 1

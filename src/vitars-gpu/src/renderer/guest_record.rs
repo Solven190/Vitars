@@ -3588,6 +3588,49 @@ impl Recorder {
         }
     }
 
+    /// The one-lane selector routing over a view whose
+    /// first lane stands whole, `None` for selector
+    /// zero, whose routing the format's own fill spells
+    /// - the lane, then zero, zero, one.
+    fn one_lane_components(selector: u32) -> Option<vk::ComponentMapping> {
+        use vk::ComponentSwizzle as Lane;
+        let lanes = |r: Lane, g: Lane, b: Lane, a: Lane| {
+            Some(vk::ComponentMapping { r, g, b, a })
+        };
+        match selector {
+            1 => lanes(Lane::R, Lane::ZERO, Lane::ZERO, Lane::ZERO),
+            2 => lanes(Lane::R, Lane::ONE, Lane::ONE, Lane::ONE),
+            3 => lanes(Lane::R, Lane::R, Lane::R, Lane::R),
+            4 => lanes(Lane::R, Lane::R, Lane::R, Lane::ZERO),
+            5 => lanes(Lane::R, Lane::R, Lane::R, Lane::ONE),
+            6 => lanes(Lane::ZERO, Lane::ZERO, Lane::ZERO, Lane::R),
+            7 => lanes(Lane::ONE, Lane::ONE, Lane::ONE, Lane::R),
+            _ => None,
+        }
+    }
+
+    /// The component mapping routing one converted
+    /// plane image's stored lanes as its selector
+    /// declares: the one-lane table over the single
+    /// stored lane, and X8U24's pair swapped or plain
+    /// over zero and one, selector one standing plain
+    /// under the pair format's own fill.
+    fn depth_convert_components(
+        spelling: super::super::texture::DepthSpelling,
+    ) -> Option<vk::ComponentMapping> {
+        use vk::ComponentSwizzle as Lane;
+        if spelling.base_format == 0x15 {
+            (spelling.selector == 0).then_some(vk::ComponentMapping {
+                r: Lane::G,
+                g: Lane::R,
+                b: Lane::ZERO,
+                a: Lane::ONE,
+            })
+        } else {
+            Self::one_lane_components(spelling.selector)
+        }
+    }
+
     /// The view format one direct conversion spelling
     /// binds a retained surface through, with the
     /// component mapping its selector routes: signed
@@ -3620,16 +3663,7 @@ impl Recorder {
         };
         // The one-lane routing over a float lane view,
         // whose own sample stands the first lane whole.
-        let one_lane_routing = match selector {
-            1 => two_lane(Lane::R, Lane::ZERO, Lane::ZERO, Lane::ZERO),
-            2 => two_lane(Lane::R, Lane::ONE, Lane::ONE, Lane::ONE),
-            3 => two_lane(Lane::R, Lane::R, Lane::R, Lane::R),
-            4 => two_lane(Lane::R, Lane::R, Lane::R, Lane::ZERO),
-            5 => two_lane(Lane::R, Lane::R, Lane::R, Lane::ONE),
-            6 => two_lane(Lane::ZERO, Lane::ZERO, Lane::ZERO, Lane::R),
-            7 => two_lane(Lane::ONE, Lane::ONE, Lane::ONE, Lane::R),
-            _ => None,
-        };
+        let one_lane_routing = Self::one_lane_components(selector);
         match base_format {
             0x0d => Some((
                 vk::Format::R8G8B8A8_SNORM,
@@ -4093,6 +4127,11 @@ impl Recorder {
                 });
             }
             let built = (|| -> Result<GuestTextureObjects, RecorderError> {
+                // The sampled view routes the stored
+                // lanes whole; the conversion writes
+                // through its own plain view below, so
+                // no attachment ever stands behind a
+                // component mapping.
                 let (image, image_memory, view) = self.guest_texture_image(
                     plan.width,
                     plan.height,
@@ -4101,7 +4140,7 @@ impl Recorder {
                     false,
                     vk::Format::from_raw(sample.format_word as i32),
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                    None,
+                    Self::depth_convert_components(sample.spelling),
                 )?;
                 let converted = (|| -> Result<GuestDepthConvert, RecorderError> {
                     let aspects = [
@@ -4116,14 +4155,15 @@ impl Recorder {
                             vk::ImageAspectFlags::STENCIL,
                         ),
                     ];
-                    // The aspect views in a pooled shell
-                    // reserving the needed aspects exact
-                    // once, their source pairs in a standing
-                    // array on the stack beside them, where
-                    // both lists grew from empty a texture.
+                    // The aspect views and the plain
+                    // destination view in a pooled shell
+                    // reserving them exact once, their
+                    // source pairs in a standing array on
+                    // the stack beside them, where both
+                    // lists grew from empty a texture.
                     let mut views = take_shell(
                         &mut self.guest_view_shells,
-                        aspects.iter().filter(|&&(needed, _, _)| needed).count(),
+                        aspects.iter().filter(|&&(needed, _, _)| needed).count() + 1,
                         &mut self.guest_inner_list_allocs,
                         &mut self.guest_inner_list_bytes,
                         &mut self.guest_inner_list_reused,
@@ -4170,16 +4210,58 @@ impl Recorder {
                             }
                         }
                     }
+                    // The plain destination view the
+                    // conversion attaches, beside the
+                    // routed view the draw samples; it
+                    // dies with the aspect views whole.
+                    let dest_view = match unsafe {
+                        self.device.create_image_view(
+                            &vk::ImageViewCreateInfo::default()
+                                .image(image)
+                                .view_type(vk::ImageViewType::TYPE_2D)
+                                .format(vk::Format::from_raw(sample.format_word as i32))
+                                .subresource_range(vk::ImageSubresourceRange {
+                                    level_count: 1,
+                                    layer_count: 1,
+                                    ..colour_range()
+                                }),
+                            None,
+                        )
+                    } {
+                        Ok(dest_view) => {
+                            views.push(dest_view);
+                            dest_view
+                        }
+                        Err(why) => {
+                            for view in views.drain(..) {
+                                unsafe { self.device.destroy_image_view(view, None) };
+                            }
+                            return_shell(
+                                &mut self.guest_view_shells,
+                                views,
+                                GUEST_INNER_SHELL_CAP,
+                                GUEST_VIEW_SHELL_CAPACITY,
+                            );
+                            return Err(why.into());
+                        }
+                    };
                     let draw = match self.prepare_depth_convert(
                         pool,
                         AuxKind::DepthConvert {
-                            spelling: sample.spelling,
+                            // The shader stores lanes alone;
+                            // the selector routes the sampled
+                            // view, so one pipeline serves
+                            // every selector of a spelling.
+                            spelling: super::super::texture::DepthSpelling {
+                                selector: 0,
+                                ..sample.spelling
+                            },
                             samples: sample.key.samples,
                             expand: sample.expand,
                             format_word: sample.format_word,
                         },
                         &sources[..source_count],
-                        view,
+                        dest_view,
                         plan.width,
                         plan.height,
                     ) {

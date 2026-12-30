@@ -4289,6 +4289,36 @@ fn a_retained_depth_plane_samples_as_a_texture() {
                 [0, 0, 0, 255],
                 "u8 stencil opaque",
             ),
+            // The alpha-routed selectors stand in the
+            // sampled view's mapping over the one stored
+            // lane, constants and all.
+            (
+                0x00,
+                6,
+                0x5000,
+                8,
+                [0, 0, 0, 255],
+                [0, 0, 0, 0],
+                "u8 stencil alpha",
+            ),
+            (
+                0x00,
+                7,
+                0x5000,
+                8,
+                [255, 255, 255, 255],
+                [255, 255, 255, 0],
+                "u8 stencil white alpha",
+            ),
+            (
+                0x09,
+                6,
+                0x4000,
+                16,
+                [0, 0, 0, 128],
+                [0, 0, 0, 255],
+                "u16 alpha",
+            ),
             // A wider row pitch is the surface's own
             // stride spelling; the texel grid is exact.
             (

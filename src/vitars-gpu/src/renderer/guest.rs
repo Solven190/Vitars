@@ -5490,7 +5490,7 @@ impl GuestRecorder {
                 let linear = tex.min_filter_linear || tex.mag_filter_linear;
                 let Some((format_word, linear_supported)) = self
                     .recorder
-                    .depth_convert_format(spelling.stencil_plane, linear)
+                    .depth_convert_format(spelling, linear)
                 else {
                     return Err(GuestError::Refused {
                         reason: IneligibleReason::Texture,

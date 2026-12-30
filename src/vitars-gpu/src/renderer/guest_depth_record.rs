@@ -28,6 +28,7 @@ use super::super::msaa::{
     encode_guest_depth, expand_spelling, judge_depth_expand,
 };
 use super::super::state::DepthFormat;
+use super::super::texture::DepthSpelling;
 use super::guest_pass::GuestScenePlan;
 use super::guest_surface::{GuestAttachments, GuestImage};
 use super::guest_surface_aux::{AuxCount, AuxDraw, aux_dependencies};
@@ -115,25 +116,33 @@ impl Recorder {
     /// The converted image's format for one plane
     /// sample, and whether it filters linearly: the
     /// first candidate the device attaches and samples,
-    /// filtering where the binding asks - float whole
-    /// for a depth lane, 32-bit where it filters or the
-    /// binding points and half where linear needs it,
-    /// the byte format for a stencil byte. Where no
-    /// candidate filters, the first attachable sampled
-    /// candidate serves and the sampler downgrades to
-    /// nearest rather than refusing the chain. `None`
-    /// only where no candidate attaches and samples.
+    /// filtering where the binding asks, storing only
+    /// the lanes the spelling carries - the byte for a
+    /// stencil byte, one float lane for a depth lane,
+    /// the float pair for X8U24 - 32-bit where it
+    /// filters or the binding points and half where
+    /// linear needs it, the same per-lane precision
+    /// the four-lane spelling held. Where no candidate
+    /// filters, the first attachable sampled candidate
+    /// serves and the sampler downgrades to nearest
+    /// rather than refusing the chain. `None` only
+    /// where no candidate attaches and samples.
     pub(crate) fn depth_convert_format(
         &self,
-        stencil_plane: bool,
+        spelling: DepthSpelling,
         linear: bool,
     ) -> Option<(u32, bool)> {
-        let candidates: &[vk::Format] = if stencil_plane {
-            &[vk::Format::R8G8B8A8_UNORM]
+        let candidates: &[vk::Format] = if spelling.stencil_plane {
+            &[vk::Format::R8_UNORM]
+        } else if spelling.convert_lanes() == 2 {
+            &[
+                vk::Format::R32G32_SFLOAT,
+                vk::Format::R16G16_SFLOAT,
+            ]
         } else {
             &[
-                vk::Format::R32G32B32A32_SFLOAT,
-                vk::Format::R16G16B16A16_SFLOAT,
+                vk::Format::R32_SFLOAT,
+                vk::Format::R16_SFLOAT,
             ]
         };
         let features = |format: vk::Format| {
