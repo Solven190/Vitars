@@ -339,6 +339,12 @@ fn srgb_decode(value: f32) -> f32 {
 /// so the identity key can never name freed words.
 pub(super) struct GuestPipeline {
     key: GuestPipelineKey,
+    /// The bucket this entry stands in and the next
+    /// entry sharing it: a probe walks its bucket
+    /// alone, never the cache whole, however many
+    /// pipelines a title created beside it.
+    mix: u64,
+    next: Option<usize>,
     /// Cache tick of the last hit or creation: the
     /// eviction order at a chain or scene open.
     last_used: u64,
@@ -526,6 +532,81 @@ impl GuestPipelineState {
             depth_only: plan.depth_only,
             fragment_elided: draw.fragment_elided,
         }
+    }
+}
+
+
+impl GuestPipelineState {
+    /// One probe's bucket mix over every word the key
+    /// compares whole, attributes beside them: equal
+    /// keys mix equal, and the bucket's entries still
+    /// prove equality whole at the probe, so a word
+    /// the mix folds weakly can only stand two
+    /// pipelines in one bucket for that proof to
+    /// separate.
+    fn mix(&self, draw: &GuestDrawPlan) -> u64 {
+        let mut hash = 0x9e37_79b9_7f4a_7c15u64;
+        let mut gather = |word: u64, turn: u32| {
+            hash ^= word.rotate_left(turn);
+        };
+        gather(self.words_at as u64, 3);
+        gather(
+            self.words_len as u64
+                | u64::from(self.vert_sa) << 32
+                | u64::from(self.frag_sa) << 33
+                | u64::from(self.vert_window.is_some()) << 34
+                | u64::from(self.vert_window.unwrap_or(false)) << 35
+                | u64::from(self.frag_window.is_some()) << 36
+                | u64::from(self.frag_window.unwrap_or(false)) << 37
+                | u64::from(self.clamp_enable) << 38
+                | u64::from(self.blend_enable) << 39
+                | u64::from(self.stencil_test) << 40
+                | u64::from(self.needs_dest) << 41
+                | u64::from(self.dual_source) << 42
+                | u64::from(self.dest_input) << 43
+                | u64::from(self.resolve) << 44
+                | u64::from(self.depth_only) << 45
+                | u64::from(self.fragment_elided) << 46,
+            7,
+        );
+        gather(
+            self.fragment_samplers as u64
+                | (self.vertex_samplers as u64) << 16
+                | u64::from(self.stride) << 32,
+            11,
+        );
+        gather(
+            u64::from(self.cull_word)
+                | u64::from(self.write_mask) << 8
+                | u64::from(self.samples) << 16
+                | u64::from(self.depth_word) << 24
+                | u64::from(self.topology) << 32
+                | u64::from(self.colour_format) << 40,
+            13,
+        );
+        for (at, word) in self
+            .blend_words
+            .iter()
+            .chain(&self.depth_words)
+            .chain(&self.bias_bits)
+            .chain(self.stencil_faces.iter().flatten())
+            .enumerate()
+        {
+            gather(u64::from(*word), (17 + at as u32 * 7) % 64);
+        }
+        gather(draw.attributes.len() as u64, 19);
+        for (at, attr) in draw.attributes.iter().enumerate() {
+            gather(
+                u64::from(attr.location)
+                    | u64::from(attr.offset) << 16
+                    | (attr.format.kind as u64) << 48
+                    | u64::from(attr.format.components) << 52
+                    | u64::from(attr.format.component_bytes) << 56,
+                (23 + at as u32 * 11) % 64,
+            );
+        }
+        hash ^= hash >> 29;
+        hash.wrapping_mul(0xbf58_476d_1ce4_e5b9)
     }
 }
 
@@ -1865,6 +1946,14 @@ impl Recorder {
             }
         }
         self.guest_pipelines = kept;
+        // The kept entries renumbered whole, so their
+        // bucket chains stand rebuilt beside the
+        // places they now hold.
+        self.guest_pipeline_index.clear();
+        for at in 0..self.guest_pipelines.len() {
+            let mix = self.guest_pipelines[at].mix;
+            self.guest_pipelines[at].next = self.guest_pipeline_index.insert(mix, at);
+        }
         self.guest_pipeline_evicted += evict as u64;
     }
 
@@ -3113,7 +3202,7 @@ impl Recorder {
     /// allocations, bytes and shared answers whole.
     pub(crate) fn guest_pipeline_summary(
         &self,
-    ) -> (usize, u64, u64, u64, usize, u64, u64, u64, u64, u64) {
+    ) -> (usize, u64, u64, u64, usize, u64, u64, u64, u64, u64, u64) {
         (
             self.guest_pipelines.len(),
             self.guest_pipeline_hits,
@@ -3125,6 +3214,7 @@ impl Recorder {
             self.guest_pipeline_attr_shared,
             self.guest_sample_shaded_draws,
             self.guest_resolve_draws,
+            self.guest_pipeline_scanned,
         )
     }
 
@@ -3157,11 +3247,24 @@ impl Recorder {
         }
         self.guest_pipeline_clock += 1;
         let clock = self.guest_pipeline_clock;
-        if let Some(at) = self
-            .guest_pipelines
-            .iter()
-            .position(|entry| entry.key.matches(&state, draw) && entry.words == draw.words)
-        {
+        let mix = state.mix(draw);
+        let mut scanned = 0u64;
+        let mut at = self.guest_pipeline_index.get(&mix).copied();
+        let mut found = None;
+        while let Some(place) = at {
+            let entry = &self.guest_pipelines[place];
+            at = entry.next;
+            scanned += 1;
+            if entry.mix == mix
+                && entry.key.matches(&state, draw)
+                && entry.words == draw.words
+            {
+                found = Some(place);
+                break;
+            }
+        }
+        self.guest_pipeline_scanned += scanned;
+        if let Some(at) = found {
             self.guest_pipelines[at].last_used = clock;
             self.guest_pipeline_hits += 1;
             if !draw.attributes.is_empty() {
@@ -3487,8 +3590,12 @@ impl Recorder {
             }
         };
         self.note_pipeline_created();
+        let place = self.guest_pipelines.len();
+        let next = self.guest_pipeline_index.insert(mix, place);
         self.guest_pipelines.push(GuestPipeline {
             key,
+            mix,
+            next,
             last_used: clock,
             words: draw.words.clone(),
             set_layouts,

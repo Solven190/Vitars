@@ -902,6 +902,9 @@ pub struct Recorder {
     vertex_mapped: usize,
     scene: SceneRecorder,
     guest_pipelines: Vec<guest_record::GuestPipeline>,
+    /// Pipeline buckets by probe mix, the head place
+    /// each chain stands at beside the entries.
+    guest_pipeline_index: vitars_platform::fasthash::FxHashMap<u64, usize>,
     /// Descriptor set and pipeline layouts shared by
     /// binding shape whole, as the proven cache shares
     /// them: pipeline eviction destroys no layout a
@@ -915,6 +918,9 @@ pub struct Recorder {
     guest_pipeline_clock: u64,
     guest_pipeline_hits: u64,
     guest_pipeline_misses: u64,
+    /// Cache entries a pipeline probe compared whole:
+    /// the bucket chain it walked, never the cache.
+    guest_pipeline_scanned: u64,
     guest_pipeline_evicted: u64,
     /// Record attribute-list allocations whole: the
     /// pipeline key's spelling and the creation
@@ -2061,10 +2067,12 @@ impl Recorder {
             vertex_mapped: 0,
             scene: SceneRecorder::new(),
             guest_pipelines: Vec::new(),
+            guest_pipeline_index: vitars_platform::fasthash::FxHashMap::default(),
             guest_layouts: Vec::new(),
             guest_pipeline_clock: 0,
             guest_pipeline_hits: 0,
             guest_pipeline_misses: 0,
+            guest_pipeline_scanned: 0,
             guest_pipeline_evicted: 0,
             guest_pipeline_attr_allocs: 0,
             guest_pipeline_attr_bytes: 0,

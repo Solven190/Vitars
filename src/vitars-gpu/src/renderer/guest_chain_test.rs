@@ -4399,6 +4399,13 @@ fn the_pipeline_cache_evicts_its_coldest_quarter_whole() {
     };
     assert_eq!(count("pipe_misses="), 600, "{summary}");
     assert_eq!(count("pipe_hits="), 128, "{summary}");
+    // A probe compares its bucket alone, never the
+    // cache whole: 728 probes stand beside a scanned
+    // count of their own order, not the cache's.
+    assert!(
+        count("pipe_scanned=") <= 728 + 64,
+        "pipeline probes scan buckets alone: {summary}"
+    );
     assert_eq!(count("pipe_evicted="), 216, "{summary}");
     assert_eq!(count("layouts="), 1, "{summary}");
     let expected = drawn(golden_chain(&renderer, &device, &hot, clear, 64));
@@ -9293,22 +9300,23 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     // cover judge by standing arrays and cursors, and
     // the one covered list reserves its exact upper
     // bound in a standing shell and merges in place,
+    // and a verdict reading no grace gathers none,
     // where 125 allocations and 59,816 bytes stood
     // fresh beside them.
     assert_eq!(
         count(&summary, "row_cover_allocs="),
-        3,
+        2,
         "row cover allocations first round: {summary}"
     );
     assert_eq!(
         count(&summary, "row_cover_bytes="),
-        1600,
+        1408,
         "row cover bytes first round: {summary}"
     );
     assert_eq!(
         count(&summary, "row_cover_reused="),
-        5,
-        "five covered lists reuse the standing shell: {summary}"
+        4,
+        "four covered lists reuse the standing shell: {summary}"
     );
 
     // The same shapes at fresh addresses build their
@@ -9407,18 +9415,18 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     // beside them.
     assert_eq!(
         count(&summary, "row_cover_allocs="),
-        3,
+        2,
         "the covered shell stands across scenes: {summary}"
     );
     assert_eq!(
         count(&summary, "row_cover_bytes="),
-        1600,
+        1408,
         "no second row cover allocation bytes: {summary}"
     );
     assert_eq!(
         count(&summary, "row_cover_reused="),
-        13,
-        "eight later covered lists reuse the shell whole: {summary}"
+        10,
+        "six later covered lists reuse the shell whole: {summary}"
     );
 }
 

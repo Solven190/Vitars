@@ -3021,6 +3021,7 @@ impl GuestRecorder {
             pipeline_attr_shared,
             sample_shaded_draws,
             resolve_draws,
+            pipe_scanned,
         ) = self.recorder.guest_pipeline_summary();
         let (dual_hits, dual_misses) = super::facts::dest_answers_counts();
         let (
@@ -3091,7 +3092,7 @@ impl GuestRecorder {
              mixed_list_allocs={} mixed_list_bytes={} mixed_list_reused={} \
              row_cover_allocs={} row_cover_bytes={} row_cover_reused={} \
              pipeline_attr_allocs={} pipeline_attr_bytes={} pipeline_attr_shared={} \
-             modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} \
+             modules={} module_hits={} module_identity_hits={} module_front_hits={} pipelines={} pipe_hits={} pipe_misses={} pipe_scanned={} \
              pipe_evicted={} layouts={} desc_pools_held={} desc_pools_created={} \
              desc_pools_reused={} desc_set_allocs={} desc_set_updates={} \
              desc_set_bundles_held={} desc_sets_retained={} desc_sets_reused={} \
@@ -3268,6 +3269,7 @@ impl GuestRecorder {
             pipelines,
             pipe_hits,
             pipe_misses,
+            pipe_scanned,
             pipe_evicted,
             layouts,
             desc_pools_held,
