@@ -1336,3 +1336,75 @@ fn window_answers_decode_once_per_fragment_blob() {
     assert_eq!(reads_window_position(&broken), (true, false));
     assert_eq!(reads_window_position(&broken), (true, true));
 }
+
+#[test]
+fn draw_identity_buckets_by_shape_and_the_key_separates_whole() {
+    // The same shape over fresh bank and texture-set
+    // allocations mixes equal and matches the standing
+    // key whole, so extraction replays it.
+    let one = textured_draw(2, 0.25, 0.75);
+    let mut fresh = one.clone();
+    {
+        let gxp = fresh.gxp.as_mut().expect("gxp");
+        let mut vert_sa = gxp.vert_sa.to_vec();
+        if let Some(byte) = vert_sa.get_mut(0) {
+            *byte ^= 0xff;
+        }
+        gxp.vert_sa = vert_sa.into();
+        let mut frag_sa = gxp.frag_sa.to_vec();
+        if let Some(byte) = frag_sa.get_mut(0) {
+            *byte ^= 0xff;
+        }
+        gxp.frag_sa = frag_sa.into();
+        gxp.textures = Arc::from(&*gxp.textures);
+        gxp.vertex_textures = Arc::from(&*gxp.vertex_textures);
+    }
+    let epoch = vitars_shader::emission_epoch();
+    let mut gates = DualGateCache::default();
+    let dual = gates.dual_asked(one.gxp.as_ref().expect("gxp"), epoch);
+    assert_eq!(
+        dual,
+        dual_asked(one.gxp.as_ref().expect("gxp")),
+        "the scene gate cache answers as the shared memo"
+    );
+    assert_eq!(
+        gates.dual_asked(fresh.gxp.as_ref().expect("gxp"), epoch),
+        dual_asked(fresh.gxp.as_ref().expect("gxp")),
+        "a fresh bank judges its own gate bytes beside the cached gates"
+    );
+    assert_eq!(
+        draw_identity(&one, epoch, dual),
+        draw_identity(&fresh, epoch, dual),
+        "fresh allocations mix as the standing shape"
+    );
+    let key = draw_key(&one, epoch, dual);
+    assert!(key_matches(&key, &fresh, epoch, dual), "fresh shape matches");
+    assert!(
+        !key_matches(&key, &fresh, epoch, !dual),
+        "the dual answer stands in the key whole"
+    );
+    // A draw differing in one state or descriptor word
+    // never matches the standing key, however the mix
+    // buckets it: the replay beside it would spell the
+    // neighbour's judgement over its own shape.
+    let mut stencil = fresh.clone();
+    stencil.gxp.as_mut().expect("gxp").stencil[3] ^= 1;
+    assert!(!key_matches(&key, &stencil, epoch, dual), "stencil separates");
+    let mut viewport = fresh.clone();
+    viewport.gxp.as_mut().expect("gxp").viewport[1] += 1.0;
+    assert!(
+        !key_matches(&key, &viewport, epoch, dual),
+        "viewport separates"
+    );
+    let mut mode = fresh.clone();
+    Arc::make_mut(&mut mode.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .addr_mode_u = 9;
+    assert!(!key_matches(&key, &mode, epoch, dual), "descriptor separates");
+    let mut bias = fresh.clone();
+    Arc::make_mut(&mut bias.gxp.as_mut().expect("gxp").textures)[0].lod_bias = 0.5;
+    assert!(
+        !key_matches(&key, &bias, epoch, dual),
+        "zero-bias answer separates"
+    );
+}

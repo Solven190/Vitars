@@ -2034,11 +2034,17 @@ pub(crate) fn extract_with_shells(
     // it, where every bound texture scanned every
     // draw's bindings.
     let dedup = dedup_counts(scene);
+    let mut gate_cache = DualGateCache::default();
     let mut judged: Vec<(u64, DrawKey, usize, Vec<DrawEvent>)> = Vec::new();
     for (index, draw) in scene.draws.iter().enumerate() {
         if draw_rasterises(draw, extent) {
             let base = site::DRAW_BASE + index as u32 * 100;
-            let (hash, epoch, dual) = draw_identity(draw);
+            let epoch = vitars_shader::emission_epoch();
+            let dual = draw
+                .gxp
+                .as_ref()
+                .is_some_and(|gxp| gate_cache.dual_asked(gxp, epoch));
+            let hash = draw_identity(draw, epoch, dual);
             match judged.iter().find(|(held_hash, held, _, _)| {
                 *held_hash == hash && key_matches(held, draw, epoch, dual)
             }) {
@@ -2917,6 +2923,61 @@ pub(crate) fn dual_asked(gxp: &GxpRecompile) -> bool {
     gates_zero(gxp, gates.as_deref())
 }
 
+/// The dual-source gates one fragment blob names,
+/// from the shared memo whole: the gate list is a
+/// function of the blob and the emission epoch
+/// alone, never of the draw asking beside it.
+fn dual_gates(
+    fprog: &std::sync::Arc<[u8]>,
+) -> Option<std::sync::Arc<[(u32, u32, u8)]>> {
+    dest_answers(fprog).1
+}
+
+/// One scene's dual-source gates by fragment blob:
+/// extraction asks the dual answer a draw, and the
+/// shared memo behind it stands under a lock and a
+/// hash probe a draw however many draws name the
+/// same program. The gates stand fetched once a
+/// distinct blob a scene here instead, and each
+/// draw still judges its own bank's gate bytes
+/// whole beside them, fresh banks included. A
+/// scene naming more distinct blobs than the cache
+/// holds asks the shared memo for the rest, as it
+/// stood. An emission arm flipping under a fetch
+/// stands the gates nowhere, as the memo spells.
+#[derive(Default)]
+struct DualGateCache {
+    held: Vec<(
+        std::sync::Arc<[u8]>,
+        u64,
+        Option<std::sync::Arc<[(u32, u32, u8)]>>,
+    )>,
+}
+
+const DUAL_GATE_CACHE_CAP: usize = 16;
+
+impl DualGateCache {
+    fn dual_asked(&mut self, gxp: &GxpRecompile, epoch: u64) -> bool {
+        if let Some((_, _, gates)) = self
+            .held
+            .iter()
+            .find(|(blob, held_epoch, _)| {
+                *held_epoch == epoch && std::sync::Arc::ptr_eq(blob, &gxp.fprog)
+            })
+        {
+            return gates_zero(gxp, gates.as_deref());
+        }
+        let gates = dual_gates(&gxp.fprog);
+        let asked = gates_zero(gxp, gates.as_deref());
+        if self.held.len() < DUAL_GATE_CACHE_CAP
+            && vitars_shader::emission_epoch() == epoch
+        {
+            self.held.push((gxp.fprog.clone(), epoch, gates));
+        }
+        asked
+    }
+}
+
 /// One fragment blob's window-position answer, decoded
 /// once: whether it reads the window position's x or y
 /// or takes an explicit derivative, as the
@@ -3480,6 +3541,51 @@ fn bound_key(bound: &vitars_platform::gpu::GxpTex) -> BoundKey {
     }
 }
 
+/// Whether a standing bound key names this binding
+/// whole, compared field for field where it stands:
+/// gathering a fresh key beside it priced every
+/// field twice a replay, the raw chain's linearity
+/// scan included, where the standing key already
+/// spells the answer the scan would gather. The
+/// scan stands last, so a binding differing in any
+/// plainer word never pays it.
+#[inline(always)]
+fn bound_matches(held: &BoundKey, bound: &vitars_platform::gpu::GxpTex) -> bool {
+    let tex = &bound.tex;
+    held.unit == bound.unit
+        && held.lod_bias_zero == (bound.lod_bias == 0.0)
+        && held.key == tex.key
+        && held.data_addr == tex.data_addr
+        && held.width == tex.width
+        && held.height == tex.height
+        && held.faces == tex.faces
+        && held.row_bytes == tex.row_bytes
+        && held.base_format == tex.base_format
+        && held.swizzle == tex.swizzle
+        && held.levels == tex.levels
+        && held.mip_filter == tex.mip_filter
+        && held.addr_mode_u == tex.addr_mode_u
+        && held.addr_mode_v == tex.addr_mode_v
+        && held.lod_min == tex.lod_min
+        && held.texel == tex.texel as u8
+        && held.gamma == tex.gamma
+        && held.guest_bytes_unwritten == tex.guest_bytes_unwritten
+        && held.min_filter_linear == tex.min_filter_linear
+        && held.mag_filter_linear == tex.mag_filter_linear
+        && held.compressed == tex.compressed.is_some()
+        && held.planar_yuv == tex.planar_yuv.is_some()
+        && held.guest_mips
+            == tex
+                .guest_mips
+                .as_ref()
+                .map(|mips| (mips.levels, mips.bytes))
+        && held.raw_linear
+            == tex
+                .raw
+                .as_ref()
+                .map(|raw| raw.src_levels.iter().all(|level| !level.swizzled))
+}
+
 fn arc_key<T>(held: &std::sync::Arc<[T]>) -> (usize, usize) {
     (std::sync::Arc::as_ptr(held) as *const T as usize, held.len())
 }
@@ -3588,13 +3694,13 @@ fn key_matches(key: &DrawKey, draw: &GxmDraw, epoch: u64, dual_asked: bool) -> b
                     .textures
                     .iter()
                     .zip(gxp.textures.iter())
-                    .all(|(held, bound)| *held == bound_key(bound))
+                    .all(|(held, bound)| bound_matches(held, bound))
                 && held.vertex_textures.len() == gxp.vertex_textures.len()
                 && held
                     .vertex_textures
                     .iter()
                     .zip(gxp.vertex_textures.iter())
-                    .all(|(held, bound)| *held == bound_key(bound))
+                    .all(|(held, bound)| bound_matches(held, bound))
                 && held.index_mismatch == index_mismatch(gxp)
                 && held.index_u32 == gxp.index_u32
                 && held.vertex_stride == gxp.vertex_stride
@@ -3611,130 +3717,131 @@ fn key_matches(key: &DrawKey, draw: &GxmDraw, epoch: u64, dual_asked: bool) -> b
     }
 }
 
-/// One draw's identity mix, epoch and dual-gate
-/// answer: the mix buckets the judged shapes so a
-/// scene of distinct draws scans hashes, never keys
-/// whole, and the answer stands in the key beside
-/// it. Equal identities mix equal; the bucket's
-/// shapes still prove equality whole at the lookup.
-fn draw_identity(draw: &GxmDraw) -> (u64, u64, bool) {
-    let epoch = vitars_shader::emission_epoch();
-    let dual_asked = draw.gxp.as_ref().is_some_and(dual_asked);
+/// One word group gathered whole: each word
+/// turned by its place beside the rest, so two
+/// groups differing in one word differ in the
+/// gather, and the fold beside it mixes once.
+#[inline(always)]
+fn gather_identity(words: &[u64]) -> u64 {
+    let mut gathered = 0u64;
+    for (at, word) in words.iter().enumerate() {
+        gathered ^= word.rotate_left((at as u32 * 7) % 64);
+    }
+    gathered
+}
+
+/// One draw's identity mix under the epoch and
+/// dual-gate answer the caller judged beside it:
+/// the mix buckets the judged shapes so a scene of
+/// distinct draws scans hashes, never keys whole,
+/// and the answer stands in the key beside it.
+/// Equal identities mix equal; the bucket's shapes
+/// still prove equality whole at the lookup, so the
+/// mix gathers each word group into one fold where
+/// folding every descriptor and state word whole
+/// priced some fifty multiplies a draw for a bucket
+/// alone. A word the mix leaves out (a raw chain's
+/// linearity, a guest mip count) can only stand two
+/// shapes in one bucket, where the key beside it
+/// still separates them whole.
+fn draw_identity(draw: &GxmDraw, epoch: u64, dual_asked: bool) -> u64 {
     let mut hash = epoch;
     let mut fold = |word: u64| {
         hash ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15);
         hash = hash.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     };
-    fold(u64::from(matches!(draw.space, DrawSpace::Mvp(_))));
+    fold(
+        u64::from(matches!(draw.space, DrawSpace::Mvp(_)))
+            | u64::from(dual_asked) << 1,
+    );
     let Some(gxp) = draw.gxp.as_ref() else {
         fold(u64::from(draw.index_count));
-        return (hash, epoch, dual_asked);
+        return hash;
     };
+    let mut programs = 0u64;
     for held in [
         arc_key(&gxp.vprog),
         arc_key(&gxp.fprog),
         arc_key(&gxp.fprog_patched_vprog),
         arc_key(&gxp.attributes),
     ] {
-        fold(held.0 as u64);
-        fold(held.1 as u64);
+        programs = programs.rotate_left(17) ^ (held.0 as u64) ^ (held.1 as u64).rotate_left(29);
     }
-    fold(u64::from(dual_asked));
     if !gxp.mem_windows.is_empty()
         || !gxp.frag_mem_windows.is_empty()
         || !gxp.frag_store_windows.is_empty()
     {
         let held = arc_key(&gxp.frag_sa);
-        fold(held.0 as u64);
-        fold(held.1 as u64);
+        programs ^= (held.0 as u64).rotate_left(41) ^ (held.1 as u64).rotate_left(53);
     }
-    for windows in [
+    fold(programs);
+    let mut windows = 0u64;
+    for list in [
         &gxp.mem_windows,
         &gxp.frag_mem_windows,
         &gxp.frag_store_windows,
     ] {
-        fold(windows.len() as u64);
-        for (addr, bytes) in windows {
-            fold(u64::from(*addr));
-            fold(arc_key(bytes).0 as u64);
-            fold(bytes.len() as u64);
+        windows = windows.rotate_left(11) ^ list.len() as u64;
+        for (addr, bytes) in list {
+            windows = windows.rotate_left(13)
+                ^ u64::from(*addr)
+                ^ (arc_key(bytes).0 as u64).rotate_left(23)
+                ^ (bytes.len() as u64).rotate_left(37);
         }
     }
+    fold(windows);
     for bound_list in [&gxp.textures, &gxp.vertex_textures] {
         fold(bound_list.len() as u64);
         for bound in bound_list.iter() {
-            let held = bound_key(bound);
-            fold(held.key);
-            for word in [
-                held.data_addr,
-                held.width,
-                held.height,
-                held.faces,
-                held.row_bytes,
-                held.base_format,
-                held.swizzle,
-                held.levels,
-                held.mip_filter,
-                held.addr_mode_u,
-                held.addr_mode_v,
-                held.lod_min,
-            ] {
-                fold(u64::from(word));
-            }
-            fold(
-                u64::from(held.unit)
-                    | u64::from(held.lod_bias_zero) << 8
-                    | u64::from(held.texel) << 16
-                    | u64::from(held.gamma) << 24
-                    | u64::from(held.guest_bytes_unwritten) << 25
-                    | u64::from(held.min_filter_linear) << 26
-                    | u64::from(held.mag_filter_linear) << 27
-                    | u64::from(held.compressed) << 28
-                    | u64::from(held.planar_yuv) << 29
-                    | match held.raw_linear {
-                        None => 0,
-                        Some(false) => 1 << 30,
-                        Some(true) => 2 << 30,
-                    },
-            );
-            if let Some((levels, bytes)) = held.guest_mips {
-                fold(u64::from(levels) ^ (bytes as u64).rotate_left(29));
-            }
+            let tex = &bound.tex;
+            fold(gather_identity(&[
+                tex.key,
+                u64::from(tex.data_addr),
+                u64::from(tex.width) | u64::from(tex.height) << 32,
+                u64::from(tex.faces) | u64::from(tex.row_bytes) << 32,
+                u64::from(tex.base_format) | u64::from(tex.swizzle) << 32,
+                u64::from(tex.levels) | u64::from(tex.mip_filter) << 32,
+                u64::from(tex.addr_mode_u) | u64::from(tex.addr_mode_v) << 32,
+                u64::from(tex.lod_min)
+                    | u64::from(bound.unit) << 32
+                    | u64::from(bound.lod_bias == 0.0) << 40
+                    | u64::from(tex.texel as u8) << 48
+                    | u64::from(tex.gamma) << 56
+                    | u64::from(tex.guest_bytes_unwritten) << 57
+                    | u64::from(tex.min_filter_linear) << 58
+                    | u64::from(tex.mag_filter_linear) << 59
+                    | u64::from(tex.compressed.is_some()) << 60
+                    | u64::from(tex.planar_yuv.is_some()) << 61,
+            ]));
         }
     }
-    match index_mismatch(gxp) {
-        Some((len, count)) => {
-            fold(len as u64);
-            fold(u64::from(count));
-        }
-        None => fold(0),
-    }
-    fold(u64::from(gxp.index_u32));
-    fold(u64::from(gxp.vertex_stride));
-    fold(u64::from(gxp.primitive));
-    fold(u64::from(gxp.cull_mode));
-    fold(u64::from(gxp.fragment_program_enabled));
-    for byte in gxp.blend_state {
-        fold(u64::from(byte));
-    }
-    for word in gxp.viewport.map(f32::to_bits) {
-        fold(u64::from(word));
-    }
-    fold(u64::from(gxp.viewport_enable));
-    for word in gxp.stencil {
-        fold(u64::from(word));
-    }
-    fold(u64::from(gxp.two_sided));
-    (hash, epoch, dual_asked)
+    fold(match index_mismatch(gxp) {
+        Some((len, count)) => (len as u64) ^ u64::from(count).rotate_left(31),
+        None => 0,
+    });
+    let mut blend = [0u8; 8];
+    blend[..7].copy_from_slice(&gxp.blend_state);
+    fold(gather_identity(&[
+        u64::from(gxp.index_u32)
+            | u64::from(gxp.vertex_stride) << 8
+            | u64::from(gxp.primitive) << 40
+            | u64::from(gxp.fragment_program_enabled) << 56
+            | u64::from(gxp.two_sided) << 57,
+        u64::from(gxp.cull_mode) | u64::from(gxp.viewport_enable) << 32,
+        u64::from_le_bytes(blend),
+    ]));
+    fold(gather_identity(&gxp.viewport.map(|word| u64::from(word.to_bits()))));
+    fold(gather_identity(&gxp.stencil.map(u64::from)));
+    hash
 }
 
 /// How many bindings in the scene name each texture
 /// shape the format gate dedups against, counted once
 /// where every bound texture scanned every draw.
-type DedupCounts = std::collections::HashMap<(u64, u32, u32, u32, u8, bool), u32>;
+type DedupCounts = vitars_platform::fasthash::FxHashMap<(u64, u32, u32, u32, u8, bool), u32>;
 
 fn dedup_counts(scene: &RenderScene) -> DedupCounts {
-    let mut counts = DedupCounts::new();
+    let mut counts = DedupCounts::default();
     for bound in scene
         .draws
         .iter()
