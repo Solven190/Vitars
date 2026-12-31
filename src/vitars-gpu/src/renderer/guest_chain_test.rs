@@ -4195,6 +4195,13 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
         63,
         "{summary}"
     );
+    // The serving plan itself judges once a scene
+    // too: the first binding misses and stages, and
+    // every later binding replays its deduped plan
+    // whole instead of judging the descriptor, the
+    // claims and the staged serving afresh a draw.
+    assert_eq!(count(&summary, "tex_plan_misses="), 1, "{summary}");
+    assert_eq!(count(&summary, "tex_plan_hits="), 63, "{summary}");
     assert_eq!(count(&summary, "tex_servings="), 1, "{summary}");
     assert_eq!(count(&summary, "tex_serving_dedup="), 63, "{summary}");
     let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
@@ -9432,6 +9439,11 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
     // extraction dedup and the fronts answer the
     // repeated draws before the overlay is asked,
     // so two shared asks stand in the reconciled tree.
+    // The serving plan replays whole beside them, so
+    // the later bindings spell no overlay list at
+    // all: one exact reserve of 192 bytes stands
+    // where thirteen allocations of 6,528 bytes and
+    // two shell reuses stood.
     assert_eq!(
         count(&summary, "overlay_shared="),
         2,
@@ -9439,17 +9451,17 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
     );
     assert_eq!(
         count(&summary, "plan_list_allocs="),
-        13,
+        1,
         "repeated overlay plan list allocations first round: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_bytes="),
-        6528,
+        192,
         "repeated overlay plan list bytes first round: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_reused="),
-        2,
+        0,
         "repeated overlay plan list reuses first round: {summary}"
     );
 
@@ -9467,17 +9479,17 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
     );
     assert_eq!(
         count(&summary, "plan_list_allocs="),
-        13,
+        1,
         "the repeated overlay shells stand across scenes: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_bytes="),
-        6528,
+        192,
         "no second repeated overlay plan list bytes: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_reused="),
-        9,
+        1,
         "every later repeated list reuses its shell: {summary}"
     );
 
@@ -9512,7 +9524,7 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
     );
     assert_eq!(
         count(&summary, "plan_list_allocs="),
-        14,
+        2,
         "the refusing binding rebuilds no overlay list beside it: {summary}"
     );
 }

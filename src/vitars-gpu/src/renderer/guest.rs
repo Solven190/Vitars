@@ -5547,9 +5547,11 @@ impl GuestRecorder {
     /// judgement, staging placed in the ring the slot
     /// rewinds. Beside the plan, whether a later draw
     /// this scene may replay it whole: only where it
-    /// stages no texels, or stages a resident upload
+    /// stages no texels, stages a resident upload
     /// the first binding answers for every later one,
-    /// and names no window of the scene's own target,
+    /// or stages a serving its deduped form answers
+    /// for, and names no window of the scene's own
+    /// target,
     /// whose written rectangles the draws between
     /// would move.
     fn plan_texture(
@@ -5738,12 +5740,19 @@ impl GuestRecorder {
             && u64::from(ranges.colour.0) < u64::from(tex.data_addr).saturating_add(priced_span);
         // Whether the plan standing below may replay
         // for a later draw this scene whole, beside
-        // every return it takes.
+        // every return it takes. A staged serving
+        // replays in its deduped form whole: the
+        // ranges, store and device it judged against
+        // stand fixed across the scene's draws, and
+        // only a window of the scene's own target,
+        // whose written rectangles move between draws,
+        // stands outside the memo.
         let judged = |plan: GuestTexturePlan| {
             let replayable = !own_overlap
                 && !plan.self_live
-                && plan.serving_stage == 0
-                && (plan.texels.is_empty() || plan.resident.is_some());
+                && (plan.texels.is_empty()
+                    || plan.resident.is_some()
+                    || plan.serving_stage != 0);
             (plan, replayable)
         };
         // A cube uploads whole: six captured faces, one
@@ -7600,11 +7609,13 @@ impl GuestRecorder {
                     // the ranges, store, knobs and device
                     // it judged against stand fixed across
                     // the scene's draws, and only a plan
-                    // staging no texels, or a resident
+                    // staging no texels, a resident
                     // upload stripped of the texels its
-                    // first binding staged, and naming no
-                    // own window stands in the memo, so
-                    // the written rectangles growing beside
+                    // first binding staged, or a serving
+                    // stripped to its deduped form, and
+                    // naming no own window stands in the
+                    // memo, so the written rectangles
+                    // growing beside
                     // it cannot move its answer. A resident
                     // hit re-proves itself, keeping the
                     // cache's recency and epoch exact; a
@@ -7707,6 +7718,14 @@ impl GuestRecorder {
                     let mut plan = match replay {
                         Some(plan) => {
                             self.tex_plan_hits += 1;
+                            // A replayed serving stands
+                            // deduped beside the stage its
+                            // first binding staged, as a
+                            // fresh judgement's deduped
+                            // binding stood.
+                            if plan.serving_deduped() {
+                                self.serving_staged_dedup += 1;
+                            }
                             plan
                         }
                         None => {
@@ -7730,16 +7749,29 @@ impl GuestRecorder {
                             // binding; one past the cap
                             // uploads per scene and stands
                             // nowhere, as no entry will
-                            // answer a stripped replay.
-                            let pending = !plan.texels.is_empty();
+                            // answer a stripped replay. A
+                            // staged serving stands stripped
+                            // in its deduped form beside the
+                            // stage its first binding built,
+                            // so a replay stages and builds
+                            // nothing a second time.
+                            let pending =
+                                plan.resident.is_some() && !plan.texels.is_empty();
                             if replayable
                                 && (!pending
                                     || Recorder::resident_admits(&plan))
                             {
                                 let mut memo_plan = plan.clone();
-                                if pending {
+                                if pending || memo_plan.serving_stage != 0 {
                                     memo_plan.texels = Vec::new();
-                                    memo_plan.upload_copies = Vec::new();
+                                    // The stripped copies'
+                                    // shell stands pooled, as a
+                                    // deduped binding returned
+                                    // its own whole.
+                                    self.recorder.return_plan_copy_shell(
+                                        std::mem::take(&mut memo_plan.upload_copies),
+                                    );
+                                    memo_plan.serving_builds = false;
                                 }
                                 // The memo pins no decode:
                                 // its identity handles stand
