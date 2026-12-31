@@ -5451,7 +5451,6 @@ fn judge_bound_texture(
     // refuse under depth load or stencil state.
     let depth_exact_possible = in_chain
         && !tex.gamma
-        && tex.levels == 1
         && tex.compressed.is_none()
         && tex.raw.is_none()
         && tex.planar_yuv.is_none()
@@ -5620,12 +5619,10 @@ fn judge_bound_texture(
             )
         });
     if routed && exact_shape && tex.levels > 1 {
-        if tex.guest_mips.is_none() {
-            return BoundJudgement::Refuses(
-                "mip descriptor over an exact retained surface without a guest chain"
-                    .to_string(),
-            );
-        }
+        // The exact surface copies out under the
+        // guest's own levels or a generated chain;
+        // whether the device generates in the serving
+        // format is planning's judgement whole.
         return BoundJudgement::Undecided;
     }
     if !plane_stated || plane_meets(tight_span) {

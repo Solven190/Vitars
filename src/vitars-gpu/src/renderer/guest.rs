@@ -1552,7 +1552,23 @@ fn plane_writer_of(scene: &RenderScene, samples: u32) -> Option<PlaneWriter> {
         _ => return None,
     }
     let (width, height) = scene_extent(scene)?;
-    if width == 0 || height == 0 || samples != 1 {
+    // A multisampled writer's plane stands as its
+    // stored sample grid, the layout the window ranges
+    // price and a depth store writes: grid samples a
+    // row over grid rows, each sample the retained
+    // image's own at its raster texel. The writer
+    // spells that grid whole, so a crossing injects
+    // sample for sample as a single-sample writer
+    // injects texel for texel.
+    let (scale_x, scale_y) = match samples {
+        1 => (1, 1),
+        2 => (2, 1),
+        4 => (2, 2),
+        _ => return None,
+    };
+    let width = width.saturating_mul(scale_x);
+    let height = height.saturating_mul(scale_y);
+    if width == 0 || height == 0 {
         return None;
     }
     Some(PlaneWriter {
@@ -1660,7 +1676,6 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
         {
             let tex = &bound.tex;
             if tex.faces == 1
-                && tex.levels == 1
                 && !tex.gamma
                 && tex.compressed.is_none()
                 && tex.raw.is_none()
@@ -1672,13 +1687,14 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
             {
                 later.insert((tex.data_addr, tex.width, tex.height, spelling.stencil_plane));
             }
-            // A gamma reader crosses in the same byte
-            // space: gamma routes the decoded image,
-            // never which writer's bytes stand, so it
+            // A gamma or mip-chained reader crosses in
+            // the same byte space: gamma routes the
+            // decoded image and the declared levels
+            // route below the base level, never which
+            // writer's bytes stand in it, so either
             // retains a mixed writer as a plain reader
             // does.
             if tex.faces == 1
-                && tex.levels == 1
                 && tex.compressed.is_none()
                 && tex.raw.is_none()
                 && tex.planar_yuv.is_none()
@@ -1705,7 +1721,7 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
                     seam_bytes: 4,
                     seam: Seam::Byte,
                     gamma: tex.gamma,
-                    mips: false,
+                    mips: tex.levels != 1,
                     float_chain: false,
                     guest_unwritten: tex.guest_bytes_unwritten,
                 });
@@ -6474,7 +6490,6 @@ impl GuestRecorder {
         let mut recycled_plane = false;
         if in_chain
             && !tex.gamma
-            && tex.levels == 1
             && tex.width > 0
             && tex.height > 0
             && tex.compressed.is_none()
@@ -6548,14 +6563,32 @@ impl GuestRecorder {
                     && (tex.width != key.width || tex.height != key.height);
                 let depth_filter = self.recorder.depth_filter_linear(key.format_word);
                 let direct = matches!(spelling.base_format, 0x09 | 0x12 | 0x13)
+                    && shape.levels == 1
                     && key.samples == 1
                     && !expand
                     && anisotropy <= 1
                     && (!linear || depth_filter)
                     && ranges.depth.iter().all(|&(addr, _)| addr != tex.data_addr);
-                if matches!(spelling.base_format, 0x09 | 0x12 | 0x13) && !direct {
+                if matches!(spelling.base_format, 0x09 | 0x12 | 0x13)
+                    && !direct
+                    && shape.levels == 1
+                {
                     self.depth_direct_miss += 1;
                 }
+                // A mip descriptor over the exact plane
+                // converts the base level whole and
+                // generates below it where the converted
+                // format blits down; where it cannot, the
+                // chain keeps the one converted level
+                // rather than refusing a scene the
+                // single-level descriptor draws.
+                let levels = if shape.levels > 1
+                    && self.recorder.depth_convert_generates_mips(format_word)
+                {
+                    shape.levels
+                } else {
+                    1
+                };
                 if !direct {
                     record_shape(
                         &mut self.depth_shapes,
@@ -6576,7 +6609,7 @@ impl GuestRecorder {
                     texels: Vec::new(),
                     sampler: judge_sampler(
                         &descriptor,
-                        1,
+                        levels,
                         if direct { depth_filter } else { linear_supported },
                         anisotropy,
                         self.recorder.sampler_mirror_clamp_to_edge(),
@@ -6588,8 +6621,8 @@ impl GuestRecorder {
                     injections: Vec::new(),
                     self_live: false,
                     format: UploadFormat::Rgba8Unorm,
-                    levels: 1,
-                    generate_mips: false,
+                    levels,
+                    generate_mips: levels > 1,
                     upload_copies: Vec::new(),
                     zero_base: false,
                     layers: 1,
@@ -6788,29 +6821,11 @@ impl GuestRecorder {
         // surface, or a reinterpretation a view decodes
         // whole. A mip descriptor copies the overlay
         // out under the guest's own levels where it
-        // authored them, and refuses whole under
-        // Texture where it did not, as the proven chain
-        // refuses a generated chain over its own exact
-        // surface. A window generates instead.
-        let exact_shape = routed
-            && meeting.len() == 1
-            && meeting.iter().any(|key| {
-                direct_exact(
-                    *key,
-                    tex.data_addr,
-                    tex.width,
-                    tex.height,
-                    tex.row_bytes,
-                    tex.gamma,
-                    spelling,
-                )
-            });
-        if exact_shape && shape.levels > 1 && !verdict.guest_chain {
-            return Err(plane_refusal(
-                IneligibleReason::Texture,
-                "mip descriptor over an exact retained surface without a guest chain",
-            ));
-        }
+        // authored them and generates its chain from
+        // the reconstruction where it did not, exact
+        // surface and window alike: binding in place
+        // stands at one level alone, and the copy is
+        // the price of the levels the guest declared.
         // The latest exact surface stands: an earlier
         // neighbour under its tight rows was overwritten
         // there whole, and a later neighbour touching
@@ -7668,21 +7683,21 @@ impl GuestRecorder {
                 .unwrap_or(false);
         }
         let guest_chain = levels > 1 && verdict.guest_chain && !wide_convert;
-        let generate_mips = levels > 1 && !guest_chain && convert;
-        if levels > 1 && !guest_chain && !generate_mips {
-            return Err(plane_refusal(
-                IneligibleReason::Texture,
-                "mip descriptor over retained colour without a guest chain",
-            ));
-        }
+        // A declared chain nobody authored generates
+        // from the reconstruction whole, routed and
+        // converted spellings alike: the base level
+        // stands exact from the retained bytes, and
+        // the levels below it generate as an upload's
+        // chain generates from its captured base.
+        let generate_mips = levels > 1 && !guest_chain;
         if generate_mips && !features.generates_mips() {
             // A chain this device cannot blit down in
-            // the decoded format refuses whole under
-            // Texture, as the proven conversion refuses
-            // a chain it cannot generate.
+            // the serving format refuses whole under
+            // Texture rather than sampling a chain of
+            // undefined levels.
             return Err(plane_refusal(
                 IneligibleReason::Texture,
-                "mip conversion over retained colour cannot generate on this device",
+                "mip descriptor over retained colour cannot generate on this device",
             ));
         }
         if source.is_none() {

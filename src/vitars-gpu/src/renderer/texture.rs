@@ -1449,7 +1449,12 @@ pub fn spell_plane_patch_entries(
 /// stands at binding 0, the word entries at 1, the
 /// depth plane at 2 where the word reads it and the
 /// stencil plane at 3 where it reads that.
-pub fn plane_patch_wgsl(guest_format: u32, stencil: bool, unique_words: bool) -> String {
+pub fn plane_patch_wgsl(
+    guest_format: u32,
+    stencil: bool,
+    unique_words: bool,
+    samples: u32,
+) -> String {
     let needs_depth = !stencil;
     let needs_stencil = stencil || guest_format == 0x0126_6000;
     let scratch = if unique_words {
@@ -1461,20 +1466,34 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool, unique_words: bool) ->
         "@group(0) @binding(0) var<storage, read_write> scratch: {scratch};\n\
          @group(0) @binding(1) var<storage, read> entries: array<vec4<u32>>;\n"
     );
+    // A multisampled writer's grid sample loads from
+    // the retained image at its raster texel and
+    // sample index, the grid coordinate the entry
+    // spells splitting into both; a single-sample
+    // writer's texel loads whole as before.
+    let (scale_x, scale_y) = super::msaa::grid_scale(samples);
     if needs_depth {
-        wgsl.push_str("@group(0) @binding(2) var depth_tex: texture_depth_2d;\n");
+        wgsl.push_str(if samples > 1 {
+            "@group(0) @binding(2) var depth_tex: texture_depth_multisampled_2d;\n"
+        } else {
+            "@group(0) @binding(2) var depth_tex: texture_depth_2d;\n"
+        });
     }
     if needs_stencil {
-        wgsl.push_str("@group(0) @binding(3) var stencil_tex: texture_2d<u32>;\n");
+        wgsl.push_str(if samples > 1 {
+            "@group(0) @binding(3) var stencil_tex: texture_multisampled_2d<u32>;\n"
+        } else {
+            "@group(0) @binding(3) var stencil_tex: texture_2d<u32>;\n"
+        });
     }
     let word = if stencil {
-        "textureLoad(stencil_tex, at, 0).r".to_string()
+        "textureLoad(stencil_tex, at, sample_index).r".to_string()
     } else {
         match guest_format {
             // D16: a 16-bit integer depth.
             0x0244_4000 => "u32(floor(clamp(d, 0.0, 1.0) * 65535.0 + 0.5))".to_string(),
             // S8D24: the stencil byte over a 24-bit depth.
-            0x0126_6000 => "(textureLoad(stencil_tex, at, 0).r << 24u) \
+            0x0126_6000 => "(textureLoad(stencil_tex, at, sample_index).r << 24u) \
                  | u32(floor(clamp(d, 0.0, 1.0) * 16777215.0 + 0.5))"
                 .to_string(),
             // DF32 and DF32M, with or without a separate
@@ -1483,7 +1502,7 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool, unique_words: bool) ->
         }
     };
     let depth_load = if needs_depth {
-        "let d = textureLoad(depth_tex, at, 0);\n"
+        "let d = textureLoad(depth_tex, at, sample_index);\n"
     } else {
         ""
     };
@@ -1514,7 +1533,9 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool, unique_words: bool) ->
                  let sample = src / sample_bytes;\
                  if (sample != last_sample) {{\
                      last_sample = sample;\
-                     let at = vec2<i32>(i32(sample % entry.z), i32(sample / entry.z));\
+                     let grid = vec2<u32>(sample % entry.z, sample / entry.z);\
+                     let at = vec2<i32>(grid / vec2<u32>({scale_x}u, {scale_y}u));\
+                     let sample_index = (grid.y % {scale_y}u) * {scale_x}u + (grid.x % {scale_x}u);\
                      {depth_load}\
                      guest = {word};\
                  }}\
@@ -3718,9 +3739,9 @@ mod tests {
         assert!(!spell_plane_patch_entries(&segments, 1, 16, &mut bytes));
         // The unique spelling carries no atomics; the
         // shared spelling keeps the masked pair.
-        assert!(!plane_patch_wgsl(0x0126_6000, false, true).contains("atomic"));
-        assert!(plane_patch_wgsl(0x0126_6000, false, false).contains("atomicAnd"));
-        assert!(!plane_patch_wgsl(0, true, true).contains("atomic"));
+        assert!(!plane_patch_wgsl(0x0126_6000, false, true, 1).contains("atomic"));
+        assert!(plane_patch_wgsl(0x0126_6000, false, false, 1).contains("atomicAnd"));
+        assert!(!plane_patch_wgsl(0, true, true, 1).contains("atomic"));
     }
 }
 

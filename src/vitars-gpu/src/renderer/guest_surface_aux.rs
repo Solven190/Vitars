@@ -492,6 +492,9 @@ pub(super) enum PatchKind {
     Plane {
         guest_format: u32,
         stencil: bool,
+        /// The retained image's sample count: a
+        /// multisampled writer's grid loads per sample.
+        samples: u32,
         /// Every destination word stands once in the
         /// entries, so the shader writes plain.
         unique_words: bool,
@@ -1591,13 +1594,14 @@ impl Recorder {
     }
 
     fn build_patch_pipeline(&self, kind: PatchKind) -> Result<PatchPipeline, RecorderError> {
-        let (guest_format, stencil, unique_words) = match kind {
+        let (guest_format, stencil, samples, unique_words) = match kind {
             PatchKind::Plane {
                 guest_format,
                 stencil,
+                samples,
                 unique_words,
-            } => (guest_format, stencil, unique_words),
-            PatchKind::Colour { .. } => (0, false, false),
+            } => (guest_format, stencil, samples, unique_words),
+            PatchKind::Colour { .. } => (0, false, 1, false),
         };
         let mut bindings = vec![
             vk::DescriptorSetLayoutBinding::default()
@@ -1649,7 +1653,9 @@ impl Recorder {
         };
         let built = (|| -> Result<vk::Pipeline, RecorderError> {
             let wgsl = match kind {
-                PatchKind::Plane { .. } => plane_patch_wgsl(guest_format, stencil, unique_words),
+                PatchKind::Plane { .. } => {
+                    plane_patch_wgsl(guest_format, stencil, unique_words, samples)
+                }
                 PatchKind::Colour { format, kind } => colour_patch_wgsl(format, kind),
             };
             let words = super::spirv(&wgsl, naga::ShaderStage::Compute, "cs")?;

@@ -315,11 +315,22 @@ fn gamma_and_mip_windows_over_retained_colour_paint_exact() {
                 }
                 ExpectedChain::Drawn(_) => panic!("{what} expected drew"),
             }
-            match guest.execute_chain(&chain, CLEAR, 64) {
-                Err(GuestError::Refused { reason, .. }) => {
-                    assert_eq!(reason, IneligibleReason::Texture, "{what} refounded")
-                }
-                other => panic!("{what} stands: {other:?}"),
+            // Past the frozen record: the exact surface
+            // copies out and its chain generates from
+            // the reconstruction, pinned to the last
+            // level, so the uniform picture stands
+            // whole where the proven chain refused.
+            let ours = guest
+                .execute_chain(&chain, CLEAR, 64)
+                .unwrap_or_else(|why| panic!("{what} draws past the record: {why:?}"));
+            let row = &ours.last().expect("target").rgba;
+            assert!(
+                row.chunks_exact(4)
+                    .all(|texel| texel == &row[..4] && texel[3] == 255),
+                "{what} stands uniform whole: {row:?}"
+            );
+            if !gamma {
+                assert_eq!(&row[..4], [128, 64, 32, 255], "{what} base colour");
             }
         }
     }
@@ -360,20 +371,28 @@ fn gamma_and_mip_windows_over_retained_colour_paint_exact() {
         }
         let chain = [writer.clone(), scene(vec![reader])];
         if levels > 1 && !guest_chain {
-            // A declared chain nobody authored over
-            // retained colour refuses whole under
-            // Texture on both sides.
+            // Past the frozen record, which refused a
+            // declared chain nobody authored over
+            // retained colour: the window copies out
+            // and generates below the reconstruction,
+            // pinned to its last level.
             match renderer.draw_chain(&device, &chain, CLEAR, 64) {
                 ExpectedChain::Ineligible(reason) => {
                     assert_eq!(reason, IneligibleReason::Texture, "{what} expected")
                 }
                 ExpectedChain::Drawn(_) => panic!("{what} expected drew"),
             }
-            match guest.execute_chain(&chain, CLEAR, 64) {
-                Err(GuestError::Refused { reason, .. }) => {
-                    assert_eq!(reason, IneligibleReason::Texture, "{what} refounded")
-                }
-                other => panic!("{what} stands: {other:?}"),
+            let ours = guest
+                .execute_chain(&chain, CLEAR, 64)
+                .unwrap_or_else(|why| panic!("{what} draws past the record: {why:?}"));
+            let row = &ours.last().expect("target").rgba;
+            assert!(
+                row.chunks_exact(4)
+                    .all(|texel| texel == &row[..4] && texel[3] == 255),
+                "{what} stands uniform whole: {row:?}"
+            );
+            if !gamma {
+                assert_eq!(&row[..4], [128, 64, 32, 255], "{what} base colour");
             }
         } else {
             compare_chain(&mut guest, &renderer, &device, &chain, what);

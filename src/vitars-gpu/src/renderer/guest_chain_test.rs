@@ -5641,9 +5641,12 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
         );
     }
 
-    // A multisampled plane writer spells no guest form
-    // the injection reads: the crossing refuses whole
-    // named, as the expected chain refuses it.
+    // A multisampled plane writer's grid injects
+    // sample for sample: the grace row reads the
+    // grid's first row, both samples of the drawn
+    // half standing the depth word whole. The frozen
+    // expected chain refused this crossing; the grid
+    // form draws it past that record.
     {
         let mut msaa = plane(0x4080, 0x5000, 0x0006_6000 | 0x4);
         let target = msaa.target.as_mut().expect("target");
@@ -5651,18 +5654,15 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
         target.msaa_downscale = true;
         let chain = vec![colour(), msaa, reader(8, 5, 32, 0x0c, 0.9)];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let refused = guest
+        let ours = guest
             .execute_chain(&chain, clear, 64)
-            .expect_err("a multisampled plane crossing refuses whole");
+            .expect("a multisampled plane crossing draws whole");
         assert!(
-            matches!(
-                refused,
-                GuestError::Refused {
-                    reason: IneligibleReason::Texture,
-                    ..
-                }
-            ),
-            "the refusal names the texture family: {refused:?}"
+            ours[2]
+                .rgba
+                .chunks_exact(4)
+                .all(|texel| texel == [0, 0, 0, 63]),
+            "the grace row stands the drawn samples' depth word"
         );
     }
 }
@@ -9196,8 +9196,8 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     );
     assert_eq!(
         count(&summary, "inner_list_bytes="),
-        384,
-        "inner list bytes reserved exact: {summary}"
+        400,
+        "inner list bytes reserved exact, the patch kind's sample count standing in its groups: {summary}"
     );
     assert_eq!(
         count(&summary, "inner_list_reused="),
@@ -9318,7 +9318,7 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     );
     assert_eq!(
         count(&summary, "inner_list_bytes="),
-        416,
+        432,
         "later inner list allocation bytes: {summary}"
     );
     assert_eq!(
@@ -9423,9 +9423,9 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
 /// of the scene shares that spelling into a pooled
 /// shell beside it instead of the first take
 /// consuming it and later bindings walking the rows
-/// and surfaces again, and a later binding refusing
-/// downstream of the overlay refuses by the same
-/// name over the shared lists. The same shapes at
+/// and surfaces again, and a later mip binding
+/// generating below the overlay shares the same
+/// lists whole. The same shapes at
 /// fresh addresses answer from the pooled shells
 /// with no second allocation, as the reference shape
 /// holds its surface state in its cache instead of
@@ -9625,11 +9625,10 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
 
     // A later binding of the window descriptor
     // declaring a mip chain no guest levels spell
-    // refuses downstream of the shared crops by the
-    // same name the rebuilt crops refused under,
-    // the first binding planning whole beside it.
-    let mut refusing = window(0x120_0000);
-    let sample_scene = refusing.last_mut().expect("sample scene");
+    // generates below the shared crops whole, the
+    // first binding planning whole beside it.
+    let mut generating = window(0x120_0000);
+    let sample_scene = generating.last_mut().expect("sample scene");
     sample_scene.draws.truncate(2);
     let tex = &mut std::sync::Arc::make_mut(
         &mut sample_scene.draws[1]
@@ -9641,21 +9640,19 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
         .tex;
     tex.levels = 2;
     tex.guest_mips = None;
-    assert!(matches!(
-        guest.execute_chain(&refusing, clear, 64),
-        Err(GuestError::Refused { detail, .. })
-            if detail == "mip descriptor over retained colour without a guest chain"
-    ));
+    guest
+        .execute_chain(&generating, clear, 64)
+        .expect("a generated mip chain over retained colour draws");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "overlay_shared="),
         7,
-        "the refusing binding shares the standing crops whole: {summary}"
+        "the generating binding shares the standing crops whole: {summary}"
     );
     assert_eq!(
         count(&summary, "plan_list_allocs="),
         2,
-        "the refusing binding rebuilds no overlay list beside it: {summary}"
+        "the generating binding rebuilds no overlay list beside it: {summary}"
     );
 }
 
@@ -9672,9 +9669,9 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
 /// its surface state in its cache instead of
 /// gathering it afresh. Changed levels and a changed
 /// clear build their own serving whole, a mip
-/// descriptor no guest chain spells refuses by the
-/// same name, and pixels stand exact against the
-/// expected chain either way.
+/// descriptor no guest chain spells generates below
+/// the reconstruction, and pixels stand exact
+/// against the expected chain either way.
 #[test]
 fn serving_and_staged_plan_clones_stand_in_pooled_shells() {
     let _knob = knob_read_lock();
@@ -9873,25 +9870,22 @@ fn serving_and_staged_plan_clones_stand_in_pooled_shells() {
     );
 
     // A mip descriptor over the retained window no
-    // guest chain spells refuses by the same name
-    // over the shared lists, cloning nothing beside
-    // the refusal.
-    let mut refusing = grace([9, 99, 199, 255]);
+    // guest chain spells generates over the shared
+    // lists whole.
+    let mut generating = grace([9, 99, 199, 255]);
     let tex = &mut std::sync::Arc::make_mut(
-        &mut refusing[1].draws[0].gxp.as_mut().expect("gxp").textures,
+        &mut generating[1].draws[0].gxp.as_mut().expect("gxp").textures,
     )[0]
     .tex;
     tex.guest_mips = None;
-    assert!(matches!(
-        guest.execute_chain(&refusing, clear, 64),
-        Err(GuestError::Refused { detail, .. })
-            if detail == "mip descriptor over retained colour without a guest chain"
-    ));
+    guest
+        .execute_chain(&generating, clear, 64)
+        .expect("a generated mip chain over retained colour draws");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "serving_plan_allocs="),
-        7,
-        "the refusing binding clones no list beside it: {summary}"
+        11,
+        "the generating binding builds its serving whole beside the shared lists: {summary}"
     );
 }
 
@@ -9988,8 +9982,8 @@ fn resident_miss_texels_stand_in_pooled_shells_across_passes() {
     );
 
     // A mip descriptor over a retained window no
-    // guest chain spells refuses by the same name
-    // over the standing shells.
+    // guest chain spells generates over the standing
+    // shells whole.
     let mut sample = eligible(textured_draw(2, 0.25, 0.75));
     let tex = &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
     tex.data_addr = 0x4000;
@@ -10001,15 +9995,13 @@ fn resident_miss_texels_stand_in_pooled_shells_across_passes() {
     tex.mip_filter = 1;
     tex.guest_bytes_unwritten = true;
     tex.rgba = Texels::ready([0, 0, 255, 255].repeat(20));
-    let refusing = vec![
+    let generating = vec![
         at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
         at_addr(scene(vec![sample]), 0x8000),
     ];
-    assert!(matches!(
-        guest.execute_chain(&refusing, clear, 64),
-        Err(GuestError::Refused { detail, .. })
-            if detail == "mip descriptor over retained colour without a guest chain"
-    ));
+    guest
+        .execute_chain(&generating, clear, 64)
+        .expect("a generated mip chain over retained colour draws");
 }
 
 /// One pass's scene lists stand in pooled shells
@@ -10025,8 +10017,8 @@ fn resident_miss_texels_stand_in_pooled_shells_across_passes() {
 /// texture coordinates over the reused shells
 /// spell no stale judgement whole, pixels stand
 /// exact against the expected chain either way, and
-/// a mip descriptor no guest chain spells refuses
-/// by the same name beside them.
+/// a mip descriptor no guest chain spells
+/// generates beside them.
 #[test]
 fn scene_lists_stand_in_pooled_shells_across_passes() {
     let _knob = knob_read_lock();
@@ -10077,8 +10069,8 @@ fn scene_lists_stand_in_pooled_shells_across_passes() {
     );
 
     // A mip descriptor over a retained window no
-    // guest chain spells refuses by the same name
-    // over the standing shells.
+    // guest chain spells generates over the standing
+    // shells whole.
     let mut sample = eligible(textured_draw(2, 0.25, 0.75));
     let tex = &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
     tex.data_addr = 0x4000;
@@ -10090,15 +10082,13 @@ fn scene_lists_stand_in_pooled_shells_across_passes() {
     tex.mip_filter = 1;
     tex.guest_bytes_unwritten = true;
     tex.rgba = Texels::ready([0, 0, 255, 255].repeat(20));
-    let refusing = vec![
+    let generating = vec![
         at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
         at_addr(scene(vec![sample]), 0x8000),
     ];
-    assert!(matches!(
-        guest.execute_chain(&refusing, clear, 64),
-        Err(GuestError::Refused { detail, .. })
-            if detail == "mip descriptor over retained colour without a guest chain"
-    ));
+    guest
+        .execute_chain(&generating, clear, 64)
+        .expect("a generated mip chain over retained colour draws");
 }
 
 /// Extraction's own judgement and answer lists stand
@@ -10113,7 +10103,7 @@ fn scene_lists_stand_in_pooled_shells_across_passes() {
 /// over the reused shells spell no stale judgement
 /// whole, pixels stand exact against the expected
 /// chain either way, and a mip descriptor no guest
-/// chain spells refuses by the same name beside them.
+/// chain spells generates beside them.
 #[test]
 fn extraction_lists_stand_in_pooled_shells_across_passes() {
     let _knob = knob_read_lock();
@@ -10167,8 +10157,8 @@ fn extraction_lists_stand_in_pooled_shells_across_passes() {
     );
 
     // A mip descriptor over a retained window no
-    // guest chain spells refuses by the same name
-    // over the standing shells.
+    // guest chain spells generates over the standing
+    // shells whole.
     let mut sample = eligible(textured_draw(2, 0.25, 0.75));
     let tex = &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
     tex.data_addr = 0x4000;
@@ -10180,15 +10170,13 @@ fn extraction_lists_stand_in_pooled_shells_across_passes() {
     tex.mip_filter = 1;
     tex.guest_bytes_unwritten = true;
     tex.rgba = Texels::ready([0, 0, 255, 255].repeat(20));
-    let refusing = vec![
+    let generating = vec![
         at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
         at_addr(scene(vec![sample]), 0x8000),
     ];
-    assert!(matches!(
-        guest.execute_chain(&refusing, clear, 64),
-        Err(GuestError::Refused { detail, .. })
-            if detail == "mip descriptor over retained colour without a guest chain"
-    ));
+    guest
+        .execute_chain(&generating, clear, 64)
+        .expect("a generated mip chain over retained colour draws");
 }
 
 /// A real-shaped chain whole: eight scenes of thirty

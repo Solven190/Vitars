@@ -846,3 +846,214 @@ fn a_committed_plane_claims_nothing_inexact() {
         drawn_same(&device, what, &[read], yellow);
     }
 }
+
+/// One chain drawn whole on the refounded renderer
+/// alone, its final target's bytes: the shapes below
+/// stand past the frozen golden records, so their
+/// pictures answer against the same chain spelled
+/// without the crossing feature, byte for byte.
+fn drawn_bytes(chain: &[RenderScene], what: &str) -> Vec<u8> {
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    guest
+        .execute_chain(chain, CLEAR, 64)
+        .unwrap_or_else(|why| panic!("{what}: refused {why:?}"))
+        .last()
+        .expect("target")
+        .rgba
+        .clone()
+}
+
+#[test]
+fn a_mip_or_msaa_crossing_draws_its_plane_bytes() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    // The plain crossing whole: colour rows, then the
+    // grace row standing in an unstored plane's tail,
+    // its bytes injected from the retained writer.
+    let plain = drawn_bytes(
+        &[
+            colour_at(0x4000),
+            writer(0x1000, 0x4080, 0x5000, 0x0006_6000, 1.0),
+            reader(0x4000, 8, 5, 32, 0x0c, 0, 0.9),
+        ],
+        "plain crossing",
+    );
+    // A mip-chained reader crosses in the same byte
+    // space: its declared levels route where the chain
+    // generates, never which writer's bytes stand in
+    // the base level. Guest-authored levels, a
+    // generated chain over the routed spelling, a
+    // generated chain over a packed conversion and a
+    // gamma reader with guest levels all draw the
+    // plain crossing's base picture whole, sampled at
+    // the base level.
+    let mip_reader = |base: u32, width: u32, gamma: bool, guest: bool| {
+        let mut read = reader(0x4000, width, 5, 32, base, 0, 0.9);
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut read.draws[0].gxp.as_mut().expect("gxp").textures)
+                [0]
+                .tex;
+        tex.gamma = gamma;
+        tex.levels = 2;
+        tex.mip_filter = 1;
+        tex.lod_min = 0;
+        if guest {
+            let mips = [9u8, 99, 199, 255].repeat(8);
+            tex.guest_mips = Some(vitars_platform::gpu::GuestMips {
+                levels: 2,
+                bytes: mips.len(),
+                texels: Texels::ready(mips),
+            });
+        }
+        read
+    };
+    for (what, read, want) in [
+        ("mip guest crossing", mip_reader(0x0c, 8, false, true), &plain),
+        (
+            "mip generated crossing",
+            mip_reader(0x0c, 8, false, false),
+            &plain,
+        ),
+    ] {
+        let bytes = drawn_bytes(
+            &[
+                colour_at(0x4000),
+                writer(0x1000, 0x4080, 0x5000, 0x0006_6000, 1.0),
+                read,
+            ],
+            what,
+        );
+        assert_eq!(&bytes, want, "{what} draws the plain base picture");
+    }
+    let packed_plain = drawn_bytes(
+        &[
+            colour_at(0x4000),
+            writer(0x1000, 0x4080, 0x5000, 0x0006_6000, 1.0),
+            reader(0x4000, 8, 5, 32, 0x02, 0, 0.9),
+        ],
+        "packed crossing",
+    );
+    let packed_mip = drawn_bytes(
+        &[
+            colour_at(0x4000),
+            writer(0x1000, 0x4080, 0x5000, 0x0006_6000, 1.0),
+            mip_reader(0x02, 8, false, false),
+        ],
+        "mip packed crossing",
+    );
+    assert_eq!(packed_mip, packed_plain, "mip packed draws the plain base");
+    let mut gamma = reader(0x4000, 8, 5, 32, 0x0c, 0, 0.9);
+    std::sync::Arc::make_mut(&mut gamma.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .gamma = true;
+    let gamma_plain = drawn_bytes(
+        &[
+            colour_at(0x4000),
+            writer(0x1000, 0x4080, 0x5000, 0x0006_6000, 1.0),
+            gamma,
+        ],
+        "gamma crossing",
+    );
+    let gamma_mip = drawn_bytes(
+        &[
+            colour_at(0x4000),
+            writer(0x1000, 0x4080, 0x5000, 0x0006_6000, 1.0),
+            mip_reader(0x0c, 8, true, true),
+        ],
+        "gamma mip crossing",
+    );
+    assert_eq!(gamma_mip, gamma_plain, "gamma mip draws the plain base");
+    // A multisampled writer's plane stands as its
+    // stored sample grid: the grace row reads the
+    // grid's first row, both samples of the drawn
+    // left half, where the single-sample writer's row
+    // reads the drawn half then the cleared half.
+    let mut msaa = writer(0x1000, 0x4080, 0x5000, 0x0006_6000, 1.0);
+    {
+        let target = msaa.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    let msaa_bytes = drawn_bytes(
+        &[colour_at(0x4000), msaa, reader(0x4000, 8, 5, 32, 0x0c, 0, 0.9)],
+        "msaa writer crossing",
+    );
+    let plain_row: Vec<&[u8]> = plain.chunks_exact(4).take(8).collect();
+    let msaa_row: Vec<&[u8]> = msaa_bytes.chunks_exact(4).take(8).collect();
+    assert!(
+        msaa_row.iter().all(|texel| *texel == plain_row[0]),
+        "msaa grace row stands the drawn samples whole: {msaa_row:?} beside {plain_row:?}"
+    );
+    assert_ne!(
+        plain_row[0], plain_row[7],
+        "the plain row spells drawn then cleared"
+    );
+    // The stencil plane of a multisampled writer
+    // crosses the same way, a byte a sample: the
+    // grace row stands the drawn stencil whole.
+    let mut msaa_stencil = writer(0x1000, 0x6000, 0x4080, 0x0006_6000, 1.0);
+    {
+        let target = msaa_stencil.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    let stencil_bytes = drawn_bytes(
+        &[
+            colour_at(0x4000),
+            msaa_stencil,
+            reader(0x4000, 8, 5, 32, 0x0c, 0, 0.9),
+        ],
+        "msaa stencil crossing",
+    );
+    let stencil_row: Vec<&[u8]> = stencil_bytes.chunks_exact(4).take(8).collect();
+    assert!(
+        stencil_row[..2]
+            .iter()
+            .all(|texel| *texel == [255, 255, 255, 255])
+            && stencil_row[2..].iter().all(|texel| *texel == [0, 0, 0, 0]),
+        "msaa stencil grace row stands drawn then grace zero: {stencil_row:?}"
+    );
+    // An exact plane under a mip descriptor converts
+    // whole and generates below the conversion, the
+    // base picture standing as the single-level
+    // descriptor draws it, depth and stencil alike.
+    for (what, read) in [
+        ("depth exact mip", reader(0x4000, 8, 4, 128, 0x12, 0, 0.125)),
+        ("stencil exact mip", reader(0x5000, 8, 4, 32, 0x00, 0, 0.125)),
+    ] {
+        let base = drawn_bytes(&[plane_writer(), read.clone()], what);
+        let mut mip = read;
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut mip.draws[0].gxp.as_mut().expect("gxp").textures)
+                [0]
+                .tex;
+        tex.levels = 2;
+        tex.mip_filter = 1;
+        tex.lod_min = 0;
+        let bytes = drawn_bytes(&[plane_writer(), mip], what);
+        assert_eq!(bytes, base, "{what} draws the converted base picture");
+    }
+    // A generated mip chain over retained colour with
+    // no plane crossing at all - the exact surface and
+    // a window of it - copies the reconstruction out
+    // and generates below it, drawing the base picture
+    // the single-level descriptor draws.
+    for (what, width, height) in [
+        ("exact mip generated", 8, 4),
+        ("window mip generated", 4, 4),
+    ] {
+        let mut read = mip_reader(0x0c, width, false, false);
+        std::sync::Arc::make_mut(&mut read.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+            .tex
+            .height = height;
+        let bytes = drawn_bytes(&[colour_at(0x4000), read], what);
+        let base = drawn_bytes(
+            &[
+                colour_at(0x4000),
+                reader(0x4000, width, height, 32, 0x0c, 0, 0.9),
+            ],
+            "retained base",
+        );
+        assert_eq!(bytes, base, "{what} draws the retained base picture");
+    }
+}

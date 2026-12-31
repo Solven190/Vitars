@@ -100,6 +100,27 @@ impl Recorder {
     /// device samples its format whole, so a later
     /// expansion can read it per sample; empty where it
     /// cannot, and the expansion then holds back.
+    /// Whether a converted plane image's format
+    /// generates a mip chain on this device: every
+    /// level blits linearly down from the one below,
+    /// transferring both ways beside the blit.
+    pub(crate) fn depth_convert_generates_mips(&self, format_word: u32) -> bool {
+        let features = unsafe {
+            self.instance.get_physical_device_format_properties(
+                self.physical,
+                vk::Format::from_raw(format_word as i32),
+            )
+        }
+        .optimal_tiling_features;
+        features.contains(
+            vk::FormatFeatureFlags::BLIT_SRC
+                | vk::FormatFeatureFlags::BLIT_DST
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+                | vk::FormatFeatureFlags::TRANSFER_SRC
+                | vk::FormatFeatureFlags::TRANSFER_DST,
+        )
+    }
+
     pub(super) fn depth_sampled_usage(
         &self,
         format: DepthFormat,

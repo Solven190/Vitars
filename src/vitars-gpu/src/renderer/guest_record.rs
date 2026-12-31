@@ -4962,11 +4962,18 @@ impl Recorder {
                 let (image, image_memory, view) = self.guest_texture_image(
                     plan.width,
                     plan.height,
-                    1,
+                    plan.levels,
                     1,
                     false,
                     vk::Format::from_raw(sample.format_word as i32),
-                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | if plan.generate_mips {
+                            vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::TRANSFER_DST
+                        } else {
+                            vk::ImageUsageFlags::empty()
+                        },
                     Self::depth_convert_components(sample.spelling),
                 )?;
                 let converted = (|| -> Result<GuestDepthConvert, RecorderError> {
@@ -5711,6 +5718,7 @@ impl Recorder {
                         PatchKind::Plane {
                             guest_format: injection.guest_format,
                             stencil: injection.stencil,
+                            samples: injection.key.samples,
                             unique_words,
                         },
                         scratch.buffer,
@@ -10510,6 +10518,19 @@ impl Recorder {
                             self.record_aux(self.prerender, &convert.draw);
                             if !converted_depth.contains(&convert.source) {
                                 converted_depth.push(convert.source);
+                            }
+                            if texture_plan.generate_mips {
+                                // The conversion stands
+                                // shader-read whole; its
+                                // chain generates from it.
+                                self.record_mip_generation(
+                                    image,
+                                    texture_plan.width,
+                                    texture_plan.height,
+                                    texture_plan.levels,
+                                    texture_plan.layers,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                );
                             }
                             self.scene.note_prerender_op()?;
                             continue;

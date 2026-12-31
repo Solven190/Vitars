@@ -1666,11 +1666,11 @@ pub(crate) fn judge_guest_plan(
                 || texture.height == 0
                 || texture.levels == 0
                 || (texture.generate_mips
-                    && (texture.levels < 2
-                        || texture.source.is_some()
-                        || texture.depth.is_some()))
+                    && (texture.levels < 2 || texture.source.is_some()))
                 || (texture.source.is_some() && texture.levels != 1)
-                || (texture.depth.is_some() && texture.levels != 1)
+                || (texture.depth.is_some()
+                    && texture.levels > 1
+                    && !texture.generate_mips)
                 || (!retained
                     && !resident_hit
                     && !serving_deduped
@@ -1973,7 +1973,7 @@ pub(crate) fn judge_guest_plan(
                             > MIXED_PLANE_MAX_SEGMENTS
                         || texture.injections.iter().any(|injection| {
                             injection.key.addr == 0
-                                || injection.key.samples != 1
+                                || !matches!(injection.key.samples, 1 | 2 | 4)
                                 || injection.writer_width == 0
                                 || injection.sample_bytes
                                     != if injection.stencil {
