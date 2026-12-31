@@ -1367,6 +1367,7 @@ impl Recorder {
     /// Headless opening for tests inside the crate;
     /// production reaches the recorder through
     /// [`Recorder::open_android`].
+    #[cfg(test)]
     pub(crate) fn open() -> Result<Self, RecorderError> {
         let entry = unsafe { ash::Entry::load() }
             .map_err(|_| RecorderError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED))?;
