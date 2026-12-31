@@ -1401,24 +1401,17 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
             if !flags[index]
                 && let Some(writer) = plane_writer_of(scene, samples)
             {
+                // Any later mixed descriptor crossing
+                // the writer's tight bytes retains it,
+                // wherever its colour anchor stands: the
+                // anchor may stand from an earlier chain,
+                // and the mixed judgement alone decides
+                // whether colour touches. Retaining a
+                // writer no crossing spells costs one
+                // sample-only surface for the chain.
                 flags[index] = later_mixed.iter().any(|descriptor| {
-                    let span = u64::from(descriptor.height.saturating_sub(1))
-                        .saturating_mul(u64::from(descriptor.row_bytes))
-                        .saturating_add(u64::from(descriptor.width) * 4);
                     writer.ranges().iter().any(|&(addr, bytes)| {
                         descriptor_tight_intersects_range(descriptor, addr, bytes)
-                    }) && scenes[..index].iter().any(|earlier| {
-                        earlier.target.as_ref().is_some_and(|target| {
-                            let bytes = u64::from(target.stride_px.max(target.width))
-                                .saturating_mul(u64::from(target.height))
-                                .saturating_mul(
-                                    guest_bytes_per_pixel(target.format).unwrap_or(4) as u64
-                                );
-                            u64::from(descriptor.addr)
-                                < u64::from(target.data_addr).saturating_add(bytes)
-                                && u64::from(target.data_addr)
-                                    < u64::from(descriptor.addr).saturating_add(span)
-                        })
                     })
                 });
             }
@@ -1447,9 +1440,13 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
             {
                 later.insert((tex.data_addr, tex.width, tex.height, spelling.stencil_plane));
             }
+            // A gamma reader crosses in the same byte
+            // space: gamma routes the decoded image,
+            // never which writer's bytes stand, so it
+            // retains a mixed writer as a plain reader
+            // does.
             if tex.faces == 1
                 && tex.levels == 1
-                && !tex.gamma
                 && tex.compressed.is_none()
                 && tex.raw.is_none()
                 && tex.planar_yuv.is_none()
@@ -6163,6 +6160,12 @@ impl GuestRecorder {
             guest_unwritten: tex.guest_bytes_unwritten,
         };
         let mut injections: Vec<GuestPlaneInjection> = Vec::new();
+        // The mixed judgement proved every tight byte's
+        // latest writer, empty injections included: a
+        // plane colour overwrote, or one standing only
+        // in its own stride padding, injects nothing
+        // and refuses nothing below.
+        let mut mixed_proved = false;
         let mut pricing = PlanListPricing::default();
         if in_chain
             && spelling.is_some()
@@ -6207,6 +6210,7 @@ impl GuestRecorder {
                 self.mixed_list_allocs += mixed_pricing.allocs;
                 self.mixed_list_bytes += mixed_pricing.bytes;
                 self.mixed_list_reused += mixed_pricing.reused;
+                mixed_proved = mixed.is_some();
                 let Some((mut plan, _shape)) = mixed else {
                     self.mixed_scratch = mixed_scratch;
                     return Err(plane_refusal(
@@ -6833,6 +6837,20 @@ impl GuestRecorder {
         // whole: its cover proof and the empty injections
         // spell the colour answering every byte, the
         // plane's included where colour wrote last.
+        // The claim prices the sampled bytes: a plane
+        // standing only in pitch padding past the last
+        // tight row, a Morton tail or a generated
+        // chain's tail names no sampled byte and
+        // refuses nothing, while a guest-authored
+        // chain samples its tail from guest bytes, so
+        // the priced claim stands whole there. A mixed
+        // proof already spelled the latest writer of
+        // every tight byte, so it stands exempt whole.
+        let plane_claim = !mixed_proved
+            && (self
+                .recorder
+                .guest_chain_plane_tight_claim(&overlay_descriptor)
+                || (verdict.guest_chain && chain_plane_claim));
         if in_chain
             && !recycled_plane
             && injections.is_empty()
@@ -6841,7 +6859,7 @@ impl GuestRecorder {
                     && direct_convert.is_none()
                     && crops.is_empty()
                     && overlay_bytes.is_empty()))
-            && chain_plane_claim
+            && plane_claim
         {
             return Err(plane_refusal(
                 IneligibleReason::Texture,

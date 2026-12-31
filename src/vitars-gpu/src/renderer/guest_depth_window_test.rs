@@ -648,6 +648,45 @@ fn a_plane_spelling_at_a_colour_base_overlays() {
 }
 
 #[test]
+fn a_grace_row_beside_a_plane_draws_where_no_plane_byte_stands() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    // A plane standing only in the grace row's pitch
+    // padding names no sampled byte: the descriptor
+    // draws its colour rows and the zero grace row.
+    let mut wide = colour_at(0x4000);
+    wide.target.as_mut().expect("target").stride_px = 16;
+    drawn_same(
+        &device,
+        "plane in grace padding",
+        &[
+            wide,
+            writer(0x1000, 0x4120, 0x5000, DF32_S8_STORE, 1.0),
+            reader(0x4000, 8, 5, 64, 0x0c, 0, 0.9),
+        ],
+        Some([0, 0, 0, 0]),
+    );
+    // A gamma reader crossing into an unstored plane
+    // tail retains the writer and injects its bytes,
+    // as a plain reader does: gamma routes the decoded
+    // image, never which writer's bytes stand.
+    let mut gamma = reader(0x4000, 8, 5, 32, 0x0c, 0, 0.9);
+    std::sync::Arc::make_mut(&mut gamma.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .gamma = true;
+    drawn_same(
+        &device,
+        "gamma crossing unstored plane tail",
+        &[
+            colour_at(0x4000),
+            writer(0x1000, 0x4080, 0x5000, 0x0006_6000, 1.0),
+            gamma,
+        ],
+        None,
+    );
+}
+
+#[test]
 fn a_committed_plane_claims_nothing_inexact() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };

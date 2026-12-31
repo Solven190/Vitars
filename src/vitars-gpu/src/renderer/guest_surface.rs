@@ -26,9 +26,9 @@ use super::super::guest_window::{
 use super::super::msaa::grid_scale;
 use super::super::retained::PlanListPricing;
 use super::super::retained::{
-    ByteWriter, ColourKey, ColourStart, DepthKey, HeldColour, HeldDepth, PlaneWriter, colour_start,
-    depth_store_retires, descriptor_bytes, guest_bytes_per_pixel, invalidate_colour,
-    invalidate_depth,
+    ByteWriter, ColourKey, ColourStart, DepthKey, HeldColour, HeldDepth, PlaneWriter,
+    SampleDescriptor, colour_start, depth_store_retires, descriptor_bytes,
+    descriptor_tight_intersects_range, guest_bytes_per_pixel, invalidate_colour, invalidate_depth,
 };
 use super::super::surface_cache::{DEFAULT_CAP_BYTES, DEFAULT_TTL_FRAMES};
 use super::guest_depth_record::{DepthAuxPass, DepthAuxPipeline, DepthReadback};
@@ -763,6 +763,19 @@ impl Recorder {
                         && u64::from(plane_addr) < u64::from(addr).saturating_add(bytes)
                 })
             })
+    }
+
+    /// Whether a descriptor's sampled tight rows meet
+    /// a plane an earlier pass in the chain named: the
+    /// claim a zero base refuses under, priced at the
+    /// bytes sampling reads rather than the priced
+    /// span's padding and tails.
+    pub(crate) fn guest_chain_plane_tight_claim(&self, descriptor: &SampleDescriptor) -> bool {
+        self.guest_surfaces.chain_planes.iter().any(|plane| {
+            plane.ranges.iter().any(|&(plane_addr, plane_bytes)| {
+                descriptor_tight_intersects_range(descriptor, plane_addr, plane_bytes)
+            })
+        })
     }
 
     /// Whether a guest range meets a colour surface a
