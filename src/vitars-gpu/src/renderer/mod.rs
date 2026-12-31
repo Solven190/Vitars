@@ -30,6 +30,10 @@ pub mod present;
 pub mod recorder;
 pub mod swap_gate;
 
+// The refusal contract every judgement names, moved here
+// ahead of the old tree's deletion.
+pub mod refusal;
+
 // Guest judgement: plain values in, named verdicts out.
 pub mod clip;
 pub mod eligibility;
@@ -47,9 +51,13 @@ pub mod vertex;
 pub mod core;
 pub mod device;
 pub mod draw;
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+pub(crate) mod driver_cache;
 pub mod frame_ring;
 pub mod guest_depth;
 pub mod guest_window;
+#[allow(dead_code)]
+pub(crate) mod memory_type;
 pub mod pipeline;
 pub mod pipeline_key;
 pub mod scene;
@@ -57,6 +65,15 @@ pub mod shader;
 pub mod surface_cache;
 pub mod surface_index;
 pub mod texture_cache;
+
+// Test fixtures and the frozen golden pictures recorded
+// from the proven renderer.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod fixtures;
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod golden;
 
 /// Which renderer a run selects. The refounded renderer
 /// is the Android default; the proven direct-Vulkan
