@@ -1846,6 +1846,30 @@ fn merge_claimed(claimed: &mut Vec<(u128, u128)>) {
 /// in the padding keeps the earlier writer or grace it
 /// already had. A tiled plane injects its origin
 /// segment alone and blocks the rest of its span.
+/// Why a mixed crossing refused, named so a phone
+/// log splits blocked writers from coverage and caps
+/// instead of one detail for every shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixedRefusal {
+    Shape,
+    Blocked,
+    Cap,
+    NoColour,
+    Coverage,
+}
+
+impl MixedRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shape => "shape",
+            Self::Blocked => "blocked-writer",
+            Self::Cap => "cap",
+            Self::NoColour => "no-colour-byte",
+            Self::Coverage => "coverage-short",
+        }
+    }
+}
+
 pub fn mixed_overlay_plan(
     descriptor: &SampleDescriptor,
     surfaces: &[ColourKey],
@@ -1860,6 +1884,7 @@ pub fn mixed_overlay_plan(
         &mut RowCoverScratch::default(),
         &mut PlanListPricing::default(),
     )
+    .ok()
 }
 
 /// [`mixed_overlay_plan`] spelling its inner lists
@@ -1881,7 +1906,7 @@ pub(super) fn mixed_overlay_plan_scratch(
     pricing: &mut PlanListPricing,
     row_cover: &mut RowCoverScratch,
     row_cover_pricing: &mut PlanListPricing,
-) -> Option<(MixedPlan, OverlayShape)> {
+) -> Result<(MixedPlan, OverlayShape), MixedRefusal> {
     let mut work = MixedWork {
         ordered: std::mem::take(&mut scratch.ordered),
         claimed: std::mem::take(&mut scratch.claimed),
@@ -1914,8 +1939,8 @@ fn mixed_judgement(
     pricing: &mut PlanListPricing,
     row_cover: &mut RowCoverScratch,
     row_cover_pricing: &mut PlanListPricing,
-) -> Option<(MixedPlan, OverlayShape)> {
-    let shape = overlay_shape(descriptor, surfaces)?;
+) -> Result<(MixedPlan, OverlayShape), MixedRefusal> {
+    let shape = overlay_shape(descriptor, surfaces).ok_or(MixedRefusal::Shape)?;
     let desc_tight = descriptor.width as usize * shape.desc_bpp;
     let rows = shape.rows();
     let (lo, hi) = (rows.lo(), rows.hi());
@@ -1929,12 +1954,12 @@ fn mixed_judgement(
     for writer in writers {
         match writer {
             ByteWriter::Colour(index) => {
-                let key = surfaces.get(*index)?;
+                let key = surfaces.get(*index).ok_or(MixedRefusal::Shape)?;
                 let geometry = SurfaceGeometry::new(*key);
-                let tight = tight_intervals(key, geometry.as_ref(), lo, hi, &mut budget)?;
+                let tight = tight_intervals(key, geometry.as_ref(), lo, hi, &mut budget).ok_or(MixedRefusal::Cap)?;
                 let Some(geometry) = geometry else {
                     if intervals_intersect(tight, rows) {
-                        return None;
+                        return Err(MixedRefusal::Shape);
                     }
                     continue;
                 };
@@ -1952,7 +1977,7 @@ fn mixed_judgement(
                 .is_none()
                 {
                     scratch.return_segment(segments);
-                    return None;
+                    return Err(MixedRefusal::Shape);
                 }
                 if !segments.is_empty() {
                     pricing.stood(&segments, stood);
@@ -1993,7 +2018,7 @@ fn mixed_judgement(
                         .is_none()
                         {
                             scratch.return_segment(segments);
-                            return None;
+                            return Err(MixedRefusal::Shape);
                         }
                         if segments.is_empty() {
                             scratch.return_segment(segments);
@@ -2020,7 +2045,7 @@ fn mixed_judgement(
                             .is_none()
                             {
                                 scratch.return_segment(segments);
-                                return None;
+                                return Err(MixedRefusal::Shape);
                             }
                             if segments.is_empty() {
                                 scratch.return_segment(segments);
@@ -2043,7 +2068,8 @@ fn mixed_judgement(
                         lo,
                         hi,
                         &mut budget,
-                    )?;
+                    )
+                    .ok_or(MixedRefusal::Cap)?;
                     let mut segments = scratch.take_segment();
                     let stood = segments.capacity();
                     if clip_to_rows(
@@ -2058,7 +2084,7 @@ fn mixed_judgement(
                     .is_none()
                     {
                         scratch.return_segment(segments);
-                        return None;
+                        return Err(MixedRefusal::Shape);
                     }
                     if segments.is_empty() {
                         scratch.return_segment(segments);
@@ -2102,7 +2128,7 @@ fn mixed_judgement(
                 .is_none()
                 {
                     scratch.return_segment(segments);
-                    return None;
+                    return Err(MixedRefusal::Shape);
                 }
                 if segments.is_empty() {
                     scratch.return_segment(segments);
@@ -2143,7 +2169,7 @@ fn mixed_judgement(
                     .iter()
                     .any(|segment| segment_unclaimed(segment, &work.claimed))
                 {
-                    return None;
+                    return Err(MixedRefusal::Blocked);
                 }
             }
             MixedKind::Inject(plane, stencil) => {
@@ -2184,14 +2210,14 @@ fn mixed_judgement(
                         let Some((start, end)) = piece else {
                             break;
                         };
-                        let len = usize::try_from(end - start).ok()?;
-                        total = total.checked_add(len)?;
+                        let len = usize::try_from(end - start).map_err(|_| MixedRefusal::Cap)?;
+                        total = total.checked_add(len).ok_or(MixedRefusal::Cap)?;
                         segment_count += 1;
                         if total > MIXED_PLANE_MAX_BYTES || segment_count > MIXED_PLANE_MAX_SEGMENTS
                         {
-                            return None;
+                            return Err(MixedRefusal::Cap);
                         }
-                        let offset = usize::try_from(start - segment.start).ok()?;
+                        let offset = usize::try_from(start - segment.start).map_err(|_| MixedRefusal::Cap)?;
                         pricing.push(&mut work.injected, (start, end));
                         let entry_at = match work
                             .injections
@@ -2249,7 +2275,7 @@ fn mixed_judgement(
         && (work.injections.is_empty()
             || depth_spelling(descriptor.base_format, descriptor.selector).is_some())
     {
-        return None;
+        return Err(MixedRefusal::NoColour);
     }
     if !overlay_covers_scratch(
         &shape,
@@ -2258,9 +2284,9 @@ fn mixed_judgement(
         row_cover,
         row_cover_pricing,
     ) {
-        return None;
+        return Err(MixedRefusal::Coverage);
     }
-    Some((
+    Ok((
         MixedPlan {
             injections: std::mem::take(&mut work.injections),
         },

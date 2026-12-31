@@ -472,14 +472,32 @@ impl RefoundedGfx {
                     reason.as_str(),
                     &format!("chain refused whole ({detail})"),
                 );
-                self.last_image = None;
-                self.last_picture = Some(render_gxm_frame(scenes, display));
+                // A refused chain repeats the last good
+                // picture where one stands: software
+                // rendering the whole frame costs about a
+                // second on the phone and presents a
+                // mostly black partial scene, while the
+                // guest surfaces it would write are not
+                // written by that path either. Software
+                // stands only where no picture stands yet.
+                if refusal_needs_software(self.last_image.is_some(), self.last_picture.is_some()) {
+                    self.last_picture = Some(render_gxm_frame(scenes, display));
+                }
                 Ok(())
             }
             Err(GuestError::Unsupported(what)) => {
                 self.note_refusal(what, "chain shape outside this slice");
-                self.last_image = None;
-                self.last_picture = Some(render_gxm_frame(scenes, display));
+                // A refused chain repeats the last good
+                // picture where one stands: software
+                // rendering the whole frame costs about a
+                // second on the phone and presents a
+                // mostly black partial scene, while the
+                // guest surfaces it would write are not
+                // written by that path either. Software
+                // stands only where no picture stands yet.
+                if refusal_needs_software(self.last_image.is_some(), self.last_picture.is_some()) {
+                    self.last_picture = Some(render_gxm_frame(scenes, display));
+                }
                 Ok(())
             }
             Err(GuestError::Recorder(RecorderError::Refused(why))) => {
@@ -487,8 +505,17 @@ impl RefoundedGfx {
                     &format!("plan-{why:?}"),
                     "guest plan refused whole",
                 );
-                self.last_image = None;
-                self.last_picture = Some(render_gxm_frame(scenes, display));
+                // A refused chain repeats the last good
+                // picture where one stands: software
+                // rendering the whole frame costs about a
+                // second on the phone and presents a
+                // mostly black partial scene, while the
+                // guest surfaces it would write are not
+                // written by that path either. Software
+                // stands only where no picture stands yet.
+                if refusal_needs_software(self.last_image.is_some(), self.last_picture.is_some()) {
+                    self.last_picture = Some(render_gxm_frame(scenes, display));
+                }
                 Ok(())
             }
             Err(why) if why.is_final_image_gone() => {
@@ -500,8 +527,17 @@ impl RefoundedGfx {
                 // discards them all and leaves the next
                 // chains refusing on their loss.
                 self.note_refusal("final-image-gone", "final image no longer retained");
-                self.last_image = None;
-                self.last_picture = Some(render_gxm_frame(scenes, display));
+                // A refused chain repeats the last good
+                // picture where one stands: software
+                // rendering the whole frame costs about a
+                // second on the phone and presents a
+                // mostly black partial scene, while the
+                // guest surfaces it would write are not
+                // written by that path either. Software
+                // stands only where no picture stands yet.
+                if refusal_needs_software(self.last_image.is_some(), self.last_picture.is_some()) {
+                    self.last_picture = Some(render_gxm_frame(scenes, display));
+                }
                 Ok(())
             }
             Err(why) => {
@@ -638,7 +674,7 @@ impl RefoundedGfx {
             tracing::info!(
                 target: "vitars::gxm",
                 "refounded Vulkan renderer: {what} ({shape}); \
-                 software-rendering the whole frame"
+                 repeating the last good picture where one stands"
             );
         }
     }
@@ -647,10 +683,29 @@ impl RefoundedGfx {
     /// recreating the swapchain once where the outcome
     /// asks and presenting the same picture on it.
     fn present_quad(&mut self) -> Result<bool, String> {
+        // A CPU picture or clear present refuses beside
+        // a held chain; finish it first instead of
+        // failing the present and rebuilding the whole
+        // backend, discarding every retained surface.
+        if self.last_image.is_none() {
+            self.finish_held_quiet()?;
+        }
         let mut landed = false;
         let mut sampled_picture = false;
         for attempt in 0..2 {
-            let (outcome, picture) = self.present_once()?;
+            let (outcome, picture) = match self.present_once() {
+                Ok(done) => done,
+                // The final image retired beside a held
+                // chain and the clear present refused
+                // beside it: finish the chain and present
+                // once more on the same backend instead
+                // of rebuilding it whole.
+                Err(why) if why.contains("already pending") && attempt == 0 => {
+                    self.finish_held_quiet()?;
+                    self.present_once()?
+                }
+                Err(why) => return Err(why),
+            };
             sampled_picture = picture;
             match outcome {
                 RefoundedOutcome::Presented => {
@@ -774,6 +829,12 @@ impl RefoundedGfx {
     }
 }
 
+/// A refused chain software-renders only where no
+/// good picture stands to repeat.
+fn refusal_needs_software(has_image: bool, has_picture: bool) -> bool {
+    !has_image && !has_picture
+}
+
 impl Drop for RefoundedGfx {
     fn drop(&mut self) {
         self.release();
@@ -784,6 +845,13 @@ impl Drop for RefoundedGfx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_chain_repeats_the_last_good_picture() {
+        assert!(!refusal_needs_software(true, false));
+        assert!(!refusal_needs_software(false, true));
+        assert!(refusal_needs_software(false, false));
+    }
 
     #[test]
     fn each_refusal_detail_logs_once_under_its_family() {

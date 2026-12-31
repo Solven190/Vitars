@@ -7093,13 +7093,25 @@ impl GuestRecorder {
                 self.mixed_list_allocs += mixed_pricing.allocs;
                 self.mixed_list_bytes += mixed_pricing.bytes;
                 self.mixed_list_reused += mixed_pricing.reused;
-                mixed_proved = mixed.is_some();
-                let Some((mut plan, _shape)) = mixed else {
-                    self.mixed_scratch = mixed_scratch;
-                    return Err(plane_refusal(
-                        IneligibleReason::Texture,
-                        "texture samples a retained depth plane in a crossing no mixed plan spells",
-                    ));
+                mixed_proved = mixed.is_ok();
+                let (mut plan, _shape) = match mixed {
+                    Ok(done) => done,
+                    Err(why) => {
+                        self.mixed_scratch = mixed_scratch;
+                        return Err(GuestError::Refused {
+                            reason: IneligibleReason::Texture,
+                            detail: format!(
+                                "texture samples a retained depth plane in a crossing no mixed plan spells: {} addr={:#x} {}x{} row={} format={:#04x} writers={}",
+                                why.as_str(),
+                                tex.data_addr,
+                                tex.width,
+                                tex.height,
+                                tex.row_bytes,
+                                tex.base_format,
+                                writers.len()
+                            ),
+                        });
+                    }
                 };
                 // The injections and their segments
                 // stand in pooled shells whole,
