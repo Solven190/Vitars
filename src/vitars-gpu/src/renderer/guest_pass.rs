@@ -33,7 +33,7 @@ use super::super::pipeline::Topology;
 use super::super::retained::{
     ColourKey, DepthKey, DirectConvertSource, MAX_DIRECT_CONVERT_SOURCES, MIXED_PLANE_MAX_BYTES,
     MIXED_PLANE_MAX_SEGMENTS, PlanListPricing, PlaneWriter, descriptor_bytes,
-    direct_source_pairing, encode_supported, guest_bytes_per_pixel,
+    direct_convert_row_aligned, direct_source_pairing, encode_supported, guest_bytes_per_pixel,
 };
 use super::super::state::{
     ColourKind, DepthAttachmentFacts, DepthFormat, JudgedState, LoadOp, StoreOp, depth_attachment,
@@ -142,6 +142,7 @@ pub struct GuestDirectConvert {
     pub base_format: u32,
     pub row_bytes: u32,
     pub aligned: bool,
+    pub row_aligned: bool,
 }
 
 impl GuestDirectConvert {
@@ -599,6 +600,7 @@ impl GuestTexturePlan {
                 fold(u64::from(direct.base_format));
                 fold(u64::from(direct.row_bytes));
                 fold(u64::from(direct.aligned));
+                fold(u64::from(direct.row_aligned));
             }
             None => fold(0),
         }
@@ -1897,6 +1899,15 @@ pub(crate) fn judge_guest_plan(
                                         || i64::from(source.byte_offset) + span
                                             >= source.key.bytes() as i64
                                 })))
+                        || (direct.row_aligned
+                            && !desc_bpp.is_some_and(|desc_bpp| {
+                                direct_convert_row_aligned(
+                                    direct.sources(),
+                                    texture.width,
+                                    direct.row_bytes,
+                                    desc_bpp,
+                                )
+                            }))
                         || match texture.retained {
                             Some(RetainedSpelling::Convert { base_format, .. }) => {
                                 base_format != direct.base_format

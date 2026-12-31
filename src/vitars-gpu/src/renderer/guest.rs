@@ -7568,6 +7568,10 @@ impl GuestRecorder {
                 // gather's tight test answers zero
                 // there whole.
                 aligned: shape.aligned && !zero_base,
+                // The row-aligned load tests its column
+                // and row whole, so a grace byte answers
+                // zero there exactly as the gather does.
+                row_aligned: shape.row_aligned,
             }))
         } else {
             None
@@ -7587,12 +7591,13 @@ impl GuestRecorder {
             record_shape(
                 &mut self.convert_shapes,
                 format!(
-                    "{:#04x}:{}x{}:src{}:a{}:l{}:g{}",
+                    "{:#04x}:{}x{}:src{}:a{}:r{}:l{}:g{}",
                     tex.base_format,
                     tex.width,
                     tex.height,
                     convert.count,
                     u8::from(convert.aligned),
+                    u8::from(convert.row_aligned),
                     u8::from(tex.min_filter_linear || tex.mag_filter_linear),
                     u8::from(tex.gamma)
                 ),

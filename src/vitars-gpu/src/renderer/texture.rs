@@ -324,10 +324,12 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32, float_output: bool
 /// bytes they stand, never sRGB-decoded first. One
 /// aligned source loads one texel a descriptor texel
 /// whole instead of gathering its bytes one by one,
-/// and an unaligned gather loads each four-byte word
-/// its last writer holds whole in one texel, falling
-/// back to that word's bytes at a writer boundary or
-/// a tight row's edge.
+/// sources walking the descriptor's rows at their own
+/// pitch load by column and row whole, and an
+/// unaligned gather loads each four-byte word its
+/// last writer holds whole in one texel, falling back
+/// to that word's bytes at a writer boundary or a
+/// tight row's edge.
 /// `sources` names each surface's guest format, kind
 /// and guest bytes a texel in record order;
 /// `desc_bpp` is the descriptor texel's guest width.
@@ -338,6 +340,7 @@ pub fn direct_convert_wgsl(
     sources: &[(u32, ColourKind, u32)],
     desc_bpp: u32,
     aligned: bool,
+    row_aligned: bool,
 ) -> String {
     convert_wgsl(
         base_format,
@@ -347,6 +350,7 @@ pub fn direct_convert_wgsl(
             sources: sources.to_vec(),
             desc_bpp,
             aligned,
+            row_aligned,
         },
     )
 }
@@ -400,6 +404,7 @@ enum ConvertSource {
         sources: Vec<(u32, ColourKind, u32)>,
         desc_bpp: u32,
         aligned: bool,
+        row_aligned: bool,
     },
     Seed {
         colour: ColourKind,
@@ -897,13 +902,16 @@ fn convert_wgsl(
             sources,
             desc_bpp,
             aligned,
+            row_aligned,
         } => {
             // One binding a source in record order, the
             // ten-bit table once where any source's
             // encode reads it, and the push words flat:
             // the descriptor pitch, then each source's
             // relative byte offset, pitch, tight row
-            // and height whole.
+            // and height whole - or, row-aligned, the
+            // column and row its first descriptor texel
+            // stands at beside its tight extent.
             let mut header = String::new();
             let mut push_fields = "row_bytes: u32".to_string();
             let mut ten_table = String::new();
@@ -913,9 +921,15 @@ fn convert_wgsl(
                 header.push_str(&format!(
                     "@group(0) @binding({at}) var src{at}: {texel_type};\n"
                 ));
-                push_fields.push_str(&format!(
-                    ", s{at}_offset: i32, s{at}_pitch: u32, s{at}_tight: u32, s{at}_height: u32"
-                ));
+                push_fields.push_str(&if *row_aligned {
+                    format!(
+                        ", s{at}_col: i32, s{at}_width: u32, s{at}_row: i32, s{at}_height: u32"
+                    )
+                } else {
+                    format!(
+                        ", s{at}_offset: i32, s{at}_pitch: u32, s{at}_tight: u32, s{at}_height: u32"
+                    )
+                });
                 if ten_table.is_empty() {
                     ten_table = table;
                 }
@@ -926,7 +940,7 @@ fn convert_wgsl(
                  var<immediate> push: Push;\n\
                  {ten_table}{COLOUR_ENCODE_HELPERS}"
             ));
-            let load = if *aligned {
+            let load = if *aligned && !*row_aligned {
                 // One texel a descriptor texel whole:
                 // its first guest byte names the source
                 // texel at the source pitch, and the
@@ -944,6 +958,44 @@ fn convert_wgsl(
                      \x20   let w2 = guest.y;\n",
                     encodes[0]
                 )
+            } else if *row_aligned {
+                // Every source walks the descriptor's
+                // rows at its own pitch, so each word
+                // names its source texel by column and
+                // row whole: the last source whose tight
+                // extent holds that column and row
+                // answers, the grace's zero where none
+                // does, and no word divides its guest
+                // offset by a pitch to find its texel.
+                let mut load = "var w = 0u;\n   var w2 = 0u;\n".to_string();
+                for chunk in 0..desc_bpp / 4 {
+                    load.push_str(
+                        "   {\n   var gathered_word = 0u;\n   var word_done = false;\n",
+                    );
+                    for (at, (_, _, guest_bpp)) in sources.iter().enumerate().rev() {
+                        let ratio = desc_bpp / guest_bpp;
+                        let texel_at = chunk * 4 / guest_bpp;
+                        let high = u32::from(chunk * 4 % guest_bpp >= 4);
+                        load.push_str(&format!(
+                            "   if !word_done {{\n\
+                             \x20      let col = i32(pos.x) * {ratio} + {texel_at} + push.s{at}_col;\n\
+                             \x20      let row = i32(pos.y) + push.s{at}_row;\n\
+                             \x20      if col >= 0 && col < i32(push.s{at}_width) \
+                             && row >= 0 && row < i32(push.s{at}_height) {{\n\
+                             \x20         let texel = textureLoad(src{at}, vec2<i32>(col, row), 0);\n\
+                             \x20         {}\n\
+                             \x20         gathered_word = select(guest.x, guest.y, {high} == 1u);\n\
+                             \x20         word_done = true;\n\
+                             \x20      }}\n   }}\n",
+                            encodes[at]
+                        ));
+                    }
+                    load.push_str(&format!(
+                        "   {} = gathered_word;\n   }}\n",
+                        if chunk == 0 { "w" } else { "w2" }
+                    ));
+                }
+                load
             } else {
                 // Every descriptor word gathered whole
                 // where its last writer holds it whole:
@@ -3388,6 +3440,22 @@ mod tests {
         assert_eq!(address_mode(8), None);
         assert_eq!(address_mode(5), Some(AddressMode::ClampToBorder));
         assert_eq!(address_mode(3), Some(AddressMode::MirrorClampToEdge));
+    }
+
+    #[test]
+    fn row_aligned_conversion_loads_by_column_and_row() {
+        let sources = [(0, ColourKind::Unorm8, 4), (0, ColourKind::Unorm8, 4)];
+        let row = direct_convert_wgsl(0x1b, 0, true, &sources, 8, false, true);
+        assert!(row.contains("push.s1_col"), "{row}");
+        assert!(row.contains("i32(pos.x) * 2 + 1 + push.s0_col"), "{row}");
+        assert!(!row.contains("_pitch"), "no pitch division stands: {row}");
+        let gather = direct_convert_wgsl(0x1b, 0, true, &sources, 8, false, false);
+        assert!(gather.contains("push.s1_pitch"), "{gather}");
+        // Both spellings standing, the row load answers
+        // whole beside its own push words.
+        let both = direct_convert_wgsl(0x0d, 0, false, &sources[..1], 4, true, true);
+        assert!(both.contains("push.s0_col"), "{both}");
+        assert!(!both.contains("s0_offset"), "{both}");
     }
 
     #[test]

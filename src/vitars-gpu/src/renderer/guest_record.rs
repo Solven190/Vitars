@@ -100,7 +100,7 @@ use super::super::input::{PassSpelling, reader_barrier};
 use super::super::msaa::sample_flag_word;
 use super::super::retained::{
     ColourKey, DepthKey, PlanListPricing, RowCoverScratch, descriptor_bytes,
-    guest_bytes_per_pixel,
+    direct_convert_origin, guest_bytes_per_pixel,
 };
 use super::super::shader::{
     BindingShape, DescriptorKind, Stage, TRIVIAL_FRAGMENT_WGSL, guest_bindings, translate,
@@ -5397,12 +5397,21 @@ impl Recorder {
                                     source_views[at] = view;
                                     spellings[at] =
                                         (source.key.format, source.key.kind(), guest_bpp);
-                                    words[1 + at * 4] = source.byte_offset as u32;
-                                    words[2 + at * 4] =
-                                        source.key.pitch_px().saturating_mul(guest_bpp);
-                                    words[3 + at * 4] =
-                                        source.key.width.saturating_mul(guest_bpp);
-                                    words[4 + at * 4] = source.key.height;
+                                    if direct.row_aligned {
+                                        let (col, row) = direct_convert_origin(source)
+                                            .expect("row-aligned origin judged");
+                                        words[1 + at * 4] = col as u32;
+                                        words[2 + at * 4] = source.key.width;
+                                        words[3 + at * 4] = row as u32;
+                                        words[4 + at * 4] = source.key.height;
+                                    } else {
+                                        words[1 + at * 4] = source.byte_offset as u32;
+                                        words[2 + at * 4] =
+                                            source.key.pitch_px().saturating_mul(guest_bpp);
+                                        words[3 + at * 4] =
+                                            source.key.width.saturating_mul(guest_bpp);
+                                        words[4 + at * 4] = source.key.height;
+                                    }
                                 }
                                 (
                                     None,
@@ -5419,6 +5428,7 @@ impl Recorder {
                                             .unwrap_or(4)
                                             as u32,
                                         aligned: direct.aligned,
+                                        row_aligned: direct.row_aligned,
                                     },
                                     source_views,
                                     usize::from(direct.count),

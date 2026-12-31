@@ -109,6 +109,7 @@ pub(super) enum AuxKind {
         count: u8,
         desc_bpp: u32,
         aligned: bool,
+        row_aligned: bool,
     },
     /// A retained plane converted exact: its spelling,
     /// the source sample count and stored-grid
@@ -735,6 +736,7 @@ impl Recorder {
                 count,
                 desc_bpp,
                 aligned,
+                row_aligned,
                 ..
             } => direct_convert_wgsl(
                 base_format,
@@ -743,6 +745,7 @@ impl Recorder {
                 &sources[..usize::from(count)],
                 desc_bpp,
                 aligned,
+                row_aligned,
             ),
             AuxKind::DepthConvert {
                 spelling,
@@ -1909,6 +1912,7 @@ mod tests {
                 count: 1,
                 desc_bpp: 8,
                 aligned: false,
+                row_aligned: false,
             };
             assert_eq!(aux_pass_format(direct), dest, "{dest:?} direct");
         }

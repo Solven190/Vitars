@@ -166,3 +166,67 @@ fn held(key: ColourKey) -> HeldColour {
         direct_view: false,
     }
 }
+
+#[test]
+fn row_aligned_conversion_walks_the_descriptor_rows() {
+    // The phone log's heavy shapes whole: a plain
+    // 1440x408 surface read as 720x408 half texels at
+    // the same row pitch, then composed with a second
+    // writer over its right half and read back at
+    // 1440x408 from both sources.
+    let half = Some(RetainedSpelling::Convert {
+        base_format: 0x1b,
+        selector: 0,
+    });
+    let plain = key(0x400000, 1440, 408);
+    let shape = direct_convert_window(&[plain], 0x400000, 720, 408, 1440 * 4, half)
+        .expect("half conversion stands");
+    assert!(shape.row_aligned, "one source at the row pitch");
+    assert!(!shape.aligned, "the texel widths differ");
+    let right = ColourKey {
+        stride_px: 1440,
+        ..key(0x400000 + 720 * 4, 720, 408)
+    };
+    let composed = direct_convert_window(&[plain, right], 0x400000, 720, 408, 1440 * 4, half)
+        .expect("composed conversion stands");
+    assert!(composed.row_aligned, "both sources at the row pitch");
+    let bytes = direct_convert_window(
+        &[plain, right],
+        0x400000,
+        1440,
+        408,
+        1440 * 4,
+        Some(RetainedSpelling::Convert {
+            base_format: 0x0d,
+            selector: 0,
+        }),
+    )
+    .expect("byte conversion stands");
+    assert!(bytes.row_aligned, "the byte reading walks the rows too");
+    assert_eq!(
+        direct_convert_origin(composed.sources().nth(1).expect("right source")),
+        Some((-720, 0)),
+        "the right writer starts before the descriptor"
+    );
+    // A descriptor starting at the right half wraps
+    // into the next source row: no single column
+    // origin spells it, so the gather stands.
+    let wrapped = direct_convert_window(
+        &[plain],
+        0x400000 + 720 * 4,
+        1440,
+        408,
+        1440 * 4,
+        Some(RetainedSpelling::Convert {
+            base_format: 0x0d,
+            selector: 0,
+        }),
+    )
+    .expect("wrapped conversion stands");
+    assert!(!wrapped.row_aligned, "a wrapping window gathers");
+    // A pitch apart from the descriptor's row pitch
+    // gathers, however exact the columns stand.
+    let pitched = direct_convert_window(&[plain], 0x400000, 720, 408, 720 * 8 + 64, half)
+        .expect("pitched conversion stands");
+    assert!(!pitched.row_aligned, "another pitch gathers");
+}

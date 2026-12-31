@@ -2551,16 +2551,89 @@ pub struct DirectConvertSource {
 
 /// The shape one direct conversion stands: its
 /// sources in record order, the last writer of each
-/// guest byte answering where they overlap, and
-/// whether one source's texels stand aligned whole
-/// under the descriptor's, so the shader loads one
-/// texel a descriptor texel instead of gathering its
-/// bytes one by one.
+/// guest byte answering where they overlap, whether
+/// one source's texels stand aligned whole under the
+/// descriptor's, so the shader loads one texel a
+/// descriptor texel instead of gathering its bytes
+/// one by one, and whether every source walks the
+/// descriptor's rows at its own pitch, so the shader
+/// names each source texel by column and row whole
+/// instead of dividing every gathered word's guest
+/// offset by the pitch it stands at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectConvertShape {
     pub sources: [Option<DirectConvertSource>; MAX_DIRECT_CONVERT_SOURCES],
     pub count: u8,
     pub aligned: bool,
+    pub row_aligned: bool,
+}
+
+/// The column and row one row-aligned source's first
+/// descriptor texel stands at in that source, signed
+/// where the descriptor starts before it: the byte
+/// offset in source texels split at the source pitch,
+/// the column standing inside one pitch either way.
+/// `None` where the offset names no whole source
+/// texel or a part stands outside the signed word
+/// the push constants carry.
+pub fn direct_convert_origin(source: DirectConvertSource) -> Option<(i32, i32)> {
+    let guest_bpp = guest_bytes_per_pixel(source.key.format)? as i64;
+    let offset = i64::from(source.byte_offset);
+    if guest_bpp == 0 || offset % guest_bpp != 0 {
+        return None;
+    }
+    let stride = i64::from(source.key.pitch_px());
+    if stride == 0 {
+        return None;
+    }
+    let texels = offset / guest_bpp;
+    let col = texels % stride;
+    let row = (texels - col) / stride;
+    Some((i32::try_from(col).ok()?, i32::try_from(row).ok()?))
+}
+
+/// Whether every source of one direct conversion
+/// walks the descriptor's rows whole: each source's
+/// pitch the descriptor's row pitch, each descriptor
+/// texel a whole number of source texels at a word
+/// width either side, and the descriptor's columns
+/// in each source standing inside one pitch without
+/// wrapping a row, so a source covers a descriptor
+/// word exactly where its column and row stand inside
+/// its tight extent - the same test the byte gather
+/// spells by division - and the last covering source
+/// answers, the zero grace where none does.
+pub fn direct_convert_row_aligned(
+    sources: impl Iterator<Item = DirectConvertSource>,
+    width: u32,
+    row_bytes: u32,
+    desc_bpp: usize,
+) -> bool {
+    if width == 0 || !desc_bpp.is_multiple_of(4) {
+        return false;
+    }
+    let mut standing = false;
+    let aligned = sources.into_iter().all(|source| {
+        standing = true;
+        let Some(guest_bpp) = guest_bytes_per_pixel(source.key.format) else {
+            return false;
+        };
+        if !guest_bpp.is_multiple_of(4)
+            || !desc_bpp.is_multiple_of(guest_bpp)
+            || u64::from(source.key.pitch_px()) * guest_bpp as u64 != u64::from(row_bytes)
+        {
+            return false;
+        }
+        let Some((col, _)) = direct_convert_origin(source) else {
+            return false;
+        };
+        let ratio = (desc_bpp / guest_bpp) as i64;
+        let stride = i64::from(source.key.pitch_px());
+        let first = i64::from(col);
+        let last = first + i64::from(width) * ratio - 1;
+        last < stride && first >= i64::from(source.key.width) - stride
+    });
+    standing && aligned
 }
 
 impl DirectConvertShape {
@@ -2699,10 +2772,17 @@ pub fn direct_convert_window(
             && u64::from(row_bytes).is_multiple_of(guest_bpp as u64)
             && byte_offset + span < key.bytes() as i64
     };
+    let row_aligned = direct_convert_row_aligned(
+        sources[..count].iter().filter_map(|source| *source),
+        width,
+        row_bytes,
+        desc_bpp,
+    );
     Some(DirectConvertShape {
         sources,
         count: count as u8,
         aligned,
+        row_aligned,
     })
 }
 
