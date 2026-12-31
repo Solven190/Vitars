@@ -814,6 +814,118 @@ impl Recorder {
             })
     }
 
+    /// The chain recording now, counted at its open:
+    /// a texture plan judged in one chain never
+    /// replays in another, where the plane claims and
+    /// written witnesses it judged against stand
+    /// spelled afresh whole.
+    pub(crate) fn guest_chain_id(&self) -> u64 {
+        self.guest_surfaces.chain
+    }
+
+    /// Every retained fact one descriptor's plan
+    /// judges from over its guest range, folded in
+    /// store order: the colour and depth surfaces
+    /// meeting the range whole - key, identity, the
+    /// commit that wrote each last and the witnesses
+    /// beside it - the planes this chain named over
+    /// it, and the colour a depth store superseded
+    /// there. A later scene folding the same mix
+    /// stands in the store the plan judged against,
+    /// so its serving or retained plan replays whole
+    /// instead of judging the claims, meeting,
+    /// overlay and writers afresh a scene; any pass
+    /// writing, retiring or superseding a surface
+    /// over the range moves the mix and the plan
+    /// judges fresh. Surfaces meeting nothing the
+    /// descriptor names fold nowhere, however the
+    /// passes between wrote them.
+    pub(crate) fn guest_plan_store_mix(&self, addr: u32, bytes: u64) -> u64 {
+        let store = &self.guest_surfaces;
+        let mut hash = 0x9e37_79b9_7f4a_7c15u64 ^ store.chain.rotate_left(23);
+        let mut fold = |word: u64| {
+            hash ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            hash = hash.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        };
+        let meets = |range_addr: u32, range_bytes: u64| {
+            range_addr != 0
+                && range_bytes > 0
+                && u64::from(addr) < u64::from(range_addr).saturating_add(range_bytes)
+                && u64::from(range_addr) < u64::from(addr).saturating_add(bytes)
+        };
+        for surface in &store.colour {
+            let key = surface.key;
+            if meets(key.addr, key.bytes()) {
+                fold(1);
+                fold(surface.id);
+                fold(u64::from(key.addr));
+                fold(u64::from(key.width) | u64::from(key.height) << 32);
+                fold(u64::from(key.stride_px) | u64::from(key.format) << 32);
+                fold(
+                    u64::from(key.gamma)
+                        | u64::from(surface.chain_written) << 1
+                        | u64::from(surface.written_chain == store.chain && store.chain != 0) << 2,
+                );
+                fold(surface.written);
+            }
+        }
+        for surface in &store.depth {
+            if surface.key.addr == addr
+                || surface.stencil_addr == addr
+                || surface.ranges.iter().any(|&(at, len)| meets(at, len))
+            {
+                fold(2);
+                fold(u64::from(surface.key.addr));
+                fold(u64::from(surface.key.width) | u64::from(surface.key.height) << 32);
+                fold(
+                    surface.key.format_word as i64 as u64
+                        ^ u64::from(surface.key.samples).rotate_left(17),
+                );
+                fold(u64::from(surface.stencil_addr));
+                fold(
+                    u64::from(surface.sample_only)
+                        | u64::from(surface.sampleable) << 1
+                        | u64::from(surface.written_chain == store.chain && store.chain != 0) << 2,
+                );
+                fold(surface.written);
+                for &(at, len) in &surface.ranges {
+                    fold(u64::from(at));
+                    fold(len);
+                }
+                match surface.writer {
+                    Some(writer) => {
+                        fold(1);
+                        fold(u64::from(writer.depth_addr));
+                        fold(u64::from(writer.stencil_addr));
+                        fold(u64::from(writer.width) | u64::from(writer.height) << 32);
+                        fold(
+                            u64::from(writer.stride_samples) | u64::from(writer.guest_format) << 32,
+                        );
+                        fold(u64::from(writer.tiled));
+                    }
+                    None => fold(0),
+                }
+            }
+        }
+        for plane in &store.chain_planes {
+            if plane.ranges.iter().any(|&(at, len)| meets(at, len)) {
+                fold(3);
+                for &(at, len) in &plane.ranges {
+                    fold(u64::from(at));
+                    fold(len);
+                }
+            }
+        }
+        for &(at, len) in &store.chain_superseded {
+            if meets(at, len) {
+                fold(4);
+                fold(u64::from(at));
+                fold(len);
+            }
+        }
+        hash
+    }
+
     /// The retained colour image and view one exact
     /// sampled source binds, with the layout it stands
     /// in. `None` where it no longer stands, which

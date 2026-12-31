@@ -627,8 +627,132 @@ struct TexturePlanMemo {
     /// decode before it answers, a moved or evicted
     /// entry falling back to the scan beside it.
     resident_at: Option<usize>,
+    /// The scene and chain this plan judged in, the
+    /// retained store over its range folded whole
+    /// then, and the scene ranges it judged against:
+    /// a serving or retained memo standing into a
+    /// later scene of its chain replays only where
+    /// the store folds the same mix under the same
+    /// ranges, a pass writing over its range or a
+    /// target moving beside it judging fresh whole.
+    /// A resident memo re-proves by its cache entry
+    /// instead and a single scene's memo stands in
+    /// no later scene, so both carry no mix here.
+    scene: u64,
+    chain: u64,
+    store_mix: u64,
+    ranges: Option<PlanRanges>,
     /// The next memo in this mix's bucket chain.
     next: Option<usize>,
+}
+
+/// The scene ranges one texture plan judges
+/// against beside the retained store, spelled as
+/// the judgement reads them: the own target whole,
+/// whether the descriptor's priced span names it,
+/// whether a mip-chained window of it refuses, and
+/// whether either plane address names the
+/// descriptor. The target's extent, samples and
+/// colour spelling stand in those answers alone,
+/// so a later scene writing elsewhere replays
+/// where its target names neither the descriptor
+/// nor a surface the plan reads; the clear, load
+/// and alpha words only a window plan reads, and
+/// no window memo stands into a later scene.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlanRanges {
+    own: ColourKey,
+    own_overlap: bool,
+    mip_refusal: bool,
+    depth_eq: [bool; 2],
+    samples: u32,
+    depth_only: bool,
+    colour_kind: ColourKind,
+}
+
+impl PlanRanges {
+    fn of(
+        ranges: WindowRanges,
+        key: &TexturePlanKey,
+        tex: &vitars_platform::gpu::GxmTexture,
+        cube_sampler: bool,
+    ) -> Self {
+        let priced = guest_span(&texture_descriptor(key));
+        Self {
+            own: ranges.own,
+            own_overlap: u64::from(key.data_addr)
+                < u64::from(ranges.colour.0).saturating_add(ranges.colour.1)
+                && u64::from(ranges.colour.0)
+                    < u64::from(key.data_addr).saturating_add(priced),
+            mip_refusal: GuestRecorder::own_window_rect(tex, cube_sampler, ranges).1,
+            depth_eq: [
+                ranges.depth[0].0 == key.data_addr,
+                ranges.depth[1].0 == key.data_addr,
+            ],
+            samples: ranges.samples,
+            depth_only: ranges.depth_only,
+            colour_kind: ranges.colour_kind,
+        }
+    }
+
+    /// Whether a later scene's ranges judge this
+    /// plan as the ranges it judged in did: the same
+    /// ranges whole, or another target naming
+    /// neither the descriptor nor any surface the
+    /// plan reads, under the same window and plane
+    /// answers, where the own target stood aside
+    /// from every judgement the plan took.
+    fn stands(self, current: Self, plan: &GuestTexturePlan) -> bool {
+        self == current
+            || (!self.own_overlap
+                && !current.own_overlap
+                && self.mip_refusal == current.mip_refusal
+                && self.depth_eq == current.depth_eq
+                && self.samples == current.samples
+                && self.depth_only == current.depth_only
+                && self.colour_kind == current.colour_kind
+                && (plan.depth.is_some()
+                    || (plan.retained_keys().next().is_some()
+                        && !plan
+                            .retained_keys()
+                            .any(|key| key == self.own || key == current.own))))
+    }
+}
+
+fn texture_descriptor(key: &TexturePlanKey) -> Descriptor {
+    Descriptor {
+        width: key.width,
+        height: key.height,
+        faces: key.faces,
+        seam: key.texel,
+        gamma: key.gamma,
+        base_format: key.base_format,
+        min_filter_linear: key.min_filter_linear,
+        mag_filter_linear: key.mag_filter_linear,
+        addr_mode_u: key.addr_mode_u,
+        addr_mode_v: key.addr_mode_v,
+        lod_min: key.lod_min,
+        levels: key.levels,
+        mip_filter: key.mip_filter,
+        row_bytes: key.row_bytes,
+        raw_linear: key.raw_linear,
+        guest_bytes_unwritten: key.guest_bytes_unwritten,
+        guest_mips: key.guest_mips,
+    }
+}
+
+/// The guest range one descriptor's plan judges
+/// over whole: the priced span the claims read,
+/// widened to the tight rows at the widest texel
+/// spelling where they reach past it, so the store
+/// mix beside the memo folds every surface a
+/// claim, meeting or writer could name.
+fn texture_plan_span(key: &TexturePlanKey) -> u64 {
+    let tight = u64::from(key.row_bytes)
+        .max(u64::from(key.width).saturating_mul(8))
+        .saturating_mul(u64::from(key.height.max(1)))
+        .saturating_mul(u64::from(key.faces.max(1)));
+    guest_span(&texture_descriptor(key)).max(tight)
 }
 
 /// Entries and held bytes each front cache stands
@@ -2301,15 +2425,27 @@ pub struct GuestRecorder {
     /// of the scene's own target stands here, so a
     /// replay places nothing, reads no written
     /// rectangle and clones no texel bytes. At every
-    /// scene the memos a retained store or a pending
-    /// upload answered leave whole; a resident memo
-    /// stands across scenes and chains alike, its
-    /// resident proof re-judged at every replay and
-    /// its knob words compared whole, where clearing
-    /// it a chain re-judged every resident texture's
-    /// descriptor on the chain's first draw.
+    /// scene the memos a pending upload or an
+    /// own window answered leave whole; a resident
+    /// memo stands across scenes and chains alike,
+    /// its resident proof re-judged at every replay
+    /// and its knob words compared whole, where
+    /// clearing it a chain re-judged every resident
+    /// texture's descriptor on the chain's first
+    /// draw, and a serving or retained memo stands
+    /// across its chain's scenes, its store mix and
+    /// ranges re-proved at every replay, where
+    /// clearing it a scene re-judged every retained
+    /// texture a scene beside the serving pool
+    /// already answering its draws whole.
     texture_plans: Vec<TexturePlanMemo>,
     texture_plan_index: vitars_platform::fasthash::FxHashMap<u64, usize>,
+    /// Scenes planned whole, counted at each scene's
+    /// open: a texture memo naming an earlier scene
+    /// re-proves its store and ranges before it
+    /// replays, where one naming this scene stands
+    /// in the store and ranges it judged in alone.
+    plan_scene_count: u64,
     tex_plan_hits: u64,
     tex_plan_misses: u64,
     /// Packed geometries, replayed whole where a draw
@@ -2494,6 +2630,7 @@ impl GuestRecorder {
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
             texture_plan_index: vitars_platform::fasthash::FxHashMap::default(),
+            plan_scene_count: 0,
             tex_plan_hits: 0,
             tex_plan_misses: 0,
             geometry_front: FrontCache::default(),
@@ -4307,23 +4444,31 @@ impl GuestRecorder {
         requested_scale: u32,
         disposition: Option<PassDisposition>,
     ) -> Result<GuestScenePlan, GuestError> {
-        // Resident upload plans stand across scenes in
-        // one chain: their identity is re-proved on
-        // replay, while retained, crop, overlay, depth
-        // and pending answers depend on the scene store
-        // and judge fresh. This removes repeated misses
-        // for the same resident textures in every scene.
+        self.plan_scene_count += 1;
+        // Resident upload plans stand across scenes
+        // and chains: their identity is re-proved on
+        // replay. Serving and retained plans stand
+        // across this chain's scenes beside them,
+        // their store mix and ranges re-proved on
+        // replay, so a texture sampled in scene after
+        // scene judges once where no pass between
+        // wrote over its range; a pending upload and
+        // an own window judge fresh a scene whole.
+        let chain = self.recorder.guest_chain_id();
         self.texture_plans.retain_mut(|memo| {
             memo.pending = false;
             memo.self_window.is_none()
-                && memo.plan.resident.is_some()
-                && memo.plan.source.is_none()
-                && memo.plan.crops.is_empty()
-                && memo.plan.overlay_bytes.is_empty()
-                && memo.plan.retained.is_none()
-                && memo.plan.depth.is_none()
-                && memo.plan.injections.is_empty()
                 && !memo.plan.self_live
+                && if memo.plan.resident.is_some() {
+                    memo.plan.source.is_none()
+                        && memo.plan.crops.is_empty()
+                        && memo.plan.overlay_bytes.is_empty()
+                        && memo.plan.retained.is_none()
+                        && memo.plan.depth.is_none()
+                        && memo.plan.injections.is_empty()
+                } else {
+                    in_chain && memo.chain == chain && memo.store_mix != 0
+                }
         });
         // The retain compacted the memos whole, so
         // their bucket chains stand rebuilt beside
@@ -5590,6 +5735,80 @@ impl GuestRecorder {
         self.staged_servings.push(StagedServing { mix, plan: skeleton });
         plan.texels = texels;
         Ok(plan)
+    }
+
+    /// One serving plan judged in an earlier scene,
+    /// staged again beside this scene's first binding
+    /// whole: its skeleton stands as the judgement
+    /// spelled it, the guest levels' copies priced
+    /// from its shape and format as they stood then,
+    /// and this binding's own level texels stage
+    /// beside them, proven the same decode the memo
+    /// judged. A shape proof stages nothing, its
+    /// zero base clearing on the GPU at record.
+    fn restage_serving(
+        &mut self,
+        mut plan: GuestTexturePlan,
+        bound: &vitars_platform::gpu::GxpTex,
+    ) -> Result<GuestTexturePlan, GuestError> {
+        debug_assert!(plan.texels.is_empty() && plan.serving_stage != 0);
+        plan.serving_stage = 0;
+        plan.serving_builds = false;
+        let (proof, staged_len) = match &plan.proof {
+            Some(ServingProof::Shape) => (ServingProof::Shape, 0),
+            Some(ServingProof::Levels { levels, bytes, .. }) => {
+                let (levels, bytes) = (*levels, *bytes);
+                let Some(mips) = bound.tex.guest_mips.as_ref() else {
+                    return Err(unsupported("guest mip chain stands without its texels"));
+                };
+                let mut at = 0usize;
+                for level in 1..plan.levels {
+                    let (width, height) =
+                        ((plan.width >> level).max(1), (plan.height >> level).max(1));
+                    plan.upload_copies.push(super::texture::Copy {
+                        offset: at as u64,
+                        width,
+                        height,
+                        level,
+                        layer: 0,
+                    });
+                    at += width as usize * height as usize * plan.format.staging_bytes();
+                }
+                (
+                    ServingProof::Levels {
+                        texels: mips.texels.clone(),
+                        levels,
+                        bytes,
+                    },
+                    at.min(bytes),
+                )
+            }
+            _ => return Err(unsupported("serving plan stands without its proof")),
+        };
+        // The level texels build only on the staging
+        // miss, as a fresh judgement built them: a
+        // binding this scene already staged dedups
+        // beside that stage and copies nothing.
+        let mips = bound.tex.guest_mips.clone();
+        self.stage_serving(plan, proof, staged_len, move || {
+            if staged_len == 0 {
+                return Ok(Vec::new());
+            }
+            let Some(mips) = mips.as_ref() else {
+                return Err(unsupported("guest mip chain stands without its texels"));
+            };
+            if mips.texels.len() != mips.bytes {
+                return Err(GuestError::Refused {
+                    reason: IneligibleReason::Texture,
+                    detail: format!(
+                        "guest mip texels {} of {}",
+                        mips.texels.len(),
+                        mips.bytes
+                    ),
+                });
+            }
+            Ok(mips.texels[..staged_len.min(mips.texels.len())].to_vec())
+        })
     }
 
     /// The window one descriptor names in the scene's
@@ -7783,7 +8002,15 @@ impl GuestRecorder {
                     // its first draw records before this
                     // one and answers it whole - and an
                     // entry that no longer proves judges
-                    // fresh whole.
+                    // fresh whole. A serving or retained
+                    // plan judged in an earlier scene of
+                    // this chain replays where the store
+                    // over its range folds the mix it
+                    // judged under and the scene ranges
+                    // stand as they stood, its staged
+                    // serving staging again beside this
+                    // scene's first binding as a fresh
+                    // judgement staged it.
                     // The bucket chain alone answers,
                     // however many distinct textures
                     // stand beside it: the standing Vec
@@ -7795,6 +8022,7 @@ impl GuestRecorder {
                     // binding's own allocation.
                     let mut at = self.texture_plan_index.get(&mix).copied();
                     let mut replay = None;
+                    let mut store_mix = None;
                     while let Some(place) = at {
                         let memo = &self.texture_plans[place];
                         at = memo.next;
@@ -7830,13 +8058,56 @@ impl GuestRecorder {
                                 }
                                 None => (!memo.plan.self_live).then_some(0),
                             };
-                            if self_stands.is_some() {
+                            // An earlier scene's serving
+                            // or retained plan re-proves
+                            // whole: same chain, same
+                            // ranges, the store over its
+                            // range folding the mix it
+                            // judged under, and a staged
+                            // serving whose texels this
+                            // binding spells again. A
+                            // resident plan re-proves by
+                            // its cache entry below, in
+                            // whatever scene it judged.
+                            let cross_scene = memo.scene != self.plan_scene_count;
+                            let serving_provable = memo.plan.serving_stage == 0
+                                || matches!(
+                                    memo.plan.proof,
+                                    Some(ServingProof::Shape | ServingProof::Levels { .. })
+                                );
+                            let stands = self_stands.is_some()
+                                && (!cross_scene
+                                    || memo.plan.resident.is_some()
+                                    || (in_chain
+                                        && memo.chain == self.recorder.guest_chain_id()
+                                        && memo.self_window.is_none()
+                                        && serving_provable
+                                        && memo.store_mix != 0
+                                        && memo.ranges.is_some_and(|held| {
+                                            held.stands(
+                                                PlanRanges::of(
+                                                    ranges,
+                                                    &key,
+                                                    &texture.tex,
+                                                    sampler.cube,
+                                                ),
+                                                &memo.plan,
+                                            )
+                                        })
+                                        && *store_mix.get_or_insert_with(|| {
+                                            self.recorder.guest_plan_store_mix(
+                                                key.data_addr,
+                                                texture_plan_span(&key),
+                                            )
+                                        }) == memo.store_mix));
+                            if stands {
                                 replay = Some((
                                     memo.plan.clone(),
                                     memo.pending,
                                     place,
                                     memo.resident_at,
                                     self_stands,
+                                    cross_scene,
                                 ));
                                 break;
                             }
@@ -7847,13 +8118,13 @@ impl GuestRecorder {
                     // since it last stood; that count
                     // stands in its memo, so the next
                     // binding scans only newer writers.
-                    if let Some((_, _, place, _, Some(written_len))) = &replay
+                    if let Some((_, _, place, _, Some(written_len), _)) = &replay
                         && let Some(state) = &mut self.texture_plans[*place].self_window
                     {
                         state.written_len = *written_len;
                     }
-                    let replay = replay
-                        .map(|(mut plan, pending, place, resident_at, _)| {
+                    let replay = replay.map(
+                        |(mut plan, pending, place, resident_at, _, cross_scene)| {
                             // The memo stands its identity
                             // handles stripped, pinning no
                             // decode across chains; the
@@ -7869,7 +8140,7 @@ impl GuestRecorder {
                                     .as_ref()
                                     .map(|mips| mips.texels.clone());
                             }
-                            (plan, pending, place, resident_at)
+                            (plan, pending, place, resident_at, cross_scene)
                         });
                     // The resident proof names the place
                     // it last stood whole beside the
@@ -7880,42 +8151,85 @@ impl GuestRecorder {
                     // stands in the memo for the next
                     // replay, moved or not.
                     let replay = match replay {
-                        Some((plan, true, _, _)) => Some(plan),
-                        Some((plan, false, place, resident_at)) => match &plan.resident {
-                            Some(identity) => {
-                                let (hit, at) = self.recorder.resident_hit_at(
-                                    identity,
-                                    plan.width,
-                                    plan.height,
-                                    plan.format,
-                                    plan.levels,
-                                    plan.layers,
-                                    plan.cube,
-                                    resident_at,
-                                );
-                                if hit {
-                                    self.texture_plans[place].resident_at = at;
-                                    Some(plan)
-                                } else {
-                                    None
+                        Some((plan, true, place, _, cross_scene)) => {
+                            Some((plan, place, cross_scene))
+                        }
+                        Some((plan, false, place, resident_at, cross_scene)) => {
+                            match &plan.resident {
+                                Some(identity) => {
+                                    let (hit, at) = self.recorder.resident_hit_at(
+                                        identity,
+                                        plan.width,
+                                        plan.height,
+                                        plan.format,
+                                        plan.levels,
+                                        plan.layers,
+                                        plan.cube,
+                                        resident_at,
+                                    );
+                                    if hit {
+                                        self.texture_plans[place].resident_at = at;
+                                        Some((plan, place, cross_scene))
+                                    } else {
+                                        None
+                                    }
                                 }
+                                None => Some((plan, place, cross_scene)),
                             }
-                            None => Some(plan),
-                        },
+                        }
                         None => None,
                     };
                     let mut plan = match replay {
-                        Some(plan) => {
+                        Some((plan, place, cross_scene)) => {
                             self.tex_plan_hits += 1;
-                            // A replayed serving stands
-                            // deduped beside the stage its
-                            // first binding staged, as a
-                            // fresh judgement's deduped
-                            // binding stood.
-                            if plan.serving_deduped() {
-                                self.serving_staged_dedup += 1;
+                            if cross_scene && plan.serving_stage != 0 {
+                                // The staged serving stages
+                                // again beside this scene's
+                                // first binding, as a fresh
+                                // judgement staged it: the
+                                // stage its earlier scene
+                                // named stands in no staged
+                                // list here, and an empty
+                                // binding answering from it
+                                // would refuse where the
+                                // standing serving had left
+                                // the pool. The memo then
+                                // names this scene and the
+                                // new stage whole, so the
+                                // scene's later bindings
+                                // replay deduped beside it.
+                                let staged = match self.restage_serving(plan, texture) {
+                                    Ok(staged) => staged,
+                                    Err(refusal) => {
+                                        self.recorder.return_texture_plan_shell(plans);
+                                        return Err(refusal);
+                                    }
+                                };
+                                let mut memo_plan = staged.clone();
+                                memo_plan.texels = Vec::new();
+                                self.recorder.return_plan_copy_shell(std::mem::take(
+                                    &mut memo_plan.upload_copies,
+                                ));
+                                memo_plan.serving_builds = false;
+                                if let Some(ServingProof::Levels { texels, .. }) =
+                                    &mut memo_plan.proof
+                                {
+                                    *texels = vitars_platform::gpu::Texels::ready(Vec::new());
+                                }
+                                self.texture_plans[place].scene = self.plan_scene_count;
+                                self.texture_plans[place].plan = memo_plan;
+                                staged
+                            } else {
+                                // A replayed serving stands
+                                // deduped beside the stage
+                                // its first binding staged,
+                                // as a fresh judgement's
+                                // deduped binding stood.
+                                if plan.serving_deduped() {
+                                    self.serving_staged_dedup += 1;
+                                }
+                                plan
                             }
-                            plan
                         }
                         None => {
                             self.tex_plan_misses += 1;
@@ -7985,12 +8299,31 @@ impl GuestRecorder {
                                 // The memo pins no decode:
                                 // its identity handles stand
                                 // stripped and the replay
-                                // names the binding's own.
+                                // names the binding's own,
+                                // as its serving proof's
+                                // level texels stand stripped
+                                // beside the weak handle the
+                                // key proves them by.
                                 if let Some(identity) = &mut memo_plan.resident {
                                     identity.source =
                                         vitars_platform::gpu::Texels::ready(Vec::new());
                                     identity.mips_source = None;
                                 }
+                                if let Some(ServingProof::Levels { texels, .. }) =
+                                    &mut memo_plan.proof
+                                {
+                                    *texels = vitars_platform::gpu::Texels::ready(Vec::new());
+                                }
+                                // A serving or retained
+                                // plan names the store and
+                                // ranges it judged against,
+                                // so a later scene of this
+                                // chain re-proves both whole
+                                // before it replays.
+                                let cross = in_chain
+                                    && self_window.is_none()
+                                    && !plan.self_live
+                                    && plan.resident.is_none();
                                 let memo = TexturePlanMemo {
                                     mix,
                                     key,
@@ -8006,6 +8339,28 @@ impl GuestRecorder {
                                     plan: memo_plan,
                                     pending,
                                     resident_at: None,
+                                    scene: self.plan_scene_count,
+                                    chain: if cross {
+                                        self.recorder.guest_chain_id()
+                                    } else {
+                                        0
+                                    },
+                                    store_mix: if cross {
+                                        self.recorder.guest_plan_store_mix(
+                                            key.data_addr,
+                                            texture_plan_span(&key),
+                                        )
+                                    } else {
+                                        0
+                                    },
+                                    ranges: cross.then(|| {
+                                        PlanRanges::of(
+                                            ranges,
+                                            &key,
+                                            &texture.tex,
+                                            sampler.cube,
+                                        )
+                                    }),
                                     next: None,
                                 };
                                 // A stale entry under the

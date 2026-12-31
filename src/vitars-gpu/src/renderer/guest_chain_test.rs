@@ -4086,6 +4086,14 @@ fn a_retained_serving_stands_across_passes_until_its_source_is_written() {
     let summary = guest.summary();
     assert_eq!(count(&summary, "tex_servings="), 1, "{summary}");
     assert_eq!(count(&summary, "tex_serving_dedup="), 7, "{summary}");
+    // The window plan judges once for the chain: the
+    // writer's own upload misses, the first sampling
+    // pass misses, and the fourth pass replays that
+    // judgement whole where the pass between wrote
+    // elsewhere and the store over the window stands
+    // as it judged.
+    assert_eq!(count(&summary, "tex_plan_misses="), 2, "{summary}");
+    assert_eq!(count(&summary, "tex_plan_hits="), 7, "{summary}");
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
     assert_same_targets(&targets, &proven, "cross-pass serving");
 
@@ -4109,6 +4117,12 @@ fn a_retained_serving_stands_across_passes_until_its_source_is_written() {
     assert_eq!(count(&summary, "tex_servings="), 2, "{summary}");
     assert_eq!(count(&summary, "tex_serving_dedup="), 10, "{summary}");
     assert_eq!(count(&summary, "tex_serving_hits="), 2, "{summary}");
+    // A new chain judges the window fresh, and the
+    // writer over its source between the sampling
+    // passes judges it fresh again: two more misses,
+    // one hit a sampling pass beside them.
+    assert_eq!(count(&summary, "tex_plan_misses="), 4, "{summary}");
+    assert_eq!(count(&summary, "tex_plan_hits="), 9, "{summary}");
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
     assert_same_targets(&targets, &proven, "written-source serving");
     assert!(
@@ -4247,6 +4261,35 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
     assert_eq!(count(&summary, "tex_servings="), 2, "{summary}");
     let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
     assert_same_targets(&targets, &proven, "changed levels serving");
+
+    // The grace reader in two sampling scenes of one
+    // chain, a pass writing elsewhere between them:
+    // its plan judges in the first scene alone and
+    // replays in the second, staging its guest levels
+    // once a scene as a fresh judgement staged them,
+    // the standing serving answering both scenes.
+    let sample = reader([9, 99, 199, 255]);
+    let shape = vec![
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+        at_addr(scene((0..64).map(|_| sample.clone()).collect()), 0x8000),
+        at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0xc000),
+        at_addr(scene((0..64).map(|_| sample.clone()).collect()), 0x10000),
+    ];
+    let targets = guest
+        .execute_chain(&shape, clear, 64)
+        .expect("cross-scene grace serving chain");
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "tex_plan_misses="), 4, "{summary}");
+    assert_eq!(count(&summary, "tex_plan_hits="), 316, "{summary}");
+    assert_eq!(count(&summary, "tex_serving_staged="), 100, "{summary}");
+    assert_eq!(
+        count(&summary, "tex_serving_staged_dedup="),
+        315,
+        "{summary}"
+    );
+    assert_eq!(count(&summary, "tex_servings="), 3, "{summary}");
+    let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
+    assert_same_targets(&targets, &proven, "cross-scene grace serving");
 
     // A self-window clear reader stages its clear
     // texels once for its scene however many draws
