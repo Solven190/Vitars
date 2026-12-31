@@ -540,6 +540,43 @@ impl TexturePlanKey {
     }
 }
 
+/// Which answer one window of the scene's own
+/// target stood in when its plan judged: under the
+/// reader's own pixels the scene start answers
+/// whatever the draws before wrote, beside it a
+/// written window answers live, and an unwritten
+/// window answers from an earlier surface or the
+/// scene start, whichever the store spelled whole.
+/// The store and ranges stand fixed across the
+/// scene's draws, so a later binding in the same
+/// state replays the judged plan whole and one in
+/// another state judges fresh.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelfWindowAnswer {
+    UnderReader,
+    Live,
+    Unwritten,
+}
+
+/// One own-window plan's standing state beside its
+/// memo: the window rectangle and extent the
+/// written and reader rectangles judge against,
+/// the answer it judged in, and how many written
+/// rectangles stood then, so an unwritten window
+/// re-proves itself over the rectangles drawn
+/// since alone instead of scanning every writer a
+/// binding. A live window needs no scan, the
+/// written list only growing within the scene, and
+/// a window under its reader needs none either.
+#[derive(Clone, Copy)]
+struct SelfWindowState {
+    rect: (u32, u32),
+    width: u32,
+    height: u32,
+    answer: SelfWindowAnswer,
+    written_len: usize,
+}
+
 /// One judged texture plan standing for replay this
 /// scene, under its whole key beside the texel
 /// handles the key alone cannot prove: where a
@@ -574,6 +611,13 @@ struct TexturePlanMemo {
     /// levels under, a changed knob judging fresh.
     mip_knobs: MipKnobs,
     anisotropy: u32,
+    /// The own-window state this plan judged in,
+    /// where its descriptor names a window of the
+    /// scene's target: the replay stands only while
+    /// that state stands, and no such memo stands
+    /// into the next scene, whose target, clear and
+    /// store judge the window afresh whole.
+    self_window: Option<SelfWindowState>,
     plan: GuestTexturePlan,
     pending: bool,
     /// Where the resident entry this plan last
@@ -4267,7 +4311,8 @@ impl GuestRecorder {
         // for the same resident textures in every scene.
         self.texture_plans.retain_mut(|memo| {
             memo.pending = false;
-            memo.plan.resident.is_some()
+            memo.self_window.is_none()
+                && memo.plan.resident.is_some()
                 && memo.plan.source.is_none()
                 && memo.plan.crops.is_empty()
                 && memo.plan.overlay_bytes.is_empty()
@@ -5542,6 +5587,172 @@ impl GuestRecorder {
         Ok(plan)
     }
 
+    /// The window one descriptor names in the scene's
+    /// own target whole, beside whether a mip-chained
+    /// byte descriptor names that window in the
+    /// spelling no window serves. A gamma spelling
+    /// reads the copied or decoded texels through the
+    /// sRGB spelling, and a wide float spelling
+    /// decodes the attachment words whole into the
+    /// float image, on either seam its descriptor
+    /// carries. A non-plain target's window stands in
+    /// its own guest texel width whole: the
+    /// descriptor's texels are the target's, its rows
+    /// walk the target's guest pitch, and the
+    /// rectangle stands inside the stored extent, the
+    /// same exact spelling the plain window takes at
+    /// four bytes. A descriptor at another width over
+    /// the target names no window; a raw target
+    /// converts no window.
+    fn own_window_rect(
+        tex: &vitars_platform::gpu::GxmTexture,
+        cube_sampler: bool,
+        ranges: WindowRanges,
+    ) -> (Option<(u32, u32)>, bool) {
+        let own = ranges.own;
+        let spelling = retained_spelling(tex.base_format, tex.swizzle);
+        let wide_convert = matches!(
+            spelling,
+            Some(RetainedSpelling::Convert { base_format, .. }) if convert_is_wide(base_format)
+        );
+        let desc_bpp = descriptor_bytes(tex.base_format).unwrap_or(4);
+        let own_guest_bpp = guest_bytes_per_pixel(own.format).unwrap_or(4);
+        let self_shape = !ranges.depth_only
+            && desc_bpp == own_guest_bpp
+            && (tex.texel == TexelSeam::Rgba8
+                || (wide_convert && tex.texel == TexelSeam::Rgba16Float))
+            && spelling.is_some()
+            && tex.compressed.is_none()
+            && tex.raw.is_none()
+            && tex.planar_yuv.is_none()
+            && self_window_may_convert(
+                crate::gpu_state::self_window_sampling(),
+                ranges.samples,
+                cube_sampler,
+                ranges.colour_kind,
+            );
+        let rect_of = |addr: u32, width: u32, height: u32, row_bytes: u32| {
+            if own.format == 0 {
+                return self_window_rect(addr, width, height, row_bytes, &own);
+            }
+            // The descriptor's rows walk the target's
+            // pitch at the seam's texel width: a wide
+            // spelling's rows stand four bytes a texel
+            // in guest space however wide its texels
+            // decode, as the proven window prices them.
+            let pitch = u64::from(own.pitch_px()) * own_guest_bpp as u64;
+            let seam_pitch = u64::from(own.pitch_px()) * desc_bpp.min(4) as u64;
+            if width == 0 || height == 0 || u64::from(row_bytes) != seam_pitch {
+                return None;
+            }
+            let offset = u64::from(addr.checked_sub(own.addr)?);
+            if !offset.is_multiple_of(own_guest_bpp as u64) {
+                return None;
+            }
+            let x = (offset % pitch) / own_guest_bpp as u64;
+            let y = offset / pitch;
+            if x + u64::from(width) > u64::from(own.width)
+                || y + u64::from(height) > u64::from(own.height)
+            {
+                return None;
+            }
+            Some((x as u32, y as u32))
+        };
+        let rect = if self_shape && (tex.levels == 1 || tex.texel != TexelSeam::Rgba8) {
+            rect_of(tex.data_addr, tex.width, tex.height, tex.row_bytes)
+        } else {
+            None
+        };
+        let mip_refusal = self_shape
+            && tex.levels > 1
+            && tex.texel == TexelSeam::Rgba8
+            && rect_of(tex.data_addr, tex.width, tex.height, tex.row_bytes).is_some();
+        (rect, mip_refusal)
+    }
+
+    /// The own-window state one binding judges in,
+    /// where its descriptor names a window of the
+    /// scene's target whole.
+    fn self_window_state(
+        bound: &vitars_platform::gpu::GxpTex,
+        cube_sampler: bool,
+        ranges: WindowRanges,
+        self_read: &SelfRead<'_>,
+    ) -> Option<SelfWindowState> {
+        let tex = &bound.tex;
+        let (rect, _) = Self::own_window_rect(tex, cube_sampler, ranges);
+        let rect = rect?;
+        let under_reader = rect_covers_window(
+            self_read.reader,
+            rect.0,
+            rect.1,
+            tex.width,
+            tex.height,
+        ) && crate::gpu_state::self_window_scene_start();
+        let answer = if under_reader {
+            SelfWindowAnswer::UnderReader
+        } else if self_read
+            .written
+            .iter()
+            .any(|written| rect_covers_window(*written, rect.0, rect.1, tex.width, tex.height))
+        {
+            SelfWindowAnswer::Live
+        } else {
+            SelfWindowAnswer::Unwritten
+        };
+        Some(SelfWindowState {
+            rect,
+            width: tex.width,
+            height: tex.height,
+            answer,
+            written_len: self_read.written.len(),
+        })
+    }
+
+    /// Whether one memo's own-window state still
+    /// stands for this binding whole, beside the
+    /// written count an unwritten window re-proved
+    /// itself to. Under the reader the scene start
+    /// answers whatever stands written; beside it a
+    /// live window stays live as the written list
+    /// grows, and an unwritten window stands only
+    /// where no rectangle drawn since meets it.
+    fn self_window_stands(
+        state: &SelfWindowState,
+        self_read: &SelfRead<'_>,
+    ) -> Option<usize> {
+        let under_reader = rect_covers_window(
+            self_read.reader,
+            state.rect.0,
+            state.rect.1,
+            state.width,
+            state.height,
+        ) && crate::gpu_state::self_window_scene_start();
+        if under_reader {
+            return (state.answer == SelfWindowAnswer::UnderReader)
+                .then_some(state.written_len);
+        }
+        match state.answer {
+            SelfWindowAnswer::UnderReader => None,
+            SelfWindowAnswer::Live => Some(state.written_len),
+            SelfWindowAnswer::Unwritten => {
+                let since = state.written_len.min(self_read.written.len());
+                self_read.written[since..]
+                    .iter()
+                    .all(|written| {
+                        !rect_covers_window(
+                            *written,
+                            state.rect.0,
+                            state.rect.1,
+                            state.width,
+                            state.height,
+                        )
+                    })
+                    .then_some(self_read.written.len())
+            }
+        }
+    }
+
     /// One bound texture judged whole for either stage:
     /// descriptor and sampler from the `texture`
     /// judgement, staging placed in the ring the slot
@@ -5550,10 +5761,10 @@ impl GuestRecorder {
     /// stages no texels, stages a resident upload
     /// the first binding answers for every later one,
     /// or stages a serving its deduped form answers
-    /// for, and names no window of the scene's own
-    /// target,
-    /// whose written rectangles the draws between
-    /// would move.
+    /// for. A window of the scene's own target
+    /// replays beside its standing state alone, as
+    /// the memo spells it, never across a writer
+    /// moving its answer.
     fn plan_texture(
         &mut self,
         bound: &vitars_platform::gpu::GxpTex,
@@ -5743,16 +5954,15 @@ impl GuestRecorder {
         // every return it takes. A staged serving
         // replays in its deduped form whole: the
         // ranges, store and device it judged against
-        // stand fixed across the scene's draws, and
-        // only a window of the scene's own target,
-        // whose written rectangles move between draws,
-        // stands outside the memo.
+        // stand fixed across the scene's draws. A
+        // window of the scene's own target, live
+        // included, replays beside the state its memo
+        // names alone, so a writer moving its answer
+        // between draws judges it fresh whole.
         let judged = |plan: GuestTexturePlan| {
-            let replayable = !own_overlap
-                && !plan.self_live
-                && (plan.texels.is_empty()
-                    || plan.resident.is_some()
-                    || plan.serving_stage != 0);
+            let replayable = plan.texels.is_empty()
+                || plan.resident.is_some()
+                || plan.serving_stage != 0;
             (plan, replayable)
         };
         // A cube uploads whole: six captured faces, one
@@ -5826,67 +6036,8 @@ impl GuestRecorder {
             spelling,
             Some(RetainedSpelling::Convert { base_format, .. }) if convert_is_wide(base_format)
         );
-        // A non-plain target's window stands in its own
-        // guest texel width whole: the descriptor's
-        // texels are the target's, its rows walk the
-        // target's guest pitch, and the rectangle stands
-        // inside the stored extent - the same exact
-        // spelling the plain window takes at four bytes.
-        // A descriptor at another width over the target
-        // (rgba8 over packed rows) names no window and
-        // refuses named below, as the proven chain
-        // refuses it; a raw target converts no window.
-        let own_guest_bpp = guest_bytes_per_pixel(own.format).unwrap_or(4);
-        let self_shape = !ranges.depth_only
-            && desc_bpp == own_guest_bpp
-            && (tex.texel == TexelSeam::Rgba8
-                || (wide_convert && tex.texel == TexelSeam::Rgba16Float))
-            && spelling.is_some()
-            && tex.compressed.is_none()
-            && tex.raw.is_none()
-            && tex.planar_yuv.is_none()
-            && self_window_may_convert(
-                crate::gpu_state::self_window_sampling(),
-                ranges.samples,
-                cube_sampler,
-                ranges.colour_kind,
-            );
-        let self_rect_of = |addr: u32, width: u32, height: u32, row_bytes: u32| {
-            if own.format == 0 {
-                return self_window_rect(addr, width, height, row_bytes, &own);
-            }
-            // The descriptor's rows walk the target's
-            // pitch at the seam's texel width: a wide
-            // spelling's rows stand four bytes a texel
-            // in guest space however wide its texels
-            // decode, as the proven window prices them.
-            let pitch = u64::from(own.pitch_px()) * own_guest_bpp as u64;
-            let seam_pitch = u64::from(own.pitch_px()) * desc_bpp.min(4) as u64;
-            if width == 0 || height == 0 || u64::from(row_bytes) != seam_pitch {
-                return None;
-            }
-            let offset = u64::from(addr.checked_sub(own.addr)?);
-            if !offset.is_multiple_of(own_guest_bpp as u64) {
-                return None;
-            }
-            let x = (offset % pitch) / own_guest_bpp as u64;
-            let y = offset / pitch;
-            if x + u64::from(width) > u64::from(own.width)
-                || y + u64::from(height) > u64::from(own.height)
-            {
-                return None;
-            }
-            Some((x as u32, y as u32))
-        };
-        let self_rect = if self_shape && (tex.levels == 1 || tex.texel != TexelSeam::Rgba8) {
-            self_rect_of(tex.data_addr, tex.width, tex.height, tex.row_bytes)
-        } else {
-            None
-        };
-        let self_mip_refusal = self_shape
-            && tex.levels > 1
-            && tex.texel == TexelSeam::Rgba8
-            && self_rect_of(tex.data_addr, tex.width, tex.height, tex.row_bytes).is_some();
+        let (self_rect, self_mip_refusal) =
+            Self::own_window_rect(tex, cube_sampler, ranges);
         let self_written = self_rect.is_some_and(|(x, y)| {
             self_read
                 .written
@@ -7612,11 +7763,15 @@ impl GuestRecorder {
                     // staging no texels, a resident
                     // upload stripped of the texels its
                     // first binding staged, or a serving
-                    // stripped to its deduped form, and
-                    // naming no own window stands in the
-                    // memo, so the written rectangles
-                    // growing beside
-                    // it cannot move its answer. A resident
+                    // stripped to its deduped form stands
+                    // in the memo. A window of the
+                    // scene's own target stands beside
+                    // the state it judged in alone, so
+                    // the written rectangles growing
+                    // beside it replay only where they
+                    // cannot move its answer, and a
+                    // writer moving it judges fresh
+                    // whole. A resident
                     // hit re-proves itself, keeping the
                     // cache's recency and epoch exact; a
                     // pending upload proves nothing yet -
@@ -7659,12 +7814,41 @@ impl GuestRecorder {
                             && source_proves
                             && mips_proves
                         {
-                            replay = Some((memo.plan.clone(), memo.pending, place, memo.resident_at));
-                            break;
+                            // An own window replays only
+                            // in the state it judged in;
+                            // a live plan naming no such
+                            // state, which no judgement
+                            // here spells, never replays.
+                            let self_stands = match &memo.self_window {
+                                Some(state) => {
+                                    Self::self_window_stands(state, self_read)
+                                }
+                                None => (!memo.plan.self_live).then_some(0),
+                            };
+                            if self_stands.is_some() {
+                                replay = Some((
+                                    memo.plan.clone(),
+                                    memo.pending,
+                                    place,
+                                    memo.resident_at,
+                                    self_stands,
+                                ));
+                                break;
+                            }
                         }
                     }
+                    // An unwritten window re-proved
+                    // itself over the rectangles drawn
+                    // since it last stood; that count
+                    // stands in its memo, so the next
+                    // binding scans only newer writers.
+                    if let Some((_, _, place, _, Some(written_len))) = &replay
+                        && let Some(state) = &mut self.texture_plans[*place].self_window
+                    {
+                        state.written_len = *written_len;
+                    }
                     let replay = replay
-                        .map(|(mut plan, pending, place, resident_at)| {
+                        .map(|(mut plan, pending, place, resident_at, _)| {
                             // The memo stands its identity
                             // handles stripped, pinning no
                             // decode across chains; the
@@ -7757,7 +7941,27 @@ impl GuestRecorder {
                             // nothing a second time.
                             let pending =
                                 plan.resident.is_some() && !plan.texels.is_empty();
+                            // The own-window state this
+                            // judgement stood in, where the
+                            // descriptor names the scene's
+                            // target whole: its memo
+                            // replays in that state alone,
+                            // and a live plan beside no
+                            // such state stands nowhere.
+                            let self_window = if replayable
+                                && (!pending || Recorder::resident_admits(&plan))
+                            {
+                                Self::self_window_state(
+                                    texture,
+                                    sampler.cube,
+                                    ranges,
+                                    self_read,
+                                )
+                            } else {
+                                None
+                            };
                             if replayable
+                                && (self_window.is_some() || !plan.self_live)
                                 && (!pending
                                     || Recorder::resident_admits(&plan))
                             {
@@ -7793,6 +7997,7 @@ impl GuestRecorder {
                                         .map(|mips| mips.texels.downgrade()),
                                     mip_knobs: ranges.mip_knobs,
                                     anisotropy: ranges.anisotropy,
+                                    self_window,
                                     plan: memo_plan,
                                     pending,
                                     resident_at: None,

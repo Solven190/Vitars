@@ -4282,6 +4282,12 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
     );
     assert_eq!(count(&summary, "tex_servings="), 1, "{summary}");
     assert_eq!(count(&summary, "tex_serving_dedup="), 63, "{summary}");
+    // The clear plan itself judges once too: every
+    // reader stands under its own window, so the
+    // scene-start answer the first binding judged
+    // replays whole beside its staged clear.
+    assert_eq!(count(&summary, "tex_plan_misses="), 1, "{summary}");
+    assert_eq!(count(&summary, "tex_plan_hits="), 63, "{summary}");
     let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
     assert_same_targets(&targets, &proven, "self clear serving staged once");
 }
@@ -8278,10 +8284,11 @@ fn extraction_judges_one_distinct_draw_once_a_scene() {
 /// first resident plan whole beside the one upload
 /// scene staging its texels, a draw differing in one
 /// sampler word judges on its own, and a texture
-/// naming the scene's own target never replays, its
-/// answer standing on the written rectangles growing
-/// between draws. Pixel-exact against the proven
-/// chain whole.
+/// naming the scene's own target replays only while
+/// its window's answer stands in the same state,
+/// judging fresh where a writer moves it from the
+/// scene start to the live attachment. Pixel-exact
+/// against the proven chain whole.
 #[test]
 fn a_bound_texture_judges_once_a_scene() {
     let _knob = knob_read_lock();
@@ -8355,8 +8362,10 @@ fn a_bound_texture_judges_once_a_scene() {
     );
 
     // A texture naming the pass's own target exact
-    // stands outside the memo whole, however often
-    // the identical draw repeats.
+    // replays while every reader stands under its
+    // window: the scene-start answer cannot move
+    // between those draws, however the written
+    // rectangles grow beside it.
     let mut sample = eligible(textured_draw(2, 0.25, 0.75));
     {
         let tex =
@@ -8379,11 +8388,87 @@ fn a_bound_texture_judges_once_a_scene() {
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "tex_plan_hits="),
-        0,
-        "an own-target texture never replays: {summary}"
+        3,
+        "an own-target texture replays in one state: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "tex_plan_misses="),
+        1,
+        "an own-target texture judges once in one state: {summary}"
     );
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "own-target texture judges fresh");
+    assert_same_targets(&ours, &proven, "own-target texture replays in state");
+
+    // Beside its window the same reader judges fresh
+    // where a writer moves the window: two readers
+    // sample the black scene start, the writer paints
+    // the window red, and two readers sample it live,
+    // so two judgements and two replays stand whole
+    // and no stale start plan paints over the red. A
+    // blue writer then repaints the window and the
+    // replayed live plan refills from it whole, so
+    // the last reader samples blue beside a third
+    // replay and no judgement of its own.
+    fn vp(draw: &mut GxmDraw, x: f32, width: f32) {
+        let viewport = [x + width / 2.0, width / 2.0, 2.0, -2.0, 0.5, 0.5];
+        draw.viewport = viewport;
+        draw.gxp.as_mut().expect("gxp").viewport = viewport;
+    }
+    let mut beside = eligible(textured_draw(2, 0.25, 0.75));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut beside.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 4;
+        tex.height = 2;
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready([255, 255, 0, 255].repeat(8));
+    }
+    vp(&mut beside, 4.0, 4.0);
+    let mut writer = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    vp(&mut writer, 0.0, 4.0);
+    let mut repaint = eligible(draw([0.0, 0.0, 1.0, 1.0]));
+    vp(&mut repaint, 0.0, 4.0);
+    let chain = vec![at_addr(
+        scene(vec![
+            beside.clone(),
+            beside.clone(),
+            writer,
+            beside.clone(),
+            beside.clone(),
+            repaint,
+            beside,
+        ]),
+        0x1000,
+    )];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let ours = guest.execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64).expect("live chain");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "tex_plan_misses="),
+        2,
+        "the moved window judges fresh whole: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "tex_plan_hits="),
+        3,
+        "each standing state replays whole: {summary}"
+    );
+    assert_eq!(
+        &ours[0].rgba[28..32],
+        [0, 0, 255, 255],
+        "the replayed live window refills blue whole"
+    );
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        64,
+    ));
+    assert_same_targets(&ours, &proven, "own-target window moves state");
 }
 
 /// One geometry packs once at the front: 64 identical
