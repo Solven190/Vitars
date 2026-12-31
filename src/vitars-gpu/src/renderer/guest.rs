@@ -2763,7 +2763,7 @@ impl GuestRecorder {
              object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} sampler_list_allocs={} sampler_list_bytes={} sampler_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} shape_front_hits={} shape_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
-             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={} viewport_checked={} whole_viewport_checked={} framebuffer_checked={} framebuffer_max_w={} framebuffer_max_h={} framebuffer_max_layers={} dest_sampled_checked={} stage_sampled_max={} patch_dispatch_checked={} compute_group_max_x={} compute_group_max_y={} patch_storage_checked={} storage_range={} uniform_align={} uniform_range={} mem_host_type={} mem_device_type={} gpu_timestamp_bits={} alloc_live={} alloc_peak={} alloc_max={} alloc_trimmed={} alloc_refused={} alloc_size_max={} alloc_size_refused={}",
+             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={} viewport_checked={} whole_viewport_checked={} framebuffer_checked={} framebuffer_max_w={} framebuffer_max_h={} framebuffer_max_layers={} dest_sampled_checked={} stage_sampled_max={} patch_dispatch_checked={} compute_group_max_x={} compute_group_max_y={} patch_storage_checked={} storage_range={} uniform_align={} uniform_range={} mem_host_type={} mem_device_type={} gpu_timestamp_bits={} alloc_live={} alloc_peak={} alloc_max={} alloc_trimmed={} alloc_refused={} alloc_size_max={} alloc_size_refused={} alloc_heap_peak_permille={} alloc_heap_refused={}",
             u8::from(self.recorder.decision().features.shader_float16),
             self.scenes_recorded,
             self.draws_recorded,
@@ -3011,6 +3011,8 @@ impl GuestRecorder {
             self.recorder.allocation_summary().4,
             self.recorder.allocation_summary().5,
             self.recorder.allocation_summary().6,
+            self.recorder.allocation_summary().7,
+            self.recorder.allocation_summary().8,
         )
     }
 

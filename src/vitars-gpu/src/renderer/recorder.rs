@@ -248,6 +248,18 @@ pub(super) fn allocation_pressure_target(max: u32) -> u32 {
     max.saturating_sub((max / 8).clamp(1, 512))
 }
 
+/// The live bytes one heap opens a chain or scene at
+/// or below: the heap size less a reserve for the
+/// transient allocations recording stands on it, an
+/// eighth of a narrow heap and at most 256 MiB of a
+/// wide one, so idle holders standing on a pressured
+/// heap trim before recording instead of the chain
+/// refusing at an allocation past the heap whole.
+/// A heap spelling zero carries no live bytes whole.
+pub(super) fn heap_pressure_target(size: u64) -> u64 {
+    size.saturating_sub((size / 8).clamp(1, 256 * 1024 * 1024))
+}
+
 /// Judge a plan whole against the device limit the opening
 /// decision carries. Pure, so refusal is testable without a
 /// device and recording never discovers a fault half-way.
@@ -772,6 +784,20 @@ pub struct Recorder {
     /// beside the count whole.
     alloc_size_max: u64,
     alloc_size_refused: std::cell::Cell<u64>,
+    /// Live bytes standing on each heap whole, with
+    /// every standing allocation's heap and size by
+    /// handle beside them: the count and the single
+    /// size answered for themselves alone, where the
+    /// holders' byte caps together could cross one
+    /// heap cumulatively and the driver would refuse
+    /// whichever allocation crossed it unnamed. The
+    /// peak live share of any heap in permille and
+    /// the allocations refused past every heap
+    /// cumulatively stand named in the summary whole.
+    alloc_heap_live: std::cell::RefCell<[u64; 16]>,
+    alloc_standing: std::cell::RefCell<HashMap<u64, (u32, u64)>>,
+    alloc_heap_peak_permille: std::cell::Cell<u64>,
+    alloc_heap_refused: std::cell::Cell<u64>,
     /// Destination copies judged whole as one sampled
     /// image in the fragment stage beside the sampler
     /// pairs, named in the summary beside the stage
@@ -1946,6 +1972,10 @@ impl Recorder {
             alloc_refused: std::cell::Cell::new(0),
             alloc_size_max,
             alloc_size_refused: std::cell::Cell::new(0),
+            alloc_heap_live: std::cell::RefCell::new([0; 16]),
+            alloc_standing: std::cell::RefCell::new(HashMap::new()),
+            alloc_heap_peak_permille: std::cell::Cell::new(0),
+            alloc_heap_refused: std::cell::Cell::new(0),
             dest_sampled_checked: std::cell::Cell::new(0),
             compute_group_max: [
                 limits.max_compute_work_group_count[0],
@@ -2665,7 +2695,13 @@ impl Recorder {
         self.decision.features.sampler_mirror_clamp_to_edge
     }
 
-    fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags, size: u64) -> Option<u32> {
+    fn memory_type(
+        &self,
+        bits: u32,
+        wanted: vk::MemoryPropertyFlags,
+        size: u64,
+        heap_live: &[u64],
+    ) -> Option<u32> {
         // Scored whole, not first match: a host-visible
         // allocation prefers a cached type, then a
         // device-local one, where the first coherent type
@@ -2683,6 +2719,7 @@ impl Recorder {
             size,
             &self.memory.memory_types[..self.memory.memory_type_count as usize],
             &self.memory.memory_heaps[..self.memory.memory_heap_count as usize],
+            heap_live,
         )
     }
 
@@ -2693,7 +2730,7 @@ impl Recorder {
     /// -1 where the device offers none.
     pub(crate) fn memory_type_summary(&self) -> (i64, i64) {
         let named = |wanted: vk::MemoryPropertyFlags| {
-            self.memory_type(u32::MAX, wanted, 1).map_or(-1, i64::from)
+            self.memory_type(u32::MAX, wanted, 1, &[]).map_or(-1, i64::from)
         };
         (
             named(
@@ -2714,12 +2751,16 @@ impl Recorder {
     /// cross the count unnamed and one wide surface
     /// could cross the size alone. The memory type
     /// stands only where its heap holds the size
+    /// beside the live bytes already standing there
     /// whole, falling to the next scored type on a
-    /// heap that holds it; past every heap the
-    /// allocation refuses by its size the same way.
-    /// A landed allocation stands live and raises the
-    /// peak whole; `free_allocation` is its pair at
-    /// every free site.
+    /// heap that holds the sum; past every heap the
+    /// allocation refuses by its size where one
+    /// allocation alone crosses each heap, and by
+    /// the cumulative heap where the sum crosses it,
+    /// counted apart whole. A landed allocation
+    /// stands live in count and heap bytes and
+    /// raises both peaks whole; `free_allocation`
+    /// is its pair at every free site.
     fn allocate(
         &self,
         requirements: vk::MemoryRequirements,
@@ -2734,17 +2775,31 @@ impl Recorder {
                 .set(self.alloc_size_refused.get() + 1);
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
         }
+        let heap_live = *self.alloc_heap_live.borrow();
         let index = match self.memory_type(
             requirements.memory_type_bits,
             wanted,
             requirements.size,
+            &heap_live,
         ) {
             Some(index) => index,
+            // A type on a heap holding the size alone
+            // stands, but the live bytes standing on
+            // every such heap cross it cumulatively:
+            // the refusal is the heap sum whole.
+            None if self
+                .memory_type(requirements.memory_type_bits, wanted, requirements.size, &[])
+                .is_some() =>
+            {
+                self.alloc_heap_refused
+                    .set(self.alloc_heap_refused.get() + 1);
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
+            }
             // A type carrying the ask stands, but no heap
             // under one holds the size whole: the refusal
             // is the size, not a missing feature.
             None if self
-                .memory_type(requirements.memory_type_bits, wanted, 1)
+                .memory_type(requirements.memory_type_bits, wanted, 1, &[])
                 .is_some() =>
             {
                 self.alloc_size_refused
@@ -2764,14 +2819,30 @@ impl Recorder {
         let live = self.alloc_live.get() + 1;
         self.alloc_live.set(live);
         self.alloc_peak.set(self.alloc_peak.get().max(live));
+        let heap = self.memory.memory_types[index as usize].heap_index;
+        self.alloc_standing.borrow_mut().insert(
+            ash::vk::Handle::as_raw(memory),
+            (heap, requirements.size),
+        );
+        let heap_live = {
+            let mut standing = self.alloc_heap_live.borrow_mut();
+            standing[heap as usize] += requirements.size;
+            standing[heap as usize]
+        };
+        let heap_size = self.memory.memory_heaps[heap as usize].size;
+        if heap_size > 0 {
+            let permille = (u128::from(heap_live) * 1000 / u128::from(heap_size)) as u64;
+            self.alloc_heap_peak_permille
+                .set(self.alloc_heap_peak_permille.get().max(permille));
+        }
         Ok(memory)
     }
 
     /// Free one allocation `allocate` landed, the pair
     /// every free site crosses whole so the live count
-    /// answers for the set standing now. A null handle
-    /// stands no allocation and frees nothing, as the
-    /// driver spells it.
+    /// and heap bytes answer for the set standing now.
+    /// A null handle stands no allocation and frees
+    /// nothing, as the driver spells it.
     pub(super) fn free_allocation(&self, memory: vk::DeviceMemory) {
         if memory == vk::DeviceMemory::null() {
             return;
@@ -2779,16 +2850,57 @@ impl Recorder {
         debug_assert!(self.alloc_live.get() > 0, "free past the live set");
         self.alloc_live
             .set(self.alloc_live.get().saturating_sub(1));
+        let standing = self
+            .alloc_standing
+            .borrow_mut()
+            .remove(&ash::vk::Handle::as_raw(memory));
+        debug_assert!(standing.is_some(), "free past the standing set");
+        if let Some((heap, size)) = standing {
+            let mut heap_live = self.alloc_heap_live.borrow_mut();
+            heap_live[heap as usize] = heap_live[heap as usize].saturating_sub(size);
+        }
         unsafe { self.device.free_memory(memory, None) };
+    }
+
+    /// Whether any heap's live bytes stand past its
+    /// pressure target whole, as chain and scene
+    /// opening judge the idle trim beside the count.
+    pub(super) fn heap_pressure_stands(&self) -> bool {
+        let heap_live = self.alloc_heap_live.borrow();
+        self.memory.memory_heaps[..self.memory.memory_heap_count as usize]
+            .iter()
+            .enumerate()
+            .any(|(heap, spelled)| heap_live[heap] > heap_pressure_target(spelled.size))
+    }
+
+    /// Whether one standing allocation stands on a
+    /// heap past its pressure target whole: the idle
+    /// trim under heap pressure alone evicts holders
+    /// on a pressured heap, never useful holders a
+    /// wide heap beside it carries whole. An
+    /// allocation the standing set does not name
+    /// stands pressured, as the count trim spells it.
+    pub(super) fn allocation_on_pressured_heap(&self, memory: vk::DeviceMemory) -> bool {
+        let Some(&(heap, _)) = self
+            .alloc_standing
+            .borrow()
+            .get(&ash::vk::Handle::as_raw(memory))
+        else {
+            return true;
+        };
+        let size = self.memory.memory_heaps[heap as usize].size;
+        self.alloc_heap_live.borrow()[heap as usize] > heap_pressure_target(size)
     }
 
     /// Live and peak allocations, the opened device's
     /// count whole, the idle holders trimmed and
-    /// allocations refused at that count, and the
+    /// allocations refused at that count, the
     /// single-allocation size whole with the
-    /// allocations refused at it, for the summary
-    /// line.
-    pub(crate) fn allocation_summary(&self) -> (u32, u32, u32, u64, u64, u64, u64) {
+    /// allocations refused at it, and the peak live
+    /// heap share in permille with the allocations
+    /// refused past every heap cumulatively, for the
+    /// summary line.
+    pub(crate) fn allocation_summary(&self) -> (u32, u32, u32, u64, u64, u64, u64, u64, u64) {
         (
             self.alloc_live.get(),
             self.alloc_peak.get(),
@@ -2797,6 +2909,8 @@ impl Recorder {
             self.alloc_refused.get(),
             self.alloc_size_max,
             self.alloc_size_refused.get(),
+            self.alloc_heap_peak_permille.get(),
+            self.alloc_heap_refused.get(),
         )
     }
 
@@ -2819,7 +2933,12 @@ impl Recorder {
         if allocation_stands(self.alloc_live.get(), self.alloc_max)
             && allocation_size_stands(requirements.size, self.alloc_size_max)
             && self
-                .memory_type(requirements.memory_type_bits, preferred, requirements.size)
+                .memory_type(
+                    requirements.memory_type_bits,
+                    preferred,
+                    requirements.size,
+                    &*self.alloc_heap_live.borrow(),
+                )
                 .is_some()
             && let Ok(memory) = self.allocate(requirements, preferred)
         {

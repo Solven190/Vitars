@@ -521,6 +521,12 @@ fn a_denied_single_sample_reader_copies_and_depth_survives_the_split() {
     // these shapes stood refused at that size.
     assert!(count("alloc_size_max=") >= 1024 * 1024 * 1024, "{summary}");
     assert_eq!(count("alloc_size_refused="), 0, "{summary}");
+    // The cumulative heap judgement stands in the
+    // summary whole: the peak live share of any heap
+    // inside it whole, and no allocation these shapes
+    // stood refused past every heap cumulatively.
+    assert!(count("alloc_heap_peak_permille=") <= 1000, "{summary}");
+    assert_eq!(count("alloc_heap_refused="), 0, "{summary}");
     eprintln!("{summary}");
 }
 

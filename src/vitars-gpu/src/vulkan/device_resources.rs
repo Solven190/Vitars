@@ -29,18 +29,22 @@ use super::device::Device;
 /// type stands only where the caller named it whole, so a
 /// transient fallback to device-local never lands back on the
 /// lazy type whose allocation just failed. A type stands
-/// only where its heap holds the allocation size whole: the
+/// only where its heap holds the allocation whole beside
+/// the live bytes already standing on that heap
+/// (`heap_live`, empty where the caller tracks none): the
 /// preferred cached device-local type commonly stands on a
 /// narrow heap beside a wide host one, and naming it past
-/// that heap spells an allocation size the heap cannot
-/// carry, where the next scored type on a heap that holds
-/// it serves the same ask whole.
+/// that heap - one wide allocation, or many small ones
+/// whose sum crosses it - spells an allocation the driver
+/// must refuse whole, where the next scored type on a heap
+/// that holds it serves the same ask whole.
 pub(crate) fn choose_memory_type(
     type_bits: u32,
     wanted: vk::MemoryPropertyFlags,
     size: u64,
     offered: &[vk::MemoryType],
     heaps: &[vk::MemoryHeap],
+    heap_live: &[u64],
 ) -> Option<u32> {
     let score = |flags: vk::MemoryPropertyFlags| {
         let mut scored = if wanted.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
@@ -66,9 +70,14 @@ pub(crate) fn choose_memory_type(
     // a later equally scored type may sit on a smaller heap.
     let mut best: Option<(u32, i32)> = None;
     for (index, kind) in offered.iter().enumerate() {
-        let heap_holds = heaps
-            .get(kind.heap_index as usize)
-            .is_some_and(|heap| size <= heap.size);
+        let heap_holds = heaps.get(kind.heap_index as usize).is_some_and(|heap| {
+            heap_live
+                .get(kind.heap_index as usize)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(size)
+                .is_some_and(|standing| standing <= heap.size)
+        });
         if type_bits & (1u32 << index) == 0
             || !kind.property_flags.contains(wanted)
             || !heap_holds
@@ -107,6 +116,7 @@ fn allocate(
         requirements.size,
         types,
         heaps,
+        &[],
     )
     .ok_or(VulkanError::NoMemoryType)?;
     let info = vk::MemoryAllocateInfo::default()
@@ -452,12 +462,12 @@ mod tests {
         ];
         let heaps = [vk::MemoryHeap { size: u64::MAX, flags: vk::MemoryHeapFlags::empty() }; 2];
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        assert_eq!(choose_memory_type(0b111, host, 1, &offered, &heaps), Some(2));
+        assert_eq!(choose_memory_type(0b111, host, 1, &offered, &heaps, &[]), Some(2));
         // Type 2 not usable for this resource: no fallback to type 1,
         // which lacks coherence.
-        assert_eq!(choose_memory_type(0b011, host, 1, &offered, &heaps), None);
+        assert_eq!(choose_memory_type(0b011, host, 1, &offered, &heaps, &[]), None);
         assert_eq!(
-            choose_memory_type(0b111, vk::MemoryPropertyFlags::DEVICE_LOCAL, 1, &offered, &heaps),
+            choose_memory_type(0b111, vk::MemoryPropertyFlags::DEVICE_LOCAL, 1, &offered, &heaps, &[]),
             Some(0)
         );
         // A cached coherent type listed after the uncached one
@@ -479,8 +489,8 @@ mod tests {
                 heap_index: 0,
             },
         ];
-        assert_eq!(choose_memory_type(0b111, host, 1, &offered, &heaps), Some(2));
-        assert_eq!(choose_memory_type(0b011, host, 1, &offered, &heaps), Some(1));
+        assert_eq!(choose_memory_type(0b111, host, 1, &offered, &heaps, &[]), Some(2));
+        assert_eq!(choose_memory_type(0b011, host, 1, &offered, &heaps, &[]), Some(1));
         // A tie keeps the earliest type, and a device-local
         // ask stands on the pure type over a host-visible
         // one listed beside it.
@@ -496,7 +506,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            choose_memory_type(0b11, vk::MemoryPropertyFlags::DEVICE_LOCAL, 1, &tied, &heaps),
+            choose_memory_type(0b11, vk::MemoryPropertyFlags::DEVICE_LOCAL, 1, &tied, &heaps, &[]),
             Some(0)
         );
     }
@@ -535,14 +545,14 @@ mod tests {
         // the cached host type listed before it and never
         // a lazy or protected type it did not name.
         assert_eq!(
-            choose_memory_type(0b1111, vk::MemoryPropertyFlags::DEVICE_LOCAL, 1, &offered, &heaps),
+            choose_memory_type(0b1111, vk::MemoryPropertyFlags::DEVICE_LOCAL, 1, &offered, &heaps, &[]),
             Some(1)
         );
         // Where the pure type stands unusable for the
         // resource, the host-visible device-local type
         // stands instead of the lazy or protected one.
         assert_eq!(
-            choose_memory_type(0b1101, vk::MemoryPropertyFlags::DEVICE_LOCAL, 1, &offered, &heaps),
+            choose_memory_type(0b1101, vk::MemoryPropertyFlags::DEVICE_LOCAL, 1, &offered, &heaps, &[]),
             Some(0)
         );
         // A transient ask names lazily allocated whole and
@@ -553,13 +563,14 @@ mod tests {
                 vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
                 1,
                 &offered,
-                &heaps
+                &heaps,
+                &[],
             ),
             Some(2)
         );
         // The host ask keeps its cached device-local type
         // and never a protected one.
-        assert_eq!(choose_memory_type(0b1111, host, 1, &offered, &heaps), Some(0));
+        assert_eq!(choose_memory_type(0b1111, host, 1, &offered, &heaps, &[]), Some(0));
     }
 
     #[test]
@@ -606,7 +617,7 @@ mod tests {
         // At the narrow heap whole the preferred host
         // type and the pure device-local type stand.
         assert_eq!(
-            choose_memory_type(0b1111, host, 256 * mib, &offered, &heaps),
+            choose_memory_type(0b1111, host, 256 * mib, &offered, &heaps, &[]),
             Some(0)
         );
         assert_eq!(
@@ -615,7 +626,8 @@ mod tests {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 256 * mib,
                 &offered,
-                &heaps
+                &heaps,
+                &[],
             ),
             Some(2)
         );
@@ -623,7 +635,7 @@ mod tests {
         // rather than naming a type whose heap cannot
         // hold the allocation.
         assert_eq!(
-            choose_memory_type(0b1111, host, 512 * mib, &offered, &heaps),
+            choose_memory_type(0b1111, host, 512 * mib, &offered, &heaps, &[]),
             Some(1)
         );
         assert_eq!(
@@ -632,13 +644,47 @@ mod tests {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 512 * mib,
                 &offered,
-                &heaps
+                &heaps,
+                &[],
             ),
             Some(3)
         );
         // Past every heap no type stands whole.
         assert_eq!(
-            choose_memory_type(0b1111, host, 16 * 1024 * mib, &offered, &heaps),
+            choose_memory_type(0b1111, host, 16 * 1024 * mib, &offered, &heaps, &[]),
+            None
+        );
+        // Cumulative whole: live bytes standing on the
+        // narrow heap leave room for one allocation
+        // exactly at its remainder, and one byte past
+        // that remainder both asks fall to the wide heap
+        // instead of naming a type whose heap the sum
+        // already crosses whole.
+        let live = [255 * mib, 0];
+        assert_eq!(
+            choose_memory_type(0b1111, host, mib, &offered, &heaps, &live),
+            Some(0)
+        );
+        assert_eq!(
+            choose_memory_type(0b1111, host, mib + 1, &offered, &heaps, &live),
+            Some(1)
+        );
+        assert_eq!(
+            choose_memory_type(
+                0b1111,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                mib + 1,
+                &offered,
+                &heaps,
+                &live,
+            ),
+            Some(3)
+        );
+        // Past every heap cumulatively no type stands
+        // whole, however small the allocation alone.
+        let live = [256 * mib, 8 * 1024 * mib];
+        assert_eq!(
+            choose_memory_type(0b1111, host, 1, &offered, &heaps, &live),
             None
         );
     }

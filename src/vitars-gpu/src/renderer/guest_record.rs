@@ -3787,43 +3787,59 @@ impl Recorder {
     }
 
     /// Trim idle holders to the allocation pressure
-    /// target at a chain or scene open, where no flight
-    /// or recording stands and nothing submitted names
-    /// what evicts: graveyards first, then pooled
-    /// surface images, least recently used resident
-    /// textures sparing this epoch's planned set and
-    /// every pending entry whole, least recently used
-    /// pooled servings, and pooled host buffers last,
-    /// as a chain retakes those shapes whole where the
-    /// resident and serving evictions lower the live
-    /// set recording stands on. Retained surfaces
-    /// stand untouched: a planned load or sample names
-    /// them whole. Past the target the chain records
-    /// inside the device count with its reserve whole,
+    /// targets at a chain or scene open, where no
+    /// flight or recording stands and nothing
+    /// submitted names what evicts: graveyards first,
+    /// then pooled surface images, least recently used
+    /// resident textures sparing this epoch's planned
+    /// set and every pending entry whole, least
+    /// recently used pooled servings, and pooled host
+    /// buffers last, as a chain retakes those shapes
+    /// whole where the resident and serving evictions
+    /// lower the live set recording stands on.
+    /// Retained surfaces stand untouched: a planned
+    /// load or sample names them whole. Past the
+    /// targets the chain records inside the device
+    /// count and every heap with their reserves whole,
     /// where the holders' byte caps together could
-    /// cross the count and refuse it at an allocation
-    /// no cache named.
+    /// cross either and refuse it at an allocation no
+    /// cache named. Under heap pressure alone only
+    /// holders standing on a pressured heap evict,
+    /// never useful holders a wide heap beside it
+    /// carries whole.
     fn trim_allocation_pressure(&mut self) {
         let target = allocation_pressure_target(self.alloc_max);
-        if self.alloc_live.get() <= target {
+        if self.alloc_live.get() <= target && !self.heap_pressure_stands() {
             return;
         }
+        let pressured = |recorder: &Self, memory: vk::DeviceMemory| {
+            recorder.alloc_live.get() > target
+                || recorder.allocation_on_pressured_heap(memory)
+        };
         let before = self.alloc_live.get();
         self.flush_serving_graveyard();
         self.flush_guest_graveyard();
-        while self.alloc_live.get() > target {
-            let Some(image) = self.guest_surfaces.pool.pop() else {
+        while self.alloc_live.get() > target || self.heap_pressure_stands() {
+            let Some(at) = self
+                .guest_surfaces
+                .pool
+                .iter()
+                .position(|image| pressured(self, image.memory))
+            else {
                 break;
             };
+            let image = self.guest_surfaces.pool.remove(at);
             self.destroy_guest_image(image);
         }
-        while self.alloc_live.get() > target {
+        while self.alloc_live.get() > target || self.heap_pressure_stands() {
             let Some(at) = self
                 .guest_textures
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
-                    !entry.pending && entry.epoch != self.guest_texture_epoch
+                    !entry.pending
+                        && entry.epoch != self.guest_texture_epoch
+                        && pressured(self, entry.memory)
                 })
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(at, _)| at)
@@ -3835,12 +3851,16 @@ impl Recorder {
             self.guest_texture_evicted += 1;
             self.destroy_texture_image(entry.image, entry.memory, entry.view);
         }
-        while self.alloc_live.get() > target {
+        while self.alloc_live.get() > target || self.heap_pressure_stands() {
             let Some(at) = self
                 .guest_serving_pool
                 .iter()
                 .enumerate()
-                .filter(|(_, serving)| serving.owned.is_some())
+                .filter(|(_, serving)| {
+                    serving
+                        .owned
+                        .is_some_and(|(_, memory, _)| pressured(self, memory))
+                })
                 .min_by_key(|(_, serving)| serving.last_used)
                 .map(|(at, _)| at)
             else {
@@ -3850,20 +3870,19 @@ impl Recorder {
             self.guest_serving_evicted += 1;
             self.reclaim_serving(serving);
         }
-        while self.alloc_live.get() > target {
-            let Some(shape) = self
-                .host_pool
-                .iter()
-                .find(|(_, held)| !held.is_empty())
-                .map(|(shape, _)| *shape)
-            else {
+        while self.alloc_live.get() > target || self.heap_pressure_stands() {
+            let Some((shape, at)) = self.host_pool.iter().find_map(|(shape, held)| {
+                held.iter()
+                    .position(|buffer| pressured(self, buffer.memory))
+                    .map(|at| (*shape, at))
+            }) else {
                 break;
             };
             let held = self
                 .host_pool
                 .get_mut(&shape)
                 .expect("pooled shape stands")
-                .pop_back()
+                .remove(at)
                 .expect("pooled buffer stands");
             self.host_pool_held -= 1;
             if held.size > super::HOST_POOL_SMALL_MAX_BYTES {

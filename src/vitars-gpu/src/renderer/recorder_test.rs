@@ -355,6 +355,17 @@ fn live_allocations_stand_inside_the_device_count() {
     assert!(allocation_size_stands(gib, gib));
     assert!(!allocation_size_stands(gib + 1, gib));
     assert!(!allocation_size_stands(256, 0));
+    // The heap pressure target whole: an eighth of a
+    // narrow heap and at most 256 MiB of a wide one
+    // stand reserved for the chain that opens, and a
+    // heap spelling zero carries no live bytes whole.
+    assert_eq!(heap_pressure_target(256 * 1024 * 1024), 224 * 1024 * 1024);
+    assert_eq!(
+        heap_pressure_target(8 * 1024 * 1024 * 1024),
+        8 * 1024 * 1024 * 1024 - 256 * 1024 * 1024
+    );
+    assert_eq!(heap_pressure_target(8192), 7168);
+    assert_eq!(heap_pressure_target(0), 0);
 }
 
 #[test]
@@ -436,7 +447,7 @@ fn an_allocation_past_the_device_size_refuses_before_the_driver() {
     let _knob = knob_read_lock();
     let Some(_device) = open_device() else { return };
     let mut recorder = Recorder::open().expect("recorder opens");
-    let (.., size_max, size_refused) = recorder.allocation_summary();
+    let (.., size_max, size_refused, _, _) = recorder.allocation_summary();
     assert!(
         size_max >= 1024 * 1024 * 1024,
         "device size stands at the floor: {size_max}"
@@ -469,7 +480,7 @@ fn an_allocation_past_the_device_size_refuses_before_the_driver() {
         matches!(why, RecorderError::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)),
         "{why:?}"
     );
-    let (live_after, .., size_max_after, size_refused) = recorder.allocation_summary();
+    let (live_after, .., size_max_after, size_refused, _, _) = recorder.allocation_summary();
     assert_eq!((live_after, size_max_after, size_refused), (live, 255, 1));
 
     // The same plan draws pixel-exact once the size
@@ -479,10 +490,109 @@ fn an_allocation_past_the_device_size_refuses_before_the_driver() {
         .execute(&plan([1.0, 0.0, 0.0, 1.0], vec![]))
         .expect("clear records after size refusal");
     assert!(pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
-    let (live, peak, max, .., size_max, size_refused) = recorder.allocation_summary();
+    let (live, peak, max, .., size_max, size_refused, _, _) = recorder.allocation_summary();
     assert!(live <= max && peak <= max, "live {live} peak {peak} max {max}");
     eprintln!(
         "alloc_live={live} alloc_peak={peak} alloc_max={max} \
          alloc_size_max={size_max} alloc_size_refused={size_refused}"
+    );
+}
+
+#[test]
+fn heap_pressure_trims_idle_holders_before_the_chain() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut recorder = Recorder::open().expect("recorder opens");
+
+    // A drawn plan stands pixel-exact before the heap
+    // narrows whole.
+    let pixels = recorder
+        .execute(&plan([1.0, 0.0, 0.0, 1.0], vec![]))
+        .expect("clear records");
+    assert!(pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+
+    // Sixty-four pooled buffers stand idle live bytes
+    // whole beside the target the plan retained.
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        held.push(recorder.take_host_buffer(256, usage).expect("take"));
+    }
+    for buffer in held {
+        recorder.release_host_buffer(buffer);
+    }
+    assert_eq!(recorder.guest_host_pool_summary().0, 64);
+
+    // Every heap stands narrower than the live bytes
+    // already standing on the pooled buffers' heap
+    // whole, while the allocation count stands wide:
+    // opening the chain trims idle holders under the
+    // heap pressure instead of recording into a heap
+    // whose cumulative live set already stands past
+    // it whole.
+    let heap_count = recorder.memory.memory_heap_count as usize;
+    let heap_sizes: Vec<u64> = recorder.memory.memory_heaps[..heap_count]
+        .iter()
+        .map(|heap| heap.size)
+        .collect();
+    for heap in &mut recorder.memory.memory_heaps[..heap_count] {
+        heap.size = 8192;
+    }
+    let recording = recorder.begin_guest_chain().expect("chain opens");
+    assert!(
+        recorder.guest_host_pool_summary().0 < 64,
+        "idle holders trimmed under heap pressure: {}",
+        recorder.guest_host_pool_summary().0
+    );
+    recorder.abort_guest_chain(recording);
+
+    // The heap stands whole again and the same plan
+    // draws pixel-exact.
+    for (heap, size) in recorder.memory.memory_heaps[..heap_count]
+        .iter_mut()
+        .zip(heap_sizes)
+    {
+        heap.size = size;
+    }
+    let pixels = recorder
+        .execute(&plan([1.0, 0.0, 0.0, 1.0], vec![]))
+        .expect("clear records after heap trim");
+    assert!(pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+
+    // Every heap stands cumulatively full whole: one
+    // more allocation refuses by the heap sum before
+    // the driver, counted apart from the size, and
+    // the live set stands unchanged.
+    let (live, .., heap_peak_permille, heap_refused) = recorder.allocation_summary();
+    assert!(heap_peak_permille <= 1000, "peak {heap_peak_permille}");
+    assert_eq!(heap_refused, 0);
+    let standing = *recorder.alloc_heap_live.borrow();
+    *recorder.alloc_heap_live.borrow_mut() = [u64::MAX / 2; 16];
+    let why = recorder
+        .allocate(
+            vk::MemoryRequirements {
+                size: 256,
+                alignment: 256,
+                memory_type_bits: u32::MAX,
+            },
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .expect_err("past every heap cumulatively refuses");
+    assert!(
+        matches!(why, RecorderError::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)),
+        "{why:?}"
+    );
+    let (live_after, .., heap_peak_permille, heap_refused) = recorder.allocation_summary();
+    assert_eq!((live_after, heap_refused), (live, 1));
+    *recorder.alloc_heap_live.borrow_mut() = standing;
+
+    // The same plan draws pixel-exact once the heaps
+    // stand as they stood whole.
+    let pixels = recorder
+        .execute(&plan([1.0, 0.0, 0.0, 1.0], vec![]))
+        .expect("clear records after heap refusal");
+    assert!(pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+    eprintln!(
+        "alloc_heap_peak_permille={heap_peak_permille} alloc_heap_refused={heap_refused}"
     );
 }
