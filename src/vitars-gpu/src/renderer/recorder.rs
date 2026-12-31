@@ -692,6 +692,16 @@ pub struct Recorder {
     /// per-stage sampled images, set samplers, set
     /// sampled images, read once at opening.
     sampler_limits: (u32, u32, u32, u32),
+    /// The compute workgroup count limits the opened
+    /// device spells in x and y, read once at opening:
+    /// a patch dispatch stands its grid inside these
+    /// whole, never one row past the x limit however
+    /// many entries the patch carries.
+    compute_group_max: [u32; 2],
+    /// Patch dispatches judged whole against those
+    /// limits before their descriptor set stands,
+    /// named in the summary beside the viewport gate.
+    patch_dispatch_checked: std::cell::Cell<u64>,
     /// The device answers fact extraction judges
     /// against, read once at opening whole.
     extraction_device: ExtractionDevice,
@@ -1799,6 +1809,11 @@ impl Recorder {
                 limits.max_descriptor_set_samplers,
                 limits.max_descriptor_set_sampled_images,
             ),
+            compute_group_max: [
+                limits.max_compute_work_group_count[0],
+                limits.max_compute_work_group_count[1],
+            ],
+            patch_dispatch_checked: std::cell::Cell::new(0),
             extraction_device,
             device,
             driver_pipeline_cache,
@@ -2389,6 +2404,20 @@ impl Recorder {
     /// summary line.
     pub(crate) fn whole_viewport_checked(&self) -> u64 {
         self.whole_viewport_checked
+    }
+
+    /// The compute workgroup count limits the opened
+    /// device spells in x and y, as patch preparation
+    /// judges its dispatch grid against them and the
+    /// summary names them.
+    pub(crate) fn compute_group_max(&self) -> [u32; 2] {
+        self.compute_group_max
+    }
+
+    /// Patch dispatches judged whole against those
+    /// limits, for the summary line.
+    pub(crate) fn patch_dispatch_checked(&self) -> u64 {
+        self.patch_dispatch_checked.get()
     }
 
     /// The viewport limits the opened device spells,

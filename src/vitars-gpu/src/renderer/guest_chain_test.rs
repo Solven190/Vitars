@@ -8682,6 +8682,20 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
     run(&mut guest, &diagonal(0x4000), 4096, "diagonal byte group");
     run(&mut guest, &mixed(0x10_0000), 64, "mixed plane group");
     let summary = guest.summary();
+    // Every patch dispatch stands judged at the
+    // opened device's compute workgroup count limits
+    // whole, and the summary names those limits so a
+    // phone log proves which grid the device spells.
+    assert_eq!(
+        count(&summary, "patch_dispatch_checked="),
+        count(&summary, "aux_patch="),
+        "every patch dispatch judged at the device limits: {summary}"
+    );
+    assert!(
+        count(&summary, "compute_group_max_x=") >= 65535
+            && count(&summary, "compute_group_max_y=") >= 65535,
+        "compute workgroup limits named whole: {summary}"
+    );
     // The diagonal's entry bytes reserve exact once;
     // the plane group's smaller entries answer from
     // the standing capacity whole.

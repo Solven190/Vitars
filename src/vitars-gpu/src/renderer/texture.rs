@@ -1441,7 +1441,11 @@ pub fn spell_plane_patch_entries(
 /// depth never negative so the mask bit reads clear -
 /// and landing the word whole: a plain store where
 /// the entries prove each word stands once, the
-/// masked atomic pair where they do not. The scratch
+/// masked atomic pair where they do not. Each thread
+/// recovers its entry from its dispatch row and the
+/// grid's own width, so a grid stood inside the
+/// device's workgroup count limits names every entry
+/// once however many rows it carries. The scratch
 /// stands at binding 0, the word entries at 1, the
 /// depth plane at 2 where the word reads it and the
 /// stencil plane at 3 where it reads that.
@@ -1492,9 +1496,11 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool, unique_words: bool) ->
     };
     wgsl.push_str(&format!(
         "@compute @workgroup_size(64) fn cs(\
-             @builtin(global_invocation_id) id: vec3<u32>) {{\
-             if (id.x >= arrayLength(&entries)) {{ return; }}\
-             let entry = entries[id.x];\
+             @builtin(global_invocation_id) id: vec3<u32>, \
+             @builtin(num_workgroups) groups: vec3<u32>) {{\
+             let entry_at = id.y * (groups.x << 6u) + id.x;\
+             if (entry_at >= arrayLength(&entries)) {{ return; }}\
+             let entry = entries[entry_at];\
              let lanes = entry.w & 0xfu;\
              let first = (entry.w >> 4u) & 3u;\
              let sample_bytes = (entry.w >> 6u) & 7u;\
@@ -1538,9 +1544,11 @@ pub fn plane_patch_wgsl(guest_format: u32, stencil: bool, unique_words: bool) ->
 /// one destination word takes land under one masked
 /// atomic pair, a whole word under one store, so
 /// bytes of one word written by neighbouring threads
-/// land whole beside each other. The scratch stands
-/// at binding 0, the segment entries at 1 and the
-/// surface at 2.
+/// land whole beside each other. Each thread recovers
+/// its entry from its dispatch row and the grid's own
+/// width, as the plane patch spells it. The scratch
+/// stands at binding 0, the segment entries at 1 and
+/// the surface at 2.
 /// Bytes one colour-patch thread walks: a whole
 /// surface's segment split into bounded entries, so
 /// the dispatch stands thousands of threads wide
@@ -1933,9 +1941,11 @@ pub fn colour_patch_wgsl(format: u32, kind: ColourKind) -> String {
          @group(0) @binding(2) var colour_tex: {texel_type};\n\
          {COLOUR_ENCODE_HELPERS}\
          @compute @workgroup_size(64) fn cs(\n\
-         \x20   @builtin(global_invocation_id) id: vec3<u32>) {{\n\
-         \x20   if (id.x >= arrayLength(&entries)) {{ return; }}\n\
-         \x20   let entry = entries[id.x];\n\
+         \x20   @builtin(global_invocation_id) id: vec3<u32>,\n\
+         \x20   @builtin(num_workgroups) groups: vec3<u32>) {{\n\
+         \x20   let entry_at = id.y * (groups.x << 6u) + id.x;\n\
+         \x20   if (entry_at >= arrayLength(&entries)) {{ return; }}\n\
+         \x20   let entry = entries[entry_at];\n\
          \x20   var at = 0u;\n\
          \x20   while (at < entry.z) {{\n\
          \x20       let src = entry.y + at;\n\

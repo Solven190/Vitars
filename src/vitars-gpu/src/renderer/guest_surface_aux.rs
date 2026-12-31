@@ -508,15 +508,40 @@ pub(super) struct PatchPipeline {
 }
 
 /// One patch prepared for a scene: its pipeline
-/// and descriptor set, and the entries it writes -
-/// a thread a destination word for a plane, a thread
-/// a segment chunk for colour.
+/// and descriptor set, and the dispatch grid it
+/// records - a thread an entry, a destination word
+/// for a plane and a segment chunk for colour,
+/// stood inside the device's workgroup count limits
+/// whole at preparation. A patch carrying no entry
+/// stands the zero grid and records no dispatch.
 pub(super) struct PatchDraw {
     pub(super) kind: PatchKind,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
     pub(super) set: vk::DescriptorSet,
-    pub(super) entries: u32,
+    pub(super) groups: (u32, u32),
+}
+
+/// The dispatch grid one patch of `entries` threads
+/// records at sixty-four a workgroup, stood inside
+/// the device's workgroup count limits `max_groups`
+/// whole: one row while the groups fit the x limit,
+/// further rows under it past that, the shader
+/// recovering each entry from its row and the grid's
+/// own width. `None` where no grid spells the patch
+/// - a zero limit, or rows past the y limit however
+/// wide x stands. No entry stands the zero grid.
+pub(super) fn patch_dispatch_grid(entries: u32, max_groups: [u32; 2]) -> Option<(u32, u32)> {
+    if entries == 0 {
+        return Some((0, 0));
+    }
+    if max_groups[0] == 0 || max_groups[1] == 0 {
+        return None;
+    }
+    let groups = entries.div_ceil(64);
+    let x = groups.min(max_groups[0]);
+    let y = groups.div_ceil(x);
+    (y <= max_groups[1]).then_some((x, y))
 }
 
 /// The format one auxiliary pass attaches whole: seed,
@@ -1391,6 +1416,22 @@ impl Recorder {
         entry_count: u32,
         sources: &[(u32, vk::ImageView)],
     ) -> Result<PatchDraw, RecorderError> {
+        // The dispatch grid judged whole at the opened
+        // device's workgroup count limits before any
+        // pipeline or descriptor set stands: a whole
+        // plane's word entries pass the x limit on a
+        // wide surface, and one row past it records a
+        // dispatch no device spells.
+        let groups = patch_dispatch_grid(entry_count, self.compute_group_max).ok_or_else(|| {
+            RecorderError::Refused(super::PlanRefusal::GuestShape(format!(
+                "aux.patch_dispatch;entries={entry_count};max={}x{}",
+                self.compute_group_max[0], self.compute_group_max[1]
+            )))
+        })?;
+        if entry_count > 0 {
+            self.patch_dispatch_checked
+                .set(self.patch_dispatch_checked.get() + 1);
+        }
         let at = match self
             .guest_surfaces
             .patch_pipelines
@@ -1461,7 +1502,7 @@ impl Recorder {
             layout,
             pipeline,
             set,
-            entries: entry_count,
+            groups,
         })
     }
 
@@ -1581,6 +1622,9 @@ impl Recorder {
     /// Record one patch into the open command buffer:
     /// a thread an entry.
     pub(super) fn record_patch(&self, command: vk::CommandBuffer, draw: &PatchDraw) {
+        if draw.groups == (0, 0) {
+            return;
+        }
         self.note_aux(match draw.kind {
             PatchKind::Plane { .. } => AuxCount::PatchPlane,
             PatchKind::Colour { .. } => AuxCount::PatchColour,
@@ -1597,7 +1641,7 @@ impl Recorder {
                 &[],
             );
             self.device
-                .cmd_dispatch(command, draw.entries.div_ceil(64), 1, 1);
+                .cmd_dispatch(command, draw.groups.0, draw.groups.1, 1);
         }
     }
 
@@ -1626,8 +1670,42 @@ impl Recorder {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuxKind, AuxRect, aux_dependencies, aux_pass_format};
+    use super::{AuxKind, AuxRect, aux_dependencies, aux_pass_format, patch_dispatch_grid};
     use ash::vk;
+
+    #[test]
+    fn a_patch_dispatch_stands_inside_the_workgroup_limits() {
+        // No entry records no dispatch, and a patch
+        // inside the x limit stands one row whole.
+        assert_eq!(patch_dispatch_grid(0, [65535, 65535]), Some((0, 0)));
+        assert_eq!(patch_dispatch_grid(1, [65535, 65535]), Some((1, 1)));
+        assert_eq!(
+            patch_dispatch_grid(65535 * 64, [65535, 65535]),
+            Some((65535, 1))
+        );
+        // A whole 4096x4096 plane's word entries stand
+        // 262144 groups: past the x limit a device
+        // spells at the floor, so the grid carries
+        // further rows under it and every entry still
+        // stands named once by its row and the width.
+        let entries = 4096 * 4096;
+        let (x, y) = patch_dispatch_grid(entries, [65535, 65535]).expect("grid spells");
+        assert_eq!((x, y), (65535, 5));
+        assert!(u64::from(x) * u64::from(y) * 64 >= u64::from(entries));
+        for entry in [0, x * 64 - 1, x * 64, entries - 1] {
+            let row = entry / (x * 64);
+            let column = entry % (x * 64);
+            assert_eq!(row * (x * 64) + column, entry);
+            assert!(row < y);
+        }
+        // A narrower x limit stands more rows, a zero
+        // limit spells nothing, and rows past the y
+        // limit refuse however wide x stands.
+        assert_eq!(patch_dispatch_grid(64 * 10, [3, 65535]), Some((3, 4)));
+        assert_eq!(patch_dispatch_grid(64, [0, 65535]), None);
+        assert_eq!(patch_dispatch_grid(64, [65535, 0]), None);
+        assert_eq!(patch_dispatch_grid(64 * 10, [3, 3]), None);
+    }
 
     #[test]
     fn aux_dependencies_order_shader_writes_and_compute_reads() {
