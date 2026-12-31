@@ -687,6 +687,14 @@ pub(super) struct GuestBodyMemo {
     /// records.
     arcs: Vec<(std::sync::Arc<[u8]>, u64, vk::Buffer, u64, u64)>,
     clips: Vec<([u8; 112], vk::Buffer, u64, u64)>,
+    /// Each placed body and clip by the identity its
+    /// draws name it under, answering its place in
+    /// the lists above whole: a chain of fresh bank
+    /// allocations names a new body a draw, and a
+    /// scan of every body placed so far a draw made
+    /// the layout quadratic in the chain's draws.
+    arc_index: vitars_platform::fasthash::FxHashMap<(usize, u64), usize>,
+    clip_index: vitars_platform::fasthash::FxHashMap<[u8; 112], usize>,
 }
 
 impl GuestBodyMemo {
@@ -697,6 +705,45 @@ impl GuestBodyMemo {
     fn truncate(&mut self, lengths: (usize, usize)) {
         self.arcs.truncate(lengths.0);
         self.clips.truncate(lengths.1);
+        self.arc_index.retain(|_, at| *at < lengths.0);
+        self.clip_index.retain(|_, at| *at < lengths.1);
+    }
+
+    /// The place a body already stands at under its
+    /// allocation and range, where the chain placed
+    /// it whole before.
+    fn arc_at(&self, body: &std::sync::Arc<[u8]>, range: u64) -> Option<usize> {
+        let key = (std::sync::Arc::as_ptr(body) as *const u8 as usize, range);
+        let at = *self.arc_index.get(&key)?;
+        debug_assert!(std::sync::Arc::ptr_eq(&self.arcs[at].0, body));
+        Some(at)
+    }
+
+    fn push_arc(
+        &mut self,
+        body: std::sync::Arc<[u8]>,
+        range: u64,
+        offset: u64,
+    ) -> usize {
+        let key = (
+            std::sync::Arc::as_ptr(&body) as *const u8 as usize,
+            range,
+        );
+        let at = self.arcs.len();
+        self.arcs.push((body, range, vk::Buffer::null(), offset, 0));
+        self.arc_index.insert(key, at);
+        at
+    }
+
+    fn clip_at(&self, clip: &[u8; 112]) -> Option<usize> {
+        self.clip_index.get(clip).copied()
+    }
+
+    fn push_clip(&mut self, clip: [u8; 112], offset: u64) -> usize {
+        let at = self.clips.len();
+        self.clips.push((clip, vk::Buffer::null(), offset, 0));
+        self.clip_index.insert(clip, at);
+        at
     }
 }
 
@@ -781,6 +828,16 @@ const BODY_RESIDENT_MAX_BODY: usize = 8 * 1024 * 1024;
 /// Bodies and clips remembered for promotion, by
 /// count and by the bytes their allocations pin.
 const BODY_SEEN_CAP: usize = 4096;
+/// Chains a seen body or clip stands remembered
+/// unnamed before the trim drops it whole: a title
+/// handing every draw fresh bank allocations fills
+/// the seen maps with bodies no later chain names,
+/// and sorting the whole map a chain to evict the
+/// coldest few priced more than the arena copies
+/// promotion saves. A body returning past the
+/// window stands seen again and promotes a chain
+/// later, as a first naming does.
+const BODY_SEEN_CHAINS: u64 = 4;
 const BODY_SEEN_BYTES: u64 = 64 * 1024 * 1024;
 const CLIP_SEEN_CAP: usize = 2048;
 /// Bytes one resident chunk carries: a handful of
@@ -7623,27 +7680,43 @@ impl Recorder {
             });
             self.release_host_buffer(chunk.held);
         }
-        let seen_bytes: u64 = self
-            .guest_body_seen
-            .values()
-            .map(|seen| seen.body.len() as u64)
-            .sum();
-        if self.guest_body_seen.len() > BODY_SEEN_CAP || seen_bytes > BODY_SEEN_BYTES {
+        let stamp = self.guest_body_clock;
+        if self.guest_body_seen.len() > BODY_SEEN_CAP
+            || self.guest_body_seen_bytes > BODY_SEEN_BYTES
+        {
+            let mut dropped = 0u64;
+            self.guest_body_seen.retain(|_, seen| {
+                let keep = seen.last_used + BODY_SEEN_CHAINS >= stamp;
+                if !keep {
+                    dropped += seen.body.len() as u64;
+                }
+                keep
+            });
+            self.guest_body_seen_bytes -= dropped;
+        }
+        if self.guest_body_seen.len() > BODY_SEEN_CAP
+            || self.guest_body_seen_bytes > BODY_SEEN_BYTES
+        {
             let mut order: Vec<(u64, (usize, u64), u64)> = self
                 .guest_body_seen
                 .iter()
                 .map(|(key, seen)| (seen.last_used, *key, seen.body.len() as u64))
                 .collect();
             order.sort_unstable();
-            let mut held = seen_bytes;
             for (_, key, bytes) in order {
-                if self.guest_body_seen.len() <= BODY_SEEN_CAP && held <= BODY_SEEN_BYTES {
+                if self.guest_body_seen.len() <= BODY_SEEN_CAP
+                    && self.guest_body_seen_bytes <= BODY_SEEN_BYTES
+                {
                     break;
                 }
                 if self.guest_body_seen.remove(&key).is_some() {
-                    held -= bytes;
+                    self.guest_body_seen_bytes -= bytes;
                 }
             }
+        }
+        if self.guest_clip_seen.len() > CLIP_SEEN_CAP {
+            self.guest_clip_seen
+                .retain(|_, last_used| *last_used + BODY_SEEN_CHAINS >= stamp);
         }
         if self.guest_clip_seen.len() > CLIP_SEEN_CAP {
             let mut order: Vec<(u64, [u8; 112])> = self
@@ -7751,10 +7824,10 @@ impl Recorder {
             }
         }
         let mut pending: Vec<(Promote, u64)> = Vec::new();
-        let mut pending_bodies: std::collections::HashSet<(usize, u64)> =
-            std::collections::HashSet::new();
-        let mut pending_clips: std::collections::HashSet<[u8; 112]> =
-            std::collections::HashSet::new();
+        let mut pending_bodies: vitars_platform::fasthash::FxHashSet<(usize, u64)> =
+            Default::default();
+        let mut pending_clips: vitars_platform::fasthash::FxHashSet<[u8; 112]> =
+            Default::default();
         for draw in &plan.draws {
             for (body, range, align) in [
                 (&draw.vert_sa.bytes, draw.vert_sa.range, 256u64),
@@ -7765,41 +7838,51 @@ impl Recorder {
                     continue;
                 }
                 let key = (std::sync::Arc::as_ptr(body) as *const u8 as usize, range);
-                if self.guest_body_resident.contains_key(&key)
-                    || pending_bodies.contains(&key)
-                {
+                if pending_bodies.contains(&key) {
                     continue;
                 }
-                if self
-                    .guest_body_seen
-                    .get(&key)
-                    .is_some_and(|seen| seen.last_used != stamp)
-                {
-                    pending_bodies.insert(key);
-                    pending.push((Promote::Body(body.clone(), range), align));
-                } else {
-                    self.guest_body_seen.insert(
-                        key,
-                        SeenBody {
-                            body: body.clone(),
-                            last_used: stamp,
-                        },
-                    );
+                // One probe names the body whole: seen
+                // under an earlier chain it promotes,
+                // seen under this one it stands, and
+                // unseen it stands remembered unless it
+                // already stands resident, whose
+                // promotion took its seen entry whole.
+                match self.guest_body_seen.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(seen) => {
+                        if seen.get().last_used != stamp
+                            && !self.guest_body_resident.contains_key(&key)
+                        {
+                            pending_bodies.insert(key);
+                            pending.push((Promote::Body(body.clone(), range), align));
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(seen) => {
+                        if !self.guest_body_resident.contains_key(&key) {
+                            self.guest_body_seen_bytes += body.len() as u64;
+                            seen.insert(SeenBody {
+                                body: body.clone(),
+                                last_used: stamp,
+                            });
+                        }
+                    }
                 }
             }
             let clip = draw.clip_block;
-            if !self.guest_clip_resident.contains_key(&clip)
-                && !pending_clips.contains(&clip)
-            {
-                if self
-                    .guest_clip_seen
-                    .get(&clip)
-                    .is_some_and(|seen| *seen != stamp)
-                {
-                    pending_clips.insert(clip);
-                    pending.push((Promote::Clip(clip), 256));
-                } else {
-                    self.guest_clip_seen.insert(clip, stamp);
+            if !pending_clips.contains(&clip) {
+                match self.guest_clip_seen.entry(clip) {
+                    std::collections::hash_map::Entry::Occupied(seen) => {
+                        if *seen.get() != stamp
+                            && !self.guest_clip_resident.contains_key(&clip)
+                        {
+                            pending_clips.insert(clip);
+                            pending.push((Promote::Clip(clip), 256));
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(seen) => {
+                        if !self.guest_clip_resident.contains_key(&clip) {
+                            seen.insert(stamp);
+                        }
+                    }
                 }
             }
         }
@@ -7873,7 +7956,9 @@ impl Recorder {
                     Promote::Body(body, range) => {
                         let key =
                             (std::sync::Arc::as_ptr(body) as *const u8 as usize, *range);
-                        self.guest_body_seen.remove(&key);
+                        if let Some(seen) = self.guest_body_seen.remove(&key) {
+                            self.guest_body_seen_bytes -= seen.body.len() as u64;
+                        }
                         self.guest_body_resident_bytes += range;
                         self.guest_body_resident.insert(
                             key,
@@ -7964,64 +8049,76 @@ impl Recorder {
         // chunks allocate whole.
         let mut fresh_arcs: Vec<(usize, usize)> = Vec::new();
         let mut fresh_clips: Vec<(usize, usize)> = Vec::new();
+        // One piece resolved whole before it is priced:
+        // resident, standing in the chain's memo, or
+        // fresh to place. Each piece resolves once, by
+        // the index its identity names, where pricing
+        // and placement each scanned every body the
+        // chain had placed before.
+        #[derive(Clone, Copy)]
+        enum Resolved {
+            Resident(vk::Buffer, u64, u64),
+            StandingArc(usize, u64),
+            StandingClip(usize, u64),
+            Fresh,
+        }
         for draw in &plan.draws {
+            let resolve_arc = |recorder: &mut Recorder,
+                                   memo: &GuestBodyMemo,
+                                   body: &std::sync::Arc<[u8]>,
+                                   range: u64|
+             -> Option<Resolved> {
+                if range == 0 {
+                    return None;
+                }
+                if let Some((buffer, offset, identity)) =
+                    recorder.resident_body(body, range, stamp)
+                {
+                    return Some(Resolved::Resident(buffer, offset, identity));
+                }
+                Some(match memo.arc_at(body, range) {
+                    Some(index) => Resolved::StandingArc(index, memo.arcs[index].3),
+                    None => Resolved::Fresh,
+                })
+            };
+            let vert = resolve_arc(self, memo, &draw.vert_sa.bytes, draw.vert_sa.range);
+            let frag = resolve_arc(self, memo, &draw.frag_sa.bytes, draw.frag_sa.range);
+            let clip = match self.guest_clip_resident.get_mut(&draw.clip_block) {
+                Some(entry) => {
+                    entry.last_used = stamp;
+                    self.guest_body_resident_hits += 1;
+                    let (buffer, offset, chunk) = (entry.buffer, entry.offset, entry.chunk);
+                    let identity = self.touch_resident_chunk(chunk, stamp);
+                    Resolved::Resident(buffer, offset, identity)
+                }
+                None => match memo.clip_at(&draw.clip_block) {
+                    Some(index) => Resolved::StandingClip(index, memo.clips[index].2),
+                    None => Resolved::Fresh,
+                },
+            };
+            let geometry = resolve_arc(
+                self,
+                memo,
+                &draw.geometry,
+                draw.geometry.len() as u64,
+            );
             // The pieces this draw places fresh, priced
             // whole before any stands: a draw past the
             // chunk cap starts a new chunk, its fresh
-            // pieces together in one.
-            let arc_fresh = |memo: &GuestBodyMemo,
-                             resident: &std::collections::HashMap<
-                (usize, u64),
-                ResidentBody,
-            >,
-                             body: &std::sync::Arc<[u8]>,
-                             range: u64| {
-                range != 0
-                    && !resident.contains_key(&(
-                        std::sync::Arc::as_ptr(body) as *const u8 as usize,
-                        range,
-                    ))
-                    && !memo.arcs.iter().any(|(held, held_range, _, _, _)| {
-                        *held_range == range && std::sync::Arc::ptr_eq(held, body)
-                    })
-            };
+            // pieces together in one. A piece a sibling
+            // piece of this same draw places first
+            // prices fresh beside it, as it always has,
+            // and stands at its sibling's placement.
             let fresh_bytes = [
+                (matches!(vert, Some(Resolved::Fresh)), draw.vert_sa.len(), 256u64),
+                (matches!(frag, Some(Resolved::Fresh)), draw.frag_sa.len(), 256),
                 (
-                    arc_fresh(
-                        memo,
-                        &self.guest_body_resident,
-                        &draw.vert_sa.bytes,
-                        draw.vert_sa.range,
-                    ),
-                    draw.vert_sa.len(),
-                    256u64,
-                ),
-                (
-                    arc_fresh(
-                        memo,
-                        &self.guest_body_resident,
-                        &draw.frag_sa.bytes,
-                        draw.frag_sa.range,
-                    ),
-                    draw.frag_sa.len(),
-                    256,
-                ),
-                (
-                    !self.guest_clip_resident.contains_key(&draw.clip_block)
-                        && !memo
-                            .clips
-                            .iter()
-                            .any(|(clip, _, _, _)| *clip == draw.clip_block),
+                    matches!(clip, Resolved::Fresh),
                     draw.clip_block.len(),
                     256,
                 ),
                 (
-                    arc_fresh(
-                        memo,
-                        &self.guest_body_resident,
-                        &draw.geometry,
-                        draw.geometry.len() as u64,
-                    ),
+                    matches!(geometry, Some(Resolved::Fresh)),
                     draw.geometry.len(),
                     16,
                 ),
@@ -8035,78 +8132,71 @@ impl Recorder {
             }
             let chunk = chunk_bytes.len();
             let mut place_arc = |memo: &mut GuestBodyMemo,
+                                 resolved: Option<Resolved>,
                                  body: &std::sync::Arc<[u8]>,
                                  range: u64,
                                  to: u64,
                                  at: &mut u64|
              -> Option<Piece> {
-                if range == 0 {
-                    return None;
+                match resolved? {
+                    Resolved::Resident(buffer, offset, identity) => {
+                        Some(Piece::Resident(buffer, offset, identity))
+                    }
+                    Resolved::StandingArc(index, offset) => {
+                        Some(Piece::StandingArc(index, offset))
+                    }
+                    Resolved::StandingClip(..) => unreachable!("an arc stands no clip"),
+                    Resolved::Fresh => {
+                        if let Some(index) = memo.arc_at(body, range) {
+                            return Some(Piece::StandingArc(index, memo.arcs[index].3));
+                        }
+                        let offset = align(*at, to);
+                        *at = offset + range;
+                        let index = memo.push_arc(body.clone(), range, offset);
+                        fresh_arcs.push((index, chunk));
+                        Some(Piece::Fresh(chunk, offset))
+                    }
                 }
-                if let Some((index, &(_, _, _, offset, _))) =
-                    memo.arcs.iter().enumerate().find(|(_, (held, held_range, _, _, _))| {
-                        *held_range == range && std::sync::Arc::ptr_eq(held, body)
-                    })
-                {
-                    return Some(Piece::StandingArc(index, offset));
-                }
-                let offset = align(*at, to);
-                *at = offset + range;
-                fresh_arcs.push((memo.arcs.len(), chunk));
-                memo.arcs
-                    .push((body.clone(), range, vk::Buffer::null(), offset, 0));
-                Some(Piece::Fresh(chunk, offset))
             };
-            let vert_sa = match self.resident_body(&draw.vert_sa.bytes, draw.vert_sa.range, stamp)
-            {
-                Some((buffer, offset, identity)) => Some(Piece::Resident(buffer, offset, identity)),
-                None => place_arc(memo, &draw.vert_sa.bytes, draw.vert_sa.range, 256, &mut at),
-            };
-            let frag_sa = match self.resident_body(&draw.frag_sa.bytes, draw.frag_sa.range, stamp)
-            {
-                Some((buffer, offset, identity)) => Some(Piece::Resident(buffer, offset, identity)),
-                None => place_arc(memo, &draw.frag_sa.bytes, draw.frag_sa.range, 256, &mut at),
-            };
-            let clip = match self.guest_clip_resident.get_mut(&draw.clip_block) {
-                Some(entry) => {
-                    entry.last_used = stamp;
-                    self.guest_body_resident_hits += 1;
-                    let (buffer, offset, chunk) = (entry.buffer, entry.offset, entry.chunk);
-                    let identity = self.touch_resident_chunk(chunk, stamp);
+            let vert_sa = place_arc(
+                memo,
+                vert,
+                &draw.vert_sa.bytes,
+                draw.vert_sa.range,
+                256,
+                &mut at,
+            );
+            let frag_sa = place_arc(
+                memo,
+                frag,
+                &draw.frag_sa.bytes,
+                draw.frag_sa.range,
+                256,
+                &mut at,
+            );
+            let clip = match clip {
+                Resolved::Resident(buffer, offset, identity) => {
                     Piece::Resident(buffer, offset, identity)
                 }
-                None => match memo
-                    .clips
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (clip, _, _, _))| *clip == draw.clip_block)
-                {
-                    Some((index, &(_, _, offset, _))) => Piece::StandingClip(index, offset),
-                    None => {
-                        let offset = align(at, 256);
-                        at = offset + draw.clip_block.len() as u64;
-                        fresh_clips.push((memo.clips.len(), chunk));
-                        memo.clips
-                            .push((draw.clip_block, vk::Buffer::null(), offset, 0));
-                        Piece::Fresh(chunk, offset)
-                    }
-                },
+                Resolved::StandingClip(index, offset) => Piece::StandingClip(index, offset),
+                Resolved::StandingArc(..) => unreachable!("a clip stands no arc"),
+                Resolved::Fresh => {
+                    let offset = align(at, 256);
+                    at = offset + draw.clip_block.len() as u64;
+                    let index = memo.push_clip(draw.clip_block, offset);
+                    fresh_clips.push((index, chunk));
+                    Piece::Fresh(chunk, offset)
+                }
             };
-            let geometry = match self.resident_body(
+            let geometry = place_arc(
+                memo,
+                geometry,
                 &draw.geometry,
                 draw.geometry.len() as u64,
-                stamp,
-            ) {
-                Some((buffer, offset, identity)) => Piece::Resident(buffer, offset, identity),
-                None => place_arc(
-                    memo,
-                    &draw.geometry,
-                    draw.geometry.len() as u64,
-                    16,
-                    &mut at,
-                )
-                .expect("geometry stands bytes"),
-            };
+                16,
+                &mut at,
+            )
+            .expect("geometry stands bytes");
             layouts.push(Layout {
                 vert_sa,
                 frag_sa,

@@ -9380,6 +9380,45 @@ fn fresh_bank_allocations_replay_extraction() {
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven, "fresh bank extraction replay");
 
+    // Fresh banks a chain fill the seen maps past
+    // their cap with bodies no later chain names:
+    // the trim drops the unnamed whole instead of
+    // sorting the map a chain, nothing fresh stands
+    // resident, and the pixels stand exact however
+    // many chains of them ran.
+    for round in 0..40u8 {
+        let draws: Vec<_> = (0..64)
+            .map(|at| fresh_banks_draw(&one, round.wrapping_add(at as u8)))
+            .collect();
+        let chain: Vec<_> = (0..4)
+            .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
+            .collect();
+        let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("fresh chain");
+        assert_same_targets(&ours, &proven, "fresh bank chains past the seen cap");
+    }
+    let summary = guest.summary();
+    assert!(
+        count(&summary, "body_resident=") <= 4,
+        "fresh banks never stand resident: {summary}"
+    );
+    // A shared bank after the fresh flood still
+    // promotes resident at its second naming whole.
+    let draws: Vec<_> = (0..64).map(|_| one.clone()).collect();
+    let chain: Vec<_> = (0..4)
+        .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
+        .collect();
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("shared chain");
+    assert_same_targets(&ours, &proven, "shared banks after fresh flood");
+    let arenas = count(&guest.summary(), "body_arenas=");
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("shared chain");
+    assert_same_targets(&ours, &proven, "shared banks after fresh flood");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "body_arenas="),
+        arenas,
+        "shared banks promote resident after fresh flood: {summary}"
+    );
+
     // A draw whose descriptor differs in one word
     // judges on its own beside the replayed shape: an
     // address mode past the guest's eight refuses the

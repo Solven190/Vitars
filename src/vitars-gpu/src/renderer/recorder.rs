@@ -1003,13 +1003,17 @@ pub struct Recorder {
     /// at their next naming. Trimmed only at a chain
     /// or scene open, where no recorded or submitted
     /// work names what evicts.
-    guest_body_resident: HashMap<(usize, u64), guest_record::ResidentBody>,
+    guest_body_resident:
+        vitars_platform::fasthash::FxHashMap<(usize, u64), guest_record::ResidentBody>,
     guest_body_chunks: Vec<guest_record::ResidentChunk>,
     guest_body_chunk_next: u64,
-    guest_clip_resident: HashMap<[u8; 112], guest_record::ResidentClip>,
-    guest_body_seen: HashMap<(usize, u64), guest_record::SeenBody>,
-    guest_clip_seen: HashMap<[u8; 112], u64>,
+    guest_clip_resident:
+        vitars_platform::fasthash::FxHashMap<[u8; 112], guest_record::ResidentClip>,
+    guest_body_seen:
+        vitars_platform::fasthash::FxHashMap<(usize, u64), guest_record::SeenBody>,
+    guest_clip_seen: vitars_platform::fasthash::FxHashMap<[u8; 112], u64>,
     guest_body_resident_bytes: u64,
+    guest_body_seen_bytes: u64,
     guest_body_clock: u64,
     guest_body_resident_hits: u64,
     guest_body_resident_promoted: u64,
@@ -1782,13 +1786,14 @@ impl Recorder {
             host_reads: std::cell::Cell::new(0),
             guest_body_arenas: 0,
             guest_body_arena_bytes: 0,
-            guest_body_resident: HashMap::new(),
+            guest_body_resident: Default::default(),
             guest_body_chunks: Vec::new(),
             guest_body_chunk_next: 0,
-            guest_clip_resident: HashMap::new(),
-            guest_body_seen: HashMap::new(),
-            guest_clip_seen: HashMap::new(),
+            guest_clip_resident: Default::default(),
+            guest_body_seen: Default::default(),
+            guest_clip_seen: Default::default(),
             guest_body_resident_bytes: 0,
+            guest_body_seen_bytes: 0,
             guest_body_clock: 0,
             guest_body_resident_hits: 0,
             guest_body_resident_promoted: 0,
