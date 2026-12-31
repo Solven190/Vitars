@@ -702,6 +702,17 @@ pub struct Recorder {
     /// limits before their descriptor set stands,
     /// named in the summary beside the viewport gate.
     patch_dispatch_checked: std::cell::Cell<u64>,
+    /// The storage buffer range the opened device
+    /// spells, read once at opening: a patch's scratch
+    /// stands judged inside it whole and its entries
+    /// stand in chunks inside it, never one descriptor
+    /// range past it however wide the surface stands.
+    storage_range: u64,
+    /// Patches whose scratch and entry ranges stood
+    /// judged whole against that range before their
+    /// descriptor sets stand, named in the summary
+    /// beside the dispatch gate.
+    patch_storage_checked: std::cell::Cell<u64>,
     /// The device answers fact extraction judges
     /// against, read once at opening whole.
     extraction_device: ExtractionDevice,
@@ -1814,6 +1825,8 @@ impl Recorder {
                 limits.max_compute_work_group_count[1],
             ],
             patch_dispatch_checked: std::cell::Cell::new(0),
+            storage_range: u64::from(limits.max_storage_buffer_range),
+            patch_storage_checked: std::cell::Cell::new(0),
             extraction_device,
             device,
             driver_pipeline_cache,
@@ -2418,6 +2431,20 @@ impl Recorder {
     /// limits, for the summary line.
     pub(crate) fn patch_dispatch_checked(&self) -> u64 {
         self.patch_dispatch_checked.get()
+    }
+
+    /// The storage buffer range the opened device
+    /// spells, as patch preparation judges its scratch
+    /// and entry ranges against it and the summary
+    /// names it.
+    pub(crate) fn storage_range(&self) -> u64 {
+        self.storage_range
+    }
+
+    /// Patches whose storage ranges stood judged whole
+    /// against that range, for the summary line.
+    pub(crate) fn patch_storage_checked(&self) -> u64 {
+        self.patch_storage_checked.get()
     }
 
     /// The viewport limits the opened device spells,

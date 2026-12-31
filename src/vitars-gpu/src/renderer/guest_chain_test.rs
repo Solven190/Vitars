@@ -8696,6 +8696,20 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
             && count(&summary, "compute_group_max_y=") >= 65535,
         "compute workgroup limits named whole: {summary}"
     );
+    // Every patch's scratch and entry ranges stand
+    // judged at the opened device's storage buffer
+    // range whole, and the summary names that range
+    // so a phone log proves which span the device
+    // spells.
+    assert_eq!(
+        count(&summary, "patch_storage_checked="),
+        count(&summary, "aux_patch="),
+        "every patch storage range judged at the device limit: {summary}"
+    );
+    assert!(
+        count(&summary, "storage_range=") >= 1 << 27,
+        "storage buffer range named whole: {summary}"
+    );
     // The diagonal's entry bytes reserve exact once;
     // the plane group's smaller entries answer from
     // the standing capacity whole.
@@ -8977,7 +8991,10 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     // mixed views answer from the depth shell standing
     // beside them, so four lists reserve exact once:
     // the views at two deep, the crop at two, and one
-    // group a patch and byte list beside them.
+    // group a patch and byte list beside them, each
+    // group carrying its draw's extra entry-chunk
+    // sets beside the first where the storage range
+    // spells them.
     assert_eq!(
         count(&summary, "inner_list_allocs="),
         5,
@@ -8985,7 +9002,7 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     );
     assert_eq!(
         count(&summary, "inner_list_bytes="),
-        352,
+        384,
         "inner list bytes reserved exact: {summary}"
     );
     assert_eq!(
@@ -9107,7 +9124,7 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
     );
     assert_eq!(
         count(&summary, "inner_list_bytes="),
-        384,
+        416,
         "later inner list allocation bytes: {summary}"
     );
     assert_eq!(

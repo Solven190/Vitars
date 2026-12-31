@@ -118,7 +118,7 @@ use super::guest_pass::{
     judged_layout, judged_stages, vertex_format,
 };
 use super::guest_surface::GuestAttachments;
-use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw, PatchKind};
+use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw, PatchKind, patch_chunk_count};
 use super::{
     PlanRefusal, Recorder, RecorderError, colour_format, colour_range, vk_image_use,
     vk_upload_format,
@@ -7137,7 +7137,7 @@ impl Recorder {
         let seed_convert = matches!(plan.seed_decode, Some(GuestSeedDecode::Convert { .. }));
         let seed_groups = plan.seed_bytes.len() as u32
             + u32::from(attachments.seed_direct || seed_convert);
-        let conversions = seed_groups
+        let mut conversions = seed_groups
             + plan
                 .draws
                 .iter()
@@ -7153,7 +7153,7 @@ impl Recorder {
                 .sum::<u32>();
         // A plane conversion naming both aspects binds
         // a second sampled image beside its set.
-        let conversion_images = plan
+        let mut conversion_images = plan
             .draws
             .iter()
             .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
@@ -7195,7 +7195,7 @@ impl Recorder {
         // A patch group binds its scratch and entry
         // buffers beside the draws' own storage; a byte
         // seed group binds the same pair.
-        let patch_buffers = plan
+        let mut patch_buffers = plan
             .draws
             .iter()
             .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
@@ -7203,6 +7203,51 @@ impl Recorder {
             .sum::<u32>()
             + plan.seed_bytes.len() as u32 * 2
             + u32::from(attachments.seed_direct);
+        // A patch whose entries pass the device's
+        // storage buffer range stands further sets
+        // beside its first, each binding its scratch
+        // and entry chunk and its source views whole:
+        // the pool spells those sets and descriptors
+        // here, at the same chunk judgement preparation
+        // stands, so allocation never finds the pool
+        // short. A range spelling no chunk leaves the
+        // first set counted whole; preparation refuses
+        // that patch by name before any set stands.
+        let patch_sets = |entries: usize| {
+            patch_chunk_count(
+                entries.min(u32::MAX as usize) as u32,
+                self.storage_range,
+                self.uniform_limits.storage_align(),
+            )
+            .unwrap_or(1)
+            .saturating_sub(1)
+        };
+        for texture in plan
+            .draws
+            .iter()
+            .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
+        {
+            for injection in &texture.injections {
+                let extra = patch_sets(plane_patch_entry_count(&injection.segments));
+                conversions += extra;
+                conversion_images += extra
+                    * (u32::from(!injection.stencil)
+                        + u32::from(injection.stencil || injection.guest_format == 0x0126_6000));
+                patch_buffers += extra * 2;
+            }
+            for overlay in &texture.overlay_bytes {
+                let extra = patch_sets(byte_patch_entry_count(&overlay.segments));
+                conversions += extra;
+                conversion_images += extra;
+                patch_buffers += extra * 2;
+            }
+        }
+        for group in &plan.seed_bytes {
+            let extra = patch_sets(byte_patch_entry_count(&group.segments));
+            conversions += extra;
+            conversion_images += extra;
+            patch_buffers += extra * 2;
+        }
         // The auxiliary sets alone stand in the pass
         // pool: conversions and patches bind sampled
         // images and storage buffers, and the pool

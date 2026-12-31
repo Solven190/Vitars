@@ -512,14 +512,46 @@ pub(super) struct PatchPipeline {
 /// records - a thread an entry, a destination word
 /// for a plane and a segment chunk for colour,
 /// stood inside the device's workgroup count limits
-/// whole at preparation. A patch carrying no entry
-/// stands the zero grid and records no dispatch.
+/// whole at preparation. Entries past the device's
+/// storage buffer range stand in further sets beside
+/// the first, each naming its own entry chunk inside
+/// that range whole; a patch inside it stands the
+/// first set alone and allocates nothing beside it.
+/// A patch carrying no entry stands the zero grid
+/// and records no dispatch.
 pub(super) struct PatchDraw {
     pub(super) kind: PatchKind,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
     pub(super) set: vk::DescriptorSet,
     pub(super) groups: (u32, u32),
+    pub(super) extra: Option<Box<[(vk::DescriptorSet, (u32, u32))]>>,
+}
+
+/// The entries one patch chunk carries whole inside
+/// the device's storage buffer range `max_range`:
+/// sixteen bytes an entry, the chunk's bytes stood
+/// inside the range and its end stood on the storage
+/// offset alignment `align` so the next chunk's
+/// descriptor offset spells whole. `None` where the
+/// range or the alignment spells no whole entry.
+pub(super) fn patch_entry_chunk(max_range: u64, align: u64) -> Option<u32> {
+    let align = align.max(16);
+    let bytes = max_range / align * align;
+    let entries = bytes / 16;
+    (entries > 0).then(|| entries.min(u64::from(u32::MAX)) as u32)
+}
+
+/// The descriptor sets one patch of `entries` stands
+/// on at the device's storage buffer range: one set
+/// a chunk of [`patch_entry_chunk`] entries, the
+/// first set standing alone where the entries fit
+/// the range whole, and one set beside a patch
+/// carrying no entry, as it stood before. `None`
+/// where no chunk spells.
+pub(super) fn patch_chunk_count(entries: u32, max_range: u64, align: u64) -> Option<u32> {
+    let chunk = patch_entry_chunk(max_range, align)?;
+    Some(entries.div_ceil(chunk).max(1))
 }
 
 /// The dispatch grid one patch of `entries` threads
@@ -1416,21 +1448,45 @@ impl Recorder {
         entry_count: u32,
         sources: &[(u32, vk::ImageView)],
     ) -> Result<PatchDraw, RecorderError> {
-        // The dispatch grid judged whole at the opened
-        // device's workgroup count limits before any
+        // The storage ranges judged whole at the opened
+        // device's storage buffer range before any
         // pipeline or descriptor set stands: a whole
-        // plane's word entries pass the x limit on a
-        // wide surface, and one row past it records a
-        // dispatch no device spells.
-        let groups = patch_dispatch_grid(entry_count, self.compute_group_max).ok_or_else(|| {
-            RecorderError::Refused(super::PlanRefusal::GuestShape(format!(
-                "aux.patch_dispatch;entries={entry_count};max={}x{}",
-                self.compute_group_max[0], self.compute_group_max[1]
-            )))
-        })?;
+        // 4096x4096 plane's word entries stand twice
+        // the range a device spells at the floor, and
+        // one descriptor naming them whole binds a
+        // range no such device spells. The entries
+        // stand in chunks inside the range instead,
+        // each chunk's dispatch grid judged whole at
+        // the workgroup count limits beside it; the
+        // scratch, whose destination words the entries
+        // name absolute, stands inside the range whole
+        // or refuses by name.
+        let align = self.uniform_limits.storage_align();
+        let chunk = patch_entry_chunk(self.storage_range, align)
+            .filter(|_| scratch_bytes <= self.storage_range);
+        let Some(chunk) = chunk else {
+            return Err(RecorderError::Refused(super::PlanRefusal::GuestShape(
+                format!(
+                    "aux.patch_storage;scratch={scratch_bytes};entries={entry_count};max={};align={align}",
+                    self.storage_range
+                ),
+            )));
+        };
+        let chunks = entry_count.div_ceil(chunk).max(1);
+        for at in 0..chunks {
+            let carried = chunk.min(entry_count.saturating_sub(at * chunk));
+            patch_dispatch_grid(carried, self.compute_group_max).ok_or_else(|| {
+                RecorderError::Refused(super::PlanRefusal::GuestShape(format!(
+                    "aux.patch_dispatch;entries={entry_count};max={}x{}",
+                    self.compute_group_max[0], self.compute_group_max[1]
+                )))
+            })?;
+        }
         if entry_count > 0 {
             self.patch_dispatch_checked
                 .set(self.patch_dispatch_checked.get() + 1);
+            self.patch_storage_checked
+                .set(self.patch_storage_checked.get() + 1);
         }
         let at = match self
             .guest_surfaces
@@ -1452,57 +1508,83 @@ impl Recorder {
             let held = &self.guest_surfaces.patch_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)
         };
-        let set = unsafe {
-            self.device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(pool)
-                    .set_layouts(&[set_layout]),
-            )
-        }?[0];
-        for (binding, buffer, bytes) in [
-            (0, scratch, scratch_bytes),
-            (1, entries, u64::from(entry_count) * 16),
-        ] {
-            let buffer_info = [vk::DescriptorBufferInfo::default()
-                .buffer(buffer)
-                .offset(0)
-                .range(bytes)];
-            unsafe {
-                self.device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(binding)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&buffer_info)],
-                    &[],
-                );
-            }
-        }
         let source_layout = match kind {
             PatchKind::Plane { .. } => vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
             PatchKind::Colour { .. } => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         };
-        for &(binding, view) in sources {
-            let image_info = [vk::DescriptorImageInfo::default()
-                .image_view(view)
-                .image_layout(source_layout)];
-            unsafe {
-                self.device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(binding)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&image_info)],
-                    &[],
-                );
+        // One set a chunk, the first standing in the
+        // draw whole and the rest beside it only where
+        // the entries pass the storage range: each set
+        // names the scratch whole, its own entry chunk
+        // at its aligned offset inside the range, and
+        // the source views beside them.
+        let mut first = None;
+        let mut extra = Vec::new();
+        for at in 0..chunks {
+            let carried = chunk.min(entry_count.saturating_sub(at * chunk));
+            let set = unsafe {
+                self.device.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(pool)
+                        .set_layouts(&[set_layout]),
+                )
+            }?[0];
+            for (binding, buffer, offset, bytes) in [
+                (0, scratch, 0, scratch_bytes),
+                (
+                    1,
+                    entries,
+                    u64::from(at) * u64::from(chunk) * 16,
+                    u64::from(carried) * 16,
+                ),
+            ] {
+                let buffer_info = [vk::DescriptorBufferInfo::default()
+                    .buffer(buffer)
+                    .offset(offset)
+                    .range(bytes)];
+                unsafe {
+                    self.device.update_descriptor_sets(
+                        &[vk::WriteDescriptorSet::default()
+                            .dst_set(set)
+                            .dst_binding(binding)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&buffer_info)],
+                        &[],
+                    );
+                }
+            }
+            for &(binding, view) in sources {
+                let image_info = [vk::DescriptorImageInfo::default()
+                    .image_view(view)
+                    .image_layout(source_layout)];
+                unsafe {
+                    self.device.update_descriptor_sets(
+                        &[vk::WriteDescriptorSet::default()
+                            .dst_set(set)
+                            .dst_binding(binding)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&image_info)],
+                        &[],
+                    );
+                }
+            }
+            // Judged whole above, so the grid spells.
+            let grid = patch_dispatch_grid(carried, self.compute_group_max)
+                .expect("patch grid judged whole");
+            if first.is_none() {
+                first = Some((set, grid));
+            } else {
+                extra.push((set, grid));
             }
         }
+        let (set, groups) = first.expect("one patch chunk stands");
         Ok(PatchDraw {
             kind,
             layout,
             pipeline,
             set,
             groups,
+            extra: (!extra.is_empty()).then(|| extra.into_boxed_slice()),
         })
     }
 
@@ -1632,16 +1714,25 @@ impl Recorder {
         unsafe {
             self.device
                 .cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, draw.pipeline);
-            self.device.cmd_bind_descriptor_sets(
-                command,
-                vk::PipelineBindPoint::COMPUTE,
-                draw.layout,
-                0,
-                &[draw.set],
-                &[],
-            );
-            self.device
-                .cmd_dispatch(command, draw.groups.0, draw.groups.1, 1);
+            // Each chunk's set and dispatch whole, in
+            // entry order: the shader names its chunk's
+            // entries from the range its set binds, and
+            // every entry stands painted once however
+            // many chunks the storage range spelled.
+            for &(set, groups) in std::iter::once(&(draw.set, draw.groups))
+                .chain(draw.extra.iter().flat_map(|extra| extra.iter()))
+            {
+                self.device.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::COMPUTE,
+                    draw.layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                self.device
+                    .cmd_dispatch(command, groups.0, groups.1, 1);
+            }
         }
     }
 
@@ -1670,7 +1761,10 @@ impl Recorder {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuxKind, AuxRect, aux_dependencies, aux_pass_format, patch_dispatch_grid};
+    use super::{
+        AuxKind, AuxRect, aux_dependencies, aux_pass_format, patch_chunk_count,
+        patch_dispatch_grid, patch_entry_chunk,
+    };
     use ash::vk;
 
     #[test]
@@ -1705,6 +1799,41 @@ mod tests {
         assert_eq!(patch_dispatch_grid(64, [0, 65535]), None);
         assert_eq!(patch_dispatch_grid(64, [65535, 0]), None);
         assert_eq!(patch_dispatch_grid(64 * 10, [3, 3]), None);
+    }
+
+    #[test]
+    fn patch_entries_stand_inside_the_storage_range() {
+        // A whole 4096x4096 plane's word entries stand
+        // 256MiB at sixteen bytes an entry: twice the
+        // storage range a device spells at the floor,
+        // so they stand two chunks inside it whole,
+        // each chunk's range inside the limit and the
+        // second chunk's offset on the alignment.
+        let floor = 1u64 << 27;
+        let entries = 4096 * 4096;
+        assert_eq!(u64::from(entries) * 16, 2 * floor);
+        let chunk = patch_entry_chunk(floor, 256).expect("chunk spells");
+        assert_eq!(chunk, entries / 2);
+        assert_eq!(patch_chunk_count(entries, floor, 256), Some(2));
+        for at in 0..2u64 {
+            let offset = at * u64::from(chunk) * 16;
+            assert_eq!(offset % 256, 0);
+            assert!(u64::from(chunk) * 16 <= floor);
+            assert!(offset + u64::from(chunk) * 16 <= u64::from(entries) * 16);
+        }
+        // Entries inside the range stand one chunk
+        // whole, an entry-less patch its one set, and
+        // a range or alignment spelling no whole entry
+        // spells no chunk.
+        assert_eq!(patch_chunk_count(chunk, floor, 256), Some(1));
+        assert_eq!(patch_chunk_count(chunk + 1, floor, 256), Some(2));
+        assert_eq!(patch_chunk_count(0, floor, 256), Some(1));
+        assert_eq!(patch_entry_chunk(15, 16), None);
+        assert_eq!(patch_entry_chunk(floor, floor + 16), None);
+        // A range off the alignment stands its chunk
+        // under it whole, the next offset aligned.
+        let chunk = patch_entry_chunk(floor + 128, 256).expect("chunk spells");
+        assert_eq!(u64::from(chunk) * 16, floor);
     }
 
     #[test]
