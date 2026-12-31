@@ -123,6 +123,7 @@ impl Recorder {
                 return Err(RecorderError::PresentRefused(PresentRefusal::PictureShape));
             }
         };
+        self.judge_whole_viewport("present.resolve", picture.0, picture.1)?;
         let kind = key.kind();
         // A pending raw picture resolves from its
         // samples direct, its grid never standing; a

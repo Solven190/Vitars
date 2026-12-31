@@ -936,6 +936,7 @@ impl Recorder {
         height: u32,
         final_layout: vk::ImageLayout,
     ) -> Result<AuxDraw, RecorderError> {
+        self.judge_whole_viewport("aux", width, height)?;
         let pass_samples = match kind {
             AuxKind::Seed { .. } | AuxKind::SeedCrop { .. } | AuxKind::SeedDirect { .. } => {
                 samples
@@ -1039,6 +1040,7 @@ impl Recorder {
         area: Option<AuxRect>,
         push: Option<([u32; 17], u32)>,
     ) -> Result<AuxDraw, RecorderError> {
+        self.judge_whole_viewport("aux.seed", width, height)?;
         let at = self.aux_pipeline(kind, samples, raw, pass, spelling)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
@@ -1102,6 +1104,7 @@ impl Recorder {
         height: u32,
         word_width: u32,
     ) -> Result<AuxDraw, RecorderError> {
+        self.judge_whole_viewport("aux.seed_direct", width, height)?;
         let at = self.aux_pipeline(kind, samples, raw, pass, spelling)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
@@ -1157,6 +1160,7 @@ impl Recorder {
         width: u32,
         height: u32,
     ) -> Result<AuxDraw, RecorderError> {
+        self.judge_whole_viewport("aux.depth_convert", width, height)?;
         let AuxKind::DepthConvert { format_word, .. } = kind else {
             return Err(RecorderError::Refused(super::PlanRefusal::GuestShape(format!("aux.depth_convert_kind;kind={kind:?}"))));
         };

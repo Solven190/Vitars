@@ -15,7 +15,7 @@ use ash::vk;
 use vitars_platform::knobs::PresentFilter;
 
 use super::super::present::*;
-use super::super::transform::Orientation;
+use super::super::transform::{Orientation, ViewportLimits};
 use super::{Recorder, RecorderError};
 use crate::vulkan::oracle_fixtures::{knob_read_lock, open_device};
 use crate::vulkan::screen_quad::SceneVertex;
@@ -314,6 +314,7 @@ fn picture_judgement_refuses_whole_and_spells_the_words() {
         Scaling::Fit,
         PresentFilter::SharpBilinear,
         8192,
+        ViewportLimits::FLOOR,
     )
     .expect("plan");
     assert_eq!(plan.image_extent, (12, 16), "quarter turn swaps");
@@ -370,6 +371,7 @@ fn picture_judgement_refuses_whole_and_spells_the_words() {
                 Scaling::Fit,
                 PresentFilter::Nearest,
                 8192,
+                ViewportLimits::FLOOR,
             ),
             Err(want)
         );
@@ -377,6 +379,69 @@ fn picture_judgement_refuses_whole_and_spells_the_words() {
     assert_eq!(
         judge_clear([0.0, f32::INFINITY, 0.0, 1.0]),
         Err(PresentRefusal::NonFiniteClear)
+    );
+
+    // The quad's whole-extent viewport stands judged at
+    // the stored image extent against the device's
+    // viewport limits: a display past a narrower
+    // device's bounds edge refuses whole by name, the
+    // same display spells on a wider device, and a
+    // quarter turn judges the turned extent, so a
+    // display wide past the width limit but tall inside
+    // the height one spells turned and refuses unturned.
+    let narrow = ViewportLimits {
+        max_width: 8192,
+        max_height: 8192,
+        bounds_min: -8192,
+        bounds_max: 8191,
+    };
+    let picture = |display, orientation, limits| {
+        judge_picture(
+            [0.0; 4],
+            (4, 2),
+            32,
+            display,
+            orientation,
+            Scaling::Fit,
+            PresentFilter::Nearest,
+            16384,
+            limits,
+        )
+    };
+    assert_eq!(
+        picture((8192, 12), Orientation::Identity, narrow),
+        Err(PresentRefusal::ViewportOutOfBounds)
+    );
+    assert!(picture((8191, 12), Orientation::Identity, narrow).is_ok());
+    assert!(picture((8192, 12), Orientation::Identity, ViewportLimits::FLOOR).is_ok());
+    let tall = ViewportLimits {
+        max_width: 16,
+        max_height: 8192,
+        bounds_min: -8192,
+        bounds_max: 8191,
+    };
+    assert_eq!(
+        picture((64, 12), Orientation::Identity, tall),
+        Err(PresentRefusal::ViewportOutOfBounds)
+    );
+    assert_eq!(
+        picture((64, 12), Orientation::Rotate90, tall)
+            .expect("turned spells")
+            .image_extent,
+        (12, 64)
+    );
+    assert_eq!(
+        judge_final_image(
+            [0.0; 4],
+            (4, 2),
+            (8192, 12),
+            Orientation::Identity,
+            Scaling::Fit,
+            PresentFilter::Nearest,
+            16384,
+            narrow,
+        ),
+        Err(PresentRefusal::ViewportOutOfBounds)
     );
 
     // A downscale caps the footprint at one texel a
@@ -391,6 +456,7 @@ fn picture_judgement_refuses_whole_and_spells_the_words() {
         Scaling::Stretch,
         PresentFilter::SharpBilinear,
         8192,
+        ViewportLimits::FLOOR,
     )
     .expect("downscale");
     assert_eq!([plan.words[4], plan.words[5]], [1.0, 1.0]);
@@ -519,6 +585,7 @@ fn the_quad_matches_the_proven_present_pixel_for_pixel() {
             Scaling::Fit,
             PresentFilter::SharpBilinear,
             8192,
+            ViewportLimits::FLOOR,
         )
         .expect("plan");
         let ours = recorder
@@ -565,6 +632,7 @@ fn the_quad_matches_the_proven_present_pixel_for_pixel() {
                 scaling,
                 filter,
                 8192,
+                ViewportLimits::FLOOR,
             )
             .expect("plan");
             let ours = recorder
@@ -602,6 +670,7 @@ fn the_quad_matches_the_proven_present_pixel_for_pixel() {
             Scaling::Stretch,
             filter,
             8192,
+            ViewportLimits::FLOOR,
         )
         .expect("plan");
         let ours = recorder
@@ -641,6 +710,7 @@ fn a_bgra_target_and_a_clear_match_the_proven_spelling() {
         Scaling::Fit,
         PresentFilter::Nearest,
         8192,
+        ViewportLimits::FLOOR,
     )
     .expect("plan");
     let vertices: Vec<SceneVertex> = plan
@@ -820,6 +890,7 @@ fn bench_present_quad_against_proven() {
         Scaling::Fit,
         PresentFilter::SharpBilinear,
         8192,
+        ViewportLimits::FLOOR,
     )
     .expect("plan");
     let start = std::time::Instant::now();

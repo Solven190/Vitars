@@ -795,6 +795,11 @@ pub struct Recorder {
     /// device's viewport limits at the recorded scale,
     /// named in the summary beside the image gate.
     guest_viewport_checked: u64,
+    /// Whole-extent viewports judged whole against the
+    /// opened device's viewport limits before the
+    /// auxiliary, present and plan passes record them,
+    /// named in the summary beside the draw gate.
+    whole_viewport_checked: u64,
     /// Plain uploaded textures kept resident across
     /// scenes, and the evicted or invalidated ones
     /// awaiting the finish fence in the graveyard.
@@ -1800,6 +1805,7 @@ impl Recorder {
             guest_image_use_answers: Vec::new(),
             guest_format_use_checked: 0,
             guest_viewport_checked: 0,
+            whole_viewport_checked: 0,
             guest_textures: Vec::new(),
             guest_texture_graveyard: Vec::new(),
             guest_texture_bytes: 0,
@@ -2311,6 +2317,45 @@ impl Recorder {
     /// line.
     pub(crate) fn guest_viewport_checked(&self) -> u64 {
         self.guest_viewport_checked
+    }
+
+    /// Judge one whole-extent viewport whole against
+    /// the opened device's viewport limits before the
+    /// pass recording it stands: the auxiliary passes
+    /// and the present quad rasterise at their
+    /// destination extent entire, so a destination past
+    /// the device's viewport dimensions or its bounds
+    /// range refuses by name here instead of recording
+    /// a viewport no device spells, however narrow
+    /// every guest draw's own rectangle stood.
+    pub(crate) fn judge_whole_viewport(
+        &mut self,
+        site: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RecorderError> {
+        let limits = self.extraction_device.viewport_limits;
+        if !limits.carries_extent(width, height) {
+            return Err(RecorderError::Refused(PlanRefusal::GuestShape(format!(
+                "{site}.viewport;extent={width}x{height};max={}x{};bounds={}..{}",
+                limits.max_width, limits.max_height, limits.bounds_min, limits.bounds_max
+            ))));
+        }
+        self.whole_viewport_checked += 1;
+        Ok(())
+    }
+
+    /// Whole-extent viewports judged whole, for the
+    /// summary line.
+    pub(crate) fn whole_viewport_checked(&self) -> u64 {
+        self.whole_viewport_checked
+    }
+
+    /// The viewport limits the opened device spells,
+    /// as present judgement reads them beside the
+    /// image limit it already judges against.
+    pub(crate) fn viewport_limits(&self) -> super::transform::ViewportLimits {
+        self.extraction_device.viewport_limits
     }
 
     /// The anisotropy ceiling creation enabled, floored
@@ -3039,8 +3084,9 @@ impl Recorder {
         spans: &[(u32, u32)],
         textures: &[Option<TextureObjects>],
     ) -> Result<Vec<u8>, RecorderError> {
-        let target = self.target.as_ref().expect("target ensured");
         let (width, height) = (plan.width, plan.height);
+        self.judge_whole_viewport("plan", width, height)?;
+        let target = self.target.as_ref().expect("target ensured");
         let barrier = |image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout| {
             vk::ImageMemoryBarrier::default()
                 .old_layout(from)

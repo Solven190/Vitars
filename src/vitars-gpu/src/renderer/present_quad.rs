@@ -722,6 +722,7 @@ impl Recorder {
         plan: &PresentPlan,
         upload: bool,
     ) -> Result<(), RecorderError> {
+        self.judge_whole_viewport("present.quad", extent.0, extent.1)?;
         let (pipeline, layout) = self.present_pipeline(format, pass, plan.filter)?;
         let quad = self.present_quad.as_ref().expect("quad");
         let barrier = |image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout| {

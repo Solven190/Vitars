@@ -3123,6 +3123,65 @@ fn draw_viewports_stand_judged_at_the_device_limits() {
     );
 }
 
+/// Whole-extent viewports beside the guest draws - the
+/// auxiliary passes and the present quad, each
+/// rasterising at its destination extent whole - stand
+/// judged against the opened device's viewport limits
+/// before they record: a destination past the device's
+/// viewport dimensions or its bounds range recorded a
+/// viewport no device spells, however narrow every
+/// guest draw's own rectangle stood. The chain and its
+/// present draw pixel-exact and the summary counts the
+/// whole-extent viewports judged.
+#[test]
+fn whole_extent_viewports_stand_judged_at_the_device_limits() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let chain = vec![at_addr(
+        scene(vec![
+            eligible(draw([1.0, 0.0, 0.0, 1.0])),
+            eligible(draw([0.0, 1.0, 0.0, 0.5])),
+        ]),
+        0x4000,
+    )];
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("whole viewport chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets[0].rgba, &*proven[0].rgba, "whole viewport pixels");
+    let presented = guest
+        .present_picture_offscreen(
+            [0.0, 0.0, 0.0, 1.0],
+            (8, 4),
+            &[255, 0, 0, 255].repeat(8 * 4),
+            Some(1),
+            (8, 4),
+            Orientation::Identity,
+            Scaling::Fit,
+            PresentFilter::Nearest,
+        )
+        .expect("whole viewport present");
+    assert!(
+        presented
+            .chunks_exact(4)
+            .all(|texel| texel == [255, 0, 0, 255]),
+        "whole viewport present paints exact"
+    );
+    let summary = guest.summary();
+    assert!(
+        summary_count(&summary, "whole_viewport_checked") >= 1,
+        "{summary}"
+    );
+}
+
 /// Uniform banks and clip blocks stand placed at the
 /// opened device's own uniform limits, never a fixed
 /// 65536-byte range at 256-byte alignment: a device

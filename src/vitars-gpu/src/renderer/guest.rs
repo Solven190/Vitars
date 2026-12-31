@@ -2756,7 +2756,7 @@ impl GuestRecorder {
              object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} sampler_list_allocs={} sampler_list_bytes={} sampler_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} shape_front_hits={} shape_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
-             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={} viewport_checked={} uniform_align={} uniform_range={} mem_host_type={} mem_device_type={} gpu_timestamp_bits={}",
+             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={} viewport_checked={} whole_viewport_checked={} uniform_align={} uniform_range={} mem_host_type={} mem_device_type={} gpu_timestamp_bits={}",
             u8::from(self.recorder.decision().features.shader_float16),
             self.scenes_recorded,
             self.draws_recorded,
@@ -2980,6 +2980,7 @@ impl GuestRecorder {
             self.recorder.aux_pipeline_count(),
             self.recorder.guest_format_use_checked(),
             self.recorder.guest_viewport_checked(),
+            self.recorder.whole_viewport_checked(),
             self.recorder.uniform_limits().uniform_align(),
             self.recorder.uniform_limits().max_uniform_range,
             self.recorder.memory_type_summary().0,

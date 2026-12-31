@@ -333,6 +333,7 @@ impl Recorder {
                 scaling,
                 filter,
                 self.max_image_dimension_2d,
+                self.viewport_limits(),
             )
             .map_err(RecorderError::PresentRefused)?;
             if self.present.is_none() {
@@ -350,6 +351,7 @@ impl Recorder {
             scaling,
             filter,
             self.max_image_dimension_2d,
+            self.viewport_limits(),
         )
         .map_err(RecorderError::PresentRefused)?;
         self.check_present_frame()?;
@@ -400,6 +402,7 @@ impl Recorder {
                 scaling,
                 filter,
                 self.max_image_dimension_2d,
+                self.viewport_limits(),
             )
             .map_err(RecorderError::PresentRefused)?;
             if self.guest_final_source(key, generation).is_none() {
@@ -421,6 +424,7 @@ impl Recorder {
             scaling,
             filter,
             self.max_image_dimension_2d,
+            self.viewport_limits(),
         )
         .map_err(RecorderError::PresentRefused)?;
         let Some(views) = self.guest_final_source(key, generation) else {

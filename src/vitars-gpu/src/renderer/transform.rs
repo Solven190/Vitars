@@ -316,12 +316,31 @@ impl ViewportLimits {
     /// bounds range.
     pub fn carries(self, rect: [f32; 4]) -> bool {
         let [x, y, width, height] = rect;
-        width <= self.max_width as f32
+        width > 0.0
+            && height > 0.0
+            && width <= self.max_width as f32
             && height <= self.max_height as f32
             && x >= self.bounds_min as f32
             && y >= self.bounds_min as f32
             && x + width <= self.bounds_max as f32
             && y + height <= self.bounds_max as f32
+    }
+
+    /// Whether the whole-extent rectangle at the origin
+    /// stands inside these limits, as the auxiliary
+    /// passes and the present quad record it: extent
+    /// within the device's dimensions and its far edge
+    /// within the bounds range, judged in integers so
+    /// an extent one past the bounds edge never rounds
+    /// inside it.
+    pub fn carries_extent(self, width: u32, height: u32) -> bool {
+        width > 0
+            && height > 0
+            && width <= self.max_width
+            && height <= self.max_height
+            && self.bounds_min <= 0
+            && i64::from(width) <= i64::from(self.bounds_max)
+            && i64::from(height) <= i64::from(self.bounds_max)
     }
 }
 
@@ -736,6 +755,25 @@ mod tests {
             Err(TransformRefusal::ViewportOutOfBounds { detail: 4500 })
         );
         assert!(judge(context(), &guest(scaled_guest)).is_ok());
+        // The whole-extent rectangle the auxiliary and
+        // present passes record stands under the same
+        // limits whole: an extent at the device's
+        // dimension but one past its bounds edge - the
+        // 8192-wide destination on a device bounding
+        // viewports at 8191 - spells nowhere, one inside
+        // spells, and a zero extent or an origin the
+        // bounds range stands past spells nowhere either.
+        assert!(!narrow.carries_extent(8192, 4));
+        assert!(narrow.carries_extent(8191, 8191));
+        assert!(!narrow.carries_extent(0, 4));
+        assert!(!narrow.carries_extent(4, 0));
+        assert!(!ViewportLimits {
+            bounds_min: 1,
+            ..narrow
+        }
+        .carries_extent(4, 4));
+        assert!(wide.carries_extent(32767, 32767));
+        assert!(!wide.carries_extent(32768, 4));
         // No target refuses by name.
         let mut no_target = context();
         no_target.scale = 0;

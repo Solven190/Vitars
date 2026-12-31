@@ -96,6 +96,7 @@ impl Recorder {
             scaling,
             filter,
             self.max_image_dimension_2d,
+            self.viewport_limits(),
         )
         .map_err(RecorderError::PresentRefused)?;
         self.wait_presented()?;
@@ -135,6 +136,7 @@ impl Recorder {
             scaling,
             filter,
             self.max_image_dimension_2d,
+            self.viewport_limits(),
         )
         .map_err(RecorderError::PresentRefused)?;
         let Some(views) = self.guest_final_source(key, generation) else {

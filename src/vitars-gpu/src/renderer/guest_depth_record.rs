@@ -300,7 +300,10 @@ impl Recorder {
         let expand = match judge_depth_expand(
             &writeback,
             writeback.width <= self.max_image_dimension_2d()
-                && writeback.height <= self.max_image_dimension_2d(),
+                && writeback.height <= self.max_image_dimension_2d()
+                && self
+                    .viewport_limits()
+                    .carries_extent(writeback.width, writeback.height),
             attachment_sampleable && self.depth_sampleable(depth.format, plan.samples),
             |format_word| {
                 let features = unsafe {

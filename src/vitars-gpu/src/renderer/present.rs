@@ -72,7 +72,7 @@
 
 use vitars_platform::knobs::PresentFilter;
 
-use super::transform::Orientation;
+use super::transform::{Orientation, ViewportLimits};
 
 /// How the picture is fitted to the display. Mirrors
 /// the frontend scaling setting the shell passes.
@@ -204,6 +204,11 @@ pub enum PresentRefusal {
     PictureShape,
     /// The display extent names nowhere to present.
     NoDisplay,
+    /// The stored image extent the quad rasterises at
+    /// whole stands past the opened device's viewport
+    /// limits: its dimensions, or the bounds range its
+    /// far edge stands inside.
+    ViewportOutOfBounds,
     /// The guest final image named for present no
     /// longer stands at the generation it was handed
     /// back at: a later scene wrote or sampled it, or
@@ -440,12 +445,23 @@ pub fn judge_picture(
     scaling: Scaling,
     filter: PresentFilter,
     max_image_dimension_2d: u32,
+    viewport_limits: ViewportLimits,
 ) -> Result<PresentPlan, PresentRefusal> {
     if !clear.iter().all(|channel| channel.is_finite()) {
         return Err(PresentRefusal::NonFiniteClear);
     }
     if display_extent.0 == 0 || display_extent.1 == 0 {
         return Err(PresentRefusal::NoDisplay);
+    }
+    // The quad rasterises at the stored image extent
+    // whole, turned by the orientation: that extent,
+    // not the display's, is the viewport recording
+    // binds, and it stands judged against the opened
+    // device's viewport limits whole before anything
+    // acquires or uploads.
+    let image_extent = orientation.image_extent(display_extent);
+    if !viewport_limits.carries_extent(image_extent.0, image_extent.1) {
+        return Err(PresentRefusal::ViewportOutOfBounds);
     }
     let wanted = u64::from(source.0)
         .checked_mul(u64::from(source.1))
@@ -482,12 +498,20 @@ pub fn judge_final_image(
     scaling: Scaling,
     filter: PresentFilter,
     max_image_dimension_2d: u32,
+    viewport_limits: ViewportLimits,
 ) -> Result<PresentPlan, PresentRefusal> {
     if !clear.iter().all(|channel| channel.is_finite()) {
         return Err(PresentRefusal::NonFiniteClear);
     }
     if display_extent.0 == 0 || display_extent.1 == 0 {
         return Err(PresentRefusal::NoDisplay);
+    }
+    // The quad's whole-extent viewport stands judged
+    // at the stored image extent, as a picture
+    // present's does beside it.
+    let image_extent = orientation.image_extent(display_extent);
+    if !viewport_limits.carries_extent(image_extent.0, image_extent.1) {
+        return Err(PresentRefusal::ViewportOutOfBounds);
     }
     if source.0 == 0
         || source.1 == 0
