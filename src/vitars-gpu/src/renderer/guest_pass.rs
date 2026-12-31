@@ -2361,11 +2361,7 @@ impl Recorder {
     /// this only reads the device.
     pub(crate) fn depth_format_offered(&self, format: DepthFormat, samples: u32) -> bool {
         let vk_format = vk::Format::from_raw(format.word() as i32);
-        let features = unsafe {
-            self.instance
-                .get_physical_device_format_properties(self.physical, vk_format)
-        }
-        .optimal_tiling_features;
+        let features = self.format_features(vk_format);
         features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
             && (samples == 1
                 || self
@@ -2392,11 +2388,7 @@ impl Recorder {
     /// carries where multisampled. The raw expansion
     /// loads samples through it.
     pub(crate) fn colour_sampled_at(&self, kind: ColourKind, samples: u32) -> bool {
-        let features = unsafe {
-            self.instance
-                .get_physical_device_format_properties(self.physical, colour_format(kind))
-        }
-        .optimal_tiling_features;
+        let features = self.format_features(colour_format(kind));
         features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
             && (samples == 1
                 || self
@@ -2409,11 +2401,7 @@ impl Recorder {
     /// format that cannot blit keeps the final pass native
     /// rather than seeding it another way.
     pub(crate) fn colour_blits(&self, kind: ColourKind) -> bool {
-        let features = unsafe {
-            self.instance
-                .get_physical_device_format_properties(self.physical, colour_format(kind))
-        }
-        .optimal_tiling_features;
+        let features = self.format_features(colour_format(kind));
         features.contains(vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST)
     }
 
@@ -2465,31 +2453,31 @@ impl Recorder {
         self.dest_sampled_checked.get()
     }
 
+    /// Physical-device format queries asked whole.
+    pub(crate) fn device_format_queries(&self) -> u64 {
+        self.device_format_queries.get()
+    }
+
+    fn note_format_query(&self) {
+        self.device_format_queries
+            .set(self.device_format_queries.get() + 1);
+    }
+
     /// Whether the colour format carries input-attachment
     /// usage beside every use the retained colour image
     /// already has, asked whole: a format that cannot
     /// carry them together keeps the reader off the
     /// in-place path however well it carries each alone.
     pub(crate) fn dest_input_format_offered(&self, kind: ColourKind, samples: u32) -> bool {
-        unsafe {
-            self.instance.get_physical_device_image_format_properties(
-                self.physical,
-                colour_format(kind),
-                vk::ImageType::TYPE_2D,
-                vk::ImageTiling::OPTIMAL,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-                    | vk::ImageUsageFlags::INPUT_ATTACHMENT
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST
-                    | vk::ImageUsageFlags::SAMPLED,
-                vk::ImageCreateFlags::empty(),
-            )
-        }
-        .is_ok_and(|properties| {
-            properties
-                .sample_counts
-                .contains(vk::SampleCountFlags::from_raw(samples))
-        })
+        self.image_sample_flags(
+            colour_format(kind),
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::INPUT_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED,
+        )
+        .is_some_and(|flags| flags.contains(vk::SampleCountFlags::from_raw(samples)))
     }
 
     /// Whether the colour format samples and transfers
@@ -2497,11 +2485,7 @@ impl Recorder {
     /// destination verdict refuses by name where it
     /// cannot, before this slice's copy boundary.
     pub(crate) fn colour_samples_and_transfers(&self, kind: ColourKind) -> bool {
-        let features = unsafe {
-            self.instance
-                .get_physical_device_format_properties(self.physical, colour_format(kind))
-        }
-        .optimal_tiling_features;
+        let features = self.format_features(colour_format(kind));
         features.contains(
             vk::FormatFeatureFlags::SAMPLED_IMAGE
                 | vk::FormatFeatureFlags::TRANSFER_SRC
@@ -2530,11 +2514,7 @@ impl Recorder {
     /// transient images needs.
     pub(crate) fn depth_transfer_offered(&self, format: DepthFormat, samples: u32) -> bool {
         let vk_format = vk::Format::from_raw(format.word() as i32);
-        let features = unsafe {
-            self.instance
-                .get_physical_device_format_properties(self.physical, vk_format)
-        }
-        .optimal_tiling_features;
+        let features = self.format_features(vk_format);
         features
             .contains(vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST)
             && (samples == 1
@@ -2551,7 +2531,46 @@ impl Recorder {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
     ) -> Option<u32> {
-        let properties = unsafe {
+        self.image_sample_flags(format, usage).map(count_mask)
+    }
+
+    /// One format's optimal-tiling features on the
+    /// opened device, asked once whole: the answer
+    /// stands fixed for the device's life, so scene
+    /// and draw judgements replay it instead of
+    /// asking the driver a scene and a draw.
+    fn format_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
+        if let Some(features) = self.format_features.borrow().get(&format.as_raw()) {
+            return vk::FormatFeatureFlags::from_raw(*features);
+        }
+        self.note_format_query();
+        let features = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.physical, format)
+        }
+        .optimal_tiling_features;
+        self.format_features
+            .borrow_mut()
+            .insert(format.as_raw(), features.as_raw());
+        features
+    }
+
+    /// One format-and-usage pair's sample counts on
+    /// the opened device, asked once whole beside
+    /// the features above, a refusal included: no
+    /// later scene or draw re-asks a pair the driver
+    /// already answered.
+    fn image_sample_flags(
+        &self,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Option<vk::SampleCountFlags> {
+        let key = (format.as_raw(), usage.as_raw());
+        if let Some(flags) = self.image_sample_flags.borrow().get(&key) {
+            return flags.map(vk::SampleCountFlags::from_raw);
+        }
+        self.note_format_query();
+        let flags = unsafe {
             self.instance.get_physical_device_image_format_properties(
                 self.physical,
                 format,
@@ -2561,8 +2580,10 @@ impl Recorder {
                 vk::ImageCreateFlags::empty(),
             )
         }
-        .ok()?;
-        Some(count_mask(properties.sample_counts))
+        .ok()
+        .map(|properties| properties.sample_counts.as_raw());
+        self.image_sample_flags.borrow_mut().insert(key, flags);
+        flags.map(vk::SampleCountFlags::from_raw)
     }
 
     /// The guest pass for one plan shape, created once

@@ -10706,6 +10706,40 @@ fn summary_splits_plan_ms_by_family() {
     );
 }
 
+/// The opened device's format answers stand fixed
+/// whole, so planning asks the driver each one once:
+/// a second identical chain adds no physical-device
+/// format query, however many scenes judge their
+/// depth and colour formats and however many draws
+/// judge the destination copy beside them.
+#[test]
+fn device_format_answers_stand_asked_once() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let draws: Vec<_> = (0..16)
+        .map(|_| eligible(draw([1.0, 0.0, 0.0, 1.0])))
+        .collect();
+    let chain = vec![
+        at_addr(scene(draws.clone()), 0x1000),
+        at_addr(scene(draws), 0x8000),
+    ];
+    guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64)
+        .expect("first chain records");
+    let first = summary_count(&guest.summary(), "device_format_queries");
+    assert!(first > 0, "planning asks the device: {}", guest.summary());
+    guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64)
+        .expect("second chain records");
+    assert_eq!(
+        summary_count(&guest.summary(), "device_format_queries"),
+        first,
+        "second chain re-asks the device: {}",
+        guest.summary()
+    );
+}
+
 /// Plan-family audit at the phone load shape, run
 /// explicitly: eight scenes and 274 draws a chain -
 /// the shape a Mali log prices at about 7.9 scenes and
@@ -10819,7 +10853,7 @@ fn bench_plan_families_at_phone_load() {
         "plan families at phone load x{rounds} (lavapipe only, 8 scenes, 274 draws): \
          wall {:.2}ms/chain plan={:.2} setup={:.2} extract={:.2} judge={:.2} link={:.2} \
          window={:.2} shape={:.2} geom={:.2} tex={:.2} uniform={:.2} draw_other={:.2} \
-         record={:.2} build={:.2} record_pass={:.2} submit={:.2} extract_hits={:.0} extract_misses={:.0} link_judgements={:.0} link_shared={:.0} tex_hits={:.0} tex_misses={:.0}",
+         record={:.2} build={:.2} record_pass={:.2} submit={:.2} extract_hits={:.0} extract_misses={:.0} link_judgements={:.0} link_shared={:.0} tex_hits={:.0} tex_misses={:.0} format_queries={:.0}",
         elapsed.as_secs_f64() * 1000.0 / rounds as f64,
         per_chain("plan_ms"),
         per_chain("plan_setup_ms"),
@@ -10842,5 +10876,6 @@ fn bench_plan_families_at_phone_load() {
         per_chain("link_shared"),
         per_chain("tex_plan_hits"),
         per_chain("tex_plan_misses"),
+        per_chain("device_format_queries"),
     );
 }

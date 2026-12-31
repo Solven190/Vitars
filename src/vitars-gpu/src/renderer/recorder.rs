@@ -809,6 +809,17 @@ pub struct Recorder {
     /// pairs, named in the summary beside the stage
     /// sampled-image limit.
     dest_sampled_checked: std::cell::Cell<u64>,
+    /// Physical-device format queries planning asked
+    /// the driver whole, named in the summary beside
+    /// the plan families they stand inside. The opened
+    /// device's answers stand fixed whole, so each
+    /// format's optimal-tiling features and each
+    /// format-and-usage pair's sample counts stand
+    /// asked once and replayed beside every scene and
+    /// draw judgement that names them.
+    device_format_queries: std::cell::Cell<u64>,
+    format_features: std::cell::RefCell<HashMap<i32, u32>>,
+    image_sample_flags: std::cell::RefCell<HashMap<(i32, u32), Option<u32>>>,
     /// The compute workgroup count limits the opened
     /// device spells in x and y, read once at opening:
     /// a patch dispatch stands its grid inside these
@@ -2012,6 +2023,9 @@ impl Recorder {
             alloc_heap_peak_permille: std::cell::Cell::new(0),
             alloc_heap_refused: std::cell::Cell::new(0),
             dest_sampled_checked: std::cell::Cell::new(0),
+            device_format_queries: std::cell::Cell::new(0),
+            format_features: std::cell::RefCell::new(HashMap::new()),
+            image_sample_flags: std::cell::RefCell::new(HashMap::new()),
             compute_group_max: [
                 limits.max_compute_work_group_count[0],
                 limits.max_compute_work_group_count[1],
