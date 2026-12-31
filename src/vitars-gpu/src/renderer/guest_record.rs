@@ -11370,11 +11370,14 @@ impl Recorder {
                     // layout: a pipeline change under one
                     // layout keeps them, a layout change
                     // disturbs them even where the set
-                    // handles stand the same.
-                    if last
-                        .as_ref()
-                        .is_some_and(|last| last.4 == state.4 && last.5 == state.5)
-                    {
+                    // handles stand the same, and shared
+                    // sets at another draw's dynamic
+                    // offsets name that draw's banks, so
+                    // the bind stands wherever the
+                    // offsets move.
+                    if last.as_ref().is_some_and(|last| {
+                        last.4 == state.4 && last.5 == state.5 && last.8 == state.8
+                    }) {
                         skips += 1;
                     } else {
                         self.device.cmd_bind_descriptor_sets(

@@ -12,7 +12,7 @@ use super::tests::{at_addr, eligible};
 use super::*;
 use crate::vulkan::oracle_fixtures::{
     colour_fragment, dest_fragment, dest_kill_fragment, draw, knob_read_lock, open_device,
-    sampler_vertex_program, scene, textured_draw, vertices_at,
+    sampler_vertex_program, scene, textured_draw, uniform_pair, vertices_at,
 };
 use crate::vulkan::{Device, GxmChainOutcome, GxmChainTarget, GxmSceneRenderer};
 use vitars_platform::gpu::{GxmDraw, Texels};
@@ -10479,5 +10479,51 @@ fn bench_fresh_bank_draws() {
         elapsed,
         elapsed / u32::from(rounds),
         guest.summary()
+    );
+}
+
+/// Two consecutive draws whose descriptor contents
+/// stand identical share one set of descriptor sets,
+/// their SA banks differing only in the dynamic
+/// offset the bind carries: the second draw must
+/// still bind, or it reads the first draw's bank
+/// whole and paints its colour instead of its own.
+#[test]
+fn shared_sets_bind_at_each_draws_own_bank() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let (vprog, fprog) = uniform_pair();
+    let uniform = |colour: [f32; 4]| {
+        let mut one = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+        let gxp = one.gxp.as_mut().expect("gxp");
+        gxp.vprog = vprog.clone().into();
+        gxp.fprog = fprog.clone().into();
+        let mut sa = vec![0u8; 128];
+        for (at, value) in colour.into_iter().enumerate() {
+            sa[64 + at * 4..68 + at * 4].copy_from_slice(&value.to_le_bytes());
+        }
+        gxp.vert_sa = sa.clone().into();
+        gxp.frag_sa = sa.into();
+        one
+    };
+    // Green, then blue over the same triangle: the
+    // standing picture is blue whole.
+    let chain = vec![at_addr(
+        scene(vec![
+            uniform([0.0, 1.0, 0.0, 1.0]),
+            uniform([0.0, 0.0, 1.0, 1.0]),
+        ]),
+        0x10000,
+    )];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("chain");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &proven, "shared sets at each draw's own bank");
+    assert_eq!(
+        &ours[0].rgba[..4],
+        &[0, 0, 255, 255],
+        "the second draw paints its own bank: {:?}",
+        &ours[0].rgba[..4]
     );
 }
