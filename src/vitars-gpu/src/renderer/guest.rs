@@ -2281,6 +2281,119 @@ struct StagedServing {
     plan: GuestTexturePlan,
 }
 
+/// The families `plan_ms` splits into whole, in
+/// summary order: a scene's setup, extraction and
+/// judgement beside each draw's link, memory windows,
+/// shape, geometry, textures and uniforms, and the
+/// draw work no named family holds. The families are
+/// flat and cover planning whole, so their times sum
+/// back to `plan_ms` and a phone log names the
+/// dominant family instead of one total alone.
+#[derive(Clone, Copy)]
+enum PlanFamily {
+    Setup,
+    Extract,
+    Judge,
+    Link,
+    Window,
+    Shape,
+    Geometry,
+    Texture,
+    Uniform,
+    DrawOther,
+}
+
+impl PlanFamily {
+    const ALL: [Self; 10] = [
+        Self::Setup,
+        Self::Extract,
+        Self::Judge,
+        Self::Link,
+        Self::Window,
+        Self::Shape,
+        Self::Geometry,
+        Self::Texture,
+        Self::Uniform,
+        Self::DrawOther,
+    ];
+
+    fn at(self) -> usize {
+        self as usize
+    }
+}
+
+/// One scene plan's family times and entry counts,
+/// carried beside the plan whole: entering a family
+/// counts it, resuming one stands the segment without
+/// a second count, and the plan's exit flushes the
+/// standing segment whole, a refusal's included, so
+/// no early return drops its family's time.
+struct PlanTiming {
+    totals: [std::time::Duration; PlanFamily::ALL.len()],
+    calls: [u64; PlanFamily::ALL.len()],
+    current: Option<PlanFamily>,
+    mark: std::time::Instant,
+}
+
+impl PlanTiming {
+    fn new() -> Self {
+        Self {
+            totals: [std::time::Duration::ZERO; PlanFamily::ALL.len()],
+            calls: [0; PlanFamily::ALL.len()],
+            current: None,
+            mark: std::time::Instant::now(),
+        }
+    }
+
+    fn enter(&mut self, family: PlanFamily) {
+        self.resume(family);
+        self.calls[family.at()] += 1;
+    }
+
+    fn resume(&mut self, family: PlanFamily) {
+        // One clock read a switch whole: the standing
+        // segment closes at the same instant the next
+        // one opens, so the split stands beside the
+        // total without a second read a draw family.
+        let now = std::time::Instant::now();
+        if let Some(standing) = self.current.replace(family) {
+            self.totals[standing.at()] += now.duration_since(self.mark);
+        }
+        self.mark = now;
+    }
+
+    fn flush(&mut self) {
+        if let Some(family) = self.current.take() {
+            self.totals[family.at()] += self.mark.elapsed();
+        }
+    }
+}
+
+/// The standing family totals a recorder's summary
+/// names beside `plan_ms` whole.
+#[derive(Default)]
+struct PlanTotals {
+    totals: [std::time::Duration; PlanFamily::ALL.len()],
+    calls: [u64; PlanFamily::ALL.len()],
+}
+
+impl PlanTotals {
+    fn absorb(&mut self, timing: PlanTiming) {
+        for family in PlanFamily::ALL {
+            self.totals[family.at()] += timing.totals[family.at()];
+            self.calls[family.at()] += timing.calls[family.at()];
+        }
+    }
+
+    fn ms(&self, family: PlanFamily) -> f64 {
+        self.totals[family.at()].as_secs_f64() * 1000.0
+    }
+
+    fn calls(&self, family: PlanFamily) -> u64 {
+        self.calls[family.at()]
+    }
+}
+
 /// The guest recorder: the device-owning recorder beside
 /// the frame slots and the governed plan state one scene
 /// plans against. Constructed where the default or
@@ -2531,6 +2644,9 @@ pub struct GuestRecorder {
     /// phone log names which site a slow chain paid.
     wait_present_total: std::time::Duration,
     plan_total: std::time::Duration,
+    /// That plan total split by family whole, with
+    /// each family's entry count beside its time.
+    plan_families: PlanTotals,
     submit_total: std::time::Duration,
     /// Direct answers that stood as candidates and
     /// fell back whole: a tight-covering surface the
@@ -2671,6 +2787,7 @@ impl GuestRecorder {
             chain_record_total: std::time::Duration::ZERO,
             wait_present_total: std::time::Duration::ZERO,
             plan_total: std::time::Duration::ZERO,
+            plan_families: PlanTotals::default(),
             submit_total: std::time::Duration::ZERO,
             direct_convert_fail: 0,
             depth_direct_miss: 0,
@@ -2912,7 +3029,7 @@ impl GuestRecorder {
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
              graveyard={} pool={} pool_created={} pool_reused={} pool_transient={} \
              host_pool={} host_created={} host_reused={} host_pool_bytes={} host_maps={} host_writes={} host_reads={} body_arenas={} body_arena_bytes={} body_resident={} body_resident_hits={} body_resident_bytes={} dummy_binds={} finish_wait_ms={:.1} \
-             record_ms={:.1} wait_present_ms={:.1} plan_ms={:.1} build_ms={:.1} record_pass_ms={:.1} submit_ms={:.1} gpu_ms={:.1} barriers={} bind_skips={} \
+             record_ms={:.1} wait_present_ms={:.1} plan_ms={:.1} plan_setup_ms={:.1} plan_setup_calls={} plan_extract_ms={:.1} plan_extract_calls={} plan_judge_ms={:.1} plan_judge_calls={} plan_link_ms={:.1} plan_link_calls={} plan_window_ms={:.1} plan_window_calls={} plan_shape_ms={:.1} plan_shape_calls={} plan_geom_ms={:.1} plan_geom_calls={} plan_tex_ms={:.1} plan_tex_calls={} plan_uniform_ms={:.1} plan_uniform_calls={} plan_draw_other_ms={:.1} plan_draw_other_calls={} build_ms={:.1} record_pass_ms={:.1} submit_ms={:.1} gpu_ms={:.1} barriers={} bind_skips={} \
              aux_seed={} aux_expand={} aux_resolve={} aux_convert={} \
              aux_depth_convert={} aux_patch={} aux_patch_plane={} aux_patch_colour={} aux_depth_readback={} aux_split={} \
              aux_convert_direct={} convert_rg16={} direct_convert_fail={} depth_direct_miss={} aux_seed_decode={} aux_seed_crop={} aux_seed_direct={} aux_resolve_scaled={} \
@@ -2999,6 +3116,26 @@ impl GuestRecorder {
             self.chain_record_total.as_secs_f64() * 1000.0,
             self.wait_present_total.as_secs_f64() * 1000.0,
             self.plan_total.as_secs_f64() * 1000.0,
+            self.plan_families.ms(PlanFamily::Setup),
+            self.plan_families.calls(PlanFamily::Setup),
+            self.plan_families.ms(PlanFamily::Extract),
+            self.plan_families.calls(PlanFamily::Extract),
+            self.plan_families.ms(PlanFamily::Judge),
+            self.plan_families.calls(PlanFamily::Judge),
+            self.plan_families.ms(PlanFamily::Link),
+            self.plan_families.calls(PlanFamily::Link),
+            self.plan_families.ms(PlanFamily::Window),
+            self.plan_families.calls(PlanFamily::Window),
+            self.plan_families.ms(PlanFamily::Shape),
+            self.plan_families.calls(PlanFamily::Shape),
+            self.plan_families.ms(PlanFamily::Geometry),
+            self.plan_families.calls(PlanFamily::Geometry),
+            self.plan_families.ms(PlanFamily::Texture),
+            self.plan_families.calls(PlanFamily::Texture),
+            self.plan_families.ms(PlanFamily::Uniform),
+            self.plan_families.calls(PlanFamily::Uniform),
+            self.plan_families.ms(PlanFamily::DrawOther),
+            self.plan_families.calls(PlanFamily::DrawOther),
             self.recorder.guest_build_record_ms().0,
             self.recorder.guest_build_record_ms().1,
             self.submit_total.as_secs_f64() * 1000.0,
@@ -3803,7 +3940,6 @@ impl GuestRecorder {
                 1
             };
             let depth_writeback = depth_plans.plans[at];
-            let plan_at = std::time::Instant::now();
             let planned = self.plan_scene(
                 scene,
                 scene_clear,
@@ -3816,7 +3952,6 @@ impl GuestRecorder {
                 requested_scale,
                 Some(passes[at]),
             );
-            self.plan_total += plan_at.elapsed();
             let (presentable, named) = match &planned {
                 Ok(plan) => {
                     let presentable = presentable && plan.scale == 1;
@@ -4430,6 +4565,10 @@ impl GuestRecorder {
     /// exact load or the clear its address spells. Pure
     /// beside the module and clip caches and the ring
     /// placements, which rewind with the slot either way.
+    /// Timed into `plan_ms` and its family split beside
+    /// it: the standing family flushes at the exit
+    /// whole, a refusal's included, so the split sums
+    /// back to the total it names.
     #[allow(clippy::too_many_arguments)]
     fn plan_scene(
         &mut self,
@@ -4443,6 +4582,42 @@ impl GuestRecorder {
         retain_depth_sample: bool,
         requested_scale: u32,
         disposition: Option<PassDisposition>,
+    ) -> Result<GuestScenePlan, GuestError> {
+        let started = std::time::Instant::now();
+        let mut timing = PlanTiming::new();
+        timing.enter(PlanFamily::Setup);
+        let planned = self.plan_scene_timed(
+            scene,
+            clear,
+            in_chain,
+            clear_pass,
+            presented,
+            final_pass,
+            depth_writeback,
+            retain_depth_sample,
+            requested_scale,
+            disposition,
+            &mut timing,
+        );
+        timing.flush();
+        self.plan_total += started.elapsed();
+        self.plan_families.absorb(timing);
+        planned
+    }
+
+    fn plan_scene_timed(
+        &mut self,
+        scene: &RenderScene,
+        clear: [f32; 4],
+        in_chain: bool,
+        clear_pass: bool,
+        presented: bool,
+        final_pass: bool,
+        depth_writeback: Option<DepthWriteback>,
+        retain_depth_sample: bool,
+        requested_scale: u32,
+        disposition: Option<PassDisposition>,
+        timing: &mut PlanTiming,
     ) -> Result<GuestScenePlan, GuestError> {
         self.plan_scene_count += 1;
         // Resident upload plans stand across scenes
@@ -4579,6 +4754,7 @@ impl GuestRecorder {
                 })
             })
         });
+        timing.enter(PlanFamily::Extract);
         let mut extracted = extract_with_shells(
             scene,
             &ExtractionContext {
@@ -4646,6 +4822,7 @@ impl GuestRecorder {
                 .return_answer_list_shell(std::mem::take(&mut extracted.dest));
             return Err(refusal);
         }
+        timing.enter(PlanFamily::Judge);
         // The judgement each rasterising draw stands
         // under, in rasterising order beside the draws
         // themselves: planning asks it whole where its
@@ -5392,7 +5569,9 @@ impl GuestRecorder {
                 &written,
                 judgement,
                 answer,
+                timing,
             )?;
+            timing.resume(PlanFamily::Judge);
             if !draw
                 .region_clip
                 .rect_in(width, height)
@@ -8656,7 +8835,9 @@ impl GuestRecorder {
         written: &[(f32, f32, f32, f32)],
         judgement: Option<LinkedJudgement>,
         answer: Option<DestAnswer>,
+        timing: &mut PlanTiming,
     ) -> Result<GuestDrawPlan, GuestError> {
+        timing.enter(PlanFamily::DrawOther);
         let Some(gxp) = draw.gxp.as_ref() else {
             return Err(unsupported("draw has no guest shader pair"));
         };
@@ -8675,6 +8856,7 @@ impl GuestRecorder {
         // judgement before planning, by name, as on the
         // proven path; nothing here binds a mirror.
 
+        timing.enter(PlanFamily::Link);
         // Shader first, because the destination spelling
         // the link names (a dual-source lowering, a
         // recovered blend, or a read served in place)
@@ -8883,6 +9065,7 @@ impl GuestRecorder {
                 (linked, asked, fragment_elided)
             }
         };
+        timing.resume(PlanFamily::DrawOther);
         // Sampler counts against the device's descriptor
         // limits whole: a stage past its per-stage count,
         // or both stages past the set's, refuses by family
@@ -8956,6 +9139,7 @@ impl GuestRecorder {
                 ),
             });
         }
+        timing.enter(PlanFamily::Window);
         // Memory windows whole, per stage in bind order:
         // a window over this scene's own colour or depth
         // surface reads pixels the GPU holds, not the
@@ -9162,6 +9346,7 @@ impl GuestRecorder {
         }
         self.recorder.note_window_list_pricing(fill_pricing);
         let [vert_window, frag_window] = windows;
+        timing.enter(PlanFamily::Shape);
         // Words, state and the clip pair key judge
         // from the shape alone, so a draw naming the
         // standing shape whole replays all three
@@ -9281,6 +9466,7 @@ impl GuestRecorder {
             return Err(unsupported("state has no blend attachment"));
         }
 
+        timing.resume(PlanFamily::DrawOther);
         // Transform: viewport, scissor and clip factors.
         // The recorded viewport stands judged whole
         // against the opened device's limits at the
@@ -9313,6 +9499,7 @@ impl GuestRecorder {
             transform.clip,
         );
 
+        timing.enter(PlanFamily::Geometry);
         // Vertex: layout, geometry, indices, ring
         // placement. Every linked attribute fetches in
         // the guest's own format where the device fetches
@@ -9326,6 +9513,7 @@ impl GuestRecorder {
         let (plan_attributes, stride, geometry, vertex_bytes, index_count, index_width) =
             self.pack_geometry(&linked, gxp)?;
 
+        timing.resume(PlanFamily::DrawOther);
         // Textures, a stage at a time in pair order:
         // descriptor and sampler judged, staging placed,
         // texels exact. The vertex fetch reads level 0
@@ -9354,6 +9542,7 @@ impl GuestRecorder {
             reader = (left, top, (right - left).max(0.0), (bottom - top).max(0.0));
         }
         let self_read = SelfRead { written, reader };
+        timing.enter(PlanFamily::Texture);
         let fragment_textures = self.plan_samplers(
             &linked.fragment_bindings.samplers,
             &gxp.textures,
@@ -9369,6 +9558,7 @@ impl GuestRecorder {
             &self_read,
         )?;
 
+        timing.enter(PlanFamily::Uniform);
         // Uniforms: SA banks judged and placed, carried
         // by reference at the range their declared lanes
         // bind; the clip block beside them. The ring
@@ -9489,6 +9679,7 @@ impl GuestRecorder {
             clip_block[at * 4..at * 4 + 4].copy_from_slice(&lane.to_le_bytes());
         }
 
+        timing.resume(PlanFamily::DrawOther);
         Ok(GuestDrawPlan {
             words,
             attributes: plan_attributes,

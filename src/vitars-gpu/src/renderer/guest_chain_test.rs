@@ -10632,3 +10632,76 @@ fn shared_sets_bind_at_each_draws_own_bank() {
         &ours[0].rgba[..4]
     );
 }
+
+/// The plan split beside `plan_ms` whole: every scene
+/// stands counted under setup, extraction and judgement,
+/// every draw under each draw family, and the family
+/// times sum back to the plan total they split, so a
+/// phone log names the dominant family instead of one
+/// total alone.
+#[test]
+fn summary_splits_plan_ms_by_family() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let chain = vec![
+        at_addr(
+            scene(vec![
+                eligible(draw([1.0, 0.0, 0.0, 1.0])),
+                eligible(textured_draw(2, 0.25, 0.75)),
+            ]),
+            0x1000,
+        ),
+        at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x8000),
+    ];
+    guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64)
+        .expect("chain records");
+    let summary = guest.summary();
+    for (family, calls) in [
+        ("plan_setup", 2),
+        ("plan_extract", 2),
+        ("plan_judge", 2),
+        ("plan_link", 3),
+        ("plan_window", 3),
+        ("plan_shape", 3),
+        ("plan_geom", 3),
+        ("plan_tex", 3),
+        ("plan_uniform", 3),
+        ("plan_draw_other", 3),
+    ] {
+        assert_eq!(
+            summary_count(&summary, &format!("{family}_calls")),
+            calls,
+            "{family} calls: {summary}"
+        );
+    }
+    let ms = |name: &str| {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("summary names {name}: {summary}"))
+            .parse::<f64>()
+            .expect("millisecond number")
+    };
+    let split: f64 = [
+        "plan_setup_ms",
+        "plan_extract_ms",
+        "plan_judge_ms",
+        "plan_link_ms",
+        "plan_window_ms",
+        "plan_shape_ms",
+        "plan_geom_ms",
+        "plan_tex_ms",
+        "plan_uniform_ms",
+        "plan_draw_other_ms",
+    ]
+    .iter()
+    .map(|name| ms(name))
+    .sum();
+    let plan = ms("plan_ms");
+    assert!(
+        (split - plan).abs() <= 1.0,
+        "family split {split:.1}ms stands beside plan_ms {plan:.1}ms: {summary}"
+    );
+}
