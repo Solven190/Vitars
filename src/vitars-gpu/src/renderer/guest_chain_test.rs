@@ -2939,6 +2939,68 @@ fn an_exact_retained_surface_binds_direct_at_its_stride() {
     assert_eq!(count(&summary, "aux_patch="), 0, "{summary}");
 }
 
+/// A two-lane float descriptor over a retained plain
+/// surface converts into the destination spelling the
+/// device filtering names: the exact 32-bit lanes
+/// where they filter linearly, the half lanes where a
+/// linear ask meets a device that cannot filter the
+/// wide lanes. The conversion pass attaches that
+/// destination format whole, never the spelling the
+/// descriptor's base alone guesses, and the summary
+/// counts the half-lane destination where it stands,
+/// so a phone log proves the respelled pass ran.
+/// Pixel-exact against the proven chain.
+#[test]
+fn a_two_lane_float_conversion_names_its_destination_format() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let writer = at_addr(scene(vec![eligible(draw([0.25, 0.5, 0.75, 0.125]))]), 0x4000);
+    let mut sample = eligible(textured_draw(2, 0.125, 0.875));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 4;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x1e;
+        tex.texel = vitars_platform::gpu::TexelSeam::Rg32Float;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; 4 * 4 * 8]);
+    }
+    let chain = vec![writer, at_addr(scene(vec![sample]), 0x8000)];
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("two-lane conversion chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets[1].rgba, &*proven[1].rgba, "two-lane pixels");
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "aux_convert="), 1, "{summary}");
+    // The half-lane count stands named beside the
+    // conversion total whatever spelling this device
+    // chose; a device that cannot filter the wide
+    // lanes counts the respelled destination here.
+    let _ = count(&summary, "convert_rg16=");
+}
+
 /// A conversion one retained surface tight-covers at
 /// the descriptor's own texel width and pitch decodes
 /// straight from that surface - encode then decode in

@@ -85,6 +85,12 @@ pub(super) enum AuxKind {
         /// sample, a float seed) rather than the byte
         /// reduction a byte attachment or sample takes.
         float_output: bool,
+        /// The destination view's format word whole:
+        /// the pass attaches exactly it, so a two-lane
+        /// float destination respelled to half lanes
+        /// for linear filtering stands its own pass
+        /// and pipeline beside the exact wide spelling.
+        dest_format: u32,
     },
     /// A conversion reading the retained surfaces
     /// direct: the descriptor spelling and texel
@@ -96,6 +102,9 @@ pub(super) enum AuxKind {
         base_format: u32,
         selector: u32,
         float_output: bool,
+        /// The destination view's format word, as the
+        /// plain conversion names it whole.
+        dest_format: u32,
         sources: [(u32, ColourKind, u32); 4],
         count: u8,
         desc_bpp: u32,
@@ -144,10 +153,15 @@ pub(super) enum AuxCount {
     ResolvePresent,
     PatchPlane,
     PatchColour,
+    /// A conversion whose destination stands the
+    /// half-lane two-channel float spelling, counted
+    /// beside its family so a phone log proves the
+    /// respelled destination pass ran.
+    ConvertRg16,
 }
 
 impl AuxCount {
-    pub(super) const COUNT: usize = 17;
+    pub(super) const COUNT: usize = 18;
 
     fn index(self) -> usize {
         match self {
@@ -168,6 +182,7 @@ impl AuxCount {
             AuxCount::SeedDirect => 14,
             AuxCount::PatchPlane => 15,
             AuxCount::PatchColour => 16,
+            AuxCount::ConvertRg16 => 17,
         }
     }
 
@@ -393,6 +408,10 @@ impl AuxRect {
 /// extent it rasterises at.
 pub(super) struct AuxDraw {
     pub(super) count: AuxCount,
+    /// A second family this draw counts under beside
+    /// its own, where its destination spelling stands
+    /// named apart in the summary.
+    pub(super) count_also: Option<AuxCount>,
     pub(super) pass: vk::RenderPass,
     pub(super) framebuffer: vk::Framebuffer,
     pub(super) pipeline: vk::Pipeline,
@@ -452,6 +471,33 @@ pub(super) struct PatchDraw {
     pub(super) entries: u32,
 }
 
+/// The format one auxiliary pass attaches whole: seed,
+/// expansion and resolve write their colour kind's own
+/// spelling, and a conversion attaches its destination
+/// view's format exact, never a spelling guessed from
+/// the descriptor's base - the two-lane float
+/// destination respelled to half lanes for linear
+/// filtering is not the wide spelling its base names,
+/// and a framebuffer over it refuses the guessed pass
+/// on a strict driver. A depth conversion stands its
+/// own pass in `depth_aux_pass`; its word names here
+/// whole beside the rest.
+fn aux_pass_format(kind: AuxKind) -> vk::Format {
+    match kind {
+        AuxKind::Seed { colour, .. }
+        | AuxKind::SeedCrop { colour }
+        | AuxKind::SeedDirect { colour, .. }
+        | AuxKind::Expand { colour }
+        | AuxKind::Resolve { colour }
+        | AuxKind::ResolveMsaa { colour } => colour_format(colour),
+        AuxKind::Convert { dest_format, .. }
+        | AuxKind::DirectConvert { dest_format, .. } => {
+            vk::Format::from_raw(dest_format as i32)
+        }
+        AuxKind::DepthConvert { format_word, .. } => vk::Format::from_raw(format_word as i32),
+    }
+}
+
 impl Recorder {
     /// Count one recorded auxiliary draw under its
     /// family whole, and under the family total where
@@ -494,32 +540,7 @@ impl Recorder {
         }) {
             return Ok(held.pass);
         }
-        // A wide conversion decodes into the float
-        // image whole; seed, expansion and resolve
-        // write their colour kind's own spelling, and
-        // every other auxiliary pass the plain byte
-        // spelling.
-        let format = match kind {
-            AuxKind::Seed { colour, .. }
-            | AuxKind::SeedCrop { colour }
-            | AuxKind::SeedDirect { colour, .. }
-            | AuxKind::Expand { colour }
-            | AuxKind::Resolve { colour }
-            | AuxKind::ResolveMsaa { colour } => colour_format(colour),
-            AuxKind::Convert {
-                float_output: true, ..
-            }
-            | AuxKind::DirectConvert {
-                float_output: true, ..
-            } => vk::Format::R16G16B16A16_SFLOAT,
-            AuxKind::Convert {
-                base_format: 0x1e, ..
-            }
-            | AuxKind::DirectConvert {
-                base_format: 0x1e, ..
-            } => vk::Format::R32G32_SFLOAT,
-            _ => super::FORMAT,
-        };
+        let format = aux_pass_format(kind);
         let colour_ref = [vk::AttachmentReference {
             attachment: 0,
             layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
@@ -585,6 +606,7 @@ impl Recorder {
                 base_format,
                 selector,
                 float_output,
+                ..
             } => retained_convert_wgsl(base_format, selector, float_output),
             AuxKind::DirectConvert {
                 base_format,
@@ -594,6 +616,7 @@ impl Recorder {
                 count,
                 desc_bpp,
                 aligned,
+                ..
             } => direct_convert_wgsl(
                 base_format,
                 selector,
@@ -921,6 +944,15 @@ impl Recorder {
         }?;
         Ok(AuxDraw {
             count: AuxCount::of(kind),
+            count_also: match kind {
+                AuxKind::Convert { dest_format, .. }
+                | AuxKind::DirectConvert { dest_format, .. }
+                    if dest_format == vk::Format::R16G16_SFLOAT.as_raw() as u32 =>
+                {
+                    Some(AuxCount::ConvertRg16)
+                }
+                _ => None,
+            },
             pass,
             framebuffer,
             pipeline,
@@ -983,6 +1015,7 @@ impl Recorder {
         }
         Ok(AuxDraw {
             count: AuxCount::of(kind),
+            count_also: None,
             pass,
             framebuffer: vk::Framebuffer::null(),
             pipeline,
@@ -1046,6 +1079,7 @@ impl Recorder {
         }
         Ok(AuxDraw {
             count: AuxCount::SeedDirect,
+            count_also: None,
             pass,
             framebuffer: vk::Framebuffer::null(),
             pipeline,
@@ -1116,6 +1150,7 @@ impl Recorder {
         }?;
         Ok(AuxDraw {
             count: AuxCount::DepthConvert,
+            count_also: None,
             pass,
             framebuffer,
             pipeline,
@@ -1209,6 +1244,9 @@ impl Recorder {
     /// open command buffer.
     pub(super) fn record_aux(&self, command: vk::CommandBuffer, draw: &AuxDraw) {
         self.note_aux(draw.count);
+        if let Some(also) = draw.count_also {
+            self.note_aux(also);
+        }
         // A partial draw writes its rectangle alone:
         // the pass loads nothing and stores the render
         // area, so texels outside it keep no promise
@@ -1531,7 +1569,7 @@ impl Recorder {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuxRect, aux_dependencies};
+    use super::{AuxKind, AuxRect, aux_dependencies, aux_pass_format};
     use ash::vk;
 
     #[test]
@@ -1567,6 +1605,57 @@ mod tests {
             exit.src_stage_mask,
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
         );
+    }
+
+    #[test]
+    fn a_conversion_pass_attaches_its_destination_format_whole() {
+        // Every destination spelling a conversion
+        // stands attaches exact, the half-lane
+        // two-channel float beside the wide spelling
+        // its descriptor base names: the pass a
+        // framebuffer over that destination accepts,
+        // never the guessed wide pass.
+        for dest in [
+            super::super::FORMAT,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::R32G32_SFLOAT,
+            vk::Format::R16G16_SFLOAT,
+        ] {
+            let plain = AuxKind::Convert {
+                base_format: 0x1e,
+                selector: 0,
+                float_output: false,
+                dest_format: dest.as_raw() as u32,
+            };
+            assert_eq!(aux_pass_format(plain), dest, "{dest:?} plain");
+            let direct = AuxKind::DirectConvert {
+                base_format: 0x1e,
+                selector: 0,
+                float_output: false,
+                dest_format: dest.as_raw() as u32,
+                sources: [(0, super::super::super::state::ColourKind::Unorm8, 4); 4],
+                count: 1,
+                desc_bpp: 8,
+                aligned: false,
+            };
+            assert_eq!(aux_pass_format(direct), dest, "{dest:?} direct");
+        }
+        // The respelled destination stands apart from
+        // the exact wide one in the kind whole, so the
+        // pass and pipeline caches split them.
+        let wide = AuxKind::Convert {
+            base_format: 0x1e,
+            selector: 0,
+            float_output: false,
+            dest_format: vk::Format::R32G32_SFLOAT.as_raw() as u32,
+        };
+        let half = AuxKind::Convert {
+            base_format: 0x1e,
+            selector: 0,
+            float_output: false,
+            dest_format: vk::Format::R16G16_SFLOAT.as_raw() as u32,
+        };
+        assert_ne!(wide, half);
     }
 
     #[test]

@@ -401,6 +401,7 @@ impl Recorder {
                 dest.0,
                 AuxDraw {
                     count: AuxCount::DepthReadback,
+                    count_also: None,
                     pass,
                     framebuffer,
                     pipeline,

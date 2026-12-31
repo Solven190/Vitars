@@ -162,6 +162,7 @@ impl Recorder {
             resolved.view,
             Some(AuxDraw {
                 count: AuxCount::ResolvePresent,
+                count_also: None,
                 pass,
                 framebuffer: resolved.framebuffer,
                 pipeline,

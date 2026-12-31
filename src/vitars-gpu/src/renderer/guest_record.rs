@@ -5000,6 +5000,7 @@ impl Recorder {
                                         base_format,
                                         selector,
                                         float_output: convert_is_wide(base_format),
+                                        dest_format: dest_format.as_raw() as u32,
                                         sources: spellings,
                                         count: direct.count,
                                         desc_bpp: descriptor_bytes(base_format)
@@ -5047,6 +5048,7 @@ impl Recorder {
                                         base_format,
                                         selector,
                                         float_output: convert_is_wide(base_format),
+                                        dest_format: dest_format.as_raw() as u32,
                                     },
                                     [
                                         raw.2,
@@ -5577,6 +5579,7 @@ impl Recorder {
                             base_format,
                             selector,
                             float_output: kind == super::super::state::ColourKind::Float16,
+                            dest_format: dest_format.as_raw() as u32,
                         },
                         1,
                         false,

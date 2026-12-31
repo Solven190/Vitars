@@ -2723,7 +2723,7 @@ impl GuestRecorder {
              record_ms={:.1} wait_present_ms={:.1} plan_ms={:.1} build_ms={:.1} record_pass_ms={:.1} submit_ms={:.1} gpu_ms={:.1} barriers={} bind_skips={} \
              aux_seed={} aux_expand={} aux_resolve={} aux_convert={} \
              aux_depth_convert={} aux_patch={} aux_patch_plane={} aux_patch_colour={} aux_depth_readback={} aux_split={} \
-             aux_convert_direct={} direct_convert_fail={} depth_direct_miss={} aux_seed_decode={} aux_seed_crop={} aux_seed_direct={} aux_resolve_scaled={} \
+             aux_convert_direct={} convert_rg16={} direct_convert_fail={} depth_direct_miss={} aux_seed_decode={} aux_seed_crop={} aux_seed_direct={} aux_resolve_scaled={} \
              aux_resolve_readback={} aux_resolve_present={} \
              expand_deferred={} expand_materialised={} expand_partial={} expand_adopted={} \
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
@@ -2824,6 +2824,7 @@ impl GuestRecorder {
             self.recorder.guest_aux_counts()[6],
             self.recorder.guest_aux_counts()[7],
             self.recorder.guest_aux_counts()[8],
+            self.recorder.guest_aux_counts()[17],
             self.direct_convert_fail,
             self.depth_direct_miss,
             self.recorder.guest_aux_counts()[9],
