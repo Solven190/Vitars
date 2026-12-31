@@ -201,6 +201,7 @@ impl Recorder {
         {
             return Ok(());
         }
+        self.judge_framebuffer("present.offscreen", extent.0, extent.1, 1)?;
         self.judge_image_use(
             format,
             extent.0,

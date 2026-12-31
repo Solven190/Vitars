@@ -759,6 +759,13 @@ impl Recorder {
             vsync,
         )
         .map_err(|refusal| (false, RecorderError::PresentRefused(refusal)))?;
+        self.judge_framebuffer(
+            "present.swapchain",
+            terms.image_extent.0,
+            terms.image_extent.1,
+            1,
+        )
+        .map_err(|why| (false, why))?;
         eprintln!(
             "refounded present: swapchain current_transform {:?} supported {:?} \
              current_extent {}x{} image {}x{} display {}x{} chosen {:?} present {:?} vsync {}",

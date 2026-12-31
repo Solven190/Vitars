@@ -303,7 +303,8 @@ impl Recorder {
                 && writeback.height <= self.max_image_dimension_2d()
                 && self
                     .viewport_limits()
-                    .carries_extent(writeback.width, writeback.height),
+                    .carries_extent(writeback.width, writeback.height)
+                && self.framebuffer_carries(writeback.width, writeback.height),
             attachment_sampleable && self.depth_sampleable(depth.format, plan.samples),
             |format_word| {
                 let features = unsafe {
@@ -319,6 +320,7 @@ impl Recorder {
             DepthExpandVerdict::Expand(expand) => expand,
             DepthExpandVerdict::HeldBack(_) => return Ok(None),
         };
+        self.judge_framebuffer("depth.readback", writeback.width, writeback.height, 1)?;
         let pool = pool.expect("expansion pool sized by the caller");
         let mut draws = Vec::new();
         for plane in [expand.depth, expand.stencil].into_iter().flatten() {

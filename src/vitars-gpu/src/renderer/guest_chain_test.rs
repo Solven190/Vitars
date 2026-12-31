@@ -3180,6 +3180,20 @@ fn whole_extent_viewports_stand_judged_at_the_device_limits() {
         summary_count(&summary, "whole_viewport_checked") >= 1,
         "{summary}"
     );
+    // Every framebuffer extent stands judged at the
+    // opened device's framebuffer limits whole, and
+    // the summary names those limits so a phone log
+    // proves which extent the device spells.
+    assert!(
+        summary_count(&summary, "framebuffer_checked") >= 1,
+        "{summary}"
+    );
+    assert!(
+        summary_count(&summary, "framebuffer_max_w") >= 4096
+            && summary_count(&summary, "framebuffer_max_h") >= 4096
+            && summary_count(&summary, "framebuffer_max_layers") >= 1,
+        "{summary}"
+    );
 }
 
 /// Uniform banks and clip blocks stand placed at the

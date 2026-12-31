@@ -195,6 +195,7 @@ impl Recorder {
         }) {
             return Ok(());
         }
+        self.judge_framebuffer("present.resolve", extent.0, extent.1, 1)?;
         self.judge_image_use(
             colour_format(kind),
             extent.0,

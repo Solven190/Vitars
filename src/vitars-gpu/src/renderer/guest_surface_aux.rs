@@ -994,6 +994,7 @@ impl Recorder {
         final_layout: vk::ImageLayout,
     ) -> Result<AuxDraw, RecorderError> {
         self.judge_whole_viewport("aux", width, height)?;
+        self.judge_framebuffer("aux", width, height, 1)?;
         let pass_samples = match kind {
             AuxKind::Seed { .. } | AuxKind::SeedCrop { .. } | AuxKind::SeedDirect { .. } => {
                 samples
@@ -1218,6 +1219,7 @@ impl Recorder {
         height: u32,
     ) -> Result<AuxDraw, RecorderError> {
         self.judge_whole_viewport("aux.depth_convert", width, height)?;
+        self.judge_framebuffer("aux.depth_convert", width, height, 1)?;
         let AuxKind::DepthConvert { format_word, .. } = kind else {
             return Err(RecorderError::Refused(super::PlanRefusal::GuestShape(format!("aux.depth_convert_kind;kind={kind:?}"))));
         };

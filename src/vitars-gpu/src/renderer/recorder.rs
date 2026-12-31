@@ -194,6 +194,22 @@ impl From<super::scene::SceneRefusal> for RecorderError {
     }
 }
 
+/// Whether one framebuffer extent stands inside the
+/// device's framebuffer limits whole: width, height and
+/// layers each named and none past its own limit. A
+/// destination image and a whole-extent viewport can
+/// both stand inside their limits beside a framebuffer
+/// extent past this one, so this judgement stands its
+/// own. Pure, so refusal is testable without a device.
+pub(super) fn framebuffer_stands(width: u32, height: u32, layers: u32, max: [u32; 3]) -> bool {
+    width > 0
+        && height > 0
+        && layers > 0
+        && width <= max[0]
+        && height <= max[1]
+        && layers <= max[2]
+}
+
 /// Judge a plan whole against the device limit the opening
 /// decision carries. Pure, so refusal is testable without a
 /// device and recording never discovers a fault half-way.
@@ -713,6 +729,16 @@ pub struct Recorder {
     /// descriptor sets stand, named in the summary
     /// beside the dispatch gate.
     patch_storage_checked: std::cell::Cell<u64>,
+    /// The framebuffer width, height and layer limits
+    /// the opened device spells, read once at opening:
+    /// every framebuffer extent stands judged inside
+    /// these whole before it stands, however wide its
+    /// destination image and viewport already judged.
+    framebuffer_max: [u32; 3],
+    /// Framebuffer extents judged whole against those
+    /// limits, named in the summary beside the
+    /// viewport gate.
+    framebuffer_checked: std::cell::Cell<u64>,
     /// The device answers fact extraction judges
     /// against, read once at opening whole.
     extraction_device: ExtractionDevice,
@@ -1827,6 +1853,12 @@ impl Recorder {
             patch_dispatch_checked: std::cell::Cell::new(0),
             storage_range: u64::from(limits.max_storage_buffer_range),
             patch_storage_checked: std::cell::Cell::new(0),
+            framebuffer_max: [
+                limits.max_framebuffer_width,
+                limits.max_framebuffer_height,
+                limits.max_framebuffer_layers,
+            ],
+            framebuffer_checked: std::cell::Cell::new(0),
             extraction_device,
             device,
             driver_pipeline_cache,
@@ -2419,6 +2451,51 @@ impl Recorder {
         self.whole_viewport_checked
     }
 
+    /// Whether one framebuffer extent stands inside
+    /// the opened device's framebuffer limits whole,
+    /// as a caller choosing between spellings reads it
+    /// before either stands.
+    pub(crate) fn framebuffer_carries(&self, width: u32, height: u32) -> bool {
+        framebuffer_stands(width, height, 1, self.framebuffer_max)
+    }
+
+    /// Judge one framebuffer extent whole against the
+    /// opened device's framebuffer limits before the
+    /// framebuffer stands: a conversion destination or
+    /// a display extent can stand inside the image and
+    /// viewport limits beside a framebuffer extent
+    /// past these, and recording it would spell a
+    /// framebuffer no such device carries.
+    pub(crate) fn judge_framebuffer(
+        &self,
+        site: &str,
+        width: u32,
+        height: u32,
+        layers: u32,
+    ) -> Result<(), RecorderError> {
+        if !framebuffer_stands(width, height, layers, self.framebuffer_max) {
+            return Err(RecorderError::Refused(PlanRefusal::GuestShape(format!(
+                "{site}.framebuffer;extent={width}x{height}x{layers};max={}x{}x{}",
+                self.framebuffer_max[0], self.framebuffer_max[1], self.framebuffer_max[2]
+            ))));
+        }
+        self.framebuffer_checked
+            .set(self.framebuffer_checked.get() + 1);
+        Ok(())
+    }
+
+    /// Framebuffer extents judged whole, for the
+    /// summary line.
+    pub(crate) fn framebuffer_checked(&self) -> u64 {
+        self.framebuffer_checked.get()
+    }
+
+    /// The framebuffer limits the opened device
+    /// spells, as the summary names them.
+    pub(crate) fn framebuffer_max(&self) -> [u32; 3] {
+        self.framebuffer_max
+    }
+
     /// The compute workgroup count limits the opened
     /// device spells in x and y, as patch preparation
     /// judges its dispatch grid against them and the
@@ -2871,6 +2948,7 @@ impl Recorder {
         {
             return Ok(());
         }
+        self.judge_framebuffer("plan", width, height, 1)?;
         if let Some(target) = self.target.take() {
             self.destroy_target(target);
         }

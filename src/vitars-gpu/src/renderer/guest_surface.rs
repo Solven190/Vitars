@@ -1327,6 +1327,7 @@ impl Recorder {
         let mut extra_views: Vec<vk::ImageView> = Vec::new();
         let mut pool: Option<vk::DescriptorPool> = None;
         let built = (|| -> Result<GuestAttachments, RecorderError> {
+            self.judge_framebuffer("guest", plan.width, plan.height, 1)?;
             let colour_at = self.retained_colour_at(plan)?;
             let depth_at = self.retained_depth_at(plan)?;
             let (stored_width, stored_height) = plan.stored_extent();

@@ -104,6 +104,26 @@ fn refused_plans_name_their_condition() {
 }
 
 #[test]
+fn a_framebuffer_extent_stands_inside_the_device_limits() {
+    // The floor a device spells: an extent at each
+    // limit stands whole, and one past any of them
+    // stands no framebuffer however its image and
+    // viewport judged beside it.
+    let floor = [4096, 4096, 256];
+    assert!(framebuffer_stands(4096, 4096, 1, floor));
+    assert!(framebuffer_stands(1, 1, 256, floor));
+    assert!(!framebuffer_stands(4097, 4096, 1, floor));
+    assert!(!framebuffer_stands(4096, 4097, 1, floor));
+    assert!(!framebuffer_stands(4096, 4096, 257, floor));
+    // An unnamed extent stands nothing, and a limit
+    // spelling zero carries no extent whole.
+    assert!(!framebuffer_stands(0, 4, 1, floor));
+    assert!(!framebuffer_stands(8, 0, 1, floor));
+    assert!(!framebuffer_stands(8, 4, 0, floor));
+    assert!(!framebuffer_stands(8, 4, 1, [0, 4096, 256]));
+}
+
+#[test]
 fn clear_triangle_and_textured_quad_pixels_agree_exactly() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
