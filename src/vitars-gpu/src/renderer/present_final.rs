@@ -194,6 +194,22 @@ impl Recorder {
         }) {
             return Ok(());
         }
+        self.judge_image_use(
+            colour_format(kind),
+            extent.0,
+            extent.1,
+            1,
+            1,
+            1,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+            if kind == ColourKind::Srgb8 {
+                vk::ImageCreateFlags::MUTABLE_FORMAT
+            } else {
+                vk::ImageCreateFlags::empty()
+            },
+        )?;
         // The replacement stands whole before the old
         // image dies, and a failed build destroys its
         // partial objects.

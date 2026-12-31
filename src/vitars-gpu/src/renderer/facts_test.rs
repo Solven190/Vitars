@@ -814,6 +814,7 @@ fn serving_device() -> ExtractionDevice {
             attachment_counts: counts,
             sampled_counts: counts,
             dest_input_offered: Some(true),
+            retained_offered: Some(true),
         }; 4],
         depth_formats: [DepthFormatFacts {
             features: Some(features),
@@ -826,6 +827,7 @@ fn serving_device() -> ExtractionDevice {
             cube_image_limits: image_limits,
             generating_image_limits: image_limits,
             generating_cube_image_limits: image_limits,
+            convert_image_limits: image_limits,
         }; 5],
         ..ExtractionDevice::FLOORS
     }
@@ -914,6 +916,30 @@ fn format_features_refuse_at_their_proven_sites() {
         Some("colour format R8G8B8A8_UNORM cannot attach, blend and read back")
     );
 
+    // A retained picture stands sampled and
+    // transferring both ways beside its attachment
+    // whole: a format short sampling refuses where
+    // the pass retains, however whole it attaches,
+    // blends and reads back.
+    let mut device = serving_device();
+    device.colour_formats[0].features = Some(FormatFacts {
+        sampled: false,
+        ..device.colour_formats[0].features.expect("features")
+    });
+    let retaining = ExtractionContext {
+        retain_colour: Some(true),
+        ..stated_entry(device)
+    };
+    let extracted = extract(&scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), &retaining);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::ResourceLimit));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::ResourceLimit),
+        Some(
+            "colour format R8G8B8A8_UNORM cannot stand retained sampled \
+             and transferring both ways"
+        )
+    );
+
     // A destination reader whose format cannot sample
     // or copy refuses under destination blend where the
     // in-place spelling is denied, word exact; where
@@ -973,6 +999,23 @@ fn format_features_refuse_at_their_proven_sites() {
         &stated_entry(device),
     );
     assert_eq!(extracted.reason(), Some(IneligibleReason::Texture));
+
+    // A flat binding whose format uploads whole but
+    // cannot attach as a conversion destination
+    // stands undecided, never decided on the upload
+    // spelling alone: the serving spelling extraction
+    // cannot see decides it at planning.
+    let mut device = serving_device();
+    device.upload_formats[0].features = Some(FormatFacts {
+        colour_attachment: false,
+        ..device.upload_formats[0].features.expect("features")
+    });
+    let extracted = extract(
+        &scene(vec![textured_draw(2, 0.25, 0.75)]),
+        &stated_entry(device),
+    );
+    assert_eq!(extracted.facts.texture, None);
+    assert!(extracted.undecided.contains(IneligibleReason::Texture));
 }
 
 #[test]

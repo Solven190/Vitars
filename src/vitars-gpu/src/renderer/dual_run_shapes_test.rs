@@ -109,6 +109,26 @@ fn extraction_device(device: &Device) -> ExtractionDevice {
                 )
                 .is_some(),
         ),
+        retained_offered: Some(
+            device
+                .image_format_properties(
+                    format,
+                    ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | ash::vk::ImageUsageFlags::SAMPLED
+                        | ash::vk::ImageUsageFlags::TRANSFER_SRC
+                        | ash::vk::ImageUsageFlags::TRANSFER_DST,
+                    if format == ash::vk::Format::R16G16B16A16_SFLOAT {
+                        ash::vk::ImageCreateFlags::empty()
+                    } else {
+                        ash::vk::ImageCreateFlags::MUTABLE_FORMAT
+                    },
+                )
+                .is_some_and(|properties| {
+                    properties
+                        .sample_counts
+                        .contains(ash::vk::SampleCountFlags::TYPE_1)
+                }),
+        ),
     });
     let depth_formats = [
         ash::vk::Format::D32_SFLOAT_S8_UINT,
@@ -163,6 +183,25 @@ fn extraction_device(device: &Device) -> ExtractionDevice {
         cube_image_limits: upload_limits(format, true, false),
         generating_image_limits: upload_limits(format, false, true),
         generating_cube_image_limits: upload_limits(format, true, true),
+        convert_image_limits: device
+            .image_format_properties(
+                format,
+                ash::vk::ImageUsageFlags::SAMPLED
+                    | ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | ash::vk::ImageUsageFlags::TRANSFER_SRC
+                    | ash::vk::ImageUsageFlags::TRANSFER_DST,
+                if format == ash::vk::Format::R8G8B8A8_SRGB {
+                    ash::vk::ImageCreateFlags::MUTABLE_FORMAT
+                } else {
+                    ash::vk::ImageCreateFlags::empty()
+                },
+            )
+            .map(|properties| UploadImageLimits {
+                max_width: properties.max_extent.width,
+                max_height: properties.max_extent.height,
+                max_levels: properties.max_mip_levels,
+                max_layers: properties.max_array_layers,
+            }),
     });
     ExtractionDevice {
         max_target_width: limits

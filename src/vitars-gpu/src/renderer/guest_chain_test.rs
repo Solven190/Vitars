@@ -3001,6 +3001,69 @@ fn a_two_lane_float_conversion_names_its_destination_format() {
     let _ = count(&summary, "convert_rg16=");
 }
 
+/// Every guest image stands judged whole against the
+/// format features and image answer its exact usage
+/// asks: the retained colour picture sampled and
+/// transferring both ways beside its attachment, the
+/// conversion destination attaching where it samples,
+/// and the plain upload kept resident transferring
+/// back out. The summary counts the judged images so
+/// a phone log proves the gate stands on the shapes
+/// that create them. Pixel-exact against the proven
+/// chain.
+#[test]
+fn guest_images_stand_judged_at_their_exact_usage() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let writer = at_addr(scene(vec![eligible(draw([0.25, 0.5, 0.75, 0.125]))]), 0x4000);
+    let mut convert = eligible(textured_draw(2, 0.125, 0.875));
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut convert.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 4;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.base_format = 0x1e;
+        tex.texel = vitars_platform::gpu::TexelSeam::Rg32Float;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; 4 * 4 * 8]);
+    }
+    let upload = eligible(textured_draw(2, 0.25, 0.75));
+    let chain = vec![
+        writer,
+        at_addr(scene(vec![convert, upload]), 0x8000),
+    ];
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("judged images chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets[1].rgba, &*proven[1].rgba, "judged images pixels");
+    let summary = guest.summary();
+    assert_eq!(count(&summary, "aux_convert="), 1, "{summary}");
+    assert!(count(&summary, "tex_cached=") >= 1, "{summary}");
+    assert!(count(&summary, "retained_colour=") >= 1, "{summary}");
+    assert!(count(&summary, "format_use_checked=") >= 3, "{summary}");
+}
+
 /// A conversion one retained surface tight-covers at
 /// the descriptor's own texel width and pitch decodes
 /// straight from that surface - encode then decode in

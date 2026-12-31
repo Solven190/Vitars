@@ -106,9 +106,9 @@ use super::super::shader::{
     BindingShape, DescriptorKind, Stage, TRIVIAL_FRAGMENT_WGSL, guest_bindings, translate,
 };
 use super::super::texture::{
-    AddressMode, Copy as UploadCopy, RetainedSpelling, UploadFormat, byte_patch_entry_count,
-    convert_is_wide, plane_patch_entry_count, spell_byte_patch_entries,
-    spell_plane_patch_entries,
+    AddressMode, Copy as UploadCopy, ImageUse, RetainedSpelling, UploadFormat,
+    byte_patch_entry_count, convert_is_wide, owned_image_use, plane_patch_entry_count,
+    spell_byte_patch_entries, spell_plane_patch_entries,
 };
 use super::super::vertex::{FetchFormat, IndexWidth};
 use super::guest_pass::{
@@ -119,7 +119,10 @@ use super::guest_pass::{
 };
 use super::guest_surface::GuestAttachments;
 use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw, PatchKind};
-use super::{PlanRefusal, Recorder, RecorderError, colour_format, colour_range, vk_upload_format};
+use super::{
+    PlanRefusal, Recorder, RecorderError, colour_format, colour_range, vk_image_use,
+    vk_upload_format,
+};
 
 /// The stages and accesses that use an image standing
 /// in one layout, whole: a barrier out of the layout
@@ -4171,20 +4174,20 @@ impl Recorder {
         // renders through the plain view of the same
         // texels the sampler reads as sRGB.
         let mutable = format == vk::Format::R8G8B8A8_SRGB;
+        let flags = (if cube {
+            vk::ImageCreateFlags::CUBE_COMPATIBLE
+        } else {
+            vk::ImageCreateFlags::empty()
+        }) | if mutable {
+            vk::ImageCreateFlags::MUTABLE_FORMAT
+        } else {
+            vk::ImageCreateFlags::empty()
+        };
+        self.judge_image_use(format, width, height, levels, layers, 1, usage, flags)?;
         let image = unsafe {
             self.device.create_image(
                 &vk::ImageCreateInfo::default()
-                    .flags(
-                        (if cube {
-                            vk::ImageCreateFlags::CUBE_COMPATIBLE
-                        } else {
-                            vk::ImageCreateFlags::empty()
-                        }) | if mutable {
-                            vk::ImageCreateFlags::MUTABLE_FORMAT
-                        } else {
-                            vk::ImageCreateFlags::empty()
-                        },
-                    )
+                    .flags(flags)
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(format)
                     .extent(vk::Extent3D {
@@ -4384,7 +4387,32 @@ impl Recorder {
             self.guest_texture_misses += 1;
             self.guest_texture_uploads += 1;
             let bytes = Self::resident_bytes(plan);
-            if bytes <= RESIDENT_TEXTURE_CAP_BYTES {
+            // The resident image transfers both ways
+            // whichever spelling first uploaded it, so
+            // it stands only where the format carries
+            // the transfer back out and the image answer
+            // carries the shape at that usage whole;
+            // short either, the upload stands owned per
+            // scene as a texture past the cap does,
+            // never a scene refused for a cache.
+            let resident_use = ImageUse {
+                sampled: true,
+                colour_attachment: false,
+                transfer_src: true,
+                transfer_dst: true,
+            };
+            if bytes <= RESIDENT_TEXTURE_CAP_BYTES
+                && self.upload_format_features(plan.format).transfer_src
+                && self.upload_image_fits(
+                    plan.format,
+                    plan.width,
+                    plan.height,
+                    plan.levels,
+                    resident_use,
+                    plan.layers,
+                    plan.cube,
+                )
+            {
                 let staging = self.take_host_buffer(
                     plan.texels.len() as u64,
                     vk::BufferUsageFlags::TRANSFER_SRC,
@@ -4411,9 +4439,7 @@ impl Recorder {
                     plan.layers,
                     plan.cube,
                     vk_upload_format(plan.format),
-                    vk::ImageUsageFlags::SAMPLED
-                        | vk::ImageUsageFlags::TRANSFER_DST
-                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                    vk_image_use(resident_use),
                     None,
                 ) {
                     Ok(owned) => owned,
@@ -4883,29 +4909,15 @@ impl Recorder {
                 }
                 _ => None,
             };
-            let owned_usage = vk::ImageUsageFlags::SAMPLED
-                | if convert_spelling.is_some() {
-                    // The decode renders level 0; a chain
-                    // below it receives the guest's levels
-                    // or blits down from the level above.
-                    vk::ImageUsageFlags::COLOR_ATTACHMENT
-                        | if plan.levels > 1 {
-                            vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST
-                        } else {
-                            vk::ImageUsageFlags::empty()
-                        }
-                } else if plan.injections.is_empty()
-                    && plan.overlay_bytes.is_empty()
-                    && !plan.generate_mips
-                {
-                    vk::ImageUsageFlags::TRANSFER_DST
-                } else {
-                    // The patch crosses the reconstructed
-                    // rows through its scratch both ways,
-                    // and generation blits each level down
-                    // from the one below it.
-                    vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC
-                };
+            // The owned image stands created at exactly
+            // the usage planning judged it under, the
+            // one spelling both sides read whole.
+            let owned_usage = vk_image_use(owned_image_use(
+                convert_spelling.is_some(),
+                plan.levels,
+                !plan.injections.is_empty() || !plan.overlay_bytes.is_empty(),
+                plan.generate_mips,
+            ));
             let (image, image_memory, view) = self.guest_texture_image(
                 plan.width,
                 plan.height,

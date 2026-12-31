@@ -199,6 +199,16 @@ impl Recorder {
         {
             return Ok(());
         }
+        self.judge_image_use(
+            format,
+            extent.0,
+            extent.1,
+            1,
+            1,
+            1,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageCreateFlags::empty(),
+        )?;
         // The replacement stands whole before the old
         // target dies, and a failed build destroys its
         // partial objects: the retained target and the

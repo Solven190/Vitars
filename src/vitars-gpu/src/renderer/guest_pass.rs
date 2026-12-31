@@ -2648,6 +2648,20 @@ impl Recorder {
             aspect,
             mutable,
         };
+        self.judge_image_use(
+            format,
+            width,
+            height,
+            1,
+            1,
+            samples,
+            usage,
+            if mutable {
+                vk::ImageCreateFlags::MUTABLE_FORMAT
+            } else {
+                vk::ImageCreateFlags::empty()
+            },
+        )?;
         if let Some(at) = self
             .guest_surfaces
             .pool

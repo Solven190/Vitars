@@ -118,9 +118,15 @@ impl FormatFacts {
     }
 
     /// Whether a mip chain generates on the GPU in this
-    /// format: blit both ways and filter linearly.
+    /// format: blit both ways, filter linearly, and
+    /// transfer both ways beside the blit, as the
+    /// image carrying the chain stands created.
     fn generates_mips(self) -> bool {
-        self.blit_src && self.blit_dst && self.filter_linear
+        self.blit_src
+            && self.blit_dst
+            && self.filter_linear
+            && self.transfer_src
+            && self.transfer_dst
     }
 }
 
@@ -140,6 +146,12 @@ pub struct ColourFormatFacts {
     /// retained colour image already carries, the
     /// destination in-place spelling's whole ask.
     pub dest_input_offered: Option<bool>,
+    /// Whether the retained colour image creates
+    /// whole at one sample with every use it always
+    /// carries: colour attachment, sampled and
+    /// transfer both ways together, mutable where
+    /// its creation spells it.
+    pub retained_offered: Option<bool>,
 }
 
 /// One depth candidate's device answers, in the
@@ -169,8 +181,10 @@ pub struct UploadImageLimits {
 /// [`UploadFormat`] declaration order. The image limits
 /// stand per spelling the texture gate asks: sampled
 /// and transfer-destination, cube-compatible or not,
-/// and each again with transfer-source beside them
-/// where a generated chain reads the image back.
+/// each again with transfer-source beside them where
+/// a generated chain reads the image back, and the
+/// conversion destination attaching where it samples
+/// and transferring both ways beside a chain.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UploadFormatFacts {
     pub features: Option<FormatFacts>,
@@ -178,6 +192,7 @@ pub struct UploadFormatFacts {
     pub cube_image_limits: Option<UploadImageLimits>,
     pub generating_image_limits: Option<UploadImageLimits>,
     pub generating_cube_image_limits: Option<UploadImageLimits>,
+    pub convert_image_limits: Option<UploadImageLimits>,
 }
 
 /// The cache occupancy the caller's renderer stands at
@@ -287,6 +302,7 @@ impl ExtractionDevice {
             attachment_counts: None,
             sampled_counts: None,
             dest_input_offered: None,
+            retained_offered: None,
         }; 4],
         depth_formats: [DepthFormatFacts {
             features: None,
@@ -299,6 +315,7 @@ impl ExtractionDevice {
             cube_image_limits: None,
             generating_image_limits: None,
             generating_cube_image_limits: None,
+            convert_image_limits: None,
         }; 5],
     };
 }
@@ -2225,8 +2242,12 @@ fn extract_raw_gates(
 /// words, take the seeding copy where the pass loads -
 /// sampled as the seed texture at a multisample count -
 /// and sample where a self window converts out of it.
-/// An ask the caller did not state refuses nothing: it
-/// stands undecided where the format cannot meet it.
+/// A retained picture stands sampled and transferring
+/// both ways beside its attachment whole, whatever
+/// this pass alone asks of it, and creates at that
+/// usage together or not at all. An ask the caller
+/// did not state refuses nothing: it stands undecided
+/// where the format cannot meet it.
 fn extract_colour_features(
     context: &ExtractionContext,
     kind: usize,
@@ -2271,6 +2292,25 @@ fn extract_colour_features(
             format!("colour format {kind_name} cannot sample for a self window"),
         ),
         None if !features.sampled => {
+            out.undecided_at(site::RESOURCE_COLOUR, IneligibleReason::ResourceLimit)
+        }
+        _ => {}
+    }
+    let retained_ok = features.sampled
+        && features.transfer_dst
+        && colour_facts.retained_offered != Some(false)
+        && (colour_facts.retained_offered == Some(true) || !context.stated());
+    match context.retain_colour {
+        Some(true) if !retained_ok => out.fact(
+            site::RESOURCE_COLOUR,
+            IneligibleReason::ResourceLimit,
+            kind as u64,
+            format!(
+                "colour format {kind_name} cannot stand retained sampled \
+                 and transferring both ways"
+            ),
+        ),
+        None if !retained_ok => {
             out.undecided_at(site::RESOURCE_COLOUR, IneligibleReason::ResourceLimit)
         }
         _ => {}
@@ -5761,9 +5801,20 @@ fn extract_bound_texture(
         let facts = device.upload_formats[index];
         // Usable: sampled and transfer-destination; a
         // linear ask the format cannot filter downgrades
-        // the sampler, never the scene.
+        // the sampler, never the scene. A flat binding
+        // could still stand as a conversion destination
+        // attaching where it samples, or a patch
+        // transferring back out, spellings extraction
+        // cannot see: a format short either feature
+        // stands undecided there, never decided whole
+        // on the upload spelling alone. A cube uploads
+        // whole and asks neither.
         match facts.features {
-            Some(features) if features.sampled && features.transfer_dst => {}
+            Some(features) if features.sampled && features.transfer_dst => {
+                if !cube && (!features.colour_attachment || !features.transfer_src) {
+                    draw_undecided(out, events, base, base + 22, IneligibleReason::Texture);
+                }
+            }
             Some(features) => {
                 let linear = linear_ask && features.filter_linear;
                 gate_refusal(out, events, base, dedup_possible, tex.data_addr, format!("format {name} not usable linear {linear}"));
@@ -5772,9 +5823,13 @@ fn extract_bound_texture(
                 draw_undecided(out, events, base, base + 22, IneligibleReason::Texture);
             }
         }
-        // The image answer for the spellings generation
-        // could ask: plain, and with transfer-source
-        // where a generated chain reads it back.
+        // The image answer for the spellings a flat
+        // binding could ask whole: plain, transferring
+        // back out where a patch or generated chain
+        // reads it, and the conversion destination
+        // attaching beside both transfers. A cube
+        // uploads whole: plain, and generating where a
+        // chain could generate.
         let generates = facts
             .features
             .is_some_and(|features| features.generates_mips());
@@ -5789,10 +5844,12 @@ fn extract_bound_texture(
             } else {
                 &[facts.cube_image_limits]
             }
-        } else if generates && !guest_chain && max_levels > 1 {
-            &[facts.image_limits, facts.generating_image_limits]
         } else {
-            &[facts.image_limits]
+            &[
+                facts.image_limits,
+                facts.generating_image_limits,
+                facts.convert_image_limits,
+            ]
         };
         let fits = |limits: UploadImageLimits, levels: u32| {
             tex.width <= limits.max_width

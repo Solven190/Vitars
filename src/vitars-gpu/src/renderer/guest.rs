@@ -249,8 +249,8 @@ use super::surface_cache::DEFAULT_CAP_BYTES;
 use super::texture::{
     Claims, Descriptor, MipKnobs, RetainedSpelling, StagingRing, UploadFormat, anisotropy_cap,
     convert_is_wide, depth_spelling, filter_linear, guest_span,
-    judge_descriptor, judge_format, judge_mips, judge_sampler, plan_upload, retained_spelling,
-    stage_into,
+    judge_descriptor, judge_format, judge_mips, judge_sampler, owned_image_use, plan_upload,
+    retained_spelling, stage_into,
 };
 use super::transform::{GuestGeometry, Orientation, SceneTransform, judge as judge_transform};
 use super::uniforms::{SaStage, UniformLimits, UniformRing, judge_sa, sa_range};
@@ -2754,7 +2754,7 @@ impl GuestRecorder {
              object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} sampler_list_allocs={} sampler_list_bytes={} sampler_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} shape_front_hits={} shape_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
-             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={}",
+             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={}",
             u8::from(self.recorder.decision().features.shader_float16),
             self.scenes_recorded,
             self.draws_recorded,
@@ -2976,6 +2976,7 @@ impl GuestRecorder {
             resolve_draws,
             self.recorder.guest_attachment_passes(),
             self.recorder.aux_pipeline_count(),
+            self.recorder.guest_format_use_checked(),
         )
     }
 
@@ -5242,15 +5243,17 @@ impl GuestRecorder {
     ) -> Result<GuestTexturePlan, GuestError> {
         let features = self.recorder.upload_format_features(shape.format);
         let linear = filter_linear(descriptor, shape.levels) && features.filter_linear;
+        let image_use = owned_image_use(false, shape.levels, false, verdict.generate);
         judge_format(
             linear,
             features,
+            image_use,
             self.recorder.upload_image_fits(
                 shape.format,
                 tex.width,
                 tex.height,
                 shape.levels,
-                verdict.generate,
+                image_use,
                 shape.layers,
                 shape.cube,
             ),
@@ -5671,7 +5674,7 @@ impl GuestRecorder {
                     tex.width,
                     tex.height,
                     shape.levels,
-                    generate,
+                    owned_image_use(false, shape.levels, false, generate),
                     shape.layers,
                     shape.cube,
                 )
@@ -7087,15 +7090,28 @@ impl GuestRecorder {
         }
         if source.is_none() {
             let linear = filter_linear(&descriptor, levels) && features.filter_linear;
+            // The owned image judged at exactly the
+            // usage recording creates it with: a
+            // conversion destination attaches where it
+            // samples, transferring beside its chain; a
+            // routed serving receives its crops or
+            // overlay, a patch crossing back out.
+            let image_use = owned_image_use(
+                convert || direct_convert.is_some(),
+                levels,
+                !injections.is_empty() || !overlay_bytes.is_empty(),
+                generate_mips,
+            );
             judge_format(
                 linear,
                 features,
+                image_use,
                 self.recorder.upload_image_fits(
                     format,
                     tex.width,
                     tex.height,
                     levels,
-                    generate_mips,
+                    image_use,
                     1,
                     false,
                 ),
@@ -7352,16 +7368,35 @@ impl GuestRecorder {
             _ if tex.gamma => UploadFormat::Rgba8Srgb,
             _ => UploadFormat::Rgba8Unorm,
         };
+        // The window's owned image judged whole at
+        // exactly the usage recording creates it with,
+        // as a retained serving judges its own: a
+        // conversion destination attaches where it
+        // samples, a crop or clear receives by
+        // transfer, an overlay patch crosses back out.
+        let features = self.recorder.upload_format_features(format);
+        let image_use = owned_image_use(
+            matches!(spelling, Some(RetainedSpelling::Convert { .. })),
+            1,
+            !overlay_bytes.is_empty(),
+            false,
+        );
+        judge_format(
+            filter_linear(descriptor, 1) && features.filter_linear,
+            features,
+            image_use,
+            self.recorder
+                .upload_image_fits(format, tex.width, tex.height, 1, image_use, 1, false),
+        )
+        .map_err(|refusal| GuestError::Refused {
+            reason: refusal.reason,
+            detail: format!("texture format detail {}", refusal.detail),
+        })?;
         let plan = GuestTexturePlan {
             width: tex.width,
             height: tex.height,
             texels: Vec::new(),
-            sampler: judge_sampler(
-                descriptor,
-                1,
-                self.recorder.upload_format_features(format).filter_linear,
-                1,
-            ),
+            sampler: judge_sampler(descriptor, 1, features.filter_linear, 1),
             source: None,
             crops,
             overlay_bytes,

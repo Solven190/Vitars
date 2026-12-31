@@ -69,7 +69,7 @@ use super::facts::ExtractionDevice;
 use super::guest_window::WindowLimits;
 use super::scene::SceneRecorder;
 use super::state::ColourKind;
-use super::texture::{FormatFeatures, TextureLimits, UploadFormat};
+use super::texture::{FormatFeatures, ImageUse, TextureLimits, UploadFormat};
 use super::vertex::VertexLimits;
 use super::{RendererChoice, select_renderer};
 use crate::vulkan::driver_cache::{DriverCacheStore, create_driver_cache};
@@ -268,6 +268,27 @@ pub(super) fn vk_upload_format(format: UploadFormat) -> vk::Format {
         UploadFormat::Rg16Float => vk::Format::R16G16_SFLOAT,
     }
 }
+
+/// The Vulkan usage spelling of one judged image use,
+/// whole: the gate and the creation read the same
+/// named uses, so neither drifts past the other.
+pub(super) fn vk_image_use(image_use: ImageUse) -> vk::ImageUsageFlags {
+    let mut usage = vk::ImageUsageFlags::empty();
+    if image_use.sampled {
+        usage |= vk::ImageUsageFlags::SAMPLED;
+    }
+    if image_use.colour_attachment {
+        usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    }
+    if image_use.transfer_src {
+        usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+    }
+    if image_use.transfer_dst {
+        usage |= vk::ImageUsageFlags::TRANSFER_DST;
+    }
+    usage
+}
+
 /// The device answers fact extraction judges against,
 /// read whole at opening from the same limit and format
 /// queries the proven planner reads at its gates: limits,
@@ -350,6 +371,28 @@ fn extraction_device(
                 )
                 .is_some(),
             ),
+            retained_offered: Some(
+                image_properties(
+                    format,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST,
+                    if matches!(
+                        kind,
+                        ColourKind::Unorm8 | ColourKind::Srgb8 | ColourKind::Raw64
+                    ) {
+                        vk::ImageCreateFlags::MUTABLE_FORMAT
+                    } else {
+                        vk::ImageCreateFlags::empty()
+                    },
+                )
+                .is_some_and(|properties| {
+                    properties
+                        .sample_counts
+                        .contains(vk::SampleCountFlags::TYPE_1)
+                }),
+            ),
         }
     });
     let depth_formats = [
@@ -391,6 +434,31 @@ fn extraction_device(
             max_layers: properties.max_array_layers,
         })
     };
+    // A conversion destination attaches where it
+    // samples, transferring both ways beside a chain:
+    // the widest spelling extraction asks whole, a
+    // gamma image standing mutable as its creation
+    // spells it.
+    let convert_limits = |format: vk::Format| {
+        image_properties(
+            format,
+            vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+            if format == vk::Format::R8G8B8A8_SRGB {
+                vk::ImageCreateFlags::MUTABLE_FORMAT
+            } else {
+                vk::ImageCreateFlags::empty()
+            },
+        )
+        .map(|properties| super::facts::UploadImageLimits {
+            max_width: properties.max_extent.width,
+            max_height: properties.max_extent.height,
+            max_levels: properties.max_mip_levels,
+            max_layers: properties.max_array_layers,
+        })
+    };
     let upload_formats = [
         UploadFormat::Rgba8Unorm,
         UploadFormat::Rgba8Srgb,
@@ -406,6 +474,7 @@ fn extraction_device(
             cube_image_limits: upload_limits(vk_format, true, false),
             generating_image_limits: upload_limits(vk_format, false, true),
             generating_cube_image_limits: upload_limits(vk_format, true, true),
+            convert_image_limits: convert_limits(vk_format),
         }
     });
     ExtractionDevice {
@@ -687,6 +756,24 @@ pub struct Recorder {
     /// resolved spelling stands apart from a raw
     /// pass's own pipeline.
     guest_resolve_draws: u64,
+    /// The device answers one image spelling stands
+    /// judged against, cached by format, usage and
+    /// creation flags whole: the format features and
+    /// the image limits that spelling carries, `None`
+    /// where the image query refuses it whole. A
+    /// spelling stands judged once however many images
+    /// create under it.
+    guest_image_use_answers: Vec<(
+        vk::Format,
+        vk::ImageUsageFlags,
+        vk::ImageCreateFlags,
+        Option<(vk::FormatFeatureFlags, vk::ImageFormatProperties)>,
+    )>,
+    /// Images judged whole at their exact usage
+    /// before creation or pooled reuse, named in the
+    /// summary so a phone log proves the gate stands
+    /// on the shapes that create them.
+    guest_format_use_checked: u64,
     /// Plain uploaded textures kept resident across
     /// scenes, and the evicted or invalidated ones
     /// awaiting the finish fence in the graveyard.
@@ -1677,6 +1764,8 @@ impl Recorder {
             guest_pipeline_attr_shared: 0,
             guest_sample_shaded_draws: 0,
             guest_resolve_draws: 0,
+            guest_image_use_answers: Vec::new(),
+            guest_format_use_checked: 0,
             guest_textures: Vec::new(),
             guest_texture_graveyard: Vec::new(),
             guest_texture_bytes: 0,
@@ -1988,6 +2077,8 @@ impl Recorder {
         .optimal_tiling_features;
         FormatFeatures {
             sampled: flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            colour_attachment: flags.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT),
+            transfer_src: flags.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
             transfer_dst: flags.contains(vk::FormatFeatureFlags::TRANSFER_DST),
             filter_linear: flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
             blit_src: flags.contains(vk::FormatFeatureFlags::BLIT_SRC),
@@ -1996,35 +2087,33 @@ impl Recorder {
     }
 
     /// Whether this device's image answer carries one
-    /// upload shape whole: extent, levels and the usage
-    /// its spelling records, generation reading the
-    /// image back as a blit source where it stands.
+    /// upload shape whole: extent, levels and layers
+    /// at exactly the usage its spelling creates the
+    /// image with, a gamma image standing mutable as
+    /// its creation spells it.
     pub(crate) fn upload_image_fits(
         &self,
         format: UploadFormat,
         width: u32,
         height: u32,
         levels: u32,
-        generate: bool,
+        image_use: ImageUse,
         layers: u32,
         cube: bool,
     ) -> bool {
-        let usage = vk::ImageUsageFlags::SAMPLED
-            | vk::ImageUsageFlags::TRANSFER_DST
-            | if generate {
-                vk::ImageUsageFlags::TRANSFER_SRC
-            } else {
-                vk::ImageUsageFlags::empty()
-            };
         let properties = unsafe {
             self.instance.get_physical_device_image_format_properties(
                 self.physical,
                 vk_upload_format(format),
                 vk::ImageType::TYPE_2D,
                 vk::ImageTiling::OPTIMAL,
-                usage,
-                if cube {
+                vk_image_use(image_use),
+                (if cube {
                     vk::ImageCreateFlags::CUBE_COMPATIBLE
+                } else {
+                    vk::ImageCreateFlags::empty()
+                }) | if format == UploadFormat::Rgba8Srgb {
+                    vk::ImageCreateFlags::MUTABLE_FORMAT
                 } else {
                     vk::ImageCreateFlags::empty()
                 },
@@ -2036,6 +2125,144 @@ impl Recorder {
                 && levels <= properties.max_mip_levels
                 && properties.max_array_layers >= layers
         })
+    }
+
+    /// Judge one image whole at the exact usage
+    /// and creation flags it stands created with,
+    /// before creation or pooled reuse: every usage
+    /// bit's format feature beside the image answer's
+    /// extent, levels, layers and sample count at that
+    /// same spelling, refusing named where the device
+    /// carries any of it short rather than creating an
+    /// image a strict driver refuses or reads wrong.
+    /// The answer caches by spelling whole, so a shape
+    /// a scene recreates judges from the standing
+    /// answer, never a fresh driver query.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn judge_image_use(
+        &mut self,
+        format: vk::Format,
+        width: u32,
+        height: u32,
+        levels: u32,
+        layers: u32,
+        samples: u32,
+        usage: vk::ImageUsageFlags,
+        flags: vk::ImageCreateFlags,
+    ) -> Result<(), RecorderError> {
+        let answer = match self
+            .guest_image_use_answers
+            .iter()
+            .find(|(held_format, held_usage, held_flags, _)| {
+                *held_format == format && *held_usage == usage && *held_flags == flags
+            }) {
+            Some((_, _, _, answer)) => *answer,
+            None => {
+                let features = unsafe {
+                    self.instance
+                        .get_physical_device_format_properties(self.physical, format)
+                }
+                .optimal_tiling_features;
+                let answer = unsafe {
+                    self.instance.get_physical_device_image_format_properties(
+                        self.physical,
+                        format,
+                        vk::ImageType::TYPE_2D,
+                        vk::ImageTiling::OPTIMAL,
+                        usage,
+                        flags,
+                    )
+                }
+                .ok()
+                .map(|properties| (features, properties));
+                self.guest_image_use_answers
+                    .push((format, usage, flags, answer));
+                answer
+            }
+        };
+        // Every usage bit names its format feature
+        // whole; an input attachment names none of its
+        // own and stands on the image answer beside
+        // the attachment use it rides with, and a
+        // transient attachment likewise.
+        let wanted = [
+            (
+                vk::ImageUsageFlags::SAMPLED,
+                vk::FormatFeatureFlags::SAMPLED_IMAGE,
+                "sampled",
+            ),
+            (
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                vk::FormatFeatureFlags::COLOR_ATTACHMENT,
+                "colour_attachment",
+            ),
+            (
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,
+                "depth_stencil_attachment",
+            ),
+            (
+                vk::ImageUsageFlags::TRANSFER_SRC,
+                vk::FormatFeatureFlags::TRANSFER_SRC,
+                "transfer_src",
+            ),
+            (
+                vk::ImageUsageFlags::TRANSFER_DST,
+                vk::FormatFeatureFlags::TRANSFER_DST,
+                "transfer_dst",
+            ),
+            (
+                vk::ImageUsageFlags::STORAGE,
+                vk::FormatFeatureFlags::STORAGE_IMAGE,
+                "storage",
+            ),
+        ];
+        let missing_any = wanted.iter().any(|(use_bit, feature, _)| {
+            usage.contains(*use_bit)
+                && answer.is_none_or(|(features, _)| !features.contains(*feature))
+        });
+        let fits = answer.is_some_and(|(_, properties)| {
+            width <= properties.max_extent.width
+                && height <= properties.max_extent.height
+                && levels.max(1) <= properties.max_mip_levels
+                && layers.max(1) <= properties.max_array_layers
+                && properties
+                    .sample_counts
+                    .contains(vk::SampleCountFlags::from_raw(
+                        super::msaa::sample_flag_word(samples),
+                    ))
+        });
+        if missing_any || !fits {
+            let missing: Vec<&str> = wanted
+                .iter()
+                .filter(|(use_bit, feature, _)| {
+                    usage.contains(*use_bit)
+                        && answer.is_none_or(|(features, _)| !features.contains(*feature))
+                })
+                .map(|(_, _, name)| *name)
+                .collect();
+            return Err(RecorderError::Refused(PlanRefusal::GuestShape(format!(
+                "record.image_format_use;format={};usage={};flags={};extent={}x{};levels={};layers={};samples={};missing=[{}];image_answer={}",
+                format.as_raw(),
+                usage.as_raw(),
+                flags.as_raw(),
+                width,
+                height,
+                levels,
+                layers,
+                samples,
+                missing.join(","),
+                u8::from(answer.is_some()),
+            ))));
+        }
+        self.guest_format_use_checked += 1;
+        Ok(())
+    }
+
+    /// Images judged whole at their exact usage, for
+    /// the summary line.
+    pub(crate) fn guest_format_use_checked(&self) -> u64 {
+        self.guest_format_use_checked
     }
 
     /// The anisotropy ceiling creation enabled, floored

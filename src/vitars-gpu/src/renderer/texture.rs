@@ -2370,6 +2370,8 @@ pub fn filter_linear(descriptor: &Descriptor, levels: u32) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FormatFeatures {
     pub sampled: bool,
+    pub colour_attachment: bool,
+    pub transfer_src: bool,
     pub transfer_dst: bool,
     pub filter_linear: bool,
     pub blit_src: bool,
@@ -2386,11 +2388,77 @@ impl FormatFeatures {
     /// Whether a mip chain generates on the GPU in this
     /// format: every level blits linearly down from the
     /// one below, so the format must be a blit source and
-    /// destination and filter linearly. The blit filters
-    /// in the format's own space: sRGB levels average in
-    /// linear light, float levels in float.
+    /// destination and filter linearly, and the image
+    /// carrying the chain transfers both ways beside
+    /// the blit. The blit filters in the format's own
+    /// space: sRGB levels average in linear light,
+    /// float levels in float.
     pub fn generates_mips(self) -> bool {
-        self.blit_src && self.blit_dst && self.filter_linear
+        self.blit_src
+            && self.blit_dst
+            && self.filter_linear
+            && self.transfer_src
+            && self.transfer_dst
+    }
+}
+
+/// The uses one owned texture image stands created
+/// with, named whole so the format gate judges
+/// exactly the image recording creates, neither
+/// narrower nor wider: a conversion destination
+/// attaches where it samples and transfers only
+/// beside a chain, a patch or a generated chain
+/// transfers back out where a plain upload only
+/// receives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageUse {
+    pub sampled: bool,
+    pub colour_attachment: bool,
+    pub transfer_src: bool,
+    pub transfer_dst: bool,
+}
+
+impl ImageUse {
+    /// Whether the format carries every use named,
+    /// filtering linearly where the served ask still
+    /// stands.
+    pub fn carries(self, features: FormatFeatures, linear: bool) -> bool {
+        (!self.sampled || features.sampled)
+            && (!self.colour_attachment || features.colour_attachment)
+            && (!self.transfer_src || features.transfer_src)
+            && (!self.transfer_dst || features.transfer_dst)
+            && (!linear || features.filter_linear)
+    }
+}
+
+/// The uses one owned texture image stands created
+/// with, from the spelling that fills it: a
+/// conversion renders level 0 into the image it
+/// samples from, a chain below it receiving the
+/// guest's levels or blitting down; every other
+/// spelling receives its texels, crops or clear by
+/// transfer, and a patch crossing its scratch or a
+/// generated chain blitting down reads it back out.
+pub fn owned_image_use(
+    convert: bool,
+    levels: u32,
+    patch: bool,
+    generate_mips: bool,
+) -> ImageUse {
+    if convert {
+        ImageUse {
+            sampled: true,
+            colour_attachment: true,
+            transfer_src: levels > 1,
+            transfer_dst: levels > 1,
+        }
+    } else {
+        ImageUse {
+            sampled: true,
+            colour_attachment: false,
+            transfer_src: patch || generate_mips,
+            transfer_dst: true,
+        }
     }
 }
 
@@ -2545,20 +2613,23 @@ pub fn judge_mips(
     }
 }
 
-/// Judge the shape's format against the device: usable
-/// as the linear ask requires, and its image answer
-/// carrying the shape's extent, layers and levels,
-/// refusing whole as `Texture` where either fails, here
-/// rather than at upload. `linear` is the guest ask
-/// already judged against the format's filtering, so a
-/// format that cannot filter linearly has downgraded
-/// the sampler to nearest and asks nothing it cannot do.
+/// Judge the shape's format against the device: every
+/// use the owned image stands created with carried
+/// whole, as the linear ask requires, and its image
+/// answer carrying the shape's extent, layers and
+/// levels at that same usage, refusing whole as
+/// `Texture` where either fails, here rather than at
+/// upload. `linear` is the guest ask already judged
+/// against the format's filtering, so a format that
+/// cannot filter linearly has downgraded the sampler
+/// to nearest and asks nothing it cannot do.
 pub fn judge_format(
     linear: bool,
     features: FormatFeatures,
+    image_use: ImageUse,
     image_fits: bool,
 ) -> Result<(), Refusal> {
-    if !features.usable(linear) || !image_fits {
+    if !image_use.carries(features, linear) || !image_fits {
         return Err(refuse(IneligibleReason::Texture, 0));
     }
     Ok(())

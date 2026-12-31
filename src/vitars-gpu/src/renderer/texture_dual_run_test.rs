@@ -349,6 +349,7 @@ fn format_and_mip_verdicts_match_the_proven_gates() {
             | vk::FormatFeatureFlags::TRANSFER_DST
             | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
         vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::TRANSFER_SRC
             | vk::FormatFeatureFlags::TRANSFER_DST
             | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
             | vk::FormatFeatureFlags::BLIT_SRC
@@ -357,6 +358,8 @@ fn format_and_mip_verdicts_match_the_proven_gates() {
     ];
     let plain = |flags: vk::FormatFeatureFlags| FormatFeatures {
         sampled: flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+        colour_attachment: flags.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT),
+        transfer_src: flags.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
         transfer_dst: flags.contains(vk::FormatFeatureFlags::TRANSFER_DST),
         filter_linear: flags.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
         blit_src: flags.contains(vk::FormatFeatureFlags::BLIT_SRC),
@@ -376,6 +379,87 @@ fn format_and_mip_verdicts_match_the_proven_gates() {
             "{flags:?} generation"
         );
     }
+    // Generation stands stricter than the proven gate
+    // where the chain's image transfers back out: a
+    // format blitting and filtering whole but short
+    // transfer-source generates nothing here, the
+    // chain downgrading or building on the CPU
+    // instead of creating the image short a use.
+    let blit_only = vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::TRANSFER_DST
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+        | vk::FormatFeatureFlags::BLIT_SRC
+        | vk::FormatFeatureFlags::BLIT_DST;
+    assert!(mip_generation_supported(blit_only));
+    assert!(!plain(blit_only).generates_mips());
+    // The owned image's uses whole, spelling by
+    // spelling: a conversion destination attaches
+    // where it samples and transfers only beside a
+    // chain, a patch or generated chain transfers
+    // back out, a plain upload only receives.
+    assert_eq!(
+        owned_image_use(true, 1, false, false),
+        ImageUse {
+            sampled: true,
+            colour_attachment: true,
+            transfer_src: false,
+            transfer_dst: false,
+        }
+    );
+    assert_eq!(
+        owned_image_use(true, 4, false, true),
+        ImageUse {
+            sampled: true,
+            colour_attachment: true,
+            transfer_src: true,
+            transfer_dst: true,
+        }
+    );
+    assert_eq!(
+        owned_image_use(false, 1, true, false),
+        ImageUse {
+            sampled: true,
+            colour_attachment: false,
+            transfer_src: true,
+            transfer_dst: true,
+        }
+    );
+    assert_eq!(
+        owned_image_use(false, 4, false, false),
+        ImageUse {
+            sampled: true,
+            colour_attachment: false,
+            transfer_src: false,
+            transfer_dst: true,
+        }
+    );
+    // The format gate judges exactly those uses: a
+    // conversion destination short colour attachment
+    // refuses however usable its upload spelling
+    // stands, and one short transfer-destination
+    // stands whole at one level where no transfer
+    // touches it.
+    let upload_only = plain(
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST,
+    );
+    assert!(upload_only.usable(false));
+    assert!(
+        judge_format(false, upload_only, owned_image_use(true, 1, false, false), true)
+            .is_err()
+    );
+    let attaching = FormatFeatures {
+        sampled: true,
+        colour_attachment: true,
+        ..FormatFeatures::default()
+    };
+    assert!(
+        judge_format(false, attaching, owned_image_use(true, 1, false, false), true)
+            .is_ok()
+    );
+    assert!(
+        judge_format(false, attaching, owned_image_use(true, 4, false, true), true)
+            .is_err()
+    );
     // The RG32F respelling at every feature answer.
     for ask in [false, true] {
         for exact in feature_sets {
@@ -648,6 +732,8 @@ fn mip_judgement_downgrades_a_float_chain_nobody_carries() {
     let knobs = MipKnobs::default();
     let all = FormatFeatures {
         sampled: true,
+        colour_attachment: true,
+        transfer_src: true,
         transfer_dst: true,
         filter_linear: true,
         blit_src: true,
@@ -690,6 +776,8 @@ fn mip_judgement_downgrades_a_float_chain_nobody_carries() {
     let features = |format: UploadFormat| match format {
         UploadFormat::Rg16Float => FormatFeatures {
             sampled: true,
+            colour_attachment: false,
+            transfer_src: false,
             transfer_dst: true,
             filter_linear: true,
             blit_src: false,
@@ -852,6 +940,8 @@ fn texture_pixel_shapes_match_the_proven_picture_on_a_device() {
         let mut judged = judged;
         let features = FormatFeatures {
             sampled: true,
+            colour_attachment: false,
+            transfer_src: false,
             transfer_dst: true,
             filter_linear: true,
             blit_src: false,
