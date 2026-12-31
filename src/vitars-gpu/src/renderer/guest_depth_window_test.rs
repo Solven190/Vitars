@@ -1057,3 +1057,35 @@ fn a_mip_or_msaa_crossing_draws_its_plane_bytes() {
         assert_eq!(bytes, base, "{what} draws the retained base picture");
     }
 }
+
+#[test]
+fn a_depthless_pass_naming_a_plane_claims_no_plane_byte() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    // A pass naming a stale depth address while no
+    // draw touches depth or stencil and no hand-off
+    // stands writes no plane byte: the grace row past
+    // the colour surface draws zero whole instead of
+    // refusing under a plane nobody wrote.
+    let mut depthless = colour_at(0x9000);
+    depthless.depth_addr = 0x4080;
+    depthless.zls_control = DF32_S8_STORE & !0x4;
+    let gxp = depthless.draws[0].gxp.as_mut().expect("gxp");
+    gxp.depth_write = false;
+    gxp.depth_func = 7 << 22;
+    let bytes = drawn_bytes(
+        &[
+            colour_at(0x4000),
+            depthless,
+            reader(0x4000, 8, 5, 32, 0x0c, 0, 0.9),
+        ],
+        "depthless named plane grace",
+    );
+    assert!(
+        bytes
+            .chunks_exact(4)
+            .take(8)
+            .all(|texel| texel == [0, 0, 0, 0]),
+        "the grace row stands zero where no plane byte was written: {bytes:?}"
+    );
+}

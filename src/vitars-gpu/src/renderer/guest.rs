@@ -5526,16 +5526,25 @@ impl GuestRecorder {
             0x0004_4000 | 0x000C_C000 => (4, false),
             _ => (4, true),
         };
+        // A depthless pass writes no plane byte,
+        // however stale a depth address it names: it
+        // claims no plane range against a later
+        // descriptor, and invalidates nothing over
+        // the address it never wrote.
         let ranges = WindowRanges {
             own: colour_key,
             colour: (target_addr, if depth_only { 0 } else { colour_key.bytes() }),
-            depth: [
-                (scene.depth_addr, plane_rows(depth_sample)),
-                (
-                    if stencil_plane { scene.stencil_addr } else { 0 },
-                    if stencil_plane { plane_rows(1) } else { 0 },
-                ),
-            ],
+            depth: if depthless {
+                [(0, 0), (0, 0)]
+            } else {
+                [
+                    (scene.depth_addr, plane_rows(depth_sample)),
+                    (
+                        if stencil_plane { scene.stencil_addr } else { 0 },
+                        if stencil_plane { plane_rows(1) } else { 0 },
+                    ),
+                ]
+            },
             extent: (width, height),
             samples,
             clear,
@@ -7592,10 +7601,26 @@ impl GuestRecorder {
                     && overlay_bytes.is_empty()))
             && plane_claim
         {
-            return Err(plane_refusal(
-                IneligibleReason::Texture,
-                "texture samples a retained depth plane under the zero grace",
-            ));
+            return Err(GuestError::Refused {
+                reason: IneligibleReason::Texture,
+                detail: format!(
+                    "texture samples a retained depth plane under the zero grace \
+                     addr={:#x} {}x{} row={} format={:#04x} levels={} faces={} \
+                     gamma={} compressed={} raw={} planar={} unwritten={}",
+                    tex.data_addr,
+                    tex.width,
+                    tex.height,
+                    tex.row_bytes,
+                    tex.base_format,
+                    tex.levels,
+                    tex.faces,
+                    u8::from(tex.gamma),
+                    u8::from(tex.compressed.is_some()),
+                    u8::from(tex.raw.is_some()),
+                    u8::from(tex.planar_yuv.is_some()),
+                    u8::from(tex.guest_bytes_unwritten),
+                ),
+            });
         }
         // The grace stands answered by the gather
         // itself where a direct conversion took it, so
