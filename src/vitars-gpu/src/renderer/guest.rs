@@ -255,7 +255,7 @@ use super::texture::{
 use super::transform::{
     GuestGeometry, Orientation, SceneTransform, TransformRefusal, judge as judge_transform,
 };
-use super::uniforms::{SaStage, UniformLimits, UniformRing, judge_sa, sa_range};
+use super::uniforms::{SaStage, UniformRing, judge_sa, sa_range};
 use super::vertex::{
     FetchFormat, GeometryRing, IndexWidth, LinkedAttribute, PackedAttribute, clamp_into,
     judge_geometry, judge_indices, judge_layout, pack_into, surplus_fill,
@@ -2756,7 +2756,7 @@ impl GuestRecorder {
              object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} sampler_list_allocs={} sampler_list_bytes={} sampler_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} shape_front_hits={} shape_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
-             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={} viewport_checked={}",
+             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={} viewport_checked={} uniform_align={} uniform_range={}",
             u8::from(self.recorder.decision().features.shader_float16),
             self.scenes_recorded,
             self.draws_recorded,
@@ -2980,6 +2980,8 @@ impl GuestRecorder {
             self.recorder.aux_pipeline_count(),
             self.recorder.guest_format_use_checked(),
             self.recorder.guest_viewport_checked(),
+            self.recorder.uniform_limits().uniform_align(),
+            self.recorder.uniform_limits().max_uniform_range,
         )
     }
 
@@ -8710,11 +8712,12 @@ impl GuestRecorder {
         // or truncates each bank at its arena write
         // instead of planning allocating a padded copy
         // of bytes that move every draw.
-        let uniform_limits = UniformLimits {
-            max_uniform_range: 65536,
-            min_uniform_align: 256,
-            min_storage_align: 256,
-        };
+        // The opened device's own uniform range and
+        // alignments whole: a fixed range carries a bank
+        // a narrower device refuses, and a fixed
+        // alignment misplaces every block on a wider
+        // one and pads every slot on a narrower one.
+        let uniform_limits = self.recorder.uniform_limits();
         let place_bank = |stage: SaStage,
                           lanes: u32,
                           uniforms: &mut UniformRing|
@@ -8740,8 +8743,16 @@ impl GuestRecorder {
         let vert_placed = place_bank(SaStage::Vertex, vert_lanes, &mut self.uniforms)?;
         let frag_placed = place_bank(SaStage::Fragment, frag_lanes, &mut self.uniforms)?;
         for block in [&vert_window, &frag_window].into_iter().flatten() {
+            // A storage window stands at the storage
+            // alignment, a uniform one at the uniform
+            // alignment, as the kind it binds spells.
+            let align = if block.storage {
+                uniform_limits.storage_align()
+            } else {
+                uniform_limits.uniform_align()
+            };
             self.uniforms
-                .place(block.bytes.len() as u64, uniform_limits.uniform_align())
+                .place(block.bytes.len() as u64, align)
                 .map_err(|refusal| GuestError::Refused {
                     reason: refusal.reason,
                     detail: format!("window ring detail {}", refusal.detail),

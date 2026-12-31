@@ -3123,6 +3123,64 @@ fn draw_viewports_stand_judged_at_the_device_limits() {
     );
 }
 
+/// Uniform banks and clip blocks stand placed at the
+/// opened device's own uniform limits, never a fixed
+/// 65536-byte range at 256-byte alignment: a device
+/// spelling a shorter range refuses a bank the fixed
+/// range carried, one spelling a wider alignment
+/// records offsets the fixed alignment misplaces, and
+/// one spelling a narrower alignment packs the body
+/// arena tighter than 256-byte slots. The chain draws
+/// pixel-exact against the proven chain and the
+/// summary names the alignment and range the device
+/// itself spells.
+#[test]
+fn uniform_blocks_stand_at_the_device_limits() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let chain = vec![at_addr(
+        scene(vec![
+            eligible(draw([1.0, 0.0, 0.0, 1.0])),
+            eligible(draw([0.0, 1.0, 0.0, 0.5])),
+        ]),
+        0x4000,
+    )];
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("uniform limits chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets[0].rgba, &*proven[0].rgba, "uniform limits pixels");
+    let limits = device.limits();
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "uniform_align="),
+        limits.min_uniform_buffer_offset_alignment.max(16),
+        "{summary}"
+    );
+    assert_eq!(
+        count(&summary, "uniform_range="),
+        u64::from(limits.max_uniform_buffer_range),
+        "{summary}"
+    );
+    assert!(count(&summary, "body_arena_bytes=") > 0, "{summary}");
+}
+
 /// A conversion one retained surface tight-covers at
 /// the descriptor's own texel width and pitch decodes
 /// straight from that surface - encode then decode in

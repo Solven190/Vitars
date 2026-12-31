@@ -70,6 +70,7 @@ use super::guest_window::WindowLimits;
 use super::scene::SceneRecorder;
 use super::state::ColourKind;
 use super::texture::{FormatFeatures, ImageUse, TextureLimits, UploadFormat};
+use super::uniforms::UniformLimits;
 use super::vertex::VertexLimits;
 use super::{RendererChoice, select_renderer};
 use crate::vulkan::driver_cache::{DriverCacheStore, create_driver_cache};
@@ -679,6 +680,13 @@ pub struct Recorder {
     framebuffer_counts: (u32, u32, u32),
     input_attachment_limits: (u32, u32),
     window_limits: WindowLimits,
+    /// The uniform range and offset alignments the
+    /// opened device spells, read once at opening:
+    /// SA banks, window blocks and clip blocks stand
+    /// judged and placed at these, never a fixed
+    /// range or alignment a narrower or wider device
+    /// does not spell.
+    uniform_limits: UniformLimits,
     vertex_limits: VertexLimits,
     /// Sampler descriptor limits: per-stage samplers,
     /// per-stage sampled images, set samplers, set
@@ -1723,6 +1731,11 @@ impl Recorder {
             framebuffer_counts,
             input_attachment_limits,
             window_limits,
+            uniform_limits: UniformLimits {
+                max_uniform_range: u64::from(limits.max_uniform_buffer_range),
+                min_uniform_align: limits.min_uniform_buffer_offset_alignment,
+                min_storage_align: limits.min_storage_buffer_offset_alignment,
+            },
             vertex_limits: VertexLimits {
                 max_attributes: limits.max_vertex_input_attributes,
                 max_binding_stride: limits.max_vertex_input_binding_stride,

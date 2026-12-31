@@ -7987,6 +7987,7 @@ impl Recorder {
                 }
             }
         }
+        let uniform_align = self.uniform_limits().uniform_align();
         let mut pending: Vec<(Promote, u64)> = Vec::new();
         let mut pending_bodies: vitars_platform::fasthash::FxHashSet<(usize, u64)> =
             Default::default();
@@ -7994,8 +7995,8 @@ impl Recorder {
             Default::default();
         for draw in &plan.draws {
             for (body, range, align) in [
-                (&draw.vert_sa.bytes, draw.vert_sa.range, 256u64),
-                (&draw.frag_sa.bytes, draw.frag_sa.range, 256),
+                (&draw.vert_sa.bytes, draw.vert_sa.range, uniform_align),
+                (&draw.frag_sa.bytes, draw.frag_sa.range, uniform_align),
                 (&draw.geometry, draw.geometry.len() as u64, 16),
             ] {
                 if range == 0 || range > BODY_RESIDENT_MAX_BODY as u64 {
@@ -8039,7 +8040,7 @@ impl Recorder {
                             && !self.guest_clip_resident.contains_key(&clip)
                         {
                             pending_clips.insert(clip);
-                            pending.push((Promote::Clip(clip), 256));
+                            pending.push((Promote::Clip(clip), uniform_align));
                         }
                     }
                     std::collections::hash_map::Entry::Vacant(seen) => {
@@ -8159,9 +8160,9 @@ impl Recorder {
     /// allocated for it, its descriptor writes gathered
     /// into the pass's one update.
     /// The pass body in its host arenas whole: every
-    /// draw's SA banks and clip block at the uniform
-    /// alignment planning states (256, the most a
-    /// device spells), its geometry sixteen-aligned
+    /// draw's SA banks and clip block at the opened
+    /// device's own uniform alignment whole, its
+    /// geometry sixteen-aligned
     /// beside them, chunked between draws at the chunk
     /// cap so one draw's pieces never split. Each chunk
     /// writes through its standing map whole, indices
@@ -8204,6 +8205,7 @@ impl Recorder {
         // over-cap bodies whole.
         let stamp = self.guest_body_clock;
         self.promote_seen_bodies(plan, stamp)?;
+        let uniform_align = self.uniform_limits().uniform_align();
         let align = |at: u64, to: u64| at.div_ceil(to) * to;
         let mut layouts: Vec<Layout> = Vec::with_capacity(plan.draws.len());
         let mut chunk_bytes: Vec<u64> = Vec::new();
@@ -8274,12 +8276,12 @@ impl Recorder {
             // prices fresh beside it, as it always has,
             // and stands at its sibling's placement.
             let fresh_bytes = [
-                (matches!(vert, Some(Resolved::Fresh)), draw.vert_sa.len(), 256u64),
-                (matches!(frag, Some(Resolved::Fresh)), draw.frag_sa.len(), 256),
+                (matches!(vert, Some(Resolved::Fresh)), draw.vert_sa.len(), uniform_align),
+                (matches!(frag, Some(Resolved::Fresh)), draw.frag_sa.len(), uniform_align),
                 (
                     matches!(clip, Resolved::Fresh),
                     draw.clip_block.len(),
-                    256,
+                    uniform_align,
                 ),
                 (
                     matches!(geometry, Some(Resolved::Fresh)),
@@ -8327,7 +8329,7 @@ impl Recorder {
                 vert,
                 &draw.vert_sa.bytes,
                 draw.vert_sa.range,
-                256,
+                uniform_align,
                 &mut at,
             );
             let frag_sa = place_arc(
@@ -8335,7 +8337,7 @@ impl Recorder {
                 frag,
                 &draw.frag_sa.bytes,
                 draw.frag_sa.range,
-                256,
+                uniform_align,
                 &mut at,
             );
             let clip = match clip {
@@ -8345,7 +8347,7 @@ impl Recorder {
                 Resolved::StandingClip(index, offset) => Piece::StandingClip(index, offset),
                 Resolved::StandingArc(..) => unreachable!("a clip stands no arc"),
                 Resolved::Fresh => {
-                    let offset = align(at, 256);
+                    let offset = align(at, uniform_align);
                     at = offset + draw.clip_block.len() as u64;
                     let index = memo.push_clip(draw.clip_block, offset);
                     fresh_clips.push((index, chunk));

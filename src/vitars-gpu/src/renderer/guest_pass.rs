@@ -2279,6 +2279,14 @@ impl Recorder {
         self.window_limits
     }
 
+    /// The uniform range and offset alignments the
+    /// opened device spells, read once at opening, as
+    /// SA banks, window blocks and clip blocks judge
+    /// and place against them whole.
+    pub(crate) fn uniform_limits(&self) -> super::super::uniforms::UniformLimits {
+        self.uniform_limits
+    }
+
     /// The device's vertex-input limits, as the layout
     /// judgement reads them.
     pub(crate) fn vertex_limits(&self) -> super::super::vertex::VertexLimits {
