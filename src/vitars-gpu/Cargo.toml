@@ -36,3 +36,6 @@ tracing = { workspace = true }
 # `gxm::store_mirror`), which skip cleanly where there is no adapter.
 [dev-dependencies]
 pollster = { workspace = true }
+# The frozen golden pictures the guest tests compare against, recorded
+# from the proven renderer before its deletion (see renderer::golden).
+flate2 = "1"
