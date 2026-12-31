@@ -3592,6 +3592,10 @@ impl Recorder {
         self.guest_barriers.get()
     }
 
+    pub(crate) fn guest_attachment_passes(&self) -> u64 {
+        self.guest_attachment_passes
+    }
+
     pub(crate) fn guest_bind_skips(&self) -> u64 {
         self.guest_bind_skips.get()
     }
@@ -8747,6 +8751,7 @@ impl Recorder {
         height: u32,
         clears: &[vk::ClearValue],
     ) -> Result<(), RecorderError> {
+        self.guest_attachment_passes += 1;
         unsafe {
             self.device.cmd_begin_render_pass(
                 self.render,

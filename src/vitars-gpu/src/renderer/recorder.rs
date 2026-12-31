@@ -708,6 +708,11 @@ pub struct Recorder {
     /// Pipeline barriers recorded on the guest path,
     /// counted at each site whole.
     guest_barriers: std::cell::Cell<u64>,
+    /// Guest pass segments recorded under the
+    /// attachment-stage dependencies, named in the
+    /// summary so a phone log proves the spelling
+    /// stands on every pass it records.
+    guest_attachment_passes: u64,
     /// Per-draw state binds skipped because the state
     /// already stood bound from the draw before, in
     /// the guest draw loop whole.
@@ -1683,6 +1688,7 @@ impl Recorder {
             guest_serving_hits: 0,
             guest_serving_evicted: 0,
             guest_barriers: std::cell::Cell::new(0),
+            guest_attachment_passes: 0,
             guest_bind_skips: std::cell::Cell::new(0),
             guest_aux_counts: std::cell::Cell::new([0; guest_surface_aux::AuxCount::COUNT]),
             guest_build_total: std::time::Duration::ZERO,

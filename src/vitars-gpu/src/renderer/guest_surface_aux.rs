@@ -198,14 +198,19 @@ pub(super) struct AuxPass {
 
 /// The external dependencies one auxiliary pass stands:
 /// its attachment writes wait for every earlier read or
-/// write of the destination whole, and the reader the
-/// final layout names - a shader sample or a transfer
-/// copy - waits for those writes, so no explicit barrier
-/// stands between the pass and that reader.
+/// write of the destination whole, the shader write
+/// beside the shader read where a shader stage stands,
+/// and the reader the final layout names - a shader
+/// sample in any shader stage, the compute patch
+/// included, or a transfer copy - waits for those
+/// writes, so no explicit barrier stands between the
+/// pass and that reader.
 pub(super) fn aux_dependencies(final_layout: vk::ImageLayout) -> [vk::SubpassDependency; 2] {
     let (dst_stage, dst_access) = match final_layout {
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
-            vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::VERTEX_SHADER
+                | vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::AccessFlags::SHADER_READ,
         ),
         vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
@@ -231,6 +236,7 @@ pub(super) fn aux_dependencies(final_layout: vk::ImageLayout) -> [vk::SubpassDep
             .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
             .src_access_mask(
                 vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
                     | vk::AccessFlags::INPUT_ATTACHMENT_READ
                     | vk::AccessFlags::COLOR_ATTACHMENT_READ
                     | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
@@ -1525,7 +1531,43 @@ impl Recorder {
 
 #[cfg(test)]
 mod tests {
-    use super::AuxRect;
+    use super::{AuxRect, aux_dependencies};
+    use ash::vk;
+
+    #[test]
+    fn aux_dependencies_order_shader_writes_and_compute_reads() {
+        let [entry, exit] = aux_dependencies(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        // The entry waits every shader stage, so its
+        // access mask names the shader write those
+        // stages can stand beside the read.
+        assert!(entry.src_access_mask.contains(vk::AccessFlags::SHADER_WRITE));
+        assert!(entry.src_access_mask.contains(vk::AccessFlags::SHADER_READ));
+        // A shader-read resting layout names every
+        // shader reader, the compute patch included,
+        // not the graphics stages alone.
+        assert!(
+            exit.dst_stage_mask
+                .contains(vk::PipelineStageFlags::COMPUTE_SHADER)
+        );
+        assert!(
+            exit.dst_stage_mask
+                .contains(vk::PipelineStageFlags::VERTEX_SHADER)
+        );
+        assert!(
+            exit.dst_stage_mask
+                .contains(vk::PipelineStageFlags::FRAGMENT_SHADER)
+        );
+        // The attachment side stays the colour output
+        // stage alone either way.
+        assert_eq!(
+            entry.dst_stage_mask,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+        );
+        assert_eq!(
+            exit.src_stage_mask,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+        );
+    }
 
     #[test]
     fn byte_segments_bound_the_rows_they_read() {

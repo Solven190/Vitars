@@ -358,6 +358,14 @@ fn a_multisampled_reader_shades_each_sample_at_an_edge() {
                 summary.contains("sample_shaded_draws=1"),
                 "{summary}"
             );
+            // The reader's pass stands under the
+            // attachment-stage dependencies whole: one
+            // segment recorded, its input read ordered
+            // by the by-region barrier alone.
+            assert!(
+                summary.contains("attachment_passes=1"),
+                "{summary}"
+            );
         }
         Err(GuestError::Refused { reason, .. }) => {
             assert_eq!(reason, IneligibleReason::DestinationBlend);
