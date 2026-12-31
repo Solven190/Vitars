@@ -2807,7 +2807,13 @@ impl Recorder {
     /// against each pipeline's standing layouts, its
     /// moved contents to rewrite in the pass's one
     /// update beside the specs it already stands,
-    /// or a fresh bundle allocated in one call from
+    /// in the order the finished passes returned
+    /// them, so a repeated chain's scenes meet their
+    /// own bundles again whole where the newest
+    /// matching bundle handed the first scene the last
+    /// scene's and rewrote every binding whose spec
+    /// moved between scenes, or a fresh bundle
+    /// allocated in one call from
     /// its own pool sized by `pool_sizes`, spelling
     /// the layout list once to stand under it. A held
     /// bundle left the held list when its pass took
@@ -2822,7 +2828,7 @@ impl Recorder {
         pipelines: &[usize],
         pool_sizes: &[vk::DescriptorPoolSize],
     ) -> Result<GuestDescriptorSets, RecorderError> {
-        if let Some(at) = self.guest_desc_sets.iter().rposition(|held| {
+        if let Some(at) = self.guest_desc_sets.iter().position(|held| {
             held.layouts.len() == pipelines.len() * 4
                 && held
                     .layouts

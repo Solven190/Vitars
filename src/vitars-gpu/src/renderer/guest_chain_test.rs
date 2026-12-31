@@ -3181,6 +3181,62 @@ fn uniform_blocks_stand_at_the_device_limits() {
     assert!(count(&summary, "body_arena_bytes=") > 0, "{summary}");
 }
 
+/// A repeated chain stands on the descriptor bundles
+/// its own scenes returned, in the order they
+/// returned: taking the newest matching bundle hands
+/// the first scene the last scene's bundle whole, so
+/// every repeated chain rewrites the bindings whose
+/// specs differ between scenes however steady the
+/// chain stands. In return order each scene meets
+/// its own bundle again and a steady chain writes
+/// nothing, pixel-exact against the proven chain.
+#[test]
+fn a_repeated_chain_rewrites_no_descriptor() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let chain = vec![
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
+        at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x8000),
+    ];
+    for _ in 0..3 {
+        guest
+            .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+            .expect("repeated chain");
+    }
+    let before = guest.summary();
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("steady chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets[1].rgba, &*proven[1].rgba, "steady chain pixels");
+    let after = guest.summary();
+    assert_eq!(
+        count(&after, "desc_writes=") - count(&before, "desc_writes="),
+        0,
+        "{after}"
+    );
+    assert!(
+        count(&after, "desc_writes_skipped=") > count(&before, "desc_writes_skipped="),
+        "{after}"
+    );
+}
+
 /// A conversion one retained surface tight-covers at
 /// the descriptor's own texel width and pitch decodes
 /// straight from that surface - encode then decode in
