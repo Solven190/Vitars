@@ -222,7 +222,7 @@ use super::msaa::{
 use super::pipeline::topology;
 use super::recorder::{
     GuestDepthPlan, GuestDepthSample, GuestDirectConvert, GuestDrawPlan, GuestPlaneInjection,
-    GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop,
+    GuestScenePlan, GuestSeedBytes, GuestSeedDecode, GuestTextureCrop, SaBank,
     GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS, MAX_TEXTURE_CROPS,
     PlanRefusal, Recorder, RecorderError, ServingProof, byte_segments_cover, crops_cover,
 };
@@ -566,17 +566,21 @@ struct TexturePlanMemo {
 
 /// Entries and held bytes each front cache stands
 /// whole. A real title names some ninety distinct
-/// geometries and uniform bodies a chain, alternating
-/// draw to draw; eight entries missed most draws and
-/// re-packed or re-padded them every frame. The
-/// geometry and uniform fronts hold a title's whole
-/// working set under a byte budget instead, and the
-/// link front, whose entries name shared programs
-/// alone, holds its alternating set by count.
+/// geometries a chain, alternating draw to draw;
+/// eight entries missed most draws and re-packed
+/// them every frame. The geometry front holds a
+/// title's whole working set under a byte budget
+/// instead, and the link front, whose entries name
+/// shared programs alone, holds its alternating set
+/// by count. Uniform banks stand in no front: a
+/// title hands each draw fresh bank allocations
+/// whose contents move, so the plan carries each
+/// bank by reference and recording pads at its
+/// write, where a front keyed by allocation missed
+/// nearly every draw and paid an allocation and a
+/// copy a bank beside the insert.
 const GEOMETRY_FRONT_CAP: usize = 1024;
 const GEOMETRY_FRONT_BYTES: usize = 32 * 1024 * 1024;
-const UNIFORM_FRONT_CAP: usize = 1024;
-const UNIFORM_FRONT_BYTES: usize = 16 * 1024 * 1024;
 const LINK_FRONT_CAP: usize = 256;
 
 /// A whole-key mix for a front cache bucket, spelled
@@ -849,36 +853,6 @@ struct GeometryFront {
     vertex_bytes: usize,
     whole_count: u32,
     width: IndexWidth,
-}
-
-/// A uniform body judged whole, standing at
-/// the front of the uniform judgement: a draw naming
-/// the same SA bank and bound-texture allocations by
-/// shared allocation, under the same declared lane
-/// counts and the same clip words whole, replays the
-/// padded banks and the spelled clip block instead of
-/// allocating and copying both banks and spelling its
-/// clip lanes again. The source allocations stand
-/// held strong, so no address can be reused by
-/// another body while the entry stands, and the
-/// uniform limits the banks judged against stand
-/// fixed in the planner whole. Anything else pads
-/// and spells fresh whole and stands at the front in
-/// its turn; the uniform ring still places every
-/// draw, replayed or not, so its refusal stands per
-/// draw, and the window blocks beside the banks
-/// judge and place their own whole either way.
-struct UniformFront {
-    vert_source: std::sync::Arc<[u8]>,
-    frag_source: std::sync::Arc<[u8]>,
-    textures: std::sync::Arc<[vitars_platform::gpu::GxpTex]>,
-    vert_lanes: u32,
-    frag_lanes: u32,
-    clip_words: [u32; 6],
-    window: Option<[u32; 2]>,
-    vert_sa: std::sync::Arc<[u8]>,
-    frag_sa: std::sync::Arc<[u8]>,
-    clip_block: [u8; 112],
 }
 
 /// A linked program, standing at the front of
@@ -2195,11 +2169,9 @@ pub struct GuestRecorder {
     geometry_front: FrontCache<GeometryFront>,
     geometry_front_hits: u64,
     geometry_front_misses: u64,
-    /// Uniform bodies, replayed whole where a draw
-    /// names their allocations again.
-    uniform_front: FrontCache<UniformFront>,
-    uniform_front_hits: u64,
-    uniform_front_misses: u64,
+    /// SA banks carried by reference into the plan,
+    /// padded only where recording writes them.
+    uniform_banks_carried: u64,
     /// Linked programs, replayed whole where a draw
     /// names their allocations again.
     link_front: FrontCache<LinkFront>,
@@ -2366,9 +2338,7 @@ impl GuestRecorder {
             geometry_front: FrontCache::default(),
             geometry_front_hits: 0,
             geometry_front_misses: 0,
-            uniform_front: FrontCache::default(),
-            uniform_front_hits: 0,
-            uniform_front_misses: 0,
+            uniform_banks_carried: 0,
             link_front: FrontCache::default(),
             link_front_hits: 0,
             link_front_misses: 0,
@@ -2659,7 +2629,7 @@ impl GuestRecorder {
              desc_sets_allocated={} desc_write_allocs={} \
              desc_write_bytes={} desc_write_reused={} desc_writes_desired={} \
              desc_writes={} desc_writes_skipped={} object_allocs={} \
-             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_front_hits={} uniform_front_misses={} link_front_hits={} link_front_misses={} frames_held={} \
+             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}]",
@@ -2849,8 +2819,7 @@ impl GuestRecorder {
             self.tex_plan_misses,
             self.geometry_front_hits,
             self.geometry_front_misses,
-            self.uniform_front_hits,
-            self.uniform_front_misses,
+            self.uniform_banks_carried,
             self.link_front_hits,
             self.link_front_misses,
             self.frames.held(),
@@ -8384,13 +8353,14 @@ impl GuestRecorder {
             &self_read,
         )?;
 
-        // Uniforms: SA banks judged and placed, padded to
-        // the declared range; the clip block beside them.
-        // A draw naming the front body's allocations
-        // whole replays its padded banks and spelled
-        // clip block; the ring places every draw either
-        // way, in the same order, so its refusal stands
-        // per draw and no replay binds past the cap.
+        // Uniforms: SA banks judged and placed, carried
+        // by reference at the range their declared lanes
+        // bind; the clip block beside them. The ring
+        // places every draw in the same order, so its
+        // refusal stands per draw, and recording pads
+        // or truncates each bank at its arena write
+        // instead of planning allocating a padded copy
+        // of bytes that move every draw.
         let uniform_limits = UniformLimits {
             max_uniform_range: 65536,
             min_uniform_align: 256,
@@ -8418,42 +8388,6 @@ impl GuestRecorder {
         };
         let vert_lanes = linked.vertex_bindings.sa_lane_count;
         let frag_lanes = linked.fragment_bindings.sa_lane_count;
-        let clip_words = [
-            clip.w_sign.to_bits(),
-            fit.a.to_bits(),
-            fit.c.to_bits(),
-            clip.depth_scale.to_bits(),
-            clip.depth_offset.to_bits(),
-            clip.y_sense.to_bits(),
-        ];
-        let clip_window = clip.window.map(|window| [window[0].to_bits(), window[1].to_bits()]);
-        let bucket = front_hash(
-            [
-                std::sync::Arc::as_ptr(&gxp.vert_sa) as *const () as usize as u64,
-                std::sync::Arc::as_ptr(&gxp.frag_sa) as *const () as usize as u64,
-                std::sync::Arc::as_ptr(&gxp.textures) as *const () as usize as u64,
-                u64::from(vert_lanes),
-                u64::from(frag_lanes),
-            ]
-            .into_iter()
-            .chain(clip_words.into_iter().map(u64::from))
-            .chain(match clip_window {
-                Some(window) => [1, u64::from(window[0]), u64::from(window[1])],
-                None => [0, 0, 0],
-            }),
-        );
-        let front = self
-            .uniform_front
-            .find(bucket, |front| {
-                std::sync::Arc::ptr_eq(&front.vert_source, &gxp.vert_sa)
-                    && std::sync::Arc::ptr_eq(&front.frag_source, &gxp.frag_sa)
-                    && std::sync::Arc::ptr_eq(&front.textures, &gxp.textures)
-                    && front.vert_lanes == vert_lanes
-                    && front.frag_lanes == frag_lanes
-                    && front.clip_words == clip_words
-                    && front.window == clip_window
-            })
-            .map(|front| (front.vert_sa.clone(), front.frag_sa.clone(), front.clip_block));
         let vert_placed = place_bank(SaStage::Vertex, vert_lanes, &mut self.uniforms)?;
         let frag_placed = place_bank(SaStage::Fragment, frag_lanes, &mut self.uniforms)?;
         for block in [&vert_window, &frag_window].into_iter().flatten() {
@@ -8470,102 +8404,65 @@ impl GuestRecorder {
                 reason: refusal.reason,
                 detail: format!("clip block detail {}", refusal.detail),
             })?;
-        let (vert_sa, frag_sa, clip_block) = match front {
-            Some(body) => {
-                self.uniform_front_hits += 1;
-                body
-            }
-            None => {
-                self.uniform_front_misses += 1;
-                let pad = |placed: bool, lanes: u32, bytes: &[u8]| -> std::sync::Arc<[u8]> {
-                    if !placed {
-                        return std::sync::Arc::from([]);
-                    }
-                    let mut padded = vec![0u8; sa_range(lanes) as usize];
-                    let take = bytes.len().min(padded.len());
-                    padded[..take].copy_from_slice(&bytes[..take]);
-                    padded.into()
-                };
-                let vert_sa = pad(vert_placed, vert_lanes, &gxp.vert_sa);
-                let frag_sa = pad(frag_placed, frag_lanes, &gxp.frag_sa);
-
-                // The clip block the fixup reads: range with the
-                // measured sign word, fit with the depth encoding
-                // and mapping, vp with the y sense and window
-                // factors, and the samplers' LOD biases.
-                let mut lanes: [f32; 28] = [
-                    0.0,
-                    1.0,
-                    clip.w_sign,
-                    3.0,
-                    fit.a,
-                    fit.c,
-                    clip.depth_scale,
-                    clip.depth_offset,
-                    clip.y_sense,
-                    if clip.window.is_some() { 1.0 } else { 0.0 },
-                    clip.window.map_or(0.0, |window| window[0]),
-                    clip.window.map_or(0.0, |window| window[1]),
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ];
-                // Each bound fragment unit's bias in its own lane,
-                // every binding spelling it in order so a unit
-                // bound twice stands at its last bias, as the
-                // proven block spells it.
-                for bound in gxp.textures.iter() {
-                    if bound.unit < 16 {
-                        lanes[12 + bound.unit as usize] = bound.lod_bias;
-                    }
-                }
-                let mut clip_block = [0u8; 112];
-                for (at, lane) in lanes.iter().enumerate() {
-                    clip_block[at * 4..at * 4 + 4].copy_from_slice(&lane.to_le_bytes());
-                }
-                self.uniform_front.insert(
-                    bucket,
-                    UNIFORM_FRONT_CAP,
-                    UNIFORM_FRONT_BYTES,
-                    vert_sa.len() + frag_sa.len(),
-                    UniformFront {
-                        vert_source: gxp.vert_sa.clone(),
-                        frag_source: gxp.frag_sa.clone(),
-                        textures: gxp.textures.clone(),
-                        vert_lanes,
-                        frag_lanes,
-                        clip_words,
-                        window: clip_window,
-                        vert_sa: vert_sa.clone(),
-                        frag_sa: frag_sa.clone(),
-                        clip_block,
-                    },
-                    |held, entry| {
-                        std::sync::Arc::ptr_eq(&held.vert_source, &entry.vert_source)
-                            && std::sync::Arc::ptr_eq(&held.frag_source, &entry.frag_source)
-                            && std::sync::Arc::ptr_eq(&held.textures, &entry.textures)
-                            && held.vert_lanes == entry.vert_lanes
-                            && held.frag_lanes == entry.frag_lanes
-                            && held.clip_words == entry.clip_words
-                            && held.window == entry.window
-                    },
-                );
-                (vert_sa, frag_sa, clip_block)
-            }
+        let bank = |placed: bool, lanes: u32, bytes: &std::sync::Arc<[u8]>| SaBank {
+            bytes: if placed {
+                bytes.clone()
+            } else {
+                std::sync::Arc::from([])
+            },
+            range: if placed { sa_range(lanes) } else { 0 },
         };
+        let vert_sa = bank(vert_placed, vert_lanes, &gxp.vert_sa);
+        let frag_sa = bank(frag_placed, frag_lanes, &gxp.frag_sa);
+        self.uniform_banks_carried += u64::from(vert_placed) + u64::from(frag_placed);
+
+        // The clip block the fixup reads: range with the
+        // measured sign word, fit with the depth encoding
+        // and mapping, vp with the y sense and window
+        // factors, and the samplers' LOD biases.
+        let mut lanes: [f32; 28] = [
+            0.0,
+            1.0,
+            clip.w_sign,
+            3.0,
+            fit.a,
+            fit.c,
+            clip.depth_scale,
+            clip.depth_offset,
+            clip.y_sense,
+            if clip.window.is_some() { 1.0 } else { 0.0 },
+            clip.window.map_or(0.0, |window| window[0]),
+            clip.window.map_or(0.0, |window| window[1]),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        // Each bound fragment unit's bias in its own lane,
+        // every binding spelling it in order so a unit
+        // bound twice stands at its last bias, as the
+        // proven block spells it.
+        for bound in gxp.textures.iter() {
+            if bound.unit < 16 {
+                lanes[12 + bound.unit as usize] = bound.lod_bias;
+            }
+        }
+        let mut clip_block = [0u8; 112];
+        for (at, lane) in lanes.iter().enumerate() {
+            clip_block[at * 4..at * 4 + 4].copy_from_slice(&lane.to_le_bytes());
+        }
 
         Ok(GuestDrawPlan {
             words,

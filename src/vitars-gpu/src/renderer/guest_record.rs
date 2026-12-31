@@ -685,7 +685,7 @@ pub(super) struct GuestBodyMemo {
     /// The bodies stand held strong, so no address
     /// can be reused by another body while the chain
     /// records.
-    arcs: Vec<(std::sync::Arc<[u8]>, vk::Buffer, u64, u64)>,
+    arcs: Vec<(std::sync::Arc<[u8]>, u64, vk::Buffer, u64, u64)>,
     clips: Vec<([u8; 112], vk::Buffer, u64, u64)>,
 }
 
@@ -715,6 +715,10 @@ impl GuestBodyMemo {
 /// stand resident.
 pub(super) struct ResidentBody {
     body: std::sync::Arc<[u8]>,
+    /// The range the body binds whole: an SA bank
+    /// stands truncated or zero-padded to it, a
+    /// geometry at its own length.
+    range: u64,
     buffer: vk::Buffer,
     offset: u64,
     chunk: u64,
@@ -7602,7 +7606,7 @@ impl Recorder {
             let chunk = self.guest_body_chunks.remove(at);
             self.guest_body_resident.retain(|_, entry| {
                 if entry.chunk == chunk.id {
-                    self.guest_body_resident_bytes -= entry.body.len() as u64;
+                    self.guest_body_resident_bytes -= entry.range;
                     self.guest_body_resident_evicted += 1;
                     false
                 } else {
@@ -7625,7 +7629,7 @@ impl Recorder {
             .map(|seen| seen.body.len() as u64)
             .sum();
         if self.guest_body_seen.len() > BODY_SEEN_CAP || seen_bytes > BODY_SEEN_BYTES {
-            let mut order: Vec<(u64, usize, u64)> = self
+            let mut order: Vec<(u64, (usize, u64), u64)> = self
                 .guest_body_seen
                 .iter()
                 .map(|(key, seen)| (seen.last_used, *key, seen.body.len() as u64))
@@ -7680,9 +7684,10 @@ impl Recorder {
     fn resident_body(
         &mut self,
         body: &std::sync::Arc<[u8]>,
+        range: u64,
         stamp: u64,
     ) -> Option<(vk::Buffer, u64, u64)> {
-        let key = std::sync::Arc::as_ptr(body) as *const u8 as usize;
+        let key = (std::sync::Arc::as_ptr(body) as *const u8 as usize, range);
         let entry = self.guest_body_resident.get_mut(&key)?;
         debug_assert!(std::sync::Arc::ptr_eq(&entry.body, body));
         entry.last_used = stamp;
@@ -7712,32 +7717,54 @@ impl Recorder {
         // One promotion whole: the body or clip, its
         // alignment, and where it packed.
         enum Promote {
-            Body(std::sync::Arc<[u8]>),
+            Body(std::sync::Arc<[u8]>, u64),
             Clip([u8; 112]),
         }
         impl Promote {
-            fn bytes(&self) -> &[u8] {
+            fn len(&self) -> u64 {
                 match self {
-                    Promote::Body(body) => body,
-                    Promote::Clip(clip) => clip,
+                    Promote::Body(_, range) => *range,
+                    Promote::Clip(clip) => clip.len() as u64,
+                }
+            }
+
+            /// The body whole at its range: the captured
+            /// bytes truncated or zero-padded to it, as
+            /// the arena write spells beside it.
+            unsafe fn write(&self, dst: *mut u8) {
+                unsafe {
+                    match self {
+                        Promote::Body(body, range) => {
+                            let take = body.len().min(*range as usize);
+                            std::ptr::copy_nonoverlapping(body.as_ptr(), dst, take);
+                            std::ptr::write_bytes(
+                                dst.add(take),
+                                0,
+                                *range as usize - take,
+                            );
+                        }
+                        Promote::Clip(clip) => {
+                            std::ptr::copy_nonoverlapping(clip.as_ptr(), dst, clip.len());
+                        }
+                    }
                 }
             }
         }
         let mut pending: Vec<(Promote, u64)> = Vec::new();
-        let mut pending_bodies: std::collections::HashSet<usize> =
+        let mut pending_bodies: std::collections::HashSet<(usize, u64)> =
             std::collections::HashSet::new();
         let mut pending_clips: std::collections::HashSet<[u8; 112]> =
             std::collections::HashSet::new();
         for draw in &plan.draws {
-            for (body, align) in [
-                (&draw.vert_sa, 256u64),
-                (&draw.frag_sa, 256),
-                (&draw.geometry, 16),
+            for (body, range, align) in [
+                (&draw.vert_sa.bytes, draw.vert_sa.range, 256u64),
+                (&draw.frag_sa.bytes, draw.frag_sa.range, 256),
+                (&draw.geometry, draw.geometry.len() as u64, 16),
             ] {
-                if body.is_empty() || body.len() > BODY_RESIDENT_MAX_BODY {
+                if range == 0 || range > BODY_RESIDENT_MAX_BODY as u64 {
                     continue;
                 }
-                let key = std::sync::Arc::as_ptr(body) as *const u8 as usize;
+                let key = (std::sync::Arc::as_ptr(body) as *const u8 as usize, range);
                 if self.guest_body_resident.contains_key(&key)
                     || pending_bodies.contains(&key)
                 {
@@ -7749,7 +7776,7 @@ impl Recorder {
                     .is_some_and(|seen| seen.last_used != stamp)
                 {
                     pending_bodies.insert(key);
-                    pending.push((Promote::Body(body.clone()), align));
+                    pending.push((Promote::Body(body.clone(), range), align));
                 } else {
                     self.guest_body_seen.insert(
                         key,
@@ -7789,7 +7816,7 @@ impl Recorder {
         // resident whole.
         let mut at = 0usize;
         while at < pending.len() {
-            let first_bytes = pending[at].0.bytes().len() as u64;
+            let first_bytes = pending[at].0.len();
             let fits = self.guest_body_chunks.last().is_some_and(|chunk| {
                 let offset = chunk.used.div_ceil(pending[at].1) * pending[at].1;
                 offset + first_bytes <= chunk.held.size
@@ -7813,7 +7840,7 @@ impl Recorder {
                 while at + placed.len() < pending.len() {
                     let (item, align) = &pending[at + placed.len()];
                     let offset = chunk.used.div_ceil(*align) * align;
-                    let bytes = item.bytes().len() as u64;
+                    let bytes = item.len();
                     if offset + bytes > chunk.held.size {
                         break;
                     }
@@ -7834,13 +7861,8 @@ impl Recorder {
             let (base, transient) =
                 self.map_host(mapped, memory, self.guest_body_chunks[chunk_at].held.size)?;
             for &(index, offset) in &placed {
-                let bytes = pending[index].0.bytes();
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        base.add(offset as usize),
-                        bytes.len(),
-                    );
+                    pending[index].0.write(base.add(offset as usize));
                 }
             }
             self.unmap_transient_host(memory, transient);
@@ -7848,15 +7870,16 @@ impl Recorder {
             for (index, offset) in placed {
                 self.guest_body_resident_promoted += 1;
                 match &pending[index].0 {
-                    Promote::Body(body) => {
+                    Promote::Body(body, range) => {
                         let key =
-                            std::sync::Arc::as_ptr(body) as *const u8 as usize;
+                            (std::sync::Arc::as_ptr(body) as *const u8 as usize, *range);
                         self.guest_body_seen.remove(&key);
-                        self.guest_body_resident_bytes += body.len() as u64;
+                        self.guest_body_resident_bytes += range;
                         self.guest_body_resident.insert(
                             key,
                             ResidentBody {
                                 body: body.clone(),
+                                range: *range,
                                 buffer,
                                 offset,
                                 chunk: chunk_id,
@@ -7947,23 +7970,39 @@ impl Recorder {
             // chunk cap starts a new chunk, its fresh
             // pieces together in one.
             let arc_fresh = |memo: &GuestBodyMemo,
-                             resident: &std::collections::HashMap<usize, ResidentBody>,
-                             body: &std::sync::Arc<[u8]>| {
-                !body.is_empty()
-                    && !resident.contains_key(&(std::sync::Arc::as_ptr(body) as *const u8 as usize))
-                    && !memo
-                        .arcs
-                        .iter()
-                        .any(|(held, _, _, _)| std::sync::Arc::ptr_eq(held, body))
+                             resident: &std::collections::HashMap<
+                (usize, u64),
+                ResidentBody,
+            >,
+                             body: &std::sync::Arc<[u8]>,
+                             range: u64| {
+                range != 0
+                    && !resident.contains_key(&(
+                        std::sync::Arc::as_ptr(body) as *const u8 as usize,
+                        range,
+                    ))
+                    && !memo.arcs.iter().any(|(held, held_range, _, _, _)| {
+                        *held_range == range && std::sync::Arc::ptr_eq(held, body)
+                    })
             };
             let fresh_bytes = [
                 (
-                    arc_fresh(memo, &self.guest_body_resident, &draw.vert_sa),
+                    arc_fresh(
+                        memo,
+                        &self.guest_body_resident,
+                        &draw.vert_sa.bytes,
+                        draw.vert_sa.range,
+                    ),
                     draw.vert_sa.len(),
                     256u64,
                 ),
                 (
-                    arc_fresh(memo, &self.guest_body_resident, &draw.frag_sa),
+                    arc_fresh(
+                        memo,
+                        &self.guest_body_resident,
+                        &draw.frag_sa.bytes,
+                        draw.frag_sa.range,
+                    ),
                     draw.frag_sa.len(),
                     256,
                 ),
@@ -7977,7 +8016,12 @@ impl Recorder {
                     256,
                 ),
                 (
-                    arc_fresh(memo, &self.guest_body_resident, &draw.geometry),
+                    arc_fresh(
+                        memo,
+                        &self.guest_body_resident,
+                        &draw.geometry,
+                        draw.geometry.len() as u64,
+                    ),
                     draw.geometry.len(),
                     16,
                 ),
@@ -7992,34 +8036,36 @@ impl Recorder {
             let chunk = chunk_bytes.len();
             let mut place_arc = |memo: &mut GuestBodyMemo,
                                  body: &std::sync::Arc<[u8]>,
+                                 range: u64,
                                  to: u64,
                                  at: &mut u64|
              -> Option<Piece> {
-                if body.is_empty() {
+                if range == 0 {
                     return None;
                 }
-                if let Some((index, &(_, _, offset, _))) = memo
-                    .arcs
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (held, _, _, _))| std::sync::Arc::ptr_eq(held, body))
+                if let Some((index, &(_, _, _, offset, _))) =
+                    memo.arcs.iter().enumerate().find(|(_, (held, held_range, _, _, _))| {
+                        *held_range == range && std::sync::Arc::ptr_eq(held, body)
+                    })
                 {
                     return Some(Piece::StandingArc(index, offset));
                 }
                 let offset = align(*at, to);
-                *at = offset + body.len() as u64;
+                *at = offset + range;
                 fresh_arcs.push((memo.arcs.len(), chunk));
                 memo.arcs
-                    .push((body.clone(), vk::Buffer::null(), offset, 0));
+                    .push((body.clone(), range, vk::Buffer::null(), offset, 0));
                 Some(Piece::Fresh(chunk, offset))
             };
-            let vert_sa = match self.resident_body(&draw.vert_sa, stamp) {
+            let vert_sa = match self.resident_body(&draw.vert_sa.bytes, draw.vert_sa.range, stamp)
+            {
                 Some((buffer, offset, identity)) => Some(Piece::Resident(buffer, offset, identity)),
-                None => place_arc(memo, &draw.vert_sa, 256, &mut at),
+                None => place_arc(memo, &draw.vert_sa.bytes, draw.vert_sa.range, 256, &mut at),
             };
-            let frag_sa = match self.resident_body(&draw.frag_sa, stamp) {
+            let frag_sa = match self.resident_body(&draw.frag_sa.bytes, draw.frag_sa.range, stamp)
+            {
                 Some((buffer, offset, identity)) => Some(Piece::Resident(buffer, offset, identity)),
-                None => place_arc(memo, &draw.frag_sa, 256, &mut at),
+                None => place_arc(memo, &draw.frag_sa.bytes, draw.frag_sa.range, 256, &mut at),
             };
             let clip = match self.guest_clip_resident.get_mut(&draw.clip_block) {
                 Some(entry) => {
@@ -8046,11 +8092,20 @@ impl Recorder {
                     }
                 },
             };
-            let geometry = match self.resident_body(&draw.geometry, stamp) {
+            let geometry = match self.resident_body(
+                &draw.geometry,
+                draw.geometry.len() as u64,
+                stamp,
+            ) {
                 Some((buffer, offset, identity)) => Piece::Resident(buffer, offset, identity),
-                None => {
-                    place_arc(memo, &draw.geometry, 16, &mut at).expect("geometry stands bytes")
-                }
+                None => place_arc(
+                    memo,
+                    &draw.geometry,
+                    draw.geometry.len() as u64,
+                    16,
+                    &mut at,
+                )
+                .expect("geometry stands bytes"),
             };
             layouts.push(Layout {
                 vert_sa,
@@ -8071,8 +8126,8 @@ impl Recorder {
                 arenas.push(self.take_host_buffer(bytes.max(1), usage)?);
             }
             for &(index, chunk) in &fresh_arcs {
-                memo.arcs[index].1 = arenas[chunk].buffer;
-                memo.arcs[index].3 = arenas[chunk].id;
+                memo.arcs[index].2 = arenas[chunk].buffer;
+                memo.arcs[index].4 = arenas[chunk].id;
             }
             for &(index, chunk) in &fresh_clips {
                 memo.clips[index].1 = arenas[chunk].buffer;
@@ -8097,8 +8152,27 @@ impl Recorder {
                             }
                         }
                     };
-                    write(layout.vert_sa, &draw.vert_sa);
-                    write(layout.frag_sa, &draw.frag_sa);
+                    let write_bank = |piece: Option<Piece>, bank: &super::SaBank| {
+                        if let Some(Piece::Fresh(at_chunk, offset)) = piece
+                            && at_chunk == chunk
+                        {
+                            let take = bank.bytes.len().min(bank.range as usize);
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    bank.bytes.as_ptr(),
+                                    base.add(offset as usize),
+                                    take,
+                                );
+                                std::ptr::write_bytes(
+                                    base.add(offset as usize + take),
+                                    0,
+                                    bank.range as usize - take,
+                                );
+                            }
+                        }
+                    };
+                    write_bank(layout.vert_sa, &draw.vert_sa);
+                    write_bank(layout.frag_sa, &draw.frag_sa);
                     write(Some(layout.clip), &draw.clip_block);
                     write(Some(layout.geometry), &draw.geometry);
                 }
@@ -8107,7 +8181,7 @@ impl Recorder {
             }
             let placed = |piece: Piece| match piece {
                 Piece::StandingArc(index, offset) => {
-                    (memo.arcs[index].1, offset, memo.arcs[index].3)
+                    (memo.arcs[index].2, offset, memo.arcs[index].4)
                 }
                 Piece::StandingClip(index, offset) => {
                     (memo.clips[index].1, offset, memo.clips[index].3)
@@ -8166,10 +8240,10 @@ impl Recorder {
             &mut self.guest_object_bytes,
             &mut self.guest_object_reused,
         );
-        for (set, bytes, placed) in [
-            (sets[0], &draw.vert_sa[..], placement.vert_sa),
-            (sets[1], &draw.frag_sa[..], placement.frag_sa),
-            (sets[3], draw.clip_block.as_slice(), Some(placement.clip)),
+        for (set, range, placed) in [
+            (sets[0], draw.vert_sa.range, placement.vert_sa),
+            (sets[1], draw.frag_sa.range, placement.frag_sa),
+            (sets[3], draw.clip_block.len() as u64, Some(placement.clip)),
         ] {
             let Some((buffer, offset, identity)) = placed else {
                 continue;
@@ -8177,7 +8251,7 @@ impl Recorder {
             let info = vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(offset)
-                .range(bytes.len() as u64);
+                .range(range);
             writes.buffer(set, 0, vk::DescriptorType::UNIFORM_BUFFER, identity, info);
         }
         // The memory window beside each SA bank, at

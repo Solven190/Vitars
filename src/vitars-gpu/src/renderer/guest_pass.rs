@@ -744,6 +744,31 @@ pub struct GuestAttributePlan {
     pub format: FetchFormat,
 }
 
+/// One SA bank as planning hands it to recording:
+/// the captured bytes by shared allocation and the
+/// range its declared lanes bind. Recording writes
+/// the bytes whole into its arena, truncated or
+/// zero-padded to the range at the write, so
+/// planning allocates and copies no padded bank a
+/// draw for bytes recording copies again beside it.
+/// A range of zero binds nothing, whatever bytes
+/// the capture carried.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaBank {
+    pub bytes: Arc<[u8]>,
+    pub range: u64,
+}
+
+impl SaBank {
+    pub fn is_empty(&self) -> bool {
+        self.range == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.range as usize
+    }
+}
+
 /// One guest draw as every governed plan judged it.
 /// `words` are the guest module's SPIR-V (both entries,
 /// `vs_main` and `fs_main`); `geometry` is the packed row
@@ -751,7 +776,7 @@ pub struct GuestAttributePlan {
 /// clamped index fetches it, and the clamped indices at
 /// the guest's own width standing whole after it at
 /// `vertex_bytes`, one allocation recording uploads in
-/// place; the SA banks stand padded to
+/// place; the SA banks stand by reference at
 /// the range their declared lanes bind, empty where the
 /// program declares none; `clip_block` is the 112-byte
 /// block the clip fixup reads.
@@ -779,12 +804,11 @@ pub struct GuestDrawPlan {
     /// Whole primitives' indices, at `index_width`.
     pub index_count: u32,
     pub index_width: IndexWidth,
-    /// The padded SA banks whole, shared where
-    /// consecutive draws name one uniform body
-    /// allocation: the front entry pads them once and
-    /// every replaying draw binds the same banks.
-    pub vert_sa: Arc<[u8]>,
-    pub frag_sa: Arc<[u8]>,
+    /// The SA banks by reference whole: the captured
+    /// allocation and the range it binds, padded or
+    /// truncated only where recording writes it.
+    pub vert_sa: SaBank,
+    pub frag_sa: SaBank,
     /// The guest-memory window block each stage binds
     /// beside its SA bank, packed whole by the window
     /// judgement; `None` where the program declares none.

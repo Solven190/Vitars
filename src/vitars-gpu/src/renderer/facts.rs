@@ -2024,21 +2024,25 @@ pub(crate) fn extract_with_shells(
 
     // One distinct draw shape judges once a scene: the
     // scene, context and device stand fixed across its
-    // draws, so a draw naming the same programs, texture
-    // lists and state words by identity replays the
+    // draws, so a draw naming the same programs,
+    // descriptors and state words by shape replays the
     // first draw's facts at its own site ranks instead
     // of re-judging the link, windows and bound
-    // textures whole. The dedup counts the format gate
-    // reads stand counted once beside it, where every
-    // bound texture scanned every draw's bindings.
+    // textures whole, however fresh its bank and
+    // texture-set allocations stand. The dedup counts
+    // the format gate reads stand counted once beside
+    // it, where every bound texture scanned every
+    // draw's bindings.
     let dedup = dedup_counts(scene);
-    let mut judged: Vec<(DrawKey, usize, Vec<DrawEvent>)> = Vec::new();
+    let mut judged: Vec<(u64, DrawKey, usize, Vec<DrawEvent>)> = Vec::new();
     for (index, draw) in scene.draws.iter().enumerate() {
         if draw_rasterises(draw, extent) {
             let base = site::DRAW_BASE + index as u32 * 100;
-            let key = draw_key(draw);
-            match judged.iter().find(|(held, _, _)| *held == key) {
-                Some((_, first, events)) => {
+            let (hash, epoch, dual) = draw_identity(draw);
+            match judged.iter().find(|(held_hash, held, _, _)| {
+                *held_hash == hash && key_matches(held, draw, epoch, dual)
+            }) {
+                Some((_, _, first, events)) => {
                     EXTRACT_DRAW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // The distinct draw's linked judgement
                     // stands for this draw whole beside
@@ -2073,7 +2077,7 @@ pub(crate) fn extract_with_shells(
                         &mut events,
                         &dedup,
                     );
-                    judged.push((key, index, events));
+                    judged.push((hash, draw_key(draw, epoch, dual), index, events));
                 }
             }
         }
@@ -3360,19 +3364,27 @@ pub(crate) fn extract_draw_counts() -> (u64, u64) {
     )
 }
 
-/// The identity one draw's extraction reads whole: the
-/// shared allocations by address and length - programs,
-/// SA bank, windows, attributes and texture lists stand
-/// shared by capture design, and the scene outlives the
-/// judgement, so an address names its allocation for
-/// the scene's whole extraction - beside every state
-/// word the judgement spells. Anything else a draw
-/// carries (its vertices, uniforms past the dual gates,
-/// clip) extraction never reads.
+/// The identity one draw's extraction reads whole.
+/// Programs and attributes stand shared by capture
+/// design, so their allocations name them for the
+/// scene's whole extraction. The SA bank and the
+/// texture set stand fresh a draw on a real title,
+/// so they name themselves by what extraction reads
+/// of them: the dual-source gate answer the bank
+/// spells, and each bound texture's descriptor words
+/// whole. A draw naming memory windows keeps its
+/// bank and window allocations in the identity,
+/// where per-draw reach reads the bank's words
+/// whole; windows stand on almost no program. The
+/// index count names itself only where the index
+/// bytes mismatch it, the one fact spelling it.
+/// Anything else a draw carries (its vertices, its
+/// uniforms past the dual gates, its clip) extraction
+/// never reads.
 #[derive(PartialEq)]
 struct DrawKey {
     epoch: u64,
-    index_count: u32,
+    no_gxp_index_count: u32,
     mvp: bool,
     gxp: Option<GxpKey>,
 }
@@ -3382,15 +3394,15 @@ struct GxpKey {
     vprog: (usize, usize),
     fprog: (usize, usize),
     patched: (usize, usize),
-    frag_sa: (usize, usize),
+    dual_asked: bool,
+    frag_sa: Option<(usize, usize)>,
     mem_windows: Vec<(u32, usize, usize)>,
     frag_mem_windows: Vec<(u32, usize, usize)>,
     frag_store_windows: Vec<(u32, usize, usize)>,
     attributes: (usize, usize),
-    textures: (usize, usize),
-    vertex_textures: (usize, usize),
-    indices_len: usize,
-    index_count: u32,
+    textures: Vec<BoundKey>,
+    vertex_textures: Vec<BoundKey>,
+    index_mismatch: Option<(usize, u32)>,
     index_u32: bool,
     vertex_stride: u32,
     primitive: u32,
@@ -3401,6 +3413,71 @@ struct GxpKey {
     viewport_enable: u32,
     stencil: [u32; 14],
     two_sided: bool,
+}
+
+/// One bound texture as extraction reads it: the unit
+/// and zero-bias answer beside the descriptor words
+/// the shape, retained and format gates spell. The
+/// texels themselves extraction never reads.
+#[derive(Clone, Copy, PartialEq)]
+struct BoundKey {
+    unit: u8,
+    lod_bias_zero: bool,
+    key: u64,
+    data_addr: u32,
+    width: u32,
+    height: u32,
+    faces: u32,
+    row_bytes: u32,
+    base_format: u32,
+    swizzle: u32,
+    levels: u32,
+    mip_filter: u32,
+    addr_mode_u: u32,
+    addr_mode_v: u32,
+    lod_min: u32,
+    texel: u8,
+    gamma: bool,
+    guest_bytes_unwritten: bool,
+    min_filter_linear: bool,
+    mag_filter_linear: bool,
+    compressed: bool,
+    planar_yuv: bool,
+    raw_linear: Option<bool>,
+    guest_mips: Option<(u32, usize)>,
+}
+
+fn bound_key(bound: &vitars_platform::gpu::GxpTex) -> BoundKey {
+    let tex = &bound.tex;
+    BoundKey {
+        unit: bound.unit,
+        lod_bias_zero: bound.lod_bias == 0.0,
+        key: tex.key,
+        data_addr: tex.data_addr,
+        width: tex.width,
+        height: tex.height,
+        faces: tex.faces,
+        row_bytes: tex.row_bytes,
+        base_format: tex.base_format,
+        swizzle: tex.swizzle,
+        levels: tex.levels,
+        mip_filter: tex.mip_filter,
+        addr_mode_u: tex.addr_mode_u,
+        addr_mode_v: tex.addr_mode_v,
+        lod_min: tex.lod_min,
+        texel: tex.texel as u8,
+        gamma: tex.gamma,
+        guest_bytes_unwritten: tex.guest_bytes_unwritten,
+        min_filter_linear: tex.min_filter_linear,
+        mag_filter_linear: tex.mag_filter_linear,
+        compressed: tex.compressed.is_some(),
+        planar_yuv: tex.planar_yuv.is_some(),
+        raw_linear: tex
+            .raw
+            .as_ref()
+            .map(|raw| raw.src_levels.iter().all(|level| !level.swizzled)),
+        guest_mips: tex.guest_mips.as_ref().map(|mips| (mips.levels, mips.bytes)),
+    }
 }
 
 fn arc_key<T>(held: &std::sync::Arc<[T]>) -> (usize, usize) {
@@ -3414,24 +3491,37 @@ fn window_keys(windows: &[(u32, std::sync::Arc<[u8]>)]) -> Vec<(u32, usize, usiz
         .collect()
 }
 
-fn draw_key(draw: &GxmDraw) -> DrawKey {
+fn index_mismatch(gxp: &GxpRecompile) -> Option<(usize, u32)> {
+    let index_bytes = if gxp.index_u32 { 4 } else { 2 };
+    (gxp.indices.len() != gxp.index_count as usize * index_bytes)
+        .then_some((gxp.indices.len(), gxp.index_count))
+}
+
+fn draw_key(draw: &GxmDraw, epoch: u64, dual_asked: bool) -> DrawKey {
     DrawKey {
-        epoch: vitars_shader::emission_epoch(),
-        index_count: draw.index_count,
+        epoch,
+        no_gxp_index_count: if draw.gxp.is_none() {
+            draw.index_count
+        } else {
+            0
+        },
         mvp: matches!(draw.space, DrawSpace::Mvp(_)),
         gxp: draw.gxp.as_ref().map(|gxp| GxpKey {
             vprog: arc_key(&gxp.vprog),
             fprog: arc_key(&gxp.fprog),
             patched: arc_key(&gxp.fprog_patched_vprog),
-            frag_sa: arc_key(&gxp.frag_sa),
+            dual_asked,
+            frag_sa: (!gxp.mem_windows.is_empty()
+                || !gxp.frag_mem_windows.is_empty()
+                || !gxp.frag_store_windows.is_empty())
+            .then(|| arc_key(&gxp.frag_sa)),
             mem_windows: window_keys(&gxp.mem_windows),
             frag_mem_windows: window_keys(&gxp.frag_mem_windows),
             frag_store_windows: window_keys(&gxp.frag_store_windows),
             attributes: arc_key(&gxp.attributes),
-            textures: arc_key(&gxp.textures),
-            vertex_textures: arc_key(&gxp.vertex_textures),
-            indices_len: gxp.indices.len(),
-            index_count: gxp.index_count,
+            textures: gxp.textures.iter().map(bound_key).collect(),
+            vertex_textures: gxp.vertex_textures.iter().map(bound_key).collect(),
+            index_mismatch: index_mismatch(gxp),
             index_u32: gxp.index_u32,
             vertex_stride: gxp.vertex_stride,
             primitive: gxp.primitive,
@@ -3444,6 +3534,198 @@ fn draw_key(draw: &GxmDraw) -> DrawKey {
             two_sided: gxp.two_sided,
         }),
     }
+}
+
+/// Whether a standing key names this draw whole,
+/// compared field for field with no list gathered
+/// beside it: a replaying draw allocates nothing
+/// for its identity.
+fn key_matches(key: &DrawKey, draw: &GxmDraw, epoch: u64, dual_asked: bool) -> bool {
+    if key.epoch != epoch
+        || key.mvp != matches!(draw.space, DrawSpace::Mvp(_))
+        || key.no_gxp_index_count
+            != if draw.gxp.is_none() {
+                draw.index_count
+            } else {
+                0
+            }
+    {
+        return false;
+    }
+    match (&key.gxp, draw.gxp.as_ref()) {
+        (None, None) => true,
+        (Some(held), Some(gxp)) => {
+            held.vprog == arc_key(&gxp.vprog)
+                && held.fprog == arc_key(&gxp.fprog)
+                && held.patched == arc_key(&gxp.fprog_patched_vprog)
+                && held.dual_asked == dual_asked
+                && held.frag_sa
+                    == (!gxp.mem_windows.is_empty()
+                        || !gxp.frag_mem_windows.is_empty()
+                        || !gxp.frag_store_windows.is_empty())
+                    .then(|| arc_key(&gxp.frag_sa))
+                && held.mem_windows.len() == gxp.mem_windows.len()
+                && held
+                    .mem_windows
+                    .iter()
+                    .zip(&gxp.mem_windows)
+                    .all(|(held, (addr, bytes))| *held == (*addr, arc_key(bytes).0, bytes.len()))
+                && held.frag_mem_windows.len() == gxp.frag_mem_windows.len()
+                && held
+                    .frag_mem_windows
+                    .iter()
+                    .zip(&gxp.frag_mem_windows)
+                    .all(|(held, (addr, bytes))| *held == (*addr, arc_key(bytes).0, bytes.len()))
+                && held.frag_store_windows.len() == gxp.frag_store_windows.len()
+                && held
+                    .frag_store_windows
+                    .iter()
+                    .zip(&gxp.frag_store_windows)
+                    .all(|(held, (addr, bytes))| *held == (*addr, arc_key(bytes).0, bytes.len()))
+                && held.attributes == arc_key(&gxp.attributes)
+                && held.textures.len() == gxp.textures.len()
+                && held
+                    .textures
+                    .iter()
+                    .zip(gxp.textures.iter())
+                    .all(|(held, bound)| *held == bound_key(bound))
+                && held.vertex_textures.len() == gxp.vertex_textures.len()
+                && held
+                    .vertex_textures
+                    .iter()
+                    .zip(gxp.vertex_textures.iter())
+                    .all(|(held, bound)| *held == bound_key(bound))
+                && held.index_mismatch == index_mismatch(gxp)
+                && held.index_u32 == gxp.index_u32
+                && held.vertex_stride == gxp.vertex_stride
+                && held.primitive == gxp.primitive
+                && held.cull_mode == gxp.cull_mode
+                && held.fragment_program_enabled == gxp.fragment_program_enabled
+                && held.blend_state == gxp.blend_state
+                && held.viewport == gxp.viewport.map(f32::to_bits)
+                && held.viewport_enable == gxp.viewport_enable
+                && held.stencil == gxp.stencil
+                && held.two_sided == gxp.two_sided
+        }
+        _ => false,
+    }
+}
+
+/// One draw's identity mix, epoch and dual-gate
+/// answer: the mix buckets the judged shapes so a
+/// scene of distinct draws scans hashes, never keys
+/// whole, and the answer stands in the key beside
+/// it. Equal identities mix equal; the bucket's
+/// shapes still prove equality whole at the lookup.
+fn draw_identity(draw: &GxmDraw) -> (u64, u64, bool) {
+    let epoch = vitars_shader::emission_epoch();
+    let dual_asked = draw.gxp.as_ref().is_some_and(dual_asked);
+    let mut hash = epoch;
+    let mut fold = |word: u64| {
+        hash ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        hash = hash.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    };
+    fold(u64::from(matches!(draw.space, DrawSpace::Mvp(_))));
+    let Some(gxp) = draw.gxp.as_ref() else {
+        fold(u64::from(draw.index_count));
+        return (hash, epoch, dual_asked);
+    };
+    for held in [
+        arc_key(&gxp.vprog),
+        arc_key(&gxp.fprog),
+        arc_key(&gxp.fprog_patched_vprog),
+        arc_key(&gxp.attributes),
+    ] {
+        fold(held.0 as u64);
+        fold(held.1 as u64);
+    }
+    fold(u64::from(dual_asked));
+    if !gxp.mem_windows.is_empty()
+        || !gxp.frag_mem_windows.is_empty()
+        || !gxp.frag_store_windows.is_empty()
+    {
+        let held = arc_key(&gxp.frag_sa);
+        fold(held.0 as u64);
+        fold(held.1 as u64);
+    }
+    for windows in [
+        &gxp.mem_windows,
+        &gxp.frag_mem_windows,
+        &gxp.frag_store_windows,
+    ] {
+        fold(windows.len() as u64);
+        for (addr, bytes) in windows {
+            fold(u64::from(*addr));
+            fold(arc_key(bytes).0 as u64);
+            fold(bytes.len() as u64);
+        }
+    }
+    for bound_list in [&gxp.textures, &gxp.vertex_textures] {
+        fold(bound_list.len() as u64);
+        for bound in bound_list.iter() {
+            let held = bound_key(bound);
+            fold(held.key);
+            for word in [
+                held.data_addr,
+                held.width,
+                held.height,
+                held.faces,
+                held.row_bytes,
+                held.base_format,
+                held.swizzle,
+                held.levels,
+                held.mip_filter,
+                held.addr_mode_u,
+                held.addr_mode_v,
+                held.lod_min,
+            ] {
+                fold(u64::from(word));
+            }
+            fold(
+                u64::from(held.unit)
+                    | u64::from(held.lod_bias_zero) << 8
+                    | u64::from(held.texel) << 16
+                    | u64::from(held.gamma) << 24
+                    | u64::from(held.guest_bytes_unwritten) << 25
+                    | u64::from(held.min_filter_linear) << 26
+                    | u64::from(held.mag_filter_linear) << 27
+                    | u64::from(held.compressed) << 28
+                    | u64::from(held.planar_yuv) << 29
+                    | match held.raw_linear {
+                        None => 0,
+                        Some(false) => 1 << 30,
+                        Some(true) => 2 << 30,
+                    },
+            );
+            if let Some((levels, bytes)) = held.guest_mips {
+                fold(u64::from(levels) ^ (bytes as u64).rotate_left(29));
+            }
+        }
+    }
+    match index_mismatch(gxp) {
+        Some((len, count)) => {
+            fold(len as u64);
+            fold(u64::from(count));
+        }
+        None => fold(0),
+    }
+    fold(u64::from(gxp.index_u32));
+    fold(u64::from(gxp.vertex_stride));
+    fold(u64::from(gxp.primitive));
+    fold(u64::from(gxp.cull_mode));
+    fold(u64::from(gxp.fragment_program_enabled));
+    for byte in gxp.blend_state {
+        fold(u64::from(byte));
+    }
+    for word in gxp.viewport.map(f32::to_bits) {
+        fold(u64::from(word));
+    }
+    fold(u64::from(gxp.viewport_enable));
+    for word in gxp.stencil {
+        fold(u64::from(word));
+    }
+    fold(u64::from(gxp.two_sided));
+    (hash, epoch, dual_asked)
 }
 
 /// How many bindings in the scene name each texture

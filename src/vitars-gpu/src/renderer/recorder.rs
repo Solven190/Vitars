@@ -1003,11 +1003,11 @@ pub struct Recorder {
     /// at their next naming. Trimmed only at a chain
     /// or scene open, where no recorded or submitted
     /// work names what evicts.
-    guest_body_resident: HashMap<usize, guest_record::ResidentBody>,
+    guest_body_resident: HashMap<(usize, u64), guest_record::ResidentBody>,
     guest_body_chunks: Vec<guest_record::ResidentChunk>,
     guest_body_chunk_next: u64,
     guest_clip_resident: HashMap<[u8; 112], guest_record::ResidentClip>,
-    guest_body_seen: HashMap<usize, guest_record::SeenBody>,
+    guest_body_seen: HashMap<(usize, u64), guest_record::SeenBody>,
     guest_clip_seen: HashMap<[u8; 112], u64>,
     guest_body_resident_bytes: u64,
     guest_body_clock: u64,
@@ -3091,7 +3091,7 @@ mod present_swapchain;
 pub use guest_pass::{
     GuestAttributePlan, GuestDepthPlan, GuestDepthSample, GuestDirectConvert, GuestDrawPlan,
     GuestPlaneInjection,
-    GuestResidentIdentity, GuestScenePlan, GuestSeedBytes, GuestSeedDecode,
+    GuestResidentIdentity, SaBank, GuestScenePlan, GuestSeedBytes, GuestSeedDecode,
     GuestTextureCrop, GuestTexturePlan, GuestWindowFill, MAX_GUEST_DRAWS, MAX_SEED_SEGMENTS,
     MAX_TEXTURE_CROPS, ServingProof,
 };

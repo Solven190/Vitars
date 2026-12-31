@@ -7698,17 +7698,18 @@ fn one_geometry_packs_once_at_the_front() {
     assert_same_targets(&ours, &proven, "alternating allocations pack whole");
 }
 
-/// One uniform body stands at the front: 64 identical
-/// textured draws in each of four passes pad their SA
-/// banks and spell their clip block once whole and
-/// replay the shared banks beside the other 255 draws,
-/// pixel-exact against the proven chain, where every
-/// draw allocated and copied both banks and spelled
-/// its clip lanes whole before. A draw naming another
-/// SA allocation stands at the front in its turn and
-/// never replays its neighbour's banks.
+/// SA banks stand carried by reference: 64 identical
+/// textured draws in each of four passes hand their
+/// captured banks to recording whole, padded or
+/// truncated only at the arena write, pixel-exact
+/// against the proven chain, where planning
+/// allocated and copied a padded bank a draw behind
+/// a front a real title's fresh allocations missed
+/// nearly every draw. A fresh allocation beside the
+/// first, and banks shorter and longer than the
+/// range they bind, stand exact beside it.
 #[test]
-fn one_uniform_body_stands_at_the_front() {
+fn uniform_banks_stand_carried_by_reference() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let count = |summary: &str, name: &str| -> u64 {
@@ -7728,44 +7729,38 @@ fn one_uniform_body_stands_at_the_front() {
     let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("chain");
     let summary = guest.summary();
     assert_eq!(
-        count(&summary, "uniform_front_hits="),
-        255,
-        "identical draws replay the uniform body: {summary}"
-    );
-    assert_eq!(
-        count(&summary, "uniform_front_misses="),
-        1,
-        "one uniform body pads whole: {summary}"
+        count(&summary, "uniform_banks_carried="),
+        512,
+        "both banks carried a draw: {summary}"
     );
     let mut renderer = GxmSceneRenderer::new(&device);
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "uniform front replay");
+    assert_same_targets(&ours, &proven, "uniform banks carried");
 
-    // Another SA allocation stands beside the first
-    // in the cache: the same bytes in a fresh
-    // allocation alternating with the first pad once
-    // each and replay their own entry after, so no
-    // draw replays its neighbour's banks.
+    // Fresh allocations alternating with the first,
+    // and banks past and short of their bound range,
+    // write exact beside them: the short bank reads
+    // zeroes past its bytes and the long one binds
+    // its range alone, as the padded copy spelled.
     let mut fresh = one.clone();
     fresh.gxp.as_mut().expect("gxp").frag_sa =
         std::sync::Arc::from(&*one.gxp.as_ref().expect("gxp").frag_sa);
-    let alternating = vec![one.clone(), fresh.clone(), one, fresh];
+    let mut short = one.clone();
+    short.gxp.as_mut().expect("gxp").frag_sa = std::sync::Arc::from([0u8; 4]);
+    let mut long = one.clone();
+    long.gxp.as_mut().expect("gxp").vert_sa = std::sync::Arc::from(vec![0u8; 512]);
+    let alternating = vec![one.clone(), fresh, short, long];
     let chain = vec![at_addr(scene(alternating), 0x10000)];
     let mut guest = GuestRecorder::open().expect("guest opens");
     let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("alternating");
     let summary = guest.summary();
     assert_eq!(
-        count(&summary, "uniform_front_hits="),
-        2,
-        "each allocation replays its own entry: {summary}"
-    );
-    assert_eq!(
-        count(&summary, "uniform_front_misses="),
-        2,
-        "each alternating body pads once: {summary}"
+        count(&summary, "uniform_banks_carried="),
+        8,
+        "each draw carries both banks: {summary}"
     );
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "alternating allocations pad whole");
+    assert_same_targets(&ours, &proven, "fresh and uneven banks write whole");
 }
 
 /// One linked program stands at the front: 64
@@ -9325,4 +9320,138 @@ fn a_real_shaped_chain_stands_few_barriers_and_one_body() {
     for (ours, proven) in targets.iter().zip(&proven) {
         assert_eq!(ours.rgba, &*proven.rgba, "real-shaped pixels");
     }
+}
+
+/// One draw as a real title hands it over: the same
+/// programs, attributes and geometry allocations, but
+/// fresh SA bank and texture-set allocations whose
+/// contents move draw to draw, as capture snapshots
+/// them. Extraction and the uniform body judge the
+/// shape and the descriptor, never the allocation, so
+/// a chain of these replays one judgement a pass
+/// instead of judging every draw whole.
+fn fresh_banks_draw(one: &GxmDraw, seed: u8) -> GxmDraw {
+    let mut draw = one.clone();
+    let gxp = draw.gxp.as_mut().expect("gxp");
+    let mut vert_sa = gxp.vert_sa.to_vec();
+    if let Some(byte) = vert_sa.get_mut(0) {
+        *byte = seed;
+    }
+    gxp.vert_sa = vert_sa.into();
+    let mut frag_sa = gxp.frag_sa.to_vec();
+    if let Some(byte) = frag_sa.get_mut(0) {
+        *byte = seed.wrapping_add(1);
+    }
+    gxp.frag_sa = frag_sa.into();
+    gxp.textures = std::sync::Arc::from(&*gxp.textures);
+    gxp.vertex_textures = std::sync::Arc::from(&*gxp.vertex_textures);
+    draw
+}
+
+#[test]
+fn fresh_bank_allocations_replay_extraction() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let one = eligible(textured_draw(2, 0.25, 0.75));
+    let draws: Vec<_> = (0..64).map(|at| fresh_banks_draw(&one, at as u8)).collect();
+    let chain: Vec<_> = (0..4)
+        .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
+        .collect();
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("chain");
+    let summary = guest.summary();
+    // The counters stand process-wide, so a parallel
+    // test can only add: this chain alone replays 252
+    // draws and judges four, one a pass, however fresh
+    // each draw's bank and texture-set allocations are.
+    assert!(
+        count(&summary, "extract_draw_hits=") >= 252,
+        "fresh allocations replay extraction: {summary}"
+    );
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &proven, "fresh bank extraction replay");
+
+    // A draw whose descriptor differs in one word
+    // judges on its own beside the replayed shape: an
+    // address mode past the guest's eight refuses the
+    // chain whole, never replaying its neighbour's
+    // clean judgement.
+    let mut bad = fresh_banks_draw(&one, 7);
+    std::sync::Arc::make_mut(&mut bad.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .addr_mode_u = 9;
+    let chain = vec![at_addr(scene(vec![one.clone(), bad]), 0x10000)];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    assert!(
+        guest.execute_chain(&chain, [0.0; 4], 64).is_err(),
+        "a differing descriptor refuses on its own judgement"
+    );
+}
+
+/// Per-draw planning shape as a real title hands it
+/// over, run explicitly: four passes of 72 textured
+/// draws with fresh SA and texture-set allocations
+/// every chain, beside the same chain over shared
+/// allocations. Prices planning on lavapipe only; the
+/// phone decides the felt gain.
+#[test]
+#[ignore = "bench: run with --ignored"]
+fn bench_fresh_bank_draws() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let one = eligible(textured_draw(2, 0.25, 0.75));
+    let fresh_chain = |round: u8| -> Vec<RenderScene> {
+        (0..4)
+            .map(|pass| {
+                let draws: Vec<_> = (0..72)
+                    .map(|at| fresh_banks_draw(&one, round.wrapping_add(at as u8)))
+                    .collect();
+                at_addr(scene(draws), 0x10000 + pass * 0x1000)
+            })
+            .collect()
+    };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    guest
+        .execute_chain(&fresh_chain(0), [0.0; 4], 64)
+        .expect("warmup");
+    let rounds = 30u8;
+    let mut elapsed = std::time::Duration::ZERO;
+    for round in 0..rounds {
+        let chain = fresh_chain(round);
+        let start = std::time::Instant::now();
+        guest.execute_chain(&chain, [0.0; 4], 64).expect("bench");
+        elapsed += start.elapsed();
+    }
+    eprintln!(
+        "fresh-bank draws x{rounds} (lavapipe only): {:?} ({:?}/chain); {}",
+        elapsed,
+        elapsed / u32::from(rounds),
+        guest.summary()
+    );
+    let draws: Vec<_> = (0..72).map(|_| one.clone()).collect();
+    let chain: Vec<_> = (0..4)
+        .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
+        .collect();
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    guest.execute_chain(&chain, [0.0; 4], 64).expect("warmup");
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest.execute_chain(&chain, [0.0; 4], 64).expect("bench");
+    }
+    let elapsed = start.elapsed();
+    eprintln!(
+        "shared-bank draws x{rounds} (lavapipe only): {:?} ({:?}/chain); {}",
+        elapsed,
+        elapsed / u32::from(rounds),
+        guest.summary()
+    );
 }
