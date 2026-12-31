@@ -312,7 +312,10 @@ fn summary_count(summary: &str, name: &str) -> u64 {
 /// stands between an auxiliary pass and that reader,
 /// and a depth readback standing before the hand-off
 /// copy never returns to the attachment layout only
-/// for the hand-off to leave it again. Steady barrier
+/// for the hand-off to leave it again, the hand-off
+/// store transitioning in the readback's own barrier
+/// where the plain copy already stands the source in
+/// the layout both copies read. Steady barrier
 /// counts a chain, pixels and planes exact against the
 /// proven chain either way.
 #[test]
@@ -385,7 +388,7 @@ fn aux_tail_stands_no_barrier_before_its_reader() {
     assert_same_depth(&ours, &proven, "split aux tail steady");
     let split_barriers = summary_count(&guest.summary(), "barriers") - before;
     eprintln!("split aux tail barriers a chain: {split_barriers}");
-    assert_eq!(split_barriers, 8, "split aux tail barrier count");
+    assert_eq!(split_barriers, 7, "split aux tail barrier count");
 }
 
 /// Speed shape, run explicitly: one chain owing a

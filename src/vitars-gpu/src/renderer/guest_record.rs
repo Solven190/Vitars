@@ -11586,29 +11586,42 @@ impl Recorder {
                 // the attachment stands in the layout
                 // that copy reads, with no return to the
                 // attachment layout between them.
-                self.record_depth_readback(
+                let handoff = match (attachments.depth_image, attachments.depth_store_image) {
+                    (Some(image), Some(store)) => {
+                        let store_layout = if converted_depth.contains(&store) {
+                            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        } else {
+                            attachments.depth_store_layout
+                        };
+                        Some((image, store, store_layout))
+                    }
+                    _ => None,
+                };
+                let store_transitioned = self.record_depth_readback(
                     self.render,
                     plan,
                     attachments,
-                    attachments.depth_store_image.is_some(),
+                    handoff.map(|(_, store, store_layout)| {
+                        (
+                            store,
+                            store_layout,
+                            layout_sync(store_layout).0,
+                            layout_sync(store_layout).1,
+                        )
+                    }),
                 );
                 // The depth hand-off out: the attachment
                 // copies into the retained store where the
                 // two stand apart.
-                if let (Some(image), Some(store)) =
-                    (attachments.depth_image, attachments.depth_store_image)
-                {
-                    let store_layout = if converted_depth.contains(&store) {
-                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                    } else {
-                        attachments.depth_store_layout
-                    };
+                if let Some((image, store, store_layout)) = handoff {
                     // The attachment's layout as the
                     // readback left it: transfer-source
-                    // behind a plain copy, so only the
-                    // store transitions; read-only behind
-                    // a plane expansion; its attachment
-                    // layout where no readback stood.
+                    // behind a plain copy, its store
+                    // already transitioned in that copy's
+                    // barrier, so neither transitions here;
+                    // read-only behind a plane expansion;
+                    // its attachment layout where no
+                    // readback stood.
                     let (source_layout, source_stage, source_access) =
                         match (attachments.depth_readback.is_some(), plan.samples) {
                             (true, 1) => (
@@ -11642,26 +11655,35 @@ impl Recorder {
                             .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
                         );
                     }
-                    transitions.push(
-                        barrier(
-                            store,
-                            store_layout,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            depth_aspect,
-                        )
-                        .src_access_mask(layout_sync(store_layout).1)
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
-                    );
-                    self.guest_barriers.set(self.guest_barriers.get() + 1);
-                    self.device.cmd_pipeline_barrier(
-                        self.render,
-                        source_stage | layout_sync(store_layout).0,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &transitions,
-                    );
+                    if !store_transitioned {
+                        transitions.push(
+                            barrier(
+                                store,
+                                store_layout,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                depth_aspect,
+                            )
+                            .src_access_mask(layout_sync(store_layout).1)
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+                        );
+                    }
+                    if !transitions.is_empty() {
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
+                        self.device.cmd_pipeline_barrier(
+                            self.render,
+                            source_stage
+                                | if store_transitioned {
+                                    vk::PipelineStageFlags::empty()
+                                } else {
+                                    layout_sync(store_layout).0
+                                },
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &transitions,
+                        );
+                    }
                     self.device.cmd_copy_image(
                         self.render,
                         image,

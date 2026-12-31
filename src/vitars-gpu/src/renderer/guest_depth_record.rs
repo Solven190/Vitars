@@ -435,30 +435,63 @@ impl Recorder {
     /// leave it again; where no hand-off stands it
     /// settles in its resting depth read-only layout
     /// whole, the layout commit records, and an
-    /// expansion already left it there.
+    /// expansion already left it there. A plain copy
+    /// beside a hand-off transitions the store in its
+    /// own barrier whole - the store stands untouched
+    /// between the two copies, and both read the
+    /// attachment in transfer-source - so no barrier
+    /// stands between the copies draining the transfer
+    /// stage only to move the store; the answer names
+    /// that transition standing, and the hand-off
+    /// records its own where it does not.
     pub(super) fn record_depth_readback(
         &self,
         command: vk::CommandBuffer,
         plan: &GuestScenePlan,
         attachments: &GuestAttachments,
-        handoff: bool,
-    ) {
+        handoff: Option<(
+            vk::Image,
+            vk::ImageLayout,
+            vk::PipelineStageFlags,
+            vk::AccessFlags,
+        )>,
+    ) -> bool {
         let (Some(readback), Some(depth), Some(image)) = (
             &attachments.depth_readback,
             plan.depth,
             attachments.depth_image,
         ) else {
-            return;
+            return false;
         };
         let aspect = vk::ImageAspectFlags::from_raw(depth.format.aspect_word());
+        let transition = |from: vk::ImageLayout,
+                          to: vk::ImageLayout,
+                          src_access: vk::AccessFlags,
+                          dst_access: vk::AccessFlags,
+                          image: vk::Image| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(from)
+                .new_layout(to)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access)
+        };
         let barrier = |from: vk::ImageLayout,
                        to: vk::ImageLayout,
                        src_stage: vk::PipelineStageFlags,
                        dst_stage: vk::PipelineStageFlags,
                        src_access: vk::AccessFlags,
                        dst_access: vk::AccessFlags,
-                       image: vk::Image,
-                       aspect: vk::ImageAspectFlags| unsafe {
+                       image: vk::Image| unsafe {
             self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 command,
@@ -467,21 +500,7 @@ impl Recorder {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &[vk::ImageMemoryBarrier::default()
-                    .old_layout(from)
-                    .new_layout(to)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(image)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: aspect,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .src_access_mask(src_access)
-                    .dst_access_mask(dst_access)],
+                &[transition(from, to, src_access, dst_access, image)],
             );
         };
         let attachment_stages = vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
@@ -509,16 +528,40 @@ impl Recorder {
         match &readback.expand {
             None => {
                 self.note_aux(AuxCount::DepthReadback);
-                barrier(
+                // The attachment into the layout both
+                // copies read and, beside a hand-off, its
+                // store into the layout that copy writes,
+                // in the one barrier before either copy.
+                let mut transitions = vec![transition(
                     vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    attachment_stages,
-                    vk::PipelineStageFlags::TRANSFER,
                     attachment_access,
                     vk::AccessFlags::TRANSFER_READ,
                     image,
-                    aspect,
-                );
+                )];
+                let mut src_stage = attachment_stages;
+                if let Some((store, store_layout, store_stage, store_access)) = handoff {
+                    src_stage |= store_stage;
+                    transitions.push(transition(
+                        store_layout,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        store_access,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        store,
+                    ));
+                }
+                unsafe {
+                    self.guest_barriers.set(self.guest_barriers.get() + 1);
+                    self.device.cmd_pipeline_barrier(
+                        command,
+                        src_stage,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &transitions,
+                    );
+                }
                 let texels = u64::from(writeback.width) * u64::from(writeback.height);
                 let mut regions = Vec::new();
                 let mut offset = 0u64;
@@ -538,7 +581,7 @@ impl Recorder {
                         &regions,
                     );
                 }
-                if !handoff {
+                if handoff.is_none() {
                     barrier(
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
@@ -550,7 +593,6 @@ impl Recorder {
                         vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                             | vk::AccessFlags::SHADER_READ,
                         image,
-                        aspect,
                     );
                 }
             }
@@ -563,7 +605,6 @@ impl Recorder {
                     attachment_access,
                     vk::AccessFlags::SHADER_READ,
                     image,
-                    aspect,
                 );
                 for (is_depth, dest, draw) in &readback.draws {
                     let plane = if *is_depth {
@@ -592,6 +633,7 @@ impl Recorder {
                 // barrier stands here.
             }
         }
+        readback.expand.is_none() && handoff.is_some()
     }
 
     /// The depth planes one finished scene queued,
