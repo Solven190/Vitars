@@ -1546,9 +1546,14 @@ fn plane_writer_of(scene: &RenderScene, samples: u32) -> Option<PlaneWriter> {
         // DF32, DF32M, D16, packed S8D24: no separate
         // stencil plane to name.
         0x0004_4000 | 0x000C_C000 | 0x0244_4000 | 0x0126_6000 => {}
-        // DF32_S8, DF32M_S8, S8: the stencil plane is
-        // named or its bytes are nowhere to inject from.
-        0x0006_6000 | 0x000E_E000 | 0x0002_2000 if scene.stencil_addr != 0 => {}
+        // DF32_S8, DF32M_S8: the depth plane stands
+        // exact whether a stencil plane is named or
+        // not; unnamed, its bytes are nowhere to
+        // inject from and no range claims them.
+        0x0006_6000 | 0x000E_E000 => {}
+        // S8 alone: the stencil plane is the whole
+        // surface, named or nowhere to inject from.
+        0x0002_2000 if scene.stencil_addr != 0 => {}
         _ => return None,
     }
     let (width, height) = scene_extent(scene)?;
@@ -1618,7 +1623,42 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
             )),
             _ => depth_only_extent(scene).map(|(width, height)| (0, width, height, 0, false)),
         };
+        // A pass no draw touches a plane in, naming no
+        // hand-off and no stencil plane beside a
+        // DF32_S8 spelling, names no complete surface
+        // at all: retaining it would force the
+        // attachment and its clear onto a plane nobody
+        // wrote, the claim a depthless pass stands
+        // without. A depth-only clear, a hand-off, a
+        // depth test or write, a stencil state past
+        // the default and a complete surface named
+        // whole each touch or claim the plane.
+        let extent = scene_extent(scene);
+        let touches_plane = scene.target.is_none()
+            || scene.zls_control & 0x6 != 0
+            || scene
+                .draws
+                .iter()
+                .filter(|draw| draw_rasterises(draw, extent))
+                .any(|draw| {
+                    draw_needs_depth(
+                        draw.gxp
+                            .as_ref()
+                            .map(|gxp| (gxp.depth_func, gxp.depth_write)),
+                    )
+                })
+            || stencil_needed(
+                &StencilNeed::default(),
+                scene.draws.iter().map(|draw| DrawStencil {
+                    rasterises: draw_rasterises(draw, extent),
+                    stencil: draw.gxp.as_ref().map(|gxp| (gxp.stencil, gxp.two_sided)),
+                }),
+            );
+        let stale_plane_name = !touches_plane
+            && matches!(scene.zls_control & 0x07EE_E000, 0x0006_6000 | 0x000E_E000)
+            && scene.stencil_addr == 0;
         if scene.depth_addr != 0
+            && !stale_plane_name
             && let Some((colour_addr, width, height, guest_mode, downscale)) = writer
         {
             let extents = [
@@ -1666,7 +1706,6 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
         }
         // Only a rasterising draw samples anything: a
         // skipping draw's bindings retain no writer.
-        let extent = scene_extent(scene);
         for bound in scene
             .draws
             .iter()
@@ -1704,6 +1743,7 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
                         && held.width == tex.width
                         && held.height == tex.height
                         && held.row_bytes == tex.row_bytes
+                        && held.base_format == tex.base_format
                 })
             {
                 later_mixed.push(SampleDescriptor {

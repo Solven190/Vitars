@@ -1179,6 +1179,28 @@ impl Recorder {
         }
     }
 
+    /// Retire the depth surfaces a commit overwrote,
+    /// sparing one this chain wrote: a later reader in
+    /// the chain still reconstructs its bytes where
+    /// the overwriting write never landed, ordered by
+    /// the commit that wrote each last. The spared
+    /// surface stands for that sample alone from here:
+    /// it no longer answers a load as the guest plane
+    /// whole, and it ends with the chain.
+    fn retire_depth_sparing_chain(&mut self, indices: &[usize]) {
+        let chain = self.guest_surfaces.chain;
+        let mut retire: Vec<usize> = Vec::new();
+        for &at in indices {
+            match self.guest_surfaces.depth.get_mut(at) {
+                Some(surface) if chain != 0 && surface.written_chain == chain => {
+                    surface.sample_only = true;
+                }
+                _ => retire.push(at),
+            }
+        }
+        self.retire_depth(&retire);
+    }
+
     /// One retired image: destroyed now, or held in
     /// the graveyard where a deferred commit retired
     /// it under its own in-flight submission.
@@ -2860,14 +2882,15 @@ impl Recorder {
             let held = self.held_depth();
             let except = plan.depth.and_then(|depth| depth.store);
             let at = invalidate_depth(&held, plan.colour_key.addr, plan.colour_key.bytes(), except);
-            self.retire_depth(&at);
+            self.retire_depth_sparing_chain(&at);
         }
         if let Some(depth) = plan.depth
             && let Some(store) = depth.store
             && !depth.sample_store
         {
             let held = self.held_depth();
-            let mut at = depth_store_retires(&held, store, depth.stencil_addr);
+            let at = depth_store_retires(&held, store, depth.stencil_addr);
+            self.retire_depth_sparing_chain(&at);
             // A shadowed surface at the store's own key
             // - the committed surface a sampled store
             // stood beside, promoted whole above - no
@@ -2877,15 +2900,15 @@ impl Recorder {
                 .depth
                 .iter()
                 .rposition(|surface| surface.key == store);
-            at.extend(
-                self.guest_surfaces
-                    .depth
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, surface)| surface.key == store && Some(*index) != newest)
-                    .map(|(index, _)| index),
-            );
-            self.retire_depth(&at);
+            let shadowed: Vec<usize> = self
+                .guest_surfaces
+                .depth
+                .iter()
+                .enumerate()
+                .filter(|(index, surface)| surface.key == store && Some(*index) != newest)
+                .map(|(index, _)| index)
+                .collect();
+            self.retire_depth(&shadowed);
             let held = self.held_colour();
             let keep = (plan.retain_colour && plan.final_pass).then_some(plan.colour_key.addr);
             let mut at = invalidate_colour(&held, store.addr, store.depth_guest_bytes(), keep);
@@ -2965,6 +2988,8 @@ impl Recorder {
             .filter(|(_, surface)| {
                 !surface.sample_only
                     && Some(surface.key) != keep_depth
+                    && !(self.guest_surfaces.chain != 0
+                        && surface.written_chain == self.guest_surfaces.chain)
                     && sequence.saturating_sub(surface.last_used) > ttl
             })
             .map(|(at, _)| at)
@@ -3000,7 +3025,12 @@ impl Recorder {
                 .depth
                 .iter()
                 .enumerate()
-                .filter(|(_, surface)| !surface.sample_only && Some(surface.key) != keep_depth)
+                .filter(|(_, surface)| {
+                    !surface.sample_only
+                        && Some(surface.key) != keep_depth
+                        && !(self.guest_surfaces.chain != 0
+                            && surface.written_chain == self.guest_surfaces.chain)
+                })
                 .min_by_key(|(_, surface)| surface.last_used)
                 .map(|(at, surface)| (surface.last_used, at));
             match (oldest_colour, oldest_depth) {

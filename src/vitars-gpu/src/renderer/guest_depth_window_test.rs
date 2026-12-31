@@ -1089,3 +1089,126 @@ fn a_depthless_pass_naming_a_plane_claims_no_plane_byte() {
         "the grace row stands zero where no plane byte was written: {bytes:?}"
     );
 }
+
+#[test]
+fn a_colour_pass_over_a_chain_plane_keeps_its_writer() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    // Colour, a plane writer at the grace address, an
+    // intervening colour pass over that address, then
+    // a reader past both: the intervening colour wrote
+    // last over its rows and the plane still answers
+    // the row past it, stored or retained for the
+    // reader alone. Retiring the chain-written plane
+    // at the colour commit refused the reader whole.
+    for (what, zls) in [("stored", DF32_S8_STORE), ("retained", 0x0006_6000)] {
+        let past = drawn_bytes(
+            &[
+                colour_at(0x4000),
+                writer(0x1000, 0x4080, 0x5000, zls, 1.0),
+                colour_at(0x4080),
+                reader(0x4000, 8, 9, 32, 0x0c, 0, 8.5 / 9.0),
+            ],
+            what,
+        );
+        // The plane's second row stands as its first:
+        // the strip wrote both whole.
+        let plain = drawn_bytes(
+            &[
+                colour_at(0x4000),
+                writer(0x1000, 0x4080, 0x5000, zls, 1.0),
+                reader(0x4000, 8, 5, 32, 0x0c, 0, 0.9),
+            ],
+            what,
+        );
+        assert_eq!(
+            &past[..32],
+            &plain[..32],
+            "{what}: the row past the intervening colour stands the plane's bytes"
+        );
+        let over = drawn_bytes(
+            &[
+                colour_at(0x4000),
+                writer(0x1000, 0x4080, 0x5000, zls, 1.0),
+                colour_at(0x4080),
+                reader(0x4000, 8, 9, 32, 0x0c, 0, 4.5 / 9.0),
+            ],
+            what,
+        );
+        assert!(
+            over.chunks_exact(4)
+                .take(8)
+                .all(|texel| texel == [0, 255, 0, 255]),
+            "{what}: the intervening colour wrote last over its rows: {over:?}"
+        );
+    }
+}
+
+#[test]
+fn a_df32_s8_writer_naming_no_stencil_plane_still_injects() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    // DF32_S8 with no stencil address named: the depth
+    // plane stands exact and injects its grace row as
+    // the named-stencil spelling does, stored or
+    // retained for the reader alone. Judging the
+    // writer unknown refused the crossing whole.
+    for (what, zls) in [("stored", DF32_S8_STORE), ("retained", 0x0006_6000)] {
+        let unnamed = drawn_bytes(
+            &[
+                colour_at(0x4000),
+                writer(0x1000, 0x4080, 0, zls, 1.0),
+                reader(0x4000, 8, 5, 32, 0x0c, 0, 0.9),
+            ],
+            what,
+        );
+        let named = drawn_bytes(
+            &[
+                colour_at(0x4000),
+                writer(0x1000, 0x4080, 0x5000, zls, 1.0),
+                reader(0x4000, 8, 5, 32, 0x0c, 0, 0.9),
+            ],
+            what,
+        );
+        assert_eq!(unnamed, named, "{what}: depth bytes stand either way");
+    }
+}
+
+#[test]
+fn a_wide_reader_after_a_narrow_one_retains_its_writer() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    // Two readers at one address, extent and pitch in
+    // different spellings: the narrow one's tight rows
+    // miss the plane in its last row's padding, the
+    // wide one's cross it. Deduplicating the later
+    // readers without the base format dropped the wide
+    // crossing, so its writer never retained and the
+    // wide reader drew the colour bytes the plane
+    // overwrote.
+    let wide_row = |chain: &[RenderScene]| {
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        guest
+            .execute_chain(chain, CLEAR, 64)
+            .unwrap_or_else(|why| panic!("wide after narrow: refused {why:?}"))
+            .get(2)
+            .expect("wide reader target")
+            .rgba
+            .clone()
+    };
+    let crossed = wide_row(&[
+        colour_at(0x4000),
+        writer(0x1000, 0x4070, 0x5000, 0x0006_6000, 1.0),
+        reader(0x4000, 8, 4, 32, 0x0c, 0, 0.875),
+        at_addr(reader(0x4000, 8, 4, 32, 0x00, 0, 0.125), 0x90000),
+    ]);
+    let alone = wide_row(&[
+        colour_at(0x4000),
+        writer(0x1000, 0x4070, 0x5000, 0x0006_6000, 1.0),
+        reader(0x4000, 8, 4, 32, 0x0c, 0, 0.875),
+    ]);
+    assert_eq!(
+        crossed, alone,
+        "the wide reader stands its plane bytes whole either way"
+    );
+}
