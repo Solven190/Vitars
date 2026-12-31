@@ -633,7 +633,7 @@ impl ResidentTexture {
 /// extent, layers, cube view, level count and level
 /// spelling, and the staged length they produced.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct ResidentKey {
+pub(super) struct ResidentKey {
     identity: u64,
     decode_id: u64,
     mips_decode_id: u64,
@@ -645,6 +645,40 @@ struct ResidentKey {
     cube: bool,
     spelling: u8,
     texels_len: usize,
+}
+
+/// Direct slots naming where a resident key last
+/// stood whole: past a scene's distinct textures
+/// whole, so alternating bindings answer each their
+/// own place, and a collision only falls back to the
+/// scan the slot stands beside.
+pub(super) const GUEST_TEXTURE_PLACES: usize = 128;
+
+impl ResidentKey {
+    /// The direct slot this key's place stands in,
+    /// mixed over the key whole as the front caches
+    /// mix theirs: equal keys share a slot, and the
+    /// entry there still proves equality whole.
+    fn slot(&self) -> usize {
+        let mut hash = 0u64;
+        for word in [
+            self.identity,
+            self.decode_id,
+            self.mips_decode_id,
+            u64::from(self.width),
+            u64::from(self.height),
+            self.format as u64,
+            u64::from(self.levels),
+            u64::from(self.layers),
+            u64::from(self.cube),
+            u64::from(self.spelling),
+            self.texels_len as u64,
+        ] {
+            hash ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            hash = hash.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        (hash ^ (hash >> 32)) as usize & (GUEST_TEXTURE_PLACES - 1)
+    }
 }
 
 /// Resident texture bytes held, the proven cache's cap
@@ -3450,6 +3484,46 @@ impl Recorder {
             .0
     }
 
+    /// Where the resident entry answering `key` under
+    /// `proves` stands whole: the place that key last
+    /// stood at, verified by key and proof whole, or
+    /// the scan over every entry where that place
+    /// moved, evicted or never stood, standing the
+    /// place it answers from beside the key for the
+    /// next binding. Every binding re-proved its hit
+    /// by scanning the cache from its head, so a
+    /// texture standing late priced every entry ahead
+    /// of it a draw, however many draws bound it.
+    fn resident_place(
+        &mut self,
+        key: ResidentKey,
+        proves: impl Fn(&ResidentTexture) -> bool,
+    ) -> Option<usize> {
+        let slot = key.slot();
+        if let Some((held, at)) = self.guest_texture_places[slot]
+            && held == key
+        {
+            self.guest_texture_scanned += 1;
+            if self
+                .guest_textures
+                .get(at)
+                .is_some_and(|entry| entry.key == key && proves(entry))
+            {
+                return Some(at);
+            }
+        }
+        let at = self
+            .guest_textures
+            .iter()
+            .position(|entry| entry.key == key && proves(entry));
+        self.guest_texture_scanned +=
+            at.map_or(self.guest_textures.len(), |at| at + 1) as u64;
+        if let Some(at) = at {
+            self.guest_texture_places[slot] = Some((key, at));
+        }
+        at
+    }
+
     /// [`Self::resident_hit`] beside the place its
     /// last proof stood: a replaying texture plan
     /// names that place whole, and the entry standing
@@ -3495,12 +3569,10 @@ impl Recorder {
                     .get(at)
                     .is_some_and(|entry| entry.key == key && entry.proves(identity)) =>
             {
+                self.guest_texture_scanned += 1;
                 Some(at)
             }
-            _ => self
-                .guest_textures
-                .iter()
-                .position(|entry| entry.key == key && entry.proves(identity)),
+            _ => self.resident_place(key, |entry| entry.proves(identity)),
         };
         let Some(at) = at else {
             return (false, None);
@@ -3981,7 +4053,7 @@ impl Recorder {
     /// retained-overwrite invalidations, samplers held.
     pub(crate) fn guest_texture_summary(
         &self,
-    ) -> (u64, u64, u64, usize, u64, u64, u64, usize, u64, u64, u64) {
+    ) -> (u64, u64, u64, usize, u64, u64, u64, usize, u64, u64, u64, u64) {
         (
             self.guest_texture_hits,
             self.guest_texture_misses,
@@ -3994,6 +4066,7 @@ impl Recorder {
             self.guest_texture_servings,
             self.guest_texture_serving_dedup,
             self.guest_texture_staged,
+            self.guest_texture_scanned,
         )
     }
 
@@ -4450,17 +4523,17 @@ impl Recorder {
             let planned_hit = plan.texels.is_empty();
             self.guest_texture_clock += 1;
             let clock = self.guest_texture_clock;
-            if let Some(at) = self.guest_textures.iter().position(|entry| {
-                entry.key == key
-                    && if planned_hit {
-                        entry.proves(identity)
-                    } else {
-                        entry
-                            .pinned
-                            .as_ref()
-                            .is_none_or(|pinned| pinned.as_slice() == plan.texels.as_slice())
-                    }
-            }) {
+            let standing = self.resident_place(key, |entry| {
+                if planned_hit {
+                    entry.proves(identity)
+                } else {
+                    entry
+                        .pinned
+                        .as_ref()
+                        .is_none_or(|pinned| pinned.as_slice() == plan.texels.as_slice())
+                }
+            });
+            if let Some(at) = standing {
                 self.guest_textures[at].last_used = clock;
                 self.guest_textures[at].epoch = self.guest_texture_epoch;
                 // The same decode bound at a new guest
@@ -4627,6 +4700,14 @@ impl Recorder {
                         .map(|mips| ResidentSource::of(mips, true)),
                     invalidated: false,
                 });
+                // The pending entry stands at the
+                // cache's tail whole: its later bindings
+                // this scene answer that place instead
+                // of scanning to it a draw, and an
+                // eviction moving it falls back to the
+                // scan beside the proof whole.
+                self.guest_texture_places[key.slot()] =
+                    Some((key, self.guest_textures.len() - 1));
                 self.guest_texture_bytes += bytes;
                 self.evict_resident_textures();
                 return Ok(GuestTextureObjects {

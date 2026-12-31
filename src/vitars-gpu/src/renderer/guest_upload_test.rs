@@ -814,6 +814,82 @@ fn a_scene_stages_one_resident_texture_once() {
     assert_eq!(ours[0].rgba.as_slice(), &*proven[0].rgba, "rebuilt pixels");
 }
 
+/// A resident hit standing late in the cache answers
+/// its place whole instead of scanning every entry
+/// ahead of it a binding: sixty-four distinct textures
+/// seed the cache, then sixty-four draws bind the last
+/// one seeded, and sixty-four more alternate the first
+/// and the last, each chain comparing a handful of
+/// entries whole where the standing scan compared the
+/// cache's whole working set a draw. Pixel-exact
+/// against the proven chain whole.
+#[test]
+fn a_late_resident_hit_answers_by_place_not_by_scan() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let distinct: Vec<GxmDraw> = (0..64u64)
+        .map(|at| {
+            let mut draw = eligible(textured_draw(2, 0.25, 0.75));
+            let tex = tex_mut(&mut draw);
+            tex.key = 0x7000 + at;
+            tex.data_addr = 0x400_0000 + at as u32 * 0x1000;
+            tex.width = 8;
+            tex.height = 8;
+            tex.row_bytes = 8 * 4;
+            tex.rgba = Texels::ready([(at * 4) as u8, 90, 160, 255].repeat(64));
+            draw
+        })
+        .collect();
+    guest
+        .execute_chain(&[scene(distinct.clone())], CLEAR, 64)
+        .expect("seed chain");
+    assert_eq!(
+        count(&guest.summary(), "tex_cached="),
+        64,
+        "{}",
+        guest.summary()
+    );
+
+    // The last texture seeded stands behind every other
+    // entry: sixty-four bindings of it compare their
+    // standing place, not the sixty-four entries ahead.
+    let chain = vec![scene((0..64).map(|_| distinct[63].clone()).collect())];
+    let scanned = count(&guest.summary(), "tex_scanned=");
+    guest.execute_chain(&chain, CLEAR, 64).expect("late chain");
+    let summary = guest.summary();
+    assert!(
+        count(&summary, "tex_scanned=") - scanned <= 192,
+        "a late resident hit scanned the cache a draw: {summary}"
+    );
+    let mut renderer = GxmSceneRenderer::new(&device);
+    compare_chain(&mut guest, &mut renderer, &device, &chain, "late resident");
+
+    // Alternating the first and last entries stands the
+    // same: each answers its own place whole, neither
+    // evicting the other's answer a binding.
+    let draws: Vec<GxmDraw> = (0..64)
+        .map(|at| distinct[if at % 2 == 0 { 0 } else { 63 }].clone())
+        .collect();
+    let chain = vec![scene(draws)];
+    let scanned = count(&guest.summary(), "tex_scanned=");
+    guest.execute_chain(&chain, CLEAR, 64).expect("alternating chain");
+    let summary = guest.summary();
+    assert!(
+        count(&summary, "tex_scanned=") - scanned <= 192,
+        "alternating resident hits scanned the cache a draw: {summary}"
+    );
+    compare_chain(&mut guest, &mut renderer, &device, &chain, "alternating resident");
+}
+
 /// Plain-texture speed shape, run explicitly: one
 /// 256x256 texture sampled by 64 draws a pass at
 /// 960x544, the shape a gameplay pass carries, through

@@ -2715,6 +2715,7 @@ impl GuestRecorder {
             tex_servings,
             tex_serving_dedup,
             tex_staged,
+            tex_scanned,
         ) = self.recorder.guest_texture_summary();
         let (
             pipelines,
@@ -2782,7 +2783,7 @@ impl GuestRecorder {
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
              tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
-             tex_staged={} tex_serving_staged={} tex_serving_staged_dedup={} knob_reads={} \
+             tex_staged={} tex_scanned={} tex_serving_staged={} tex_serving_staged_dedup={} knob_reads={} \
              texel_allocs={} texel_bytes={} texel_reused={} \
              geometry_allocs={} geometry_bytes={} \
              link_judgements={} link_shared={} dest_answers={} dest_shared={} \
@@ -2904,6 +2905,7 @@ impl GuestRecorder {
             self.recorder.guest_serving_summary().1,
             self.recorder.guest_serving_summary().2,
             tex_staged,
+            tex_scanned,
             self.serving_staged,
             self.serving_staged_dedup,
             self.knob_reads,

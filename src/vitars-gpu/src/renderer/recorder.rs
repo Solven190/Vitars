@@ -953,6 +953,15 @@ pub struct Recorder {
     /// awaiting the finish fence in the graveyard.
     guest_textures: Vec<guest_record::ResidentTexture>,
     guest_texture_graveyard: Vec<guest_record::ResidentTexture>,
+    /// Where each resident key last stood whole, by
+    /// direct slot: a lookup verifies the entry at
+    /// that place by key and proof whole and falls
+    /// back to the scan where the cache moved it, so
+    /// a hit late in the cache answers its place
+    /// instead of pricing every entry ahead of it a
+    /// binding, in planning and at record alike.
+    guest_texture_places:
+        [Option<(guest_record::ResidentKey, usize)>; guest_record::GUEST_TEXTURE_PLACES],
     guest_texture_bytes: u64,
     guest_texture_epoch: u64,
     guest_texture_clock: u64,
@@ -964,6 +973,11 @@ pub struct Recorder {
     guest_texture_servings: u64,
     guest_texture_serving_dedup: u64,
     guest_texture_staged: u64,
+    /// Resident entries a lookup compared whole, in
+    /// planning and at record alike: a hit standing
+    /// late in the cache priced every binding before
+    /// it a scan of the entries ahead of it.
+    guest_texture_scanned: u64,
     /// Retained servings kept across chains whole:
     /// the pool a chain seeds from and a finished
     /// chain returns its owned servings to, with the
@@ -2049,6 +2063,7 @@ impl Recorder {
             whole_viewport_checked: 0,
             guest_textures: Vec::new(),
             guest_texture_graveyard: Vec::new(),
+            guest_texture_places: [None; guest_record::GUEST_TEXTURE_PLACES],
             guest_texture_bytes: 0,
             guest_texture_epoch: 0,
             guest_texture_clock: 0,
@@ -2060,6 +2075,7 @@ impl Recorder {
             guest_texture_servings: 0,
             guest_texture_serving_dedup: 0,
             guest_texture_staged: 0,
+            guest_texture_scanned: 0,
             guest_serving_pool: Vec::new(),
             guest_serving_graveyard: Vec::new(),
             guest_serving_hits: 0,
