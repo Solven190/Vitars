@@ -11,7 +11,7 @@ use vitars_platform::gpu::{DrawSpace, RegionClip};
 use vitars_platform::knobs::MsaaMode;
 
 use super::*;
-use crate::vulkan::oracle_fixtures::{
+use crate::renderer::fixtures::{
     colour_fragment, dest_fragment, dest_kill_fragment, draw, dual_dest_fragment,
     mem_fragment_program, mem_vertex_program, sampler_fragment, sampler_vertex_program_coords,
     scene, textured_draw,

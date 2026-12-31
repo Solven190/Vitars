@@ -5,9 +5,9 @@
 //! fragment refuses whole by name, and a window over an
 //! earlier retained colour surface fills from that
 //! surface's image instead of the stale captured bytes,
-//! each compared against the proven renderer on
+//! each compared against the expected renderer on
 //! lavapipe, pixel for pixel where it draws (the fill
-//! against the proven chain, where its fill stands) and
+//! against the expected chain, where its fill stands) and
 //! family for family where it refuses. Skips where no
 //! Vulkan device opens, unless `VITARS_REQUIRE_VULKAN`
 //! requires one.
@@ -16,17 +16,16 @@ use std::sync::Arc;
 
 use super::tests::{at_addr, eligible};
 use super::*;
-use crate::vulkan::oracle_fixtures::{
+use crate::renderer::fixtures::{
     draw, knob_read_lock, mem_fragment_program, mem_vertex_program, open_device, scene,
 };
-use crate::vulkan::{Device, GxmChainOutcome, GxmSceneOutcome, GxmSceneRenderer};
+use crate::renderer::golden::{ExpectedChain, ExpectedScene, GoldenRenderer};
 use vitars_platform::gpu::GxmDraw;
 
-fn proven_outcome(device: &Device, shape: &RenderScene, clear: [f32; 4]) -> GxmSceneOutcome {
-    let mut renderer = GxmSceneRenderer::new(device);
+fn golden_outcome(device: &GuestRecorder, shape: &RenderScene, clear: [f32; 4]) -> ExpectedScene {
+    let renderer = GoldenRenderer::new(device);
     renderer
         .draw_scene(device, shape, clear)
-        .expect("window proven outcome")
 }
 
 /// The window bytes both oracle programs load: one green
@@ -73,7 +72,7 @@ fn zero_fragment_window(addr: u32) -> GxmDraw {
 }
 
 /// The fixture draw's own depth state restored: the
-/// proven chain materialises its targets for that shape,
+/// expected chain materialises its targets for that shape,
 /// and the guest recorder spells it whole too.
 fn plain(mut shape: GxmDraw) -> GxmDraw {
     let gxp = shape.gxp.as_mut().expect("gxp");
@@ -82,29 +81,28 @@ fn plain(mut shape: GxmDraw) -> GxmDraw {
     shape
 }
 
-/// The proven chain's targets, in submission order: the
+/// The expected chain's targets, in submission order: the
 /// spelling whose window fill stands. The writeback
 /// threshold stands past every target here, so the final
 /// picture crosses by readback instead of presenting
 /// from its retained image with no bytes to compare.
-fn proven_chain(device: &Device, shapes: &[RenderScene], clear: [f32; 4]) -> Vec<Vec<u8>> {
-    let mut renderer = GxmSceneRenderer::new(device);
+fn golden_chain(device: &GuestRecorder, shapes: &[RenderScene], clear: [f32; 4]) -> Vec<Vec<u8>> {
+    let renderer = GoldenRenderer::new(device);
     match renderer
         .draw_chain(device, shapes, clear, 4096)
-        .expect("window fill chain")
     {
-        GxmChainOutcome::Drawn(targets) => targets
+        ExpectedChain::Drawn(targets) => targets
             .into_iter()
             .map(|target| target.rgba.to_vec())
             .collect(),
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("window fill chain proven refused: {}", reason.as_str())
+        ExpectedChain::Ineligible(reason) => {
+            panic!("window fill chain expected refused: {}", reason.as_str())
         }
     }
 }
 
 #[test]
-fn memory_windows_record_pixel_exact_against_the_proven() {
+fn memory_windows_record_pixel_exact_against_the_golden() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
@@ -130,16 +128,16 @@ fn memory_windows_record_pixel_exact_against_the_proven() {
     ];
     for (at, (name, shape)) in shapes.into_iter().enumerate() {
         let shape = at_addr(shape, 0x1000 + at as u32 * 0x1000);
-        let proven = match proven_outcome(&device, &shape, clear) {
-            GxmSceneOutcome::Drawn(pixels) => pixels,
-            GxmSceneOutcome::Ineligible(reason) => {
-                panic!("{name} proven refused: {}", reason.as_str())
+        let expected = match golden_outcome(&device, &shape, clear) {
+            ExpectedScene::Drawn(pixels) => pixels,
+            ExpectedScene::Ineligible(reason) => {
+                panic!("{name} expected refused: {}", reason.as_str())
             }
         };
         let recorded = guest
             .execute_scene(&shape, clear)
             .unwrap_or_else(|why| panic!("{name} records: {why:?}"));
-        assert_eq!(recorded, proven, "{name} pixels");
+        assert_eq!(recorded, expected, "{name} pixels");
         assert_eq!(guest.frames_held(), 0, "{name} slot released");
     }
     assert_eq!(guest.scenes_recorded(), 4);
@@ -148,7 +146,7 @@ fn memory_windows_record_pixel_exact_against_the_proven() {
 }
 
 #[test]
-fn window_refusals_name_the_same_family_as_the_proven() {
+fn window_refusals_name_the_same_family_as_the_golden() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
@@ -172,11 +170,11 @@ fn window_refusals_name_the_same_family_as_the_proven() {
         ("missing capture", missing, IneligibleReason::MemoryWindow),
         ("store window", store, IneligibleReason::StoreWindow),
     ] {
-        match proven_outcome(&device, &shape, clear) {
-            GxmSceneOutcome::Ineligible(reason) => {
-                assert_eq!(reason, family, "{name} proven family")
+        match golden_outcome(&device, &shape, clear) {
+            ExpectedScene::Ineligible(reason) => {
+                assert_eq!(reason, family, "{name} expected family")
             }
-            GxmSceneOutcome::Drawn(_) => panic!("{name} proven drew"),
+            ExpectedScene::Drawn(_) => panic!("{name} expected drew"),
         }
         match guest.execute_scene(&shape, clear) {
             Err(GuestError::Refused { reason, .. }) => {
@@ -201,14 +199,14 @@ fn a_window_over_a_retained_surface_fills_from_its_image() {
     let one = [0.0, 0.0, 128.0 / 255.0, 63.0 / 255.0];
 
     // Each stage's window over the retained surface,
-    // against the proven chain's fill pixel for pixel.
+    // against the expected chain's fill pixel for pixel.
     for (name, reader) in [
         ("fragment fill", plain(zero_fragment_window(0x1000))),
         ("vertex fill", plain(zero_vertex_window(0x1000))),
     ] {
         let writer = scene(vec![draw(one)]);
         let reader = at_addr(scene(vec![reader]), 0x3000);
-        let proven = proven_chain(&device, &[writer.clone(), reader.clone()], clear);
+        let expected = golden_chain(&device, &[writer.clone(), reader.clone()], clear);
         let mut guest = GuestRecorder::open().expect("guest opens");
         guest
             .execute_scene(&writer, clear)
@@ -216,7 +214,7 @@ fn a_window_over_a_retained_surface_fills_from_its_image() {
         let recorded = guest
             .execute_scene(&reader, clear)
             .unwrap_or_else(|why| panic!("{name} records: {why:?}"));
-        assert_eq!(recorded, proven[1], "{name} pixels");
+        assert_eq!(recorded, expected[1], "{name} pixels");
         assert!(
             recorded.chunks_exact(4).all(|t| t == [255, 255, 255, 255]),
             "{name} fills white"
@@ -235,7 +233,7 @@ fn a_window_over_a_retained_surface_fills_from_its_image() {
         target.stride_px = 1;
     }
     let reader = at_addr(scene(vec![plain(zero_fragment_window(0x1000))]), 0x3000);
-    let proven = proven_chain(
+    let expected = golden_chain(
         &device,
         &[writer.clone(), black.clone(), reader.clone()],
         clear,
@@ -246,7 +244,7 @@ fn a_window_over_a_retained_surface_fills_from_its_image() {
     let recorded = guest
         .execute_scene(&reader, clear)
         .expect("composite reader");
-    assert_eq!(recorded, proven[2], "composite pixels");
+    assert_eq!(recorded, expected[2], "composite pixels");
     assert!(
         recorded.chunks_exact(4).all(|t| t == [0, 255, 255, 255]),
         "composite latest writer wins"
@@ -261,14 +259,14 @@ fn a_window_over_a_retained_surface_fills_from_its_image() {
         target.multisample = 2;
         target.msaa_downscale = true;
     }
-    let proven = proven_chain(&device, &[msaa.clone(), reader.clone()], clear);
+    let expected = golden_chain(&device, &[msaa.clone(), reader.clone()], clear);
     let mut guest = GuestRecorder::open().expect("guest opens");
     guest.execute_scene(&msaa, clear).expect("msaa writer");
     for round in 0..2 {
         let recorded = guest
             .execute_scene(&reader, clear)
             .unwrap_or_else(|why| panic!("msaa reader {round}: {why:?}"));
-        assert_eq!(recorded, proven[1], "msaa fill pixels round {round}");
+        assert_eq!(recorded, expected[1], "msaa fill pixels round {round}");
     }
     eprintln!("{}", guest.summary());
 }
@@ -282,16 +280,15 @@ fn a_window_over_retained_depth_or_splitting_a_texel_refuses_by_name() {
 
     // A texel-splitting window over the retained surface:
     // no copy spells it whole, both renderers refuse the
-    // memory-window family (the proven as a chain).
+    // memory-window family (the expected as a chain).
     let writer = at_addr(scene(vec![eligible(draw(one))]), 0x1000);
     let reader = at_addr(scene(vec![zero_fragment_window(0x1002)]), 0x4000);
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     assert_eq!(
         renderer
-            .draw_chain(&device, &[writer.clone(), reader.clone()], clear, 16)
-            .expect("splitting chain"),
-        GxmChainOutcome::Ineligible(IneligibleReason::MemoryWindow),
-        "splitting window proven family"
+            .draw_chain(&device, &[writer.clone(), reader.clone()], clear, 16),
+        ExpectedChain::Ineligible(IneligibleReason::MemoryWindow),
+        "splitting window expected family"
     );
     let mut guest = GuestRecorder::open().expect("guest opens");
     guest.execute_scene(&writer, clear).expect("writer");
@@ -326,13 +323,13 @@ fn a_window_over_retained_depth_or_splitting_a_texel_refuses_by_name() {
 
 /// The window-fill bench: a writer retained, then a
 /// fragment window over it filling from its image, old
-/// (the proven chain) against new (the guest sequence)
+/// (the expected chain) against new (the guest sequence)
 /// on lavapipe only, labelled as such.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_guest_window_fill_against_proven() {
+fn bench_guest_window_fill() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let clear = [0.0, 0.0, 0.0, 1.0];
     let one = [0.0, 0.0, 128.0 / 255.0, 63.0 / 255.0];
     let writer = at_addr(scene(vec![draw(one)]), 0x1000);
@@ -347,21 +344,10 @@ fn bench_guest_window_fill_against_proven() {
         guest.execute_scene(&reader, clear).expect("bench reader");
     }
     let guest_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        renderer
-            .draw_chain(&device, &[writer.clone(), reader.clone()], clear, 4096)
-            .expect("bench proven fill chain");
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
-        "guest window fill x{rounds} (lavapipe only): refounded {:?} ({:?}/pair), \
-         proven chain {:?} ({:?}/pair); {}",
+        "guest window fill x{rounds} (lavapipe only): refounded {:?} ({:?}/pair); {}",
         guest_elapsed,
         guest_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }
@@ -377,7 +363,7 @@ fn bench_guest_window_fill_against_proven() {
 /// through standing ring buffers instead of gathering
 /// a heap block a draw afresh. A changed writer over
 /// the reused shells spells no stale fill whole,
-/// pixels stand exact against the proven chain either
+/// pixels stand exact against the expected chain either
 /// way, and a texel-splitting window refuses by the
 /// same name beside them with no new allocation.
 #[test]
@@ -405,14 +391,14 @@ fn window_blocks_and_lists_stand_in_pooled_shells_across_passes() {
     let mut guest = GuestRecorder::open().expect("guest opens");
     for (round, colour) in rounds.into_iter().enumerate() {
         let writer = scene(vec![draw(colour)]);
-        let proven = proven_chain(&device, &[writer.clone(), reader.clone()], clear);
+        let expected = golden_chain(&device, &[writer.clone(), reader.clone()], clear);
         guest
             .execute_scene(&writer, clear)
             .unwrap_or_else(|why| panic!("window shell writer {round}: {why:?}"));
         let recorded = guest
             .execute_scene(&reader, clear)
             .unwrap_or_else(|why| panic!("window shell reader {round}: {why:?}"));
-        assert_eq!(recorded, proven[1], "window shell pixels round {round}");
+        assert_eq!(recorded, expected[1], "window shell pixels round {round}");
         assert_eq!(guest.frames_held(), 0, "window shell slot round {round}");
     }
     let count = |summary: &str, name: &str| -> u64 {

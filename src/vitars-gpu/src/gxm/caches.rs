@@ -282,30 +282,9 @@ pub(crate) fn guest_chain_selected(
     rule && levels > 1 && mips.is_some_and(|(held, bytes)| held == levels && bytes == want_bytes)
 }
 
-/// Whether a float texture declares a chain the direct
-/// Vulkan path may generate on the GPU. The wgpu uploader
-/// builds its chain on the CPU in RGBA8 alone, so
-/// [`mips_for_texture`] stays false for the float seams
-/// and this predicate is the Vulkan shape's alone: the
-/// guest declared more than one level, and generated
-/// chains are on. Whether the device can actually blit
-/// the upload format is the planner's judgement, and a
-/// device that cannot keeps the one level it always had.
-pub(crate) fn float_mips_declared(t: &GxmTexture) -> bool {
-    t.levels > 1 && t.texel != TexelSeam::Rgba8 && generated_mips_on()
-}
 
-/// Whether a declared float chain is actually held
-/// as guest levels a retained bind must reroute for.
-/// A declaration alone reroutes nothing: with no
-/// guest chain held, or guest bytes unwritten (the
-/// pixels live only in the retained surface), the
-/// direct level-0 bind stands until a retained
-/// chain can be generated from it.
-pub(crate) fn float_guest_chain_present(t: &GxmTexture) -> bool {
-    float_guest_chain_present_rule(t, guest_levels_rule(), generated_mips_on())
-}
 
+#[cfg(test)]
 pub(crate) fn float_guest_chain_present_rule(
     t: &GxmTexture,
     rule: bool,

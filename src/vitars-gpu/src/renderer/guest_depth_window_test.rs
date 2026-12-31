@@ -3,8 +3,8 @@
 //! meeting a retained depth or stencil plane past the
 //! exact shape - a window inside the plane, a differing
 //! pitch, several planes and surfaces meeting, the
-//! grace row - judged as the proven chain judges it.
-//! Probing the proven chain first pinned the semantics
+//! grace row - judged as the expected chain judges it.
+//! Probing the expected chain first pinned the semantics
 //! whole: a plane-shaped descriptor is a colour sample
 //! only at a standing colour base, where the overlay
 //! and mixed reconstruction spell it in every plane
@@ -15,16 +15,16 @@
 //! claims nothing inexact, so the captured bytes stand
 //! where no retained colour claim answers instead.
 //! Compared byte for byte, refusal family for refusal
-//! family, against the proven chain on lavapipe. Skips
+//! family, against the expected chain on lavapipe. Skips
 //! where no Vulkan device opens, unless
 //! `VITARS_REQUIRE_VULKAN` requires one.
 
 use super::*;
 use super::tests::{at_addr, eligible};
-use crate::vulkan::oracle_fixtures::{
+use crate::renderer::fixtures::{
     draw, knob_read_lock, open_device, scene, textured_draw,
 };
-use crate::vulkan::{Device, GxmChainOutcome, GxmSceneRenderer};
+use crate::renderer::golden::{ExpectedChain, GoldenRenderer};
 use vitars_platform::gpu::Texels;
 
 
@@ -111,30 +111,30 @@ const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// Both chains drawn, target for target and byte for
 /// byte; the final row stands as `want` where named.
-fn drawn_same(device: &Device, what: &str, chain: &[RenderScene], want: Option<[u8; 4]>) {
-    let mut renderer = GxmSceneRenderer::new(device);
-    let proven = match renderer
+fn drawn_same(device: &GuestRecorder, what: &str, chain: &[RenderScene], want: Option<[u8; 4]>) {
+    let renderer = GoldenRenderer::new(device);
+    let expected = match renderer
         .draw_chain(device, chain, CLEAR, 64)
-        .expect("proven chain")
+        
     {
-        GxmChainOutcome::Drawn(targets) => targets,
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("{what}: proven refused {}", reason.as_str())
+        ExpectedChain::Drawn(targets) => targets,
+        ExpectedChain::Ineligible(reason) => {
+            panic!("{what}: expected refused {}", reason.as_str())
         }
     };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let ours = guest
         .execute_chain(chain, CLEAR, 64)
         .unwrap_or_else(|why| panic!("{what}: refounded refused {why:?}"));
-    assert_eq!(ours.len(), proven.len(), "{what} target count");
-    for (ours, proven) in ours.iter().zip(&proven) {
-        assert_eq!(ours.data_addr, proven.data_addr, "{what} addr");
+    assert_eq!(ours.len(), expected.len(), "{what} target count");
+    for (ours, expected) in ours.iter().zip(&expected) {
+        assert_eq!(ours.data_addr, expected.data_addr, "{what} addr");
         assert_eq!(
             (ours.width, ours.height, ours.stride_px),
-            (proven.width, proven.height, proven.stride_px),
+            (expected.width, expected.height, expected.stride_px),
             "{what} extent"
         );
-        assert_eq!(ours.rgba.as_slice(), &*proven.rgba, "{what} bytes");
+        assert_eq!(ours.rgba.as_slice(), expected.rgba.as_slice(), "{what} bytes");
     }
     if let Some(want) = want {
         assert!(
@@ -151,15 +151,15 @@ fn drawn_same(device: &Device, what: &str, chain: &[RenderScene], want: Option<[
 }
 
 /// Both chains refuse whole under Texture.
-fn refused_same(device: &Device, what: &str, chain: &[RenderScene]) {
-    let mut renderer = GxmSceneRenderer::new(device);
+fn refused_same(device: &GuestRecorder, what: &str, chain: &[RenderScene]) {
+    let renderer = GoldenRenderer::new(device);
     match renderer
         .draw_chain(device, chain, CLEAR, 64)
-        .expect("proven chain")
+        
     {
-        GxmChainOutcome::Drawn(_) => panic!("{what}: proven drew"),
-        GxmChainOutcome::Ineligible(reason) => {
-            assert_eq!(reason, IneligibleReason::Texture, "{what} proven family")
+        ExpectedChain::Drawn(_) => panic!("{what}: expected drew"),
+        ExpectedChain::Ineligible(reason) => {
+            assert_eq!(reason, IneligibleReason::Texture, "{what} expected family")
         }
     }
     let mut guest = GuestRecorder::open().expect("guest opens");
@@ -181,40 +181,40 @@ fn refused_same(device: &Device, what: &str, chain: &[RenderScene]) {
 /// Two chains in sequence on both renderers: the first
 /// draws on both, the second draws byte for byte.
 fn cross_drawn(
-    device: &Device,
+    device: &GuestRecorder,
     what: &str,
     first: &[RenderScene],
     second: &[RenderScene],
     want: Option<[u8; 4]>,
 ) {
-    let mut renderer = GxmSceneRenderer::new(device);
+    let renderer = GoldenRenderer::new(device);
     let mut guest = GuestRecorder::open().expect("guest opens");
     let proven_first = match renderer
         .draw_chain(device, first, CLEAR, 64)
-        .expect("proven first")
+        
     {
-        GxmChainOutcome::Drawn(targets) => targets,
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("{what}: proven first refused {}", reason.as_str())
+        ExpectedChain::Drawn(targets) => targets,
+        ExpectedChain::Ineligible(reason) => {
+            panic!("{what}: expected first refused {}", reason.as_str())
         }
     };
     let ours_first = guest.execute_chain(first, CLEAR, 64).expect("first chain");
     assert_eq!(ours_first.len(), proven_first.len(), "{what} first count");
-    let proven = match renderer
+    let expected = match renderer
         .draw_chain(device, second, CLEAR, 64)
-        .expect("proven second")
+        
     {
-        GxmChainOutcome::Drawn(targets) => targets,
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("{what}: proven refused {}", reason.as_str())
+        ExpectedChain::Drawn(targets) => targets,
+        ExpectedChain::Ineligible(reason) => {
+            panic!("{what}: expected refused {}", reason.as_str())
         }
     };
     let ours = guest
         .execute_chain(second, CLEAR, 64)
         .unwrap_or_else(|why| panic!("{what}: refounded refused {why:?}"));
-    assert_eq!(ours.len(), proven.len(), "{what} target count");
-    for (ours, proven) in ours.iter().zip(&proven) {
-        assert_eq!(ours.rgba.as_slice(), &*proven.rgba, "{what} bytes");
+    assert_eq!(ours.len(), expected.len(), "{what} target count");
+    for (ours, expected) in ours.iter().zip(&expected) {
+        assert_eq!(ours.rgba.as_slice(), expected.rgba.as_slice(), "{what} bytes");
     }
     if let Some(want) = want {
         assert!(
@@ -233,22 +233,22 @@ fn cross_drawn(
 /// Two chains in sequence, the second refusing whole
 /// under Texture on both.
 fn cross_refused(
-    device: &Device,
+    device: &GuestRecorder,
     what: &str,
     first: &[RenderScene],
     second: &[RenderScene],
 ) {
-    let mut renderer = GxmSceneRenderer::new(device);
+    let renderer = GoldenRenderer::new(device);
     let mut guest = GuestRecorder::open().expect("guest opens");
     let _ = renderer.draw_chain(device, first, CLEAR, 64);
     let _ = guest.execute_chain(first, CLEAR, 64);
     match renderer
         .draw_chain(device, second, CLEAR, 64)
-        .expect("proven second")
+        
     {
-        GxmChainOutcome::Drawn(_) => panic!("{what}: proven drew"),
-        GxmChainOutcome::Ineligible(reason) => {
-            assert_eq!(reason, IneligibleReason::Texture, "{what} proven family")
+        ExpectedChain::Drawn(_) => panic!("{what}: expected drew"),
+        ExpectedChain::Ineligible(reason) => {
+            assert_eq!(reason, IneligibleReason::Texture, "{what} expected family")
         }
     }
     let refused = guest

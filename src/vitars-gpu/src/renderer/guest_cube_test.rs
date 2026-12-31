@@ -4,20 +4,18 @@
 //! a cube sampler, face 0 of a cube on a plain sampler,
 //! gamma, guest-authored and generated mip chains and
 //! the float seams uploading whole, in either stage.
-//! Compared byte for byte against the proven renderer
-//! on lavapipe, the proven outcome judged first for
+//! Compared byte for byte against the expected renderer
+//! on lavapipe, the expected outcome judged first for
 //! every shape. Skips where no Vulkan device opens,
 //! unless `VITARS_REQUIRE_VULKAN` requires one.
 
 use super::*;
 use super::tests::eligible;
-use crate::vulkan::oracle_fixtures::{
+use crate::renderer::fixtures::{
     colour_fragment, cube_draw, draw, knob_read_lock, open_device,
     sampler_vertex_program_coords, scene, textured_draw,
 };
-use crate::vulkan::{
-    Device, GxmChainOutcome, GxmSceneOutcome, GxmSceneRenderer,
-};
+use crate::renderer::golden::{ExpectedChain, ExpectedScene, GoldenRenderer};
 use vitars_platform::gpu::{GuestMips, GxmDraw, GxmTexture, Texels};
 
 const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -36,62 +34,62 @@ fn tex_mut(draw: &mut GxmDraw) -> &mut GxmTexture {
 
 fn compare_scene(
     guest: &mut GuestRecorder,
-    device: &Device,
+    device: &GuestRecorder,
     shape: &RenderScene,
     what: &str,
 ) {
-    let mut renderer = GxmSceneRenderer::new(device);
-    let proven = match renderer.draw_scene(device, shape, CLEAR).expect("proven") {
-        GxmSceneOutcome::Drawn(pixels) => pixels,
-        GxmSceneOutcome::Ineligible(reason) => {
-            panic!("{what} proven refused: {}", reason.as_str())
+    let renderer = GoldenRenderer::new(device);
+    let expected = match renderer.draw_scene(device, shape, CLEAR) {
+        ExpectedScene::Drawn(pixels) => pixels,
+        ExpectedScene::Ineligible(reason) => {
+            panic!("{what} expected refused: {}", reason.as_str())
         }
     };
     let ours = guest
         .execute_scene(shape, CLEAR)
         .unwrap_or_else(|why| panic!("{what} refused: {why:?}"));
-    assert_eq!(ours, proven, "{what} pixels");
+    assert_eq!(ours, expected, "{what} pixels");
     assert!(
-        proven.chunks_exact(4).any(|texel| texel != [0, 0, 0, 255]),
+        expected.chunks_exact(4).any(|texel| texel != [0, 0, 0, 255]),
         "{what} paints past the clear"
     );
 }
 
 fn compare_chain(
     guest: &mut GuestRecorder,
-    renderer: &mut GxmSceneRenderer,
-    device: &Device,
+    renderer: &GoldenRenderer,
+    device: &GuestRecorder,
     chain: &[RenderScene],
     what: &str,
 ) {
-    let proven = match renderer.draw_chain(device, chain, CLEAR, 64).expect("proven") {
-        GxmChainOutcome::Drawn(targets) => targets,
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("{what} proven refused: {}", reason.as_str())
+    let expected = match renderer.draw_chain(device, chain, CLEAR, 64) {
+        ExpectedChain::Drawn(targets) => targets,
+        ExpectedChain::Ineligible(reason) => {
+            panic!("{what} expected refused: {}", reason.as_str())
         }
     };
     let ours = guest
         .execute_chain(chain, CLEAR, 64)
         .unwrap_or_else(|why| panic!("{what} refused: {why:?}"));
-    assert_eq!(ours.len(), proven.len(), "{what} target count");
-    for (ours, proven) in ours.iter().zip(&proven) {
-        assert_eq!(ours.data_addr, proven.data_addr, "{what} addr");
-        assert_eq!(ours.rgba.as_slice(), &*proven.rgba, "{what} bytes");
+    assert_eq!(ours.len(), expected.len(), "{what} target count");
+    for (ours, expected) in ours.iter().zip(&expected) {
+        assert_eq!(ours.data_addr, expected.data_addr, "{what} addr");
+        assert_eq!(ours.rgba.as_slice(), expected.rgba.as_slice(), "{what} bytes");
     }
 }
 
 fn refuse_scene(
     guest: &mut GuestRecorder,
-    device: &Device,
+    device: &GuestRecorder,
     shape: &RenderScene,
     what: &str,
 ) {
-    let mut renderer = GxmSceneRenderer::new(device);
-    match renderer.draw_scene(device, shape, CLEAR).expect("proven") {
-        GxmSceneOutcome::Ineligible(reason) => {
-            assert_eq!(reason, IneligibleReason::Texture, "{what} proven")
+    let renderer = GoldenRenderer::new(device);
+    match renderer.draw_scene(device, shape, CLEAR) {
+        ExpectedScene::Ineligible(reason) => {
+            assert_eq!(reason, IneligibleReason::Texture, "{what} expected")
         }
-        GxmSceneOutcome::Drawn(_) => panic!("{what} proven drew"),
+        ExpectedScene::Drawn(_) => panic!("{what} expected drew"),
     }
     match guest.execute_scene(shape, CLEAR) {
         Err(GuestError::Refused { reason, .. }) => {
@@ -141,8 +139,8 @@ fn mip_cube(guest_chain: bool) -> GxmDraw {
 fn cube_textures_upload_whole_and_paint_exact() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
 
     // Every face by its own direction, so a layer order
     // or face spelling mistake paints another colour.
@@ -286,7 +284,7 @@ fn cube_textures_upload_whole_and_paint_exact() {
     reader.target.as_mut().expect("target").data_addr = 0x3000;
     compare_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &[writer, reader],
         "cube upload in chain",
@@ -298,8 +296,8 @@ fn cube_textures_upload_whole_and_paint_exact() {
 fn cube_shapes_no_spelling_serves_refuse_whole() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
 
     // A non-square cube, a flat non-square face over a
     // cube sampler and a face count no sampler names
@@ -325,7 +323,7 @@ fn cube_shapes_no_spelling_serves_refuse_whole() {
     // its chain wrote, and a cube naming its own
     // pass's target, refuse whole under Texture: no
     // retained or self-window spelling serves six
-    // faces here, as the proven chain refuses them.
+    // faces here, as the expected chain refuses them.
     let writer = scene(vec![eligible(draw([0.5, 0.25, 0.125, 1.0]))]);
     let mut reader = eligible(cube_draw([1.0, 0.0, 0.0]));
     {
@@ -341,11 +339,11 @@ fn cube_shapes_no_spelling_serves_refuse_whole() {
     let mut reader_scene = scene(vec![reader]);
     reader_scene.target.as_mut().expect("target").data_addr = 0x3000;
     let chain = [writer, reader_scene];
-    match renderer.draw_chain(&device, &chain, CLEAR, 64).expect("proven") {
-        GxmChainOutcome::Ineligible(reason) => {
-            assert_eq!(reason, IneligibleReason::Texture, "retained cube proven")
+    match renderer.draw_chain(&device, &chain, CLEAR, 64) {
+        ExpectedChain::Ineligible(reason) => {
+            assert_eq!(reason, IneligibleReason::Texture, "retained cube expected")
         }
-        GxmChainOutcome::Drawn(_) => panic!("retained cube proven drew"),
+        ExpectedChain::Drawn(_) => panic!("retained cube expected drew"),
     }
     match guest.execute_chain(&chain, CLEAR, 64) {
         Err(GuestError::Refused { reason, .. }) => {
@@ -385,12 +383,11 @@ fn cube_shapes_no_spelling_serves_refuse_whole() {
         scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]),
         scene(vec![own_earlier]),
     ];
-    let mut renderer = GxmSceneRenderer::new(&device);
-    match renderer.draw_chain(&device, &chain, CLEAR, 64).expect("proven") {
-        GxmChainOutcome::Ineligible(reason) => {
-            assert_eq!(reason, IneligibleReason::Texture, "own cube earlier proven")
+    match renderer.draw_chain(&device, &chain, CLEAR, 64) {
+        ExpectedChain::Ineligible(reason) => {
+            assert_eq!(reason, IneligibleReason::Texture, "own cube earlier expected")
         }
-        GxmChainOutcome::Drawn(_) => panic!("own cube earlier proven drew"),
+        ExpectedChain::Drawn(_) => panic!("own cube earlier expected drew"),
     }
     let mut guest = GuestRecorder::open().expect("guest opens");
     match guest.execute_chain(&chain, CLEAR, 64) {
@@ -483,12 +480,11 @@ fn cube_shapes_no_spelling_serves_refuse_whole() {
             vec![writer_at(0x1010, 4, 1), cube_reader(64, 1, 0x3000)],
         ),
     ] {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        match renderer.draw_chain(&device, &chain, CLEAR, 64).expect("proven") {
-            GxmChainOutcome::Ineligible(reason) => {
-                assert_eq!(reason, IneligibleReason::Texture, "{what} proven")
+            match renderer.draw_chain(&device, &chain, CLEAR, 64) {
+            ExpectedChain::Ineligible(reason) => {
+                assert_eq!(reason, IneligibleReason::Texture, "{what} expected")
             }
-            GxmChainOutcome::Drawn(_) => panic!("{what} proven drew"),
+            ExpectedChain::Drawn(_) => panic!("{what} expected drew"),
         }
         let mut guest = GuestRecorder::open().expect("guest opens");
         match guest.execute_chain(&chain, CLEAR, 64) {
@@ -519,18 +515,16 @@ fn cube_shapes_no_spelling_serves_refuse_whole() {
             vec![writer_at(0x1080, 8, 4), cube_reader(32, 1, 0x3000)],
         ),
     ] {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let mut guest = GuestRecorder::open().expect("guest opens");
-        compare_chain(&mut guest, &mut renderer, &device, &chain, what);
+            let mut guest = GuestRecorder::open().expect("guest opens");
+        compare_chain(&mut guest, &renderer, &device, &chain, what);
     }
     for unwritten in [true, false] {
         let mut reader = cube_reader(32, 6, 0x3000);
         tex_mut(&mut reader.draws[0]).guest_bytes_unwritten = unwritten;
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let mut guest = GuestRecorder::open().expect("guest opens");
+            let mut guest = GuestRecorder::open().expect("guest opens");
         compare_chain(
             &mut guest,
-            &mut renderer,
+            &renderer,
             &device,
             &[writer_at(0x1080, 8, 4)],
             "cross-chain writer",
@@ -538,15 +532,15 @@ fn cube_shapes_no_spelling_serves_refuse_whole() {
         if unwritten {
             match renderer
                 .draw_chain(&device, &[reader.clone()], CLEAR, 64)
-                .expect("proven")
+                
             {
-                GxmChainOutcome::Ineligible(reason) => assert_eq!(
+                ExpectedChain::Ineligible(reason) => assert_eq!(
                     reason,
                     IneligibleReason::Texture,
-                    "cross-chain unwritten proven"
+                    "cross-chain unwritten expected"
                 ),
-                GxmChainOutcome::Drawn(_) => {
-                    panic!("cross-chain unwritten proven drew")
+                ExpectedChain::Drawn(_) => {
+                    panic!("cross-chain unwritten expected drew")
                 }
             }
             match guest.execute_chain(&[reader], CLEAR, 64) {
@@ -560,7 +554,7 @@ fn cube_shapes_no_spelling_serves_refuse_whole() {
         } else {
             compare_chain(
                 &mut guest,
-                &mut renderer,
+                &renderer,
                 &device,
                 &[reader],
                 "cross-chain written",
@@ -574,6 +568,7 @@ fn cube_shapes_no_spelling_serves_refuse_whole() {
 fn cube_claim_variants_price_and_refuse_whole() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let writer_at = |addr: u32, width: u32, height: u32| {
         let mut shape = scene(vec![eligible(draw([0.5, 0.25, 0.125, 1.0]))]);
         let target = shape.target.as_mut().expect("target");
@@ -620,15 +615,14 @@ fn cube_claim_variants_price_and_refuse_whole() {
         shape
     };
     let refuse_chain = |chain: &[RenderScene], what: &str| {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        match renderer
+            match renderer
             .draw_chain(&device, chain, CLEAR, 64)
-            .expect("proven")
+            
         {
-            GxmChainOutcome::Ineligible(reason) => {
-                assert_eq!(reason, IneligibleReason::Texture, "{what} proven")
+            ExpectedChain::Ineligible(reason) => {
+                assert_eq!(reason, IneligibleReason::Texture, "{what} expected")
             }
-            GxmChainOutcome::Drawn(_) => panic!("{what} proven drew"),
+            ExpectedChain::Drawn(_) => panic!("{what} expected drew"),
         }
         let mut guest = GuestRecorder::open().expect("guest opens");
         match guest.execute_chain(chain, CLEAR, 64) {
@@ -639,9 +633,8 @@ fn cube_claim_variants_price_and_refuse_whole() {
         }
     };
     let draw_chain = |chain: &[RenderScene], what: &str| {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let mut guest = GuestRecorder::open().expect("guest opens");
-        compare_chain(&mut guest, &mut renderer, &device, chain, what);
+            let mut guest = GuestRecorder::open().expect("guest opens");
+        compare_chain(&mut guest, &renderer, &device, chain, what);
     };
     // A compressed cube prices its blocks, not its
     // decoded rows: 16x16 UBC3 spans 256 bytes a face,
@@ -702,23 +695,22 @@ fn cube_claim_variants_price_and_refuse_whole() {
         ("single cube unwritten", cube(4, 32, 6, 1, 0x0c, 0x30000)),
         ("single plain unwritten", plain(true)),
     ] {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let mut guest = GuestRecorder::open().expect("guest opens");
+            let mut guest = GuestRecorder::open().expect("guest opens");
         let writer = [writer_at(0x10040, 8, 4)];
         let _ = renderer
             .draw_chain(&device, &writer, CLEAR, 64)
-            .expect("proven writer");
+            ;
         let _ = guest
             .execute_chain(&writer, CLEAR, 64)
             .expect("guest writer");
         match renderer
             .draw_scene(&device, &reader, CLEAR)
-            .expect("proven")
+            
         {
-            GxmSceneOutcome::Ineligible(reason) => {
-                assert_eq!(reason, IneligibleReason::Texture, "{what} proven")
+            ExpectedScene::Ineligible(reason) => {
+                assert_eq!(reason, IneligibleReason::Texture, "{what} expected")
             }
-            GxmSceneOutcome::Drawn(_) => panic!("{what} proven drew"),
+            ExpectedScene::Drawn(_) => panic!("{what} expected drew"),
         }
         match guest.execute_scene(&reader, CLEAR) {
             Err(GuestError::Refused { reason, .. }) => {
@@ -728,52 +720,50 @@ fn cube_claim_variants_price_and_refuse_whole() {
         }
     }
     {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let mut guest = GuestRecorder::open().expect("guest opens");
+            let mut guest = GuestRecorder::open().expect("guest opens");
         let writer = [writer_at(0x10040, 8, 4)];
         let _ = renderer
             .draw_chain(&device, &writer, CLEAR, 64)
-            .expect("proven writer");
+            ;
         let _ = guest
             .execute_chain(&writer, CLEAR, 64)
             .expect("guest writer");
         let reader = plain(false);
-        let proven = match renderer
+        let expected = match renderer
             .draw_scene(&device, &reader, CLEAR)
-            .expect("proven")
+            
         {
-            GxmSceneOutcome::Drawn(pixels) => pixels,
-            GxmSceneOutcome::Ineligible(reason) => {
-                panic!("single plain written proven refused: {}", reason.as_str())
+            ExpectedScene::Drawn(pixels) => pixels,
+            ExpectedScene::Ineligible(reason) => {
+                panic!("single plain written expected refused: {}", reason.as_str())
             }
         };
         let ours = guest
             .execute_scene(&reader, CLEAR)
             .expect("single plain written draws");
-        assert_eq!(ours, proven, "single plain written pixels");
+        assert_eq!(ours, expected, "single plain written pixels");
     }
     {
         // A surface a single scene wrote claims
         // nothing: the next scene's unwritten cube
         // draws exact.
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let mut guest = GuestRecorder::open().expect("guest opens");
+            let mut guest = GuestRecorder::open().expect("guest opens");
         let writer = writer_at(0x10000, 8, 4);
         let _ = renderer
             .draw_scene(&device, &writer, CLEAR)
-            .expect("proven single writer");
+            ;
         let _ = guest
             .execute_scene(&writer, CLEAR)
             .expect("guest single writer");
         let reader = cube(4, 32, 6, 1, 0x0c, 0x30000);
-        let proven = match renderer
+        let expected = match renderer
             .draw_scene(&device, &reader, CLEAR)
-            .expect("proven")
+            
         {
-            GxmSceneOutcome::Drawn(pixels) => pixels,
-            GxmSceneOutcome::Ineligible(reason) => {
+            ExpectedScene::Drawn(pixels) => pixels,
+            ExpectedScene::Ineligible(reason) => {
                 panic!(
-                    "single writer then cube proven refused: {}",
+                    "single writer then cube expected refused: {}",
                     reason.as_str()
                 )
             }
@@ -781,7 +771,7 @@ fn cube_claim_variants_price_and_refuse_whole() {
         let ours = guest
             .execute_scene(&reader, CLEAR)
             .expect("single writer then cube draws");
-        assert_eq!(ours, proven, "single writer then cube pixels");
+        assert_eq!(ours, expected, "single writer then cube pixels");
     }
     // A colour surface a depth store superseded still
     // claims a descriptor no standing surface

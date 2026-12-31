@@ -55,7 +55,7 @@ use std::sync::Arc;
 use vitars_platform::fasthash::FxHashMap;
 
 use super::shader::{DescriptorKind, FRAGMENT_SA, VERTEX_SA};
-use crate::vulkan::refusal::IneligibleReason;
+use crate::renderer::refusal::IneligibleReason;
 
 /// The uniform ring's cap: past it a scene refuses whole
 /// by name instead of growing the host allocation
@@ -890,9 +890,6 @@ fn recycle<T>(spare: &mut Vec<T>, mut list: Vec<T>) {
     }
 }
 
-#[cfg(test)]
-#[path = "uniforms_dual_run_test.rs"]
-mod dual_run_tests;
 
 #[cfg(test)]
 mod tests {

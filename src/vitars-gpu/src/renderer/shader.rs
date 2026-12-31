@@ -58,7 +58,7 @@ use std::sync::{Arc, Weak};
 
 use super::device::EnabledFeatures;
 use super::transform::ClipTransform;
-use crate::vulkan::refusal::IneligibleReason;
+use crate::renderer::refusal::IneligibleReason;
 
 /// No coordinate adjustment. The linked module is authored
 /// in Vulkan clip space and the clip fixup owns the
@@ -1615,8 +1615,8 @@ mod tests {
 
     #[test]
     fn the_cache_proves_a_linked_allocation_by_identity_whole() {
-        let vprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::vertex_program().into();
-        let fprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::colour_fragment().into();
+        let vprog: Arc<[u8]> = crate::renderer::fixtures::vertex_program().into();
+        let fprog: Arc<[u8]> = crate::renderer::fixtures::colour_fragment().into();
         let linked = vitars_shader::link_programs_memo_arc(
             &vprog,
             &fprog,
@@ -1757,8 +1757,8 @@ mod tests {
 
     #[test]
     fn the_front_entry_answers_one_allocation_by_pointer_whole() {
-        let vprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::vertex_program().into();
-        let fprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::colour_fragment().into();
+        let vprog: Arc<[u8]> = crate::renderer::fixtures::vertex_program().into();
+        let fprog: Arc<[u8]> = crate::renderer::fixtures::colour_fragment().into();
         let linked = vitars_shader::link_programs_memo_arc(
             &vprog,
             &fprog,
@@ -1952,8 +1952,8 @@ mod tests {
         // The identity shape beside the text shape: the
         // same allocation named a draw, no source scan,
         // hash or compare.
-        let vprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::vertex_program().into();
-        let fprog: Arc<[u8]> = crate::vulkan::oracle_fixtures::colour_fragment().into();
+        let vprog: Arc<[u8]> = crate::renderer::fixtures::vertex_program().into();
+        let fprog: Arc<[u8]> = crate::renderer::fixtures::colour_fragment().into();
         let linked = vitars_shader::link_programs_memo_arc(
             &vprog,
             &fprog,
@@ -1987,6 +1987,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-#[path = "shader_dual_run_test.rs"]
-mod dual_run_test;

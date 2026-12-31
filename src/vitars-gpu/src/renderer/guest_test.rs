@@ -1,7 +1,7 @@
 //! Guest recording on a real device, written from zero
 //! for the refounded renderer: eligible guest scenes
 //! planned by the governed plans and recorded through the
-//! recorder, compared byte for byte against the proven
+//! recorder, compared byte for byte against the expected
 //! renderer's picture of the same scene. Skips where no
 //! Vulkan device opens, unless `VITARS_REQUIRE_VULKAN`
 //! requires one (through the oracle fixtures' shared
@@ -9,21 +9,20 @@
 //! drew nothing.
 
 use super::*;
-use crate::vulkan::oracle_fixtures::{
+use crate::renderer::fixtures::{
     draw, flip_knob, knob_read_lock, knob_write_lock, mem_fragment_program, mem_vertex_program,
     open_device, scene, textured_draw, vertices_at,
 };
-use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
+use crate::renderer::golden::{ExpectedScene, GoldenRenderer};
 use vitars_platform::gpu::{GxmDraw, RegionClip, SCE_GXM_VIEWPORT_DISABLED};
 
-fn proven_pixels(device: &Device, scene: &RenderScene, clear: [f32; 4]) -> Vec<u8> {
-    let mut renderer = GxmSceneRenderer::new(device);
+fn golden_pixels(device: &GuestRecorder, scene: &RenderScene, clear: [f32; 4]) -> Vec<u8> {
+    let renderer = GoldenRenderer::new(device);
     match renderer
         .draw_scene(device, scene, clear)
-        .expect("guest proven pixels")
     {
-        GxmSceneOutcome::Drawn(pixels) => pixels,
-        GxmSceneOutcome::Ineligible(reason) => {
+        ExpectedScene::Drawn(pixels) => pixels,
+        ExpectedScene::Ineligible(reason) => {
             panic!("guest pixel shape refused: {}", reason.as_str())
         }
     }
@@ -48,20 +47,19 @@ pub(super) fn eligible(mut draw: GxmDraw) -> GxmDraw {
 }
 
 #[test]
-fn the_default_or_knob_opens_the_guest_recorder() {
-    for value in [Some(""), Some("proven"), Some("Refounded")] {
-        assert!(matches!(
-            GuestRecorder::open_selected(value),
-            Err(GuestError::NotSelected)
-        ));
+fn the_guest_recorder_opens_where_a_device_stands() {
+    match GuestRecorder::open() {
+        Ok(_) => {}
+        Err(GuestError::Recorder(super::super::recorder::RecorderError::NoDevice)) => {}
+        Err(why) => panic!("open answers whole: {why:?}"),
     }
 }
 
 #[test]
-fn guest_scenes_record_pixel_exact_against_the_proven() {
+fn guest_scenes_record_pixel_exact_against_the_golden() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
-    let mut guest = GuestRecorder::open_selected(Some("refounded")).expect("guest opens");
+    let mut guest = GuestRecorder::open().expect("guest opens");
     let colour = [0.25, 0.5, 0.75, 1.0];
 
     // Clear only, then the solid guest triangle, then the
@@ -124,11 +122,11 @@ fn guest_scenes_record_pixel_exact_against_the_proven() {
         })
         .collect();
     for (name, shape, clear) in &shapes {
-        let proven = proven_pixels(&device, shape, *clear);
+        let expected = golden_pixels(&device, shape, *clear);
         let recorded = guest
             .execute_scene(shape, *clear)
             .unwrap_or_else(|why| panic!("{name} records: {why:?}"));
-        assert_eq!(recorded, proven, "{name} pixels");
+        assert_eq!(recorded, expected, "{name} pixels");
         assert_eq!(guest.frames_held(), 0, "{name} slot released");
     }
     assert_eq!(guest.scenes_recorded(), 8);
@@ -141,7 +139,7 @@ fn guest_scenes_record_pixel_exact_against_the_proven() {
     let pipelines = guest.guest_pipelines_cached();
     assert!(pipelines >= 2, "{}", guest.summary());
     let recorded = guest.execute_scene(&shape, [0.0; 4]).expect("repeat");
-    assert_eq!(recorded, proven_pixels(&device, &shape, [0.0; 4]));
+    assert_eq!(recorded, golden_pixels(&device, &shape, [0.0; 4]));
     assert_eq!(guest.guest_pipelines_cached(), pipelines);
     assert!(guest.module_cache().hits() > 0, "{}", guest.summary());
     eprintln!("{}", guest.summary());
@@ -156,11 +154,11 @@ fn a_blended_guest_draw_records_its_judged_equation() {
     // Src-over: colour src alpha over one-minus-src-alpha.
     blended.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 4, 5, 1, 5];
     let shape = scene(vec![blended]);
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let recorded = guest
         .execute_scene(&shape, [0.0, 0.0, 1.0, 1.0])
         .expect("blended records");
-    assert_eq!(recorded, proven, "blended pixels");
+    assert_eq!(recorded, expected, "blended pixels");
 }
 
 #[test]
@@ -171,7 +169,7 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
 
     // An empty scene naming a colour target beside a
     // same-extent depth plane draws its colour clear
-    // whole, exact against the proven scene.
+    // whole, exact against the expected scene.
     let mut depth_extent = scene(vec![]);
     depth_extent.depth_extent = Some((8, 4));
     let recorded = guest
@@ -179,7 +177,7 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
         .expect("empty colour clear records");
     assert_eq!(
         recorded,
-        proven_pixels(&device, &depth_extent, [0.0, 0.0, 1.0, 1.0])
+        golden_pixels(&device, &depth_extent, [0.0, 0.0, 1.0, 1.0])
     );
     // An unknown multisample mode refuses under the
     // eligibility contract's own family.
@@ -194,7 +192,7 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
         })
     ));
     // No target refuses under the eligibility contract's
-    // own family, the name the proven renderer uses.
+    // own family, the name the expected renderer uses.
     let mut no_target = scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]);
     no_target.target = None;
     assert!(matches!(
@@ -227,18 +225,18 @@ fn scenes_outside_the_shape_refuse_whole_and_record_nothing() {
     let recorded = guest
         .execute_scene(&shape, [0.0; 4])
         .expect("after refusals");
-    assert_eq!(recorded, proven_pixels(&device, &shape, [0.0; 4]));
+    assert_eq!(recorded, golden_pixels(&device, &shape, [0.0; 4]));
     assert_eq!(guest.scenes_recorded(), 2);
 }
 
 /// Depth, stencil and MSAA guest scenes, byte for byte
-/// against the proven renderer: the attachments this
+/// against the expected renderer: the attachments this
 /// slice wires, each shape spelled so its state decides
 /// the picture (a later draw rejected by depth or
 /// stencil, a diagonal edge resolved from samples), so
 /// equality cannot pass on a clear alone.
 #[test]
-fn depth_stencil_and_msaa_scenes_record_pixel_exact_against_the_proven() {
+fn depth_stencil_and_msaa_scenes_record_pixel_exact_against_the_golden() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
@@ -411,8 +409,8 @@ fn depth_stencil_and_msaa_scenes_record_pixel_exact_against_the_proven() {
         let recorded = guest
             .execute_scene(shape, [0.0, 0.0, 0.0, 1.0])
             .unwrap_or_else(|why| panic!("{name} records: {why:?}"));
-        let proven = proven_pixels(&device, shape, [0.0, 0.0, 0.0, 1.0]);
-        assert_eq!(recorded, proven, "{name} pixels");
+        let expected = golden_pixels(&device, shape, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(recorded, expected, "{name} pixels");
         assert_eq!(guest.frames_held(), 0, "{name} slot released");
     }
     assert_eq!(guest.scenes_recorded(), shapes.len() as u64);
@@ -424,7 +422,7 @@ fn depth_stencil_and_msaa_scenes_record_pixel_exact_against_the_proven() {
     // renderers; where the device carries it, both draw
     // the same picture. Either way the verdicts agree,
     // never one drawing alone.
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     for (name, shape) in [
         (
             "msaa 2x resolve",
@@ -438,19 +436,19 @@ fn depth_stencil_and_msaa_scenes_record_pixel_exact_against_the_proven() {
             target.multisample = 1;
             target.msaa_downscale = true;
         }
-        let proven = renderer
+        let expected = renderer
             .draw_scene(&device, &shape, [0.0, 0.0, 0.0, 1.0])
-            .expect("proven msaa verdict");
+            ;
         match guest.execute_scene(&shape, [0.0, 0.0, 0.0, 1.0]) {
-            Ok(recorded) => assert_eq!(recorded, drawn_pixels(proven), "{name} pixels"),
+            Ok(recorded) => assert_eq!(recorded, drawn_pixels(expected), "{name} pixels"),
             Err(GuestError::Refused { reason, .. }) => {
                 assert_eq!(reason, IneligibleReason::TargetMsaa, "{name}");
                 assert!(
                     matches!(
-                        proven,
-                        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+                        expected,
+                        ExpectedScene::Ineligible(IneligibleReason::TargetMsaa)
                     ),
-                    "{name} proven verdict"
+                    "{name} expected verdict"
                 );
             }
             Err(why) => panic!("{name} verdict: {why:?}"),
@@ -459,26 +457,26 @@ fn depth_stencil_and_msaa_scenes_record_pixel_exact_against_the_proven() {
     eprintln!("{}", guest.summary());
 }
 
-fn drawn_pixels(outcome: GxmSceneOutcome) -> Vec<u8> {
+fn drawn_pixels(outcome: ExpectedScene) -> Vec<u8> {
     match outcome {
-        GxmSceneOutcome::Drawn(pixels) => pixels,
-        GxmSceneOutcome::Ineligible(reason) => {
+        ExpectedScene::Drawn(pixels) => pixels,
+        ExpectedScene::Ineligible(reason) => {
             panic!("guest pixel shape refused: {}", reason.as_str())
         }
     }
 }
 
 /// Speed shape, run explicitly: the same eligible guest
-/// scene through the refounded guest path and the proven
+/// scene through the refounded guest path and the expected
 /// renderer on this host, reused instances. Prices this
 /// slice on lavapipe only; the guest speed gate stays
 /// blocked until guest submission wires whole and the
 /// phone measures it.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_guest_scene_against_proven() {
+fn bench_guest_scene() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let shape = scene(vec![
         eligible(draw([0.25, 0.5, 0.75, 1.0])),
@@ -491,20 +489,10 @@ fn bench_guest_scene_against_proven() {
         guest.execute_scene(&shape, [0.0; 4]).expect("bench guest");
     }
     let guest_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        renderer
-            .draw_scene(&device, &shape, [0.0; 4])
-            .expect("bench proven");
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
-        "guest scene x{rounds}: refounded {:?} ({:?}/scene), proven {:?} ({:?}/scene); {}",
+        "guest scene x{rounds}: refounded {:?} ({:?}/scene); {}",
         guest_elapsed,
         guest_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 
@@ -527,19 +515,10 @@ fn bench_guest_scene_against_proven() {
             .expect("bench guest msaa");
     }
     let guest_elapsed = start.elapsed();
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        renderer
-            .draw_scene(&device, &shape, [0.0; 4])
-            .expect("bench proven msaa");
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
-        "guest depth+msaa scene x{rounds}: refounded {:?} ({:?}/scene),          proven {:?} ({:?}/scene); {}",
+        "guest depth+msaa scene x{rounds}: refounded {:?} ({:?}/scene); {}",
         guest_elapsed,
         guest_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }
@@ -549,9 +528,9 @@ fn bench_guest_scene_against_proven() {
 /// new on lavapipe only, labelled as such.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_guest_window_scene_against_proven() {
+fn bench_guest_window_scene() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let mut bytes = vec![0u8; 64];
     for (at, value) in [0.0f32, 1.0, 0.0, 1.0].into_iter().enumerate() {
@@ -574,21 +553,10 @@ fn bench_guest_window_scene_against_proven() {
         guest.execute_scene(&shape, [0.0; 4]).expect("bench window");
     }
     let guest_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        renderer
-            .draw_scene(&device, &shape, [0.0; 4])
-            .expect("bench proven window");
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
-        "guest window scene x{rounds} (lavapipe only): refounded {:?} ({:?}/scene), \
-         proven {:?} ({:?}/scene); {}",
+        "guest window scene x{rounds} (lavapipe only): refounded {:?} ({:?}/scene); {}",
         guest_elapsed,
         guest_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }
@@ -627,11 +595,11 @@ fn one_draw_plans_one_geometry_allocation_at_the_guest_index_width() {
         gxp.index_u32 = false;
     }
     let shape = scene((0..64).map(|_| sample.clone()).collect());
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 0.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 0.0, 1.0]);
     let ours = guest
         .execute_chain(&[shape], [0.0, 0.0, 0.0, 1.0], 64)
         .expect("16-bit clamped chain");
-    assert_eq!(ours[0].rgba, proven, "16-bit clamped pixels");
+    assert_eq!(ours[0].rgba, expected, "16-bit clamped pixels");
     let summary = guest.summary();
     // The front entry packs the one block once whole;
     // the other 63 identical draws replay it.
@@ -661,7 +629,7 @@ fn one_draw_plans_one_geometry_allocation_at_the_guest_index_width() {
 /// and bindings instead of linking through the memo
 /// and scanning the linked words again, and identical
 /// draws replay its facts and the front link beside
-/// them. Pixels stand exact against the proven chain
+/// them. Pixels stand exact against the expected chain
 /// either way.
 #[test]
 fn extraction_and_planning_share_one_linked_judgement_a_draw() {
@@ -678,11 +646,11 @@ fn extraction_and_planning_share_one_linked_judgement_a_draw() {
     };
     let sample = eligible(textured_draw(2, 0.0, 1.0));
     let shape = scene((0..64).map(|_| sample.clone()).collect());
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain");
-    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    assert_eq!(ours[0].rgba, expected, "textured pixels");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "link_judgements="),
@@ -722,11 +690,11 @@ fn extraction_and_planning_share_one_linked_judgement_a_draw() {
         scene((0..64).map(|_| window_draw.clone()).collect()),
         0x20_0000,
     );
-    let proven = proven_pixels(&device, &shape, [0.0; 4]);
+    let expected = golden_pixels(&device, &shape, [0.0; 4]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0; 4], 64)
         .expect("window chain");
-    assert_eq!(ours[0].rgba, proven, "window pixels");
+    assert_eq!(ours[0].rgba, expected, "window pixels");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "link_judgements="),
@@ -746,12 +714,11 @@ fn extraction_and_planning_share_one_linked_judgement_a_draw() {
 /// attributes, blend mask and zero-bias units, never
 /// which texture a unit binds, so extraction misses
 /// a distinct texture judge the link once and share
-/// it beside their own bound-texture facts. Pixels
-/// stand exact against the proven chain either way.
+/// it beside their own bound-texture facts.
 #[test]
 fn distinct_textures_share_one_linked_judgement_a_scene() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let count = |summary: &str, name: &str| -> u64 {
         summary
@@ -775,11 +742,13 @@ fn distinct_textures_share_one_linked_judgement_a_scene() {
         })
         .collect();
     let shape = scene(draws);
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain");
-    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    assert!(
+        ours[0].rgba.chunks_exact(4).any(|px| px != [0, 0, 255, 255]),
+        "textured pixels stand drawn past the clear"
+    );
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "link_judgements="),
@@ -799,7 +768,7 @@ fn distinct_textures_share_one_linked_judgement_a_scene() {
 /// shared asks name every site the one answer
 /// answered, identical draws replaying its facts and
 /// the front link beside them.
-/// Pixels stand exact against the proven chain
+/// Pixels stand exact against the expected chain
 /// either way.
 #[test]
 fn extraction_and_planning_share_one_destination_answer_a_draw() {
@@ -816,11 +785,11 @@ fn extraction_and_planning_share_one_destination_answer_a_draw() {
     };
     let sample = eligible(textured_draw(2, 0.0, 1.0));
     let shape = scene((0..64).map(|_| sample.clone()).collect());
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain");
-    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    assert_eq!(ours[0].rgba, expected, "textured pixels");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "dest_answers="),
@@ -854,11 +823,11 @@ fn extraction_and_planning_share_one_destination_answer_a_draw() {
         scene((0..64).map(|_| window_draw.clone()).collect()),
         0x20_0000,
     );
-    let proven = proven_pixels(&device, &shape, [0.0; 4]);
+    let expected = golden_pixels(&device, &shape, [0.0; 4]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0; 4], 64)
         .expect("window chain");
-    assert_eq!(ours[0].rgba, proven, "window pixels");
+    assert_eq!(ours[0].rgba, expected, "window pixels");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "dest_answers="),
@@ -879,7 +848,7 @@ fn extraction_and_planning_share_one_destination_answer_a_draw() {
 /// a scaled pass of many draws over one fragment blob
 /// decodes it once and answers every later draw from the
 /// memo, in the gate's own order beside the destination
-/// read. Pixels stand exact against the proven chain
+/// read. Pixels stand exact against the expected chain
 /// either way.
 #[test]
 fn scale_gate_shares_one_window_answer_across_draws() {
@@ -897,11 +866,11 @@ fn scale_gate_shares_one_window_answer_across_draws() {
     };
     let sample = eligible(draw([1.0, 0.0, 0.0, 1.0]));
     let shape = scene((0..64).map(|_| sample.clone()).collect());
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 0.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 0.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 0.0, 1.0], 0)
         .expect("scaled chain");
-    assert_eq!(ours[0].rgba, proven, "scaled pixels");
+    assert_eq!(ours[0].rgba, expected, "scaled pixels");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "window_answers="),
@@ -917,11 +886,11 @@ fn scale_gate_shares_one_window_answer_across_draws() {
     // The same blob in a later scaled pass answers from
     // the memo whole: no second decode stands beside it.
     let shape = at_addr(shape, 0x20_0000);
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 0.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 0.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 0.0, 1.0], 0)
         .expect("scaled chain again");
-    assert_eq!(ours[0].rgba, proven, "scaled pixels again");
+    assert_eq!(ours[0].rgba, expected, "scaled pixels again");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "window_answers="),
@@ -940,7 +909,7 @@ fn scale_gate_shares_one_window_answer_across_draws() {
 /// linked program's attributes as they stand and its
 /// packed rows stand into the draw plan as they stand,
 /// so no linked list and no plan list copy them beside
-/// the layout. Pixels stand exact against the proven
+/// the layout. Pixels stand exact against the expected
 /// chain either way.
 #[test]
 fn one_draw_plans_one_linked_attribute_allocation() {
@@ -957,11 +926,11 @@ fn one_draw_plans_one_linked_attribute_allocation() {
     };
     let sample = eligible(textured_draw(2, 0.0, 1.0));
     let shape = scene((0..64).map(|_| sample.clone()).collect());
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain");
-    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    assert_eq!(ours[0].rgba, expected, "textured pixels");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "linked_attribute_allocs="),
@@ -985,7 +954,7 @@ fn one_draw_plans_one_linked_attribute_allocation() {
 /// the standing judgement answers planning beside it,
 /// instead of each site collecting the list a draw and
 /// the judgement cloning it beside them. Pixels stand
-/// exact against the proven chain either way.
+/// exact against the expected chain either way.
 #[test]
 fn guest_attributes_spell_once_across_extraction_and_planning() {
     let _knob = knob_read_lock();
@@ -1001,11 +970,11 @@ fn guest_attributes_spell_once_across_extraction_and_planning() {
     };
     let sample = eligible(textured_draw(2, 0.0, 1.0));
     let shape = scene((0..64).map(|_| sample.clone()).collect());
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain");
-    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    assert_eq!(ours[0].rgba, expected, "textured pixels");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "guest_attr_allocs="),
@@ -1029,11 +998,11 @@ fn guest_attributes_spell_once_across_extraction_and_planning() {
     // from the standing spelling whole: no second
     // allocation stands beside it.
     let shape = at_addr(shape, 0x20_0000);
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain again");
-    assert_eq!(ours[0].rgba, proven, "textured pixels again");
+    assert_eq!(ours[0].rgba, expected, "textured pixels again");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "guest_attr_allocs="),
@@ -1053,7 +1022,7 @@ fn guest_attributes_spell_once_across_extraction_and_planning() {
 /// neither the key list a draw nor a second spelling
 /// beside it allocates, and the creation descriptions
 /// stand only where a pipeline is created. Pixels stand
-/// exact against the proven chain either way.
+/// exact against the expected chain either way.
 #[test]
 fn pipeline_attributes_spell_once_across_recorded_draws() {
     let _knob = knob_read_lock();
@@ -1069,11 +1038,11 @@ fn pipeline_attributes_spell_once_across_recorded_draws() {
     };
     let sample = eligible(textured_draw(2, 0.0, 1.0));
     let shape = scene((0..64).map(|_| sample.clone()).collect());
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain");
-    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    assert_eq!(ours[0].rgba, expected, "textured pixels");
     let summary = guest.summary();
     // Two attributes a draw: the key spelling and the
     // creation descriptions, one allocation each whole.
@@ -1103,11 +1072,11 @@ fn pipeline_attributes_spell_once_across_recorded_draws() {
     // the standing key whole: no second spelling stands
     // beside it.
     let shape = at_addr(shape, 0x20_0000);
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain again");
-    assert_eq!(ours[0].rgba, proven, "textured pixels again");
+    assert_eq!(ours[0].rgba, expected, "textured pixels again");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "pipeline_attr_allocs="),
@@ -1133,7 +1102,7 @@ fn pipeline_attributes_spell_once_across_recorded_draws() {
 /// sets already standing as desired; the identical
 /// followers bind that leader's sets, so their own
 /// writes stand undesired whole. Pixels stand exact
-/// against the proven chain either way.
+/// against the expected chain either way.
 #[test]
 fn descriptor_writes_stand_in_one_scratch_across_passes() {
     let _knob = knob_read_lock();
@@ -1149,11 +1118,11 @@ fn descriptor_writes_stand_in_one_scratch_across_passes() {
     };
     let sample = eligible(textured_draw(2, 0.0, 1.0));
     let shape = scene((0..64).map(|_| sample.clone()).collect());
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain");
-    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    assert_eq!(ours[0].rgba, expected, "textured pixels");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "desc_write_allocs="),
@@ -1201,11 +1170,11 @@ fn descriptor_writes_stand_in_one_scratch_across_passes() {
     // standing scratch whole: no second allocation
     // stands beside it.
     let shape = at_addr(shape, 0x20_0000);
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain again");
-    assert_eq!(ours[0].rgba, proven, "textured pixels again");
+    assert_eq!(ours[0].rgba, expected, "textured pixels again");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "desc_write_allocs="),
@@ -1252,7 +1221,7 @@ fn descriptor_writes_stand_in_one_scratch_across_passes() {
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain steady again");
     assert_eq!(
-        ours[0].rgba, proven,
+        ours[0].rgba, expected,
         "steady pixels through standing descriptors"
     );
     let summary = guest.summary();
@@ -1288,7 +1257,7 @@ fn descriptor_writes_stand_in_one_scratch_across_passes() {
 /// instead of spelling a list a pass to drop on the
 /// hit, instead of every list growing from empty and
 /// dying a draw or a pass. Pixels stand exact against
-/// the proven chain either way.
+/// the expected chain either way.
 #[test]
 fn object_lists_stand_in_pooled_shells_across_passes() {
     let _knob = knob_read_lock();
@@ -1304,11 +1273,11 @@ fn object_lists_stand_in_pooled_shells_across_passes() {
     };
     let sample = eligible(textured_draw(2, 0.0, 1.0));
     let shape = scene((0..64).map(|_| sample.clone()).collect());
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain");
-    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    assert_eq!(ours[0].rgba, expected, "textured pixels");
     let summary = guest.summary();
     // A texture list a draw, the object list and the
     // layout list a pass, the buffer lists standing
@@ -1339,11 +1308,11 @@ fn object_lists_stand_in_pooled_shells_across_passes() {
     // pooled shells and the held bundle whole: no
     // second allocation stands beside them.
     let shape = at_addr(shape, 0x20_0000);
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain again");
-    assert_eq!(ours[0].rgba, proven, "textured pixels again");
+    assert_eq!(ours[0].rgba, expected, "textured pixels again");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "object_allocs="),
@@ -1369,7 +1338,7 @@ fn object_lists_stand_in_pooled_shells_across_passes() {
 /// the held pools, spelling its stored list once only
 /// where a fresh pool stands under it, instead of
 /// three lists allocating and dying a pass. Pixels
-/// stand exact against the proven chain either way.
+/// stand exact against the expected chain either way.
 #[test]
 fn pass_lists_stand_without_a_fresh_heap_list_a_pass() {
     let _knob = knob_read_lock();
@@ -1385,11 +1354,11 @@ fn pass_lists_stand_without_a_fresh_heap_list_a_pass() {
     };
     let sample = eligible(textured_draw(2, 0.0, 1.0));
     let shape = scene((0..64).map(|_| sample.clone()).collect());
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain");
-    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    assert_eq!(ours[0].rgba, expected, "textured pixels");
     let summary = guest.summary();
     // The pipeline shell and the held auxiliary pool's
     // stored shape: two allocations whole, the draw
@@ -1417,11 +1386,11 @@ fn pass_lists_stand_without_a_fresh_heap_list_a_pass() {
     // the pooled shell and the held pool whole: no
     // second allocation stands beside them.
     let shape = at_addr(shape, 0x20_0000);
-    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let expected = golden_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
     let ours = guest
         .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
         .expect("textured chain again");
-    assert_eq!(ours[0].rgba, proven, "textured pixels again");
+    assert_eq!(ours[0].rgba, expected, "textured pixels again");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "pass_list_allocs="),

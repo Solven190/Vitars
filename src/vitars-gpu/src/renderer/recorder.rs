@@ -54,9 +54,8 @@
 //! stands. The rest of the judged state joins as its
 //! recording wires; until then this
 //! recorder is the Android default where direct Vulkan
-//! presentation is on ([`Recorder::open_selected`]);
-//! `VITARS_RENDERER=proven` opts out to the old renderer
-//! and wgpu stays fallback.
+//! presentation is on ([`Recorder::open_android`]);
+//! wgpu stays fallback.
 
 use std::collections::HashMap;
 
@@ -72,8 +71,7 @@ use super::state::ColourKind;
 use super::texture::{FormatFeatures, ImageUse, TextureLimits, UploadFormat};
 use super::uniforms::UniformLimits;
 use super::vertex::VertexLimits;
-use super::{RendererChoice, select_renderer};
-use crate::vulkan::driver_cache::{DriverCacheStore, create_driver_cache};
+use super::driver_cache::{DriverCacheStore, create_driver_cache};
 
 /// One draw in a governed plan. Positions are corrected
 /// clip space, x right and y down, as `transform` spells
@@ -149,9 +147,6 @@ impl PlanRefusal {
 /// Why the recorder could not open or execute.
 #[derive(Debug)]
 pub enum RecorderError {
-    /// Selection did not name the refounded renderer;
-    /// the proven opt-out stands and no device opened.
-    NotSelected,
     /// No enumerated candidate can render.
     NoDevice,
     /// The plan refused whole; nothing recorded.
@@ -362,6 +357,7 @@ pub(super) fn vk_image_use(image_use: ImageUse) -> vk::ImageUsageFlags {
 /// framebuffer counts, and per-format features, sample
 /// counts and image answers for the colour kinds, depth
 /// candidates and upload formats extraction names.
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 fn extraction_device(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -598,6 +594,7 @@ fn extraction_device(
 const VERTEX_BYTES: u64 = 24;
 const MAX_TEXTURED_DRAWS: u32 = 64;
 
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 const SOLID_VERTEX: &str = "@vertex fn vs(@location(0) pos: vec2<f32>, \
     @location(1) colour: vec4<f32>) -> VsOut {\n\
     var out: VsOut;\n\
@@ -606,8 +603,10 @@ const SOLID_VERTEX: &str = "@vertex fn vs(@location(0) pos: vec2<f32>, \
     return out; }\n\
     struct VsOut { @builtin(position) position: vec4<f32>, \
     @location(0) colour: vec4<f32> }";
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 const SOLID_FRAGMENT: &str = "@fragment fn fs(@location(0) colour: vec4<f32>) \
     -> @location(0) vec4<f32> { return colour; }";
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 const TEXTURED_VERTEX: &str = "@vertex fn vs(@location(0) pos: vec2<f32>, \
     @location(1) payload: vec4<f32>) -> VsOut {\n\
     var out: VsOut;\n\
@@ -616,6 +615,7 @@ const TEXTURED_VERTEX: &str = "@vertex fn vs(@location(0) pos: vec2<f32>, \
     return out; }\n\
     struct VsOut { @builtin(position) position: vec4<f32>, \
     @location(0) uv: vec2<f32> }";
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 const TEXTURED_FRAGMENT: &str = "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
     @group(0) @binding(1) var samp: sampler;\n\
     @fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
@@ -1348,6 +1348,7 @@ pub struct Recorder {
 /// query behind it - native shader float16 above all,
 /// which guest fragment programs are mostly spelled
 /// in - and declaring past the loader fails creation.
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 fn declared_api_version(entry: &ash::Entry) -> u32 {
     // SAFETY: the entry points were just resolved from
     // the loaded library.
@@ -1358,23 +1359,14 @@ fn declared_api_version(entry: &ash::Entry) -> u32 {
         .min(vk::API_VERSION_1_3)
 }
 
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 impl Recorder {
-    /// Open only when the knob selects the refounded
-    /// renderer. Any other value, including absence, keeps
-    /// the proven default and opens nothing.
-    pub fn open_selected(value: Option<&str>) -> Result<Self, RecorderError> {
-        if select_renderer(value) != RendererChoice::Refounded {
-            return Err(RecorderError::NotSelected);
-        }
-        Self::open()
-    }
-
     /// Open on the device `device::select_device` judges
     /// best among the enumerated candidates. Headless: no
     /// surface, present joins when the swap wires it.
-    /// Explicit opening for dual-run tests inside the
-    /// crate; production reaches the recorder only through
-    /// [`Recorder::open_selected`].
+    /// Headless opening for tests inside the crate;
+    /// production reaches the recorder through
+    /// [`Recorder::open_android`].
     pub(crate) fn open() -> Result<Self, RecorderError> {
         let entry = unsafe { ash::Entry::load() }
             .map_err(|_| RecorderError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED))?;
@@ -1422,9 +1414,8 @@ impl Recorder {
             .map_or(0, |store| store.loaded_bytes())
     }
 
-    /// Open presenting on an Android native window,
-    /// only when the knob selects the refounded
-    /// renderer. The window reference stays the
+    /// Open presenting on an Android native window.
+    /// The window reference stays the
     /// caller's: Vulkan keeps its own reference while
     /// the surface lives, and the caller releases its
     /// reference after this drops. One queue draws and
@@ -1433,16 +1424,12 @@ impl Recorder {
     /// extension; a device that cannot is not opened
     /// for present at all.
     #[cfg(target_os = "android")]
-    pub fn open_android_selected(
-        value: Option<&str>,
+    pub fn open_android(
         window: *mut std::ffi::c_void,
         width: u32,
         height: u32,
         cache_dir: &std::path::Path,
     ) -> Result<Self, RecorderError> {
-        if select_renderer(value) != RendererChoice::Refounded {
-            return Err(RecorderError::NotSelected);
-        }
         if window.is_null() {
             return Err(RecorderError::Present("native window pointer is null"));
         }
@@ -2787,7 +2774,7 @@ impl Recorder {
         // unified-memory driver lists first, and a lazily
         // allocated or protected type stands only where
         // the ask named it.
-        crate::vulkan::device_resources::choose_memory_type(
+        super::memory_type::choose_memory_type(
             bits,
             wanted,
             size,

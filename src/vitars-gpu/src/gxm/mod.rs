@@ -72,7 +72,6 @@ use store_mirror::*;
 pub(crate) use textures::*;
 pub use timestamps::*;
 use uniforms::*;
-pub(crate) use uniforms::f32_to_half;
 pub(crate) use vitars_platform::gpu::half_to_f32;
 pub use uploads::*;
 pub use vertex::*;

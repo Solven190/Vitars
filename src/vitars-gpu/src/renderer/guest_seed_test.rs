@@ -6,7 +6,7 @@
 //! copied into its retained picture in record order,
 //! over the transparent-zero base where the grace
 //! answers the rest. Blended, destination-reading and
-//! replacing passes seed alike, as the proven chain
+//! replacing passes seed alike, as the expected chain
 //! seeds them, at whatever guest pitch the target
 //! spells; a required seed no spelling serves exact
 //! refuses whole under ChainShape, a surface an
@@ -14,7 +14,7 @@
 //! a pass whose draws all skip records its start where
 //! a later pass reads its surface and skips exact
 //! where nothing does.
-//! Compared byte for byte against the proven chain on
+//! Compared byte for byte against the expected chain on
 //! lavapipe. Skips where no Vulkan device opens, unless
 //! `VITARS_REQUIRE_VULKAN` requires one.
 
@@ -22,10 +22,10 @@ use super::super::present::Scaling;
 use vitars_platform::knobs::PresentFilter;
 use super::*;
 use super::tests::{at_addr, eligible};
-use crate::vulkan::oracle_fixtures::{
+use crate::renderer::fixtures::{
     dest_fragment, draw, knob_read_lock, open_device, scene, vertices_at,
 };
-use crate::vulkan::{Device, GxmChainOutcome, GxmSceneRenderer};
+use crate::renderer::golden::{ExpectedChain, GoldenRenderer};
 use vitars_platform::gpu::{GxmDraw, RegionClip};
 
 
@@ -70,8 +70,8 @@ fn sized(mut shape: RenderScene, width: u32, height: u32, stride_px: u32) -> Ren
 /// byte at this cap, where every target names bytes.
 fn assert_same_chain(
     guest: &mut GuestRecorder,
-    renderer: &mut GxmSceneRenderer,
-    device: &Device,
+    renderer: &GoldenRenderer,
+    device: &GuestRecorder,
     chain: &[RenderScene],
     clear: [f32; 4],
     what: &str,
@@ -81,33 +81,33 @@ fn assert_same_chain(
 
 fn assert_same_chain_cap(
     guest: &mut GuestRecorder,
-    renderer: &mut GxmSceneRenderer,
-    device: &Device,
+    renderer: &GoldenRenderer,
+    device: &GuestRecorder,
     chain: &[RenderScene],
     clear: [f32; 4],
     cap: u32,
     what: &str,
 ) {
-    let proven = match renderer
+    let expected = match renderer
         .draw_chain(device, chain, clear, cap)
-        .expect("proven chain")
+        
     {
-        GxmChainOutcome::Drawn(targets) => targets,
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("{what}: proven chain refused {}", reason.as_str())
+        ExpectedChain::Drawn(targets) => targets,
+        ExpectedChain::Ineligible(reason) => {
+            panic!("{what}: expected chain refused {}", reason.as_str())
         }
     };
     let ours = guest
         .execute_chain(chain, clear, cap)
         .unwrap_or_else(|why| panic!("{what}: refounded chain refused {why:?}"));
-    assert_eq!(ours.len(), proven.len(), "{what} target count");
-    for (ours, proven) in ours.iter().zip(&proven) {
-        assert_eq!(ours.data_addr, proven.data_addr, "{what} addr");
+    assert_eq!(ours.len(), expected.len(), "{what} target count");
+    for (ours, expected) in ours.iter().zip(&expected) {
+        assert_eq!(ours.data_addr, expected.data_addr, "{what} addr");
         assert_eq!(
             ours.rgba.as_slice(),
-            &*proven.rgba,
+            expected.rgba.as_slice(),
             "{what} bytes at {:#x}",
-            proven.data_addr
+            expected.data_addr
         );
     }
 }
@@ -116,6 +116,7 @@ fn assert_same_chain_cap(
 fn overlapping_composition_seeds_the_overlay_pixel_exact() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000);
     let green = [0.0, 1.0, 0.0, 0.5];
@@ -269,7 +270,7 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
     // picture standing tight at the raster extent,
     // blended, replacing and multisampled alike; a
     // stride under the width prices its pitch at the
-    // width whole, as the proven chain prices it.
+    // width whole, as the expected chain prices it.
     let blue = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x1080);
     shapes.push((
         "wider stride covered blended",
@@ -494,8 +495,7 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
 
     for (what, chain) in &shapes {
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        assert_same_chain(&mut guest, &mut renderer, &device, chain, clear, what);
+            assert_same_chain(&mut guest, &renderer, &device, chain, clear, what);
     }
 
     // An overlay past the crop cap seeds whole as byte
@@ -513,10 +513,9 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
     }
     let chain = vec![diagonal_writer, diagonal_over];
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     assert_same_chain_cap(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &chain,
         clear,
@@ -530,10 +529,9 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
     // load and the sample answering a retained overlap
     // instead.
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     assert_same_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         std::slice::from_ref(&red),
         clear,
@@ -541,7 +539,7 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
     );
     assert_same_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &[at_addr(scene(vec![blended(green)]), 0x1010)],
         clear,
@@ -552,10 +550,9 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
     // its guest pitch and the exact pass after it loads
     // that picture whole, chain after chain.
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     assert_same_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &[sized(
             at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000),
@@ -568,7 +565,7 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
     );
     assert_same_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &[sized(
             at_addr(scene(vec![blended(green)]), 0x1000),
@@ -591,19 +588,18 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
         16,
     )];
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = match renderer
+    let expected = match renderer
         .draw_chain(&device, &chain, clear, 0)
-        .expect("proven chain")
+        
     {
-        GxmChainOutcome::Drawn(targets) => targets,
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("wider final: proven refused {}", reason.as_str())
+        ExpectedChain::Drawn(targets) => targets,
+        ExpectedChain::Ineligible(reason) => {
+            panic!("wider final: expected refused {}", reason.as_str())
         }
     };
     assert!(
-        proven.last().expect("proven final").rgba.is_empty(),
-        "wider final proven bytes dropped"
+        expected.last().expect("expected final").rgba.is_empty(),
+        "wider final expected bytes dropped"
     );
     let ours = guest
         .execute_chain(&chain, clear, 0)
@@ -621,7 +617,7 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
     // stored width, the seeded picture contracts per
     // sample, and the byte-kind final presents its
     // grid resolved whole, texel for texel against
-    // the proven resolved picture.
+    // the expected resolved picture.
     let blue = at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x1080);
     let mut raw_raster = sized(at_addr(scene(vec![blended(green)]), 0x1000), 4, 4, 4);
     {
@@ -631,22 +627,21 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
     }
     let chain = vec![red.clone(), blue, raw_raster];
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = match renderer
+    let expected = match renderer
         .draw_chain(&device, &chain, clear, 64)
-        .expect("proven chain")
+        
     {
-        GxmChainOutcome::Drawn(targets) => targets,
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("raw raster stride: proven refused {}", reason.as_str())
+        ExpectedChain::Drawn(targets) => targets,
+        ExpectedChain::Ineligible(reason) => {
+            panic!("raw raster stride: expected refused {}", reason.as_str())
         }
     };
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("raw raster stride refounded draws");
-    let proven_rgba = &proven.last().expect("proven final").rgba;
+    let expected_rgba = &expected.last().expect("expected final").rgba;
     let ours_final = ours.last().expect("refounded final");
-    assert_eq!(proven_rgba.len(), 4 * 4 * 4, "raw resolved bytes");
+    assert_eq!(expected_rgba.len(), 4 * 4 * 4, "raw resolved bytes");
     assert!(ours_final.rgba.is_empty(), "raw final bytes dropped");
     let image = ours_final.final_image.expect("raw final presents");
     assert_eq!(
@@ -666,7 +661,7 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
         .expect("raw final presents");
     assert_eq!(
         presented.as_slice(),
-        &**proven_rgba,
+        &**expected_rgba,
         "raw raster stride resolved picture"
     );
 }
@@ -675,13 +670,14 @@ fn overlapping_composition_seeds_the_overlay_pixel_exact() {
 fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000);
     let green = [0.0, 1.0, 0.0, 0.5];
 
     // Wider in stride, half past the surface, before
     // it, and a raw grid the overlay covers short: the
-    // proven chain refuses ChainShape and this chain
+    // expected chain refuses ChainShape and this chain
     // names the same family whole, blended and
     // replacing alike.
     let mut raw = sized(at_addr(scene(vec![blended(green)]), 0x1000), 4, 4, 8);
@@ -731,13 +727,12 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
         ),
     ] {
         let chain = vec![red.clone(), second];
-        let mut renderer = GxmSceneRenderer::new(&device);
-        assert_eq!(
+            assert_eq!(
             renderer
                 .draw_chain(&device, &chain, clear, 64)
-                .expect("proven chain"),
-            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
-            "{what} proven family"
+                ,
+            ExpectedChain::Ineligible(IneligibleReason::ChainShape),
+            "{what} expected family"
         );
         let mut guest = GuestRecorder::open().expect("guest opens");
         assert!(
@@ -771,13 +766,12 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
             at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x1080),
             raw,
         ];
-        let mut renderer = GxmSceneRenderer::new(&device);
-        assert_eq!(
+            assert_eq!(
             renderer
                 .draw_chain(&device, &chain, clear, 64)
-                .expect("proven chain"),
-            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
-            "{what} proven family"
+                ,
+            ExpectedChain::Ineligible(IneligibleReason::ChainShape),
+            "{what} expected family"
         );
         let mut guest = GuestRecorder::open().expect("guest opens");
         assert!(
@@ -817,13 +811,12 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
             ],
         ),
     ] {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        assert_eq!(
+            assert_eq!(
             renderer
                 .draw_chain(&device, &chain, clear, 64)
-                .expect("proven chain"),
-            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
-            "{what} proven family"
+                ,
+            ExpectedChain::Ineligible(IneligibleReason::ChainShape),
+            "{what} expected family"
         );
         let mut guest = GuestRecorder::open().expect("guest opens");
         assert!(
@@ -935,9 +928,8 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
             ],
         ),
     ] {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let mut guest = GuestRecorder::open().expect("guest opens");
-        assert_same_chain(&mut guest, &mut renderer, &device, &chain, clear, what);
+            let mut guest = GuestRecorder::open().expect("guest opens");
+        assert_same_chain(&mut guest, &renderer, &device, &chain, clear, what);
     }
     let mut depth_store = skipping(0x1010);
     depth_store.depth_addr = 0x9000;
@@ -974,13 +966,12 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
             ],
         ),
     ] {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        assert_eq!(
+            assert_eq!(
             renderer
                 .draw_chain(&device, &chain, clear, 64)
-                .expect("proven chain"),
-            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
-            "{what} proven family"
+                ,
+            ExpectedChain::Ineligible(IneligibleReason::ChainShape),
+            "{what} expected family"
         );
         let mut guest = GuestRecorder::open().expect("guest opens");
         assert!(
@@ -1007,13 +998,12 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
         target.msaa_downscale = false;
     }
     let chain = vec![red.clone(), raw_raster];
-    let mut renderer = GxmSceneRenderer::new(&device);
     assert_eq!(
         renderer
             .draw_chain(&device, &chain, clear, 64)
-            .expect("proven chain"),
-        GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
-        "raw raster over exact writer proven family"
+            ,
+        ExpectedChain::Ineligible(IneligibleReason::ChainShape),
+        "raw raster over exact writer expected family"
     );
     let mut guest = GuestRecorder::open().expect("guest opens");
     assert!(
@@ -1032,13 +1022,14 @@ fn a_required_seed_no_spelling_serves_refuses_chain_shape() {
 /// first draw, not a separate fullscreen pass storing
 /// the samples for the main pass to load back: a
 /// depth-attached downscale composition and a raw
-/// covered composition match the proven chain byte
+/// covered composition match the expected chain byte
 /// for byte, and the summary splits the auxiliary
 /// work by kind so a phone log prices each family.
 #[test]
-fn msaa_seed_in_pass_matches_proven_and_counts_aux_by_kind() {
+fn msaa_seed_in_pass_matches_golden_and_counts_aux_by_kind() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000);
     let green = [0.0, 1.0, 0.0, 0.5];
@@ -1054,10 +1045,9 @@ fn msaa_seed_in_pass_matches_proven_and_counts_aux_by_kind() {
     over.depth_addr = 0x14000;
     over.zls_control = 0x4;
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     assert_same_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &[red.clone(), over.clone()],
         clear,
@@ -1070,7 +1060,7 @@ fn msaa_seed_in_pass_matches_proven_and_counts_aux_by_kind() {
     // whole the same, so the seed pipeline stands one.
     assert_same_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &[
             red.clone(),
@@ -1114,10 +1104,9 @@ fn msaa_seed_in_pass_matches_proven_and_counts_aux_by_kind() {
         target.msaa_downscale = false;
     }
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     assert_same_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &[
             red,

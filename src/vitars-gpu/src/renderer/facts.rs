@@ -89,7 +89,7 @@ use super::texture::{
     Descriptor, RetainedSpelling, UploadFormat, convert_is_wide, depth_spelling, guest_span,
     retained_spelling, upload_format,
 };
-use crate::vulkan::refusal::IneligibleReason;
+use crate::renderer::refusal::IneligibleReason;
 
 /// What one format's optimal tiling carries on the
 /// stated device, as plain values from the format query:
@@ -6258,3 +6258,7 @@ fn primitive_has_faces(primitive: u32) -> bool {
 #[cfg(test)]
 #[path = "facts_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "facts_verdict_test.rs"]
+mod verdict_tests;

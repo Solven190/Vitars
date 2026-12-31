@@ -79,7 +79,7 @@ use super::state::{
     primitive_has_faces, stencil_face, stencil_is_default, target_write_mask,
 };
 use super::vertex::{FetchFormat, Refusal, refuse};
-use crate::vulkan::refusal::IneligibleReason;
+use crate::renderer::refusal::IneligibleReason;
 
 /// Pipelines held before a chain begin evicts the
 /// coldest quarter. Eviction destroys objects in-flight
@@ -1325,9 +1325,6 @@ pub fn pass_formats(identity: &PipelineIdentity) -> (ColourKind, DepthFormat) {
     (identity.canonical.colour, identity.canonical.depth_format)
 }
 
-#[cfg(test)]
-#[path = "pipeline_dual_run_test.rs"]
-mod dual_run_tests;
 
 #[cfg(test)]
 mod tests {

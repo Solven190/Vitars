@@ -623,9 +623,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // `bilinear` or `nearest`, for the final scale to the screen.
     // Read through `present_filter` below.
     "VITARS_PRESENT_FILTER",
-    // `0`: present synchronously on the render thread instead of
-    // pipelining one frame behind the guest (vitars-android lib.rs).
-    "VITARS_PRESENT_PIPELINE",
     // Whether PVRTC decodes a whole face at a time or one texel at a time. Reachable from
     // the browser because that is where PVRTC decode volume costs the most, so that is where
     // the exactness falsifier has to be runnable.
@@ -639,12 +636,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // a rectangle set for one render target stays in the GXM context and scissors the next
     // scene. Browser-reachable because the picture defect it fixes was reported from a phone.
     "VITARS_REGION_CLIP_SCENE",
-    // `refounded`: the refounded Vulkan renderer owns the Android window
-    // synchronously - eligible chains draw on it and present their final
-    // image in place, other frames present through its swapchain quad,
-    // wgpu its fallback. Any other value, or unset, keeps the proven
-    // direct-Vulkan default alone.
-    "VITARS_RENDERER",
     // `0`: a resident heap below its budget always DOUBLES when full instead of compacting a
     // mostly-dead heap at its current size.
     "VITARS_RESIDENT_COMPACT_EARLY",

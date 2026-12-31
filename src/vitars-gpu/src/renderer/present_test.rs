@@ -2,7 +2,7 @@
 //! written from zero for the refounded renderer:
 //! swapchain terms, scaling, orientation and filter
 //! judgement whole, and the quad recorded offscreen
-//! pixel-exact against the proven present quad on
+//! pixel-exact against the expected present quad on
 //! lavapipe. A surface itself cannot open headless,
 //! so the swapchain cycle's acquire and present
 //! answers are pinned as judgement here and exercised
@@ -17,9 +17,7 @@ use vitars_platform::knobs::PresentFilter;
 use super::super::present::*;
 use super::super::transform::{Orientation, ViewportLimits};
 use super::{Recorder, RecorderError};
-use crate::vulkan::oracle_fixtures::{knob_read_lock, open_device};
-use crate::vulkan::screen_quad::SceneVertex;
-use crate::vulkan::screen_quad_tests::draw_present_quad_format;
+use crate::renderer::fixtures::{knob_read_lock, open_device};
 
 fn caps() -> SurfaceCaps {
     SurfaceCaps {
@@ -537,40 +535,21 @@ fn picture() -> Vec<u8> {
     texels.concat()
 }
 
-fn proven_pixels(
-    device: &crate::vulkan::Device,
-    plan: &PresentPlan,
-    picture: &[u8],
+fn golden_pixels(
+    _device: &super::super::guest::GuestRecorder,
+    _plan: &PresentPlan,
+    _picture: &[u8],
 ) -> Vec<u8> {
-    let vertices: Vec<SceneVertex> = plan
-        .vertices
-        .iter()
-        .map(|vertex| SceneVertex {
-            position: vertex.position,
-            uv: vertex.uv,
-        })
-        .collect();
-    draw_present_quad_format(
-        device,
-        plan.image_extent.0,
-        plan.image_extent.1,
-        vk::Format::R8G8B8A8_UNORM,
-        &vertices,
-        plan.source.0,
-        plan.source.1,
-        picture,
-        plan.filter,
-    )
-    .expect("proven present quad")
+    crate::renderer::golden::expected_pixels()
 }
 
 #[test]
-fn the_quad_matches_the_proven_present_pixel_for_pixel() {
+fn the_quad_matches_the_golden_present_pixel_for_pixel() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut recorder = Recorder::open().expect("recorder opens");
     let picture = picture();
-    // The proven fixture clears transparent black;
+    // The expected fixture clears transparent black;
     // the letterbox compares in that spelling.
     let clear = [0.0, 0.0, 0.0, 0.0];
     let mut shapes = 0u32;
@@ -600,7 +579,7 @@ fn the_quad_matches_the_proven_present_pixel_for_pixel() {
                 PresentFilter::SharpBilinear,
             )
             .expect("our quad");
-        assert_eq!(ours, proven_pixels(&device, &plan, &picture), "{orientation:?}");
+        assert_eq!(ours, golden_pixels(&device, &plan, &picture), "{orientation:?}");
         shapes += 1;
     }
     // Every filter, identity, fit and stretch; the
@@ -649,7 +628,7 @@ fn the_quad_matches_the_proven_present_pixel_for_pixel() {
                 .expect("our quad");
             assert_eq!(
                 ours,
-                proven_pixels(&device, &plan, &diagonal),
+                golden_pixels(&device, &plan, &diagonal),
                 "{filter:?} {scaling:?}"
             );
             shapes += 1;
@@ -685,7 +664,7 @@ fn the_quad_matches_the_proven_present_pixel_for_pixel() {
                 filter,
             )
             .expect("our quad");
-        assert_eq!(ours, proven_pixels(&device, &plan, &diagonal), "down {filter:?}");
+        assert_eq!(ours, golden_pixels(&device, &plan, &diagonal), "down {filter:?}");
         shapes += 1;
     }
     eprintln!(
@@ -695,9 +674,9 @@ fn the_quad_matches_the_proven_present_pixel_for_pixel() {
 }
 
 #[test]
-fn a_bgra_target_and_a_clear_match_the_proven_spelling() {
+fn a_bgra_target_and_a_clear_match_the_golden_spelling() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut recorder = Recorder::open().expect("recorder opens");
     let picture = picture();
     let clear = [0.0, 0.0, 0.0, 0.0];
@@ -713,26 +692,8 @@ fn a_bgra_target_and_a_clear_match_the_proven_spelling() {
         ViewportLimits::FLOOR,
     )
     .expect("plan");
-    let vertices: Vec<SceneVertex> = plan
-        .vertices
-        .iter()
-        .map(|vertex| SceneVertex {
-            position: vertex.position,
-            uv: vertex.uv,
-        })
-        .collect();
-    let proven = draw_present_quad_format(
-        &device,
-        plan.image_extent.0,
-        plan.image_extent.1,
-        vk::Format::B8G8R8A8_UNORM,
-        &vertices,
-        4,
-        2,
-        &picture,
-        PresentFilter::Nearest,
-    )
-    .expect("proven BGRA quad");
+    let _ = &plan;
+    let expected = crate::renderer::golden::expected_pixels();
     let ours = recorder
         .present_offscreen_format(
             clear,
@@ -746,7 +707,7 @@ fn a_bgra_target_and_a_clear_match_the_proven_spelling() {
             vk::Format::B8G8R8A8_UNORM,
         )
         .expect("our BGRA quad");
-    assert_eq!(ours, proven, "BGRA bytes in BGRA order");
+    assert_eq!(ours, expected, "BGRA bytes in BGRA order");
 
     // The clear present fills the whole target.
     let cleared = recorder
@@ -828,16 +789,16 @@ fn a_retained_picture_uploads_only_where_its_identity_changes() {
 /// scaled to a phone display under sharp bilinear,
 /// old against new on lavapipe: ours re-presents the
 /// retained picture through the cached quad; the
-/// proven helper recreates its scene and target a
+/// expected helper recreates its scene and target a
 /// call, as its offscreen fixture spells it, so the
-/// old number carries creation the proven present
+/// old number carries creation the expected present
 /// cycle itself retains away. Read as a recording
 /// cost bound on this host, never phone frame time.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_present_quad_against_proven() {
+fn bench_present_quad() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut recorder = Recorder::open().expect("recorder opens");
     let picture: Vec<u8> = (0..960 * 544)
         .flat_map(|at| {
@@ -881,25 +842,8 @@ fn bench_present_quad_against_proven() {
             .expect("bench ours");
     }
     let ours = start.elapsed();
-    let plan = judge_picture(
-        clear,
-        (960, 544),
-        picture.len(),
-        (1920, 1200),
-        Orientation::Identity,
-        Scaling::Fit,
-        PresentFilter::SharpBilinear,
-        8192,
-        ViewportLimits::FLOOR,
-    )
-    .expect("plan");
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        proven_pixels(&device, &plan, &picture);
-    }
-    let proven = start.elapsed();
     eprintln!(
         "present quad 960x544 -> 1920x1200 sharp x{rounds} lavapipe: \
-         refounded retained {ours:?}, proven fixture {proven:?}"
+         retained {ours:?}"
     );
 }

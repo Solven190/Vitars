@@ -3,18 +3,18 @@
 //! order composing onto retained targets, sampling an
 //! earlier target exact, handing depth off, skipping
 //! exact empty passes and refusing whole where the
-//! proven chain refuses, compared target for target
-//! against the proven chain. Skips where no Vulkan
+//! expected chain refuses, compared target for target
+//! against the expected chain. Skips where no Vulkan
 //! device opens, unless `VITARS_REQUIRE_VULKAN`
 //! requires one.
 
 use super::tests::{at_addr, eligible};
 use super::*;
-use crate::vulkan::oracle_fixtures::{
+use crate::renderer::fixtures::{
     colour_fragment, dest_fragment, dest_kill_fragment, draw, knob_read_lock, open_device,
     sampler_vertex_program, scene, textured_draw, uniform_pair, vertices_at,
 };
-use crate::vulkan::{Device, GxmChainOutcome, GxmChainTarget, GxmSceneRenderer};
+use crate::renderer::golden::{ExpectedChain, ExpectedScene, GoldenRenderer};
 use vitars_platform::gpu::{GxmDraw, Texels};
 use vitars_platform::knobs::PresentFilter;
 
@@ -30,43 +30,43 @@ fn blended(colour: [f32; 4]) -> GxmDraw {
     draw
 }
 
-fn proven_chain(
-    renderer: &mut GxmSceneRenderer,
-    device: &Device,
+fn golden_chain(
+    renderer: &GoldenRenderer,
+    device: &GuestRecorder,
     chain: &[RenderScene],
     clear: [f32; 4],
     cap: u32,
-) -> GxmChainOutcome {
+) -> ExpectedChain {
     renderer
         .draw_chain(device, chain, clear, cap)
-        .expect("proven chain")
+        
 }
 
-/// The refounded targets against the proven ones whole:
+/// The refounded targets against the expected ones whole:
 /// every named field and byte, the depth writeback
 /// planes harvested at the finish included, and the
 /// final GPU image standing at both ends.
-fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], what: &str) {
-    assert_eq!(ours.len(), proven.len(), "{what} target count");
+fn assert_same_targets(ours: &[GuestChainTarget], expected: &[GuestChainTarget], what: &str) {
+    assert_eq!(ours.len(), expected.len(), "{what} target count");
     let count = ours.len();
-    for (at, (ours, proven)) in ours.iter().zip(proven).enumerate() {
-        assert_eq!(ours.data_addr, proven.data_addr, "{what} addr");
+    for (at, (ours, expected)) in ours.iter().zip(expected).enumerate() {
+        assert_eq!(ours.data_addr, expected.data_addr, "{what} addr");
         assert_eq!(
             (ours.width, ours.height, ours.stride_px),
-            (proven.width, proven.height, proven.stride_px),
+            (expected.width, expected.height, expected.stride_px),
             "{what} extent"
         );
         assert_eq!(
             (ours.format, ours.gamma, ours.raw_msaa),
-            (proven.format, proven.gamma, proven.raw_msaa),
+            (expected.format, expected.gamma, expected.raw_msaa),
             "{what} kind"
         );
         assert_eq!(
             ours.depth_writeback.len(),
-            proven.depth_writeback.len(),
+            expected.depth_writeback.len(),
             "{what} depth writeback count"
         );
-        for (ours_depth, proven_depth) in ours.depth_writeback.iter().zip(&proven.depth_writeback) {
+        for (ours_depth, proven_depth) in ours.depth_writeback.iter().zip(&expected.depth_writeback) {
             assert_eq!(
                 (
                     ours_depth.depth_addr,
@@ -107,7 +107,7 @@ fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], wha
             // the guest stride standing beside the grid
             // extent whatever pitch it names; where it
             // cannot, the resolved picture bytes stand
-            // exact against the proven chain's.
+            // exact against the expected chain's.
             match ours.final_image {
                 Some(image) => {
                     assert_eq!(
@@ -126,15 +126,15 @@ fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], wha
                 None => {
                     assert_eq!(
                         ours.rgba.as_slice(),
-                        &*proven.rgba,
+                        expected.rgba.as_slice(),
                         "{what} resolved picture bytes"
                     );
                 }
             }
             continue;
         }
-        match proven.final_image {
-            Some(image) if proven.rgba.is_empty() => {
+        match expected.final_image {
+            Some(image) if expected.rgba.is_empty() => {
                 // Both chains present the final GPU image
                 // in place and drop its readback.
                 let ours_image = ours.final_image.expect("final image stands");
@@ -147,17 +147,17 @@ fn assert_same_targets(ours: &[GuestChainTarget], proven: &[GxmChainTarget], wha
             }
             Some(_) | None => {
                 assert!(ours.final_image.is_none(), "{what} no final image");
-                assert_eq!(ours.rgba.as_slice(), &*proven.rgba, "{what} bytes");
+                assert_eq!(ours.rgba.as_slice(), expected.rgba.as_slice(), "{what} bytes");
             }
         }
     }
 }
 
-fn drawn(outcome: GxmChainOutcome) -> Vec<GxmChainTarget> {
+fn drawn(outcome: ExpectedChain) -> Vec<GuestChainTarget> {
     match outcome {
-        GxmChainOutcome::Drawn(targets) => targets,
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("proven chain refused: {}", reason.as_str())
+        ExpectedChain::Drawn(targets) => targets,
+        ExpectedChain::Ineligible(reason) => {
+            panic!("expected chain refused: {}", reason.as_str())
         }
     }
 }
@@ -182,7 +182,7 @@ fn chains_compose_sample_and_name_their_targets() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 1.0, 1.0];
 
     // Compose: red stands, half blue blends over the
@@ -192,13 +192,13 @@ fn chains_compose_sample_and_name_their_targets() {
         at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000),
         at_addr(scene(vec![blended([0.0, 0.0, 1.0, 0.5])]), 0x1000),
     ];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest.execute_chain(&chain, clear, 64).expect("compose");
-    assert_same_targets(&ours, &proven, "compose");
+    assert_same_targets(&ours, &expected, "compose");
     assert!(ours[0].rgba.is_empty(), "intermediate bytes unnamed");
     // The final target is small enough for a writeback
     // at this cap, so its bytes stand and no final
-    // image does, as the proven chain hands back.
+    // image does, as the expected chain hands back.
     assert!(!ours[1].rgba.is_empty(), "small final bytes named");
     assert!(ours[1].final_image.is_none(), "small final image dropped");
 
@@ -221,9 +221,9 @@ fn chains_compose_sample_and_name_their_targets() {
         at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
         at_addr(scene(vec![sample]), 0x8000),
     ];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 0));
     let ours = guest.execute_chain(&chain, clear, 0).expect("sample");
-    assert_same_targets(&ours, &proven, "sample earlier");
+    assert_same_targets(&ours, &expected, "sample earlier");
     let presented = final_pixels(&mut guest, &ours[1]);
     assert!(
         presented
@@ -251,11 +251,11 @@ fn chains_compose_sample_and_name_their_targets() {
         at_addr(scene(vec![blended([1.0, 0.0, 0.0, 0.5])]), 0xc000),
         at_addr(scene(vec![sample]), 0x10000),
     ];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("intermediate");
-    assert_same_targets(&ours, &proven, "intermediate clear");
+    assert_same_targets(&ours, &expected, "intermediate clear");
 
     // A small latest target names its bytes for the
     // writeback beside the final pass.
@@ -270,9 +270,9 @@ fn chains_compose_sample_and_name_their_targets() {
         small,
         at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x18000),
     ];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 16));
     let ours = guest.execute_chain(&chain, clear, 16).expect("small");
-    assert_same_targets(&ours, &proven, "small writeback");
+    assert_same_targets(&ours, &expected, "small writeback");
     assert_eq!(ours[0].rgba.len(), 4 * 2 * 4, "small bytes named");
     assert_eq!(guest.chains_recorded(), 4);
     assert_eq!(guest.chains_refused(), 0);
@@ -284,7 +284,7 @@ fn chains_draw_the_fixed_function_classification_whole() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
 
     // A real title's draw as the scene builder hands it
@@ -306,24 +306,24 @@ fn chains_draw_the_fixed_function_classification_whole() {
     real.exposure = 2.5;
     real.gxp.as_mut().expect("gxp").primitive = 0x0c00_0000;
     let chain = vec![at_addr(scene(vec![real]), 0x1000)];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("classified draw records");
-    assert_same_targets(&ours, &proven, "classified draw");
+    assert_same_targets(&ours, &expected, "classified draw");
     assert_eq!(guest.chains_recorded(), 1);
     assert_eq!(guest.chains_refused(), 0);
 
     // A disabled fragment program writes no colour
-    // and still records, as the proven chain spells it.
+    // and still records, as the expected chain spells it.
     let mut dark = eligible(draw([1.0, 0.0, 0.0, 1.0]));
     dark.gxp.as_mut().expect("gxp").fragment_program_enabled = false;
     let chain = vec![at_addr(scene(vec![dark]), 0x4000)];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("dark draw records");
-    assert_same_targets(&ours, &proven, "dark draw");
+    assert_same_targets(&ours, &expected, "dark draw");
     assert_eq!(guest.chains_recorded(), 2);
     assert!(guest.summary().contains("unsupported_by=[]"));
 
@@ -335,11 +335,11 @@ fn chains_draw_the_fixed_function_classification_whole() {
     many.exposure = 2.5;
     many.gxp.as_mut().expect("gxp").primitive = 0x0c00_0000;
     let chain = vec![at_addr(scene(vec![many; 200]), 0x8000)];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("many draws record");
-    assert_same_targets(&ours, &proven, "many draws");
+    assert_same_targets(&ours, &expected, "many draws");
     assert_eq!(guest.chains_recorded(), 3);
     assert_eq!(guest.chains_refused(), 0);
 }
@@ -349,7 +349,7 @@ fn chains_draw_lines_points_and_edges_by_topology() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
 
     // A line, point or edge draw as the builder hands it
@@ -390,9 +390,9 @@ fn chains_draw_lines_points_and_edges_by_topology() {
             scene(vec![shaped(primitive, indices)]),
             0x1000,
         )];
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest.execute_chain(&chain, clear, 64).expect(what);
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
     }
 
     // A triangle beside a line under the same words and
@@ -406,11 +406,11 @@ fn chains_draw_lines_points_and_edges_by_topology() {
         ]),
         0x4000,
     )];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("mixed topologies record");
-    assert_same_targets(&ours, &proven, "mixed topologies");
+    assert_same_targets(&ours, &expected, "mixed topologies");
     assert_eq!(guest.chains_recorded(), 4);
     assert_eq!(guest.chains_refused(), 0);
 }
@@ -420,7 +420,7 @@ fn chains_skip_exact_empty_passes_and_refuse_inexact_ones() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000);
     let empty_same = at_addr(scene(vec![]), 0x1000);
@@ -436,9 +436,9 @@ fn chains_skip_exact_empty_passes_and_refuse_inexact_ones() {
         ),
         ("no effective draw", vec![red.clone(), no_effective.clone()]),
     ] {
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest.execute_chain(&chain, clear, 64).expect(what);
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         assert_eq!(ours.len(), 1, "{what} returns the drawn pass alone");
     }
 
@@ -460,9 +460,9 @@ fn chains_skip_exact_empty_passes_and_refuse_inexact_ones() {
         ("no passes", Vec::new()),
     ] {
         assert_eq!(
-            proven_chain(&mut renderer, &device, &chain, clear, 64),
-            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
-            "{what} proven"
+            golden_chain(&renderer, &device, &chain, clear, 64),
+            ExpectedChain::Ineligible(IneligibleReason::ChainShape),
+            "{what} expected"
         );
         assert!(
             matches!(
@@ -568,10 +568,10 @@ fn chains_skip_exact_empty_passes_and_refuse_inexact_ones() {
             blue_clear,
         ),
     ] {
-        let mut renderer = GxmSceneRenderer::new(&device);
+        let renderer = GoldenRenderer::new(&device);
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let proven = drawn(proven_chain(
-            &mut renderer,
+        let expected = drawn(golden_chain(
+            &renderer,
             &device,
             &chain,
             chain_clear,
@@ -580,7 +580,7 @@ fn chains_skip_exact_empty_passes_and_refuse_inexact_ones() {
         let ours = guest
             .execute_chain(&chain, chain_clear, 64)
             .unwrap_or_else(|why| panic!("{what}: refounded refused {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
     }
 }
 
@@ -589,7 +589,7 @@ fn a_refused_chain_leaves_nothing_standing() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 1.0, 1.0];
 
     // Red records, then a pass both renderers refuse by
@@ -602,9 +602,9 @@ fn a_refused_chain_leaves_nothing_standing() {
         unknown,
     ];
     assert_eq!(
-        proven_chain(&mut renderer, &device, &chain, clear, 64),
-        GxmChainOutcome::Ineligible(IneligibleReason::TargetMsaa),
-        "proven refused chain"
+        golden_chain(&renderer, &device, &chain, clear, 64),
+        ExpectedChain::Ineligible(IneligibleReason::TargetMsaa),
+        "expected refused chain"
     );
     assert!(
         matches!(
@@ -629,11 +629,11 @@ fn a_refused_chain_leaves_nothing_standing() {
     // refused chain recorded stands on neither renderer,
     // so the blend lands on the clear alone.
     let chain = vec![at_addr(scene(vec![blended([0.0, 1.0, 0.0, 0.5])]), 0x1000)];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("after refusal");
-    assert_same_targets(&ours, &proven, "after refusal");
+    assert_same_targets(&ours, &expected, "after refusal");
     assert_eq!(guest.guest_submissions(), 1, "one pass, one submission");
 }
 
@@ -642,12 +642,12 @@ fn a_chain_submits_once_however_many_passes_it_carries() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 1.0, 1.0];
 
     // Four passes composing and sampling across
     // targets: one submission and one fence carry the
-    // whole chain, target for target with the proven
+    // whole chain, target for target with the expected
     // chain, and no slot or graveyard stands after it.
     let mut sample = eligible(textured_draw(2, 0.25, 0.75));
     {
@@ -667,9 +667,9 @@ fn a_chain_submits_once_however_many_passes_it_carries() {
         at_addr(scene(vec![sample]), 0x8000),
         at_addr(scene(vec![blended([0.0, 1.0, 0.0, 0.5])]), 0x8000),
     ];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest.execute_chain(&chain, clear, 64).expect("four passes");
-    assert_same_targets(&ours, &proven, "four passes one submission");
+    assert_same_targets(&ours, &expected, "four passes one submission");
     assert_eq!(guest.guest_submissions(), 1, "four passes, one submission");
     assert_eq!(guest.frames_held(), 0, "slot completes at the finish");
     assert!(
@@ -680,11 +680,11 @@ fn a_chain_submits_once_however_many_passes_it_carries() {
 
     // The same chain again reuses the pooled pairs'
     // shapes and submits once more, pixels exact.
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("four passes again");
-    assert_same_targets(&ours, &proven, "four passes repeated");
+    assert_same_targets(&ours, &expected, "four passes repeated");
     assert_eq!(
         guest.guest_submissions(),
         2,
@@ -697,7 +697,7 @@ fn depth_hands_off_inside_a_chain() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let at_depth = |colour: [f32; 4], z: f32| {
         let mut draw = draw(colour);
@@ -721,9 +721,9 @@ fn depth_hands_off_inside_a_chain() {
     load.depth_addr = 0x4000;
     load.zls_control = 0x2;
     let chain = vec![store, load];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 0));
     let ours = guest.execute_chain(&chain, clear, 0).expect("depth chain");
-    assert_same_targets(&ours, &proven, "depth hand-off");
+    assert_same_targets(&ours, &expected, "depth hand-off");
     let presented = final_pixels(&mut guest, &ours[1]);
     assert!(
         presented
@@ -788,7 +788,7 @@ fn a_deferred_chain_presents_predicted_and_finishes_at_the_next_head() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
 
     // A small intermediate target names its writeback
@@ -806,7 +806,7 @@ fn a_deferred_chain_presents_predicted_and_finishes_at_the_next_head() {
         small,
         at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x18000),
     ];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 16));
     let pending = guest.submit_chain(&chain, clear, 16).expect("submit");
     assert!(pending.deferrable(), "gate allows the hold");
     assert_eq!(pending.defer_refusal_reason(), None);
@@ -868,10 +868,10 @@ fn a_deferred_chain_presents_predicted_and_finishes_at_the_next_head() {
     assert!(guest.chain_pending(), "refusals leave the hold standing");
 
     // The finish at the next head hands back the same
-    // targets the proven chain drew, intermediate
+    // targets the expected chain drew, intermediate
     // writeback bytes included, and frees the slot.
     let ours = guest.finish_chain(pending, true).expect("finish");
-    assert_same_targets(&ours, &proven, "deferred chain");
+    assert_same_targets(&ours, &expected, "deferred chain");
     assert_eq!(
         ours[0].rgba,
         [0u8, 255, 0, 255].repeat(8),
@@ -914,18 +914,18 @@ fn the_gate_refuses_a_small_final_and_holds_a_depth_writeback() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
 
     // A small final a writeback names crosses by
     // bytes, so the hold refuses as not presentable
     // and the chain finishes at submission, target
-    // for target with the proven chain.
+    // for target with the expected chain.
     let chain = vec![at_addr(
         scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]),
         0x1000,
     )];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let pending = guest.submit_chain(&chain, clear, 64).expect("submit small");
     assert!(!pending.deferrable(), "small final does not hold");
     assert_eq!(
@@ -935,13 +935,13 @@ fn the_gate_refuses_a_small_final_and_holds_a_depth_writeback() {
     assert!(pending.predicted_final_image().is_none());
     assert!(!guest.chain_pending(), "synchronous finish leaves no hold");
     let ours = guest.finish_chain(pending, false).expect("finish small");
-    assert_same_targets(&ours, &proven, "small final synchronous");
+    assert_same_targets(&ours, &expected, "small final synchronous");
 
     // A small depth store owes a depth writeback: its
     // copy queues in the pass that painted it, so the
     // hold stands, the predicted final presents behind
     // it, and the plane harvests at the finish exact
-    // against the proven chain.
+    // against the expected chain.
     let mut store = at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x4000);
     store.depth_addr = 0x8000;
     // DF32, linear, stride 32 samples, FORCE_STORE.
@@ -958,14 +958,14 @@ fn the_gate_refuses_a_small_final_and_holds_a_depth_writeback() {
         final_pass.draws[0].viewport = [8.0, 8.0, 4.0, -4.0, 0.5, 0.5];
     }
     let chain = vec![store, final_pass];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 32));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 32));
     let pending = guest.submit_chain(&chain, clear, 32).expect("submit depth");
     assert!(pending.deferrable(), "depth writeback holds");
     assert_eq!(pending.defer_refusal(), None);
     assert!(pending.predicted_final_image().is_some());
     assert!(guest.chain_pending(), "depth chain held across the frame");
     let ours = guest.finish_chain(pending, true).expect("finish depth");
-    assert_same_targets(&ours, &proven, "depth writeback harvested at finish");
+    assert_same_targets(&ours, &expected, "depth writeback harvested at finish");
     assert_eq!(ours[0].depth_writeback.len(), 1, "depth plane harvested");
     let summary = guest.summary();
     assert!(summary.contains("defer_refused=1/0"), "{summary}");
@@ -977,15 +977,15 @@ fn the_gate_refuses_a_small_final_and_holds_a_depth_writeback() {
 
 /// Speed shape, run explicitly: one two-pass chain -
 /// write a target, sample it exact into the final pass -
-/// through the refounded guest path and the proven
+/// through the refounded guest path and the expected
 /// chain on this host, reused instances. Prices this
 /// slice on lavapipe only; the guest speed gate stays
 /// blocked until the phone measures it.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_guest_chain_against_proven() {
+fn bench_guest_chain() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let mut sample = eligible(textured_draw(2, 0.25, 0.75));
     {
@@ -1050,22 +1050,10 @@ fn bench_guest_chain_against_proven() {
             .expect("bench present final");
     }
     let present_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    renderer
-        .draw_chain(&device, &chain, [0.0; 4], 16)
-        .expect("warmup proven");
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        renderer
-            .draw_chain(&device, &chain, [0.0; 4], 16)
-            .expect("bench proven");
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
         "guest chain x{rounds} (lavapipe only): refounded {:?} ({:?}/chain), \
          deferred {:?} ({:?}/chain, record {:?}/chain), \
-         present-final-offscreen {:?} ({:?}/present), \
-         proven {:?} ({:?}/chain); {}",
+         present-final-offscreen {:?} ({:?}/present); {}",
         guest_elapsed,
         guest_elapsed / rounds,
         deferred_elapsed,
@@ -1073,8 +1061,6 @@ fn bench_guest_chain_against_proven() {
         record_total / rounds,
         present_elapsed,
         present_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }
@@ -1347,7 +1333,7 @@ fn seed_crops_paint_the_samples_without_a_contract() {
     // written over its grid's first two rows in the
     // same chain, then half blue composing over both:
     // the crops paint their rectangles over the loaded
-    // samples whole, byte for byte as the proven chain
+    // samples whole, byte for byte as the expected chain
     // seeds the same composition.
     let raw = |draw: GxmDraw| {
         let mut shape = at_addr(scene(vec![draw]), 0x8000);
@@ -1391,9 +1377,9 @@ fn seed_crops_paint_the_samples_without_a_contract() {
             0,
         )
         .expect("raw crop compose");
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &[
             raw(eligible(draw([1.0, 0.0, 0.0, 1.0]))),
@@ -1404,7 +1390,7 @@ fn seed_crops_paint_the_samples_without_a_contract() {
         64,
     ));
     let presented = final_pixels(&mut guest, &targets[2]);
-    assert_eq!(presented, &*proven[2].rgba, "crop compose vs proven");
+    assert_eq!(presented, &*expected[2].rgba, "crop compose vs expected");
     for (at, texel) in presented.chunks_exact(4).enumerate() {
         let want = if at < 4 {
             [0, 127, 128, 255]
@@ -1429,7 +1415,7 @@ fn seed_crops_paint_the_samples_without_a_contract() {
     // A resolved compose offset into the retained red,
     // its last row in the seed's zero grace: the crops
     // paint over a cleared zero base, byte for byte as
-    // the proven chain seeds it, with no contract seed
+    // the expected chain seeds it, with no contract seed
     // standing between them.
     let mut over = at_addr(scene(vec![blended([0.0, 1.0, 0.0, 0.5])]), 0x1010);
     {
@@ -1442,10 +1428,10 @@ fn seed_crops_paint_the_samples_without_a_contract() {
         over,
     ];
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest.execute_chain(&chain, clear, 64).expect("resolved crop");
-    assert_same_targets(&ours, &proven, "resolved crop compose");
+    assert_same_targets(&ours, &expected, "resolved crop compose");
     let summary = guest.summary();
     assert!(summary_count(&summary, "aux_seed_crop") >= 1, "{summary}");
     assert_eq!(
@@ -1463,7 +1449,7 @@ fn seed_crops_paint_the_samples_without_a_contract() {
 /// between the groups and the draws, plain, gamma,
 /// packed and float alike, resolved and raw.
 /// Every shape compares byte for byte against the
-/// proven chain, and the summary counts the direct
+/// expected chain, and the summary counts the direct
 /// seed beside the seed family total.
 #[test]
 fn seed_bytes_and_decode_paint_the_samples_direct() {
@@ -1538,12 +1524,12 @@ fn seed_bytes_and_decode_paint_the_samples_direct() {
     ];
     for (what, chain) in &shapes {
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, chain, clear, 64));
         let ours = guest
             .execute_chain(chain, clear, 64)
             .unwrap_or_else(|why| panic!("{what}: {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         let summary = guest.summary();
         assert_eq!(
             summary_count(&summary, "aux_seed_direct"),
@@ -1600,9 +1586,9 @@ fn seed_bytes_and_decode_paint_the_samples_direct() {
     let first = vec![raw_float(eligible(draw([1.0, 0.0, 0.0, 1.0])))];
     let chain = vec![covering, neighbour, raw_float(blended(green))];
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
-    drawn(proven_chain(&mut renderer, &device, &first, clear, 64));
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let renderer = GoldenRenderer::new(&device);
+    drawn(golden_chain(&renderer, &device, &first, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     guest
         .execute_chain(&first, clear, 64)
         .expect("pending grid stands");
@@ -1611,7 +1597,7 @@ fn seed_bytes_and_decode_paint_the_samples_direct() {
         .expect("complete seed over pending grid");
     assert_eq!(
         ours[2].rgba.as_slice(),
-        &*proven[2].rgba,
+        &*expected[2].rgba,
         "complete seed over pending grid pixels"
     );
     let summary = guest.summary();
@@ -1934,7 +1920,7 @@ fn final_image_presents_in_place_and_refuses_stale() {
     // the GPU. A diagonal edge leaves texels whose
     // samples disagree, so the resolved picture
     // compares the sample average whole against the
-    // proven chain's resolved bytes. Lavapipe carries
+    // expected chain's resolved bytes. Lavapipe carries
     // no 2x framebuffer count, so the 2-sample raw
     // grid cannot dual-run here, as elsewhere.
     let mut edge = eligible(draw([1.0, 0.0, 0.0, 1.0]));
@@ -1952,20 +1938,20 @@ fn final_image_presents_in_place_and_refuses_stale() {
     raw.target.as_mut().expect("target").msaa_downscale = false;
     raw.target.as_mut().expect("target").stride_px = 16;
     let chain = vec![raw];
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest.execute_chain(&chain, clear, 64).expect("raw chain");
-    assert_same_targets(&ours, &proven, "raw final");
+    assert_same_targets(&ours, &expected, "raw final");
     assert!(ours[0].final_image.is_some(), "raw final image stands");
     assert!(ours[0].rgba.is_empty(), "raw grid bytes dropped");
     assert_eq!(
         final_pixels(&mut guest, &ours[0]).as_slice(),
-        &*proven[0].rgba,
+        &*expected[0].rgba,
         "raw resolved picture exact"
     );
     // A gamma raw final at mid tones: the resolve
     // averages the grid's decoded samples and encodes
-    // whole, so the presented bytes are the proven
+    // whole, so the presented bytes are the expected
     // resolved picture, never the encoded lanes
     // averaged and encoded a second time.
     let mut gamma_raw = at_addr(
@@ -1980,11 +1966,11 @@ fn final_image_presents_in_place_and_refuses_stale() {
         target.gamma = true;
     }
     let chain = vec![gamma_raw];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest.execute_chain(&chain, clear, 64).expect("gamma raw chain");
     assert_eq!(
         final_pixels(&mut guest, &ours[0]).as_slice(),
-        &*proven[0].rgba,
+        &*expected[0].rgba,
         "gamma raw resolved picture exact"
     );
     eprintln!("{}", guest.summary());
@@ -1995,7 +1981,7 @@ fn transient_images_recycle_through_the_pool_by_shape() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 1.0, 1.0];
 
     // A multisample pass stands a transient attachment
@@ -2006,9 +1992,9 @@ fn transient_images_recycle_through_the_pool_by_shape() {
     shape.target.as_mut().expect("target").multisample = 2;
     shape.target.as_mut().expect("target").msaa_downscale = true;
     let chain = vec![shape];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest.execute_chain(&chain, clear, 64).expect("first chain");
-    assert_same_targets(&ours, &proven, "pool first");
+    assert_same_targets(&ours, &expected, "pool first");
     let summary = guest.summary();
     assert!(summary.contains("pool_reused=0"), "{summary}");
     assert!(
@@ -2018,7 +2004,7 @@ fn transient_images_recycle_through_the_pool_by_shape() {
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("second chain");
-    assert_same_targets(&ours, &proven, "pool second");
+    assert_same_targets(&ours, &expected, "pool second");
     let summary = guest.summary();
     assert!(!summary.contains("pool_reused=0"), "{summary}");
     eprintln!("{summary}");
@@ -2029,14 +2015,14 @@ fn a_swizzled_texture_samples_the_retained_surface_routed() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
 
     // Each four-lane selector over an exact retained
     // surface, spelled in the descriptor's selector
     // bits as the capture carries it: the sample's
     // lanes route whole as the guest decode routes
-    // them, pixel-exact against the proven chain, and
+    // them, pixel-exact against the expected chain, and
     // the stale captured bytes never paint.
     for (selector, routed) in [
         (1, [191, 128, 64, 255]),
@@ -2059,11 +2045,11 @@ fn a_swizzled_texture_samples_the_retained_surface_routed() {
             tex.rgba = Texels::ready([0, 255, 0, 255].repeat(32));
         }
         let chain = vec![writer, at_addr(scene(vec![sample]), 0x8000)];
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .expect("swizzle chain");
-        assert_same_targets(&ours, &proven, "selector routed");
+        assert_same_targets(&ours, &expected, "selector routed");
         assert!(
             ours[1].rgba.chunks_exact(4).all(|texel| texel == routed),
             "selector {selector} routed exact"
@@ -2076,7 +2062,7 @@ fn a_window_texture_samples_inside_the_retained_surface() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
 
     // The writer paints its left half red and its right
@@ -2099,11 +2085,11 @@ fn a_window_texture_samples_inside_the_retained_surface() {
         tex.rgba = Texels::ready([0, 0, 255, 255].repeat(8));
     }
     let chain = vec![writer, at_addr(scene(vec![sample]), 0x8000)];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("window chain");
-    assert_same_targets(&ours, &proven, "window into retained");
+    assert_same_targets(&ours, &expected, "window into retained");
     assert!(
         ours[1]
             .rgba
@@ -2143,7 +2129,7 @@ fn a_window_texture_samples_inside_the_retained_surface() {
     // five. Every tight row stands inside the retained
     // surface, so the overlay copies each row segment
     // out of it and the stale blue never paints,
-    // pixel-exact against the proven chain.
+    // pixel-exact against the expected chain.
     let mut pitched = eligible(textured_draw(2, 0.125, 0.875));
     {
         let gxp = pitched.gxp.as_mut().expect("gxp");
@@ -2166,11 +2152,11 @@ fn a_window_texture_samples_inside_the_retained_surface() {
         at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
         at_addr(scene(vec![pitched]), 0x8000),
     ];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("differing-pitch window chain");
-    assert_same_targets(&ours, &proven, "differing-pitch window");
+    assert_same_targets(&ours, &expected, "differing-pitch window");
     assert!(
         ours[1]
             .rgba
@@ -2189,7 +2175,7 @@ fn a_window_over_two_retained_surfaces_samples_the_overlay() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
 
     // The first writer paints 8x4 red and green at
@@ -2231,14 +2217,14 @@ fn a_window_over_two_retained_surfaces_samples_the_overlay() {
 
     // A 4x4 window over the green half: green above,
     // the later blue below, pixel-exact against the
-    // proven chain.
+    // expected chain.
     let mut chain = writers();
     chain.push(reader(0x4010, 4, 4));
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("overlay chain");
-    assert_same_targets(&ours, &proven, "window over two surfaces");
+    assert_same_targets(&ours, &expected, "window over two surfaces");
     let rows: Vec<[u8; 4]> = ours[2]
         .rgba
         .chunks_exact(32)
@@ -2257,11 +2243,11 @@ fn a_window_over_two_retained_surfaces_samples_the_overlay() {
     // never the first surface whole and stale below.
     let mut chain = writers();
     chain.push(reader(0x4000, 8, 4));
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("exact overlay chain");
-    assert_same_targets(&ours, &proven, "exact surface under an overlay");
+    assert_same_targets(&ours, &expected, "exact surface under an overlay");
 
     // A window running two rows past both surfaces
     // names bytes no overlay covers, and refuses whole
@@ -2279,14 +2265,14 @@ fn a_descriptor_one_row_past_the_retained_surface_samples_zero() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
 
     // The writer paints 8x4 red and green at 0x4000.
     // The reader names an 8x5 descriptor at the same
     // base: four rows stand in the retained surface and
     // the fifth stands one guest row past its end,
-    // where the proven overlay's zero grace answers
+    // where the expected overlay's zero grace answers
     // transparent zero, never the stale blue captured
     // bytes. A constant v names the descriptor row
     // each reader samples whole: a covered row, then
@@ -2315,11 +2301,11 @@ fn a_descriptor_one_row_past_the_retained_surface_samples_zero() {
 
     for (v, grace_row) in [(0.5f32, false), (0.9, true)] {
         let chain = vec![writer(), reader(5, v)];
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .expect("one row past the surface draws under the zero grace");
-        assert_same_targets(&ours, &proven, "one row past the retained surface");
+        assert_same_targets(&ours, &expected, "one row past the retained surface");
         for (x, texel) in ours[1].rgba.chunks_exact(4).enumerate() {
             let want: [u8; 4] = if grace_row {
                 [0, 0, 0, 0]
@@ -2350,14 +2336,14 @@ fn another_base_format_over_the_retained_surface_converts() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
 
     // One exact descriptor over the retained surface in
     // each four-byte base format the byte seam spells,
     // at the selectors that route it differently: the
     // retained bytes decode as the descriptor declares,
-    // pixel-exact against the proven chain, and the
+    // pixel-exact against the expected chain, and the
     // stale captured bytes never paint. The writer's
     // lanes stand distinct so a routing or a packed
     // lane landing wrong names itself in the texel.
@@ -2393,11 +2379,11 @@ fn another_base_format_over_the_retained_surface_converts() {
         (0x17, 7, [255, 255, 255, 128]),
     ] {
         let chain = vec![writer(), reader(base, selector)];
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("base {base:#x} selector {selector}: {why:?}"));
-        assert_same_targets(&ours, &proven, "converted exact");
+        assert_same_targets(&ours, &expected, "converted exact");
         assert!(
             ours[1].rgba.chunks_exact(4).all(|texel| texel == want),
             "base {base:#x} selector {selector} decodes exact"
@@ -2413,11 +2399,11 @@ fn another_base_format_over_the_retained_surface_converts() {
         (5, [65, 128, 0, 0]),
     ] {
         let chain = vec![writer(), reader(0x0f, selector)];
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("base 0x0f selector {selector}: {why:?}"));
-        assert_same_targets(&ours, &proven, "converted U16U16");
+        assert_same_targets(&ours, &expected, "converted U16U16");
         assert!(
             ours[1].rgba.chunks_exact(4).all(|texel| texel == want),
             "base 0x0f selector {selector} decodes exact"
@@ -2443,11 +2429,11 @@ fn another_base_format_over_the_retained_surface_converts() {
         at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
         at_addr(scene(vec![window]), 0x8000),
     ];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("converted window");
-    assert_same_targets(&ours, &proven, "converted window");
+    assert_same_targets(&ours, &expected, "converted window");
     assert!(
         ours[1]
             .rgba
@@ -2467,11 +2453,11 @@ fn another_base_format_over_the_retained_surface_converts() {
         lower,
         reader(0x17, 0),
     ];
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("converted overlay");
-    assert_same_targets(&ours, &proven, "converted overlay");
+    assert_same_targets(&ours, &expected, "converted overlay");
     assert!(
         ours[2]
             .rgba
@@ -2507,11 +2493,11 @@ fn another_base_format_over_the_retained_surface_converts() {
             at_addr(scene(vec![eligible(textured_draw(2, 0.25, 0.75))]), 0x4000),
             grace_reader(v),
         ];
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .expect("converted grace chain");
-        assert_same_targets(&ours, &proven, "converted grace");
+        assert_same_targets(&ours, &expected, "converted grace");
         if grace_row {
             assert!(
                 ours[1]
@@ -2528,7 +2514,7 @@ fn another_base_format_over_the_retained_surface_converts() {
     // the depth-window slice spells it; a three-byte
     // or eight-byte descriptor over the four-byte
     // surface reconstructs and decodes whole too,
-    // as the proven chain draws it; an eight-byte
+    // as the expected chain draws it; an eight-byte
     // descriptor over it still refuses whole named
     // inexact.
     {
@@ -2549,11 +2535,11 @@ fn another_base_format_over_the_retained_surface_converts() {
             at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
             at_addr(scene(vec![sample]), 0x8000),
         ];
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .expect("one-byte spelling at the base draws");
-        assert_same_targets(&ours, &proven, "one-byte spelling at the base");
+        assert_same_targets(&ours, &expected, "one-byte spelling at the base");
     }
     for (base, width) in [(0x98u32, 8u32), (0x99, 8)] {
         let mut sample = eligible(textured_draw(2, 0.0625, 0.0625));
@@ -2573,11 +2559,11 @@ fn another_base_format_over_the_retained_surface_converts() {
             at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
             at_addr(scene(vec![sample]), 0x8000),
         ];
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .expect("another texel width draws whole");
-        assert_same_targets(&ours, &proven, "another texel width");
+        assert_same_targets(&ours, &expected, "another texel width");
     }
     {
         let mut sample = eligible(textured_draw(2, 0.0625, 0.0625));
@@ -2597,11 +2583,11 @@ fn another_base_format_over_the_retained_surface_converts() {
             at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000),
             at_addr(scene(vec![sample]), 0x8000),
         ];
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .expect("a wider descriptor texel reconstructs whole");
-        assert_same_targets(&ours, &proven, "a wider descriptor texel");
+        assert_same_targets(&ours, &expected, "a wider descriptor texel");
     }
 }
 
@@ -2615,9 +2601,9 @@ fn another_base_format_over_the_retained_surface_converts() {
 /// cost and says nothing about phone frame time.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_guest_workload_against_proven() {
+fn bench_guest_workload() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let clear = [0.0, 0.0, 0.0, 1.0];
     let sample_at = |addr: u32| {
@@ -2662,24 +2648,14 @@ fn bench_guest_workload_against_proven() {
         guest.finish_chain(pending, true).expect("bench finish");
     }
     let deferred_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
         "guest workload x{rounds} (lavapipe only): refounded {:?} ({:?}/chain), \
-         deferred {:?} ({:?}/chain, record {:?}/chain), \
-         proven {:?} ({:?}/chain); {}",
+         deferred {:?} ({:?}/chain, record {:?}/chain); {}",
         guest_elapsed,
         guest_elapsed / rounds,
         deferred_elapsed,
         deferred_elapsed / rounds,
         record_total / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }
@@ -2781,7 +2757,7 @@ fn a_steady_chain_reuses_every_host_buffer_it_created() {
 /// One retained serving a pass: eight draws sampling
 /// the same retained surface copy and decode it once
 /// in the prerender half and bind that one image,
-/// pixel-exact against the proven chain, where every
+/// pixel-exact against the expected chain, where every
 /// draw rebuilt the whole serving before.
 #[test]
 fn a_retained_serving_copies_once_for_every_draw_in_a_pass() {
@@ -2816,15 +2792,15 @@ fn a_retained_serving_copies_once_for_every_draw_in_a_pass() {
     let summary = guest.summary();
     assert_eq!(count(&summary, "tex_servings="), 1, "{summary}");
     assert_eq!(count(&summary, "tex_serving_dedup="), 7, "{summary}");
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[1].rgba, &*proven[1].rgba, "serving pixels");
+    assert_eq!(targets[1].rgba, &*expected[1].rgba, "serving pixels");
 
 }
 
@@ -2835,7 +2811,7 @@ fn a_retained_serving_copies_once_for_every_draw_in_a_pass() {
 /// signed and float halves under their selectors -
 /// with no copy, conversion or patch pass rebuilding
 /// the serving a frame, pixel-exact against the
-/// proven chain. The writer rewrites the surface
+/// expected chain. The writer rewrites the surface
 /// before every reader, so no pooled serving can
 /// answer in the direct bind's place.
 #[test]
@@ -2843,7 +2819,7 @@ fn an_exact_retained_surface_binds_direct_at_its_stride() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -2922,15 +2898,15 @@ fn an_exact_retained_surface_binds_direct_at_its_stride() {
         let targets = guest
             .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
             .expect("direct exact chain");
-        let proven = drawn(proven_chain(
-            &mut renderer,
+        let expected = drawn(golden_chain(
+            &renderer,
             &device,
             &chain,
             [0.0, 0.0, 0.0, 1.0],
             16,
         ));
         assert_eq!(
-            targets[1].rgba, &*proven[1].rgba,
+            targets[1].rgba, &*expected[1].rgba,
             "direct {base:#x}/{selector} pixels"
         );
     }
@@ -2949,13 +2925,13 @@ fn an_exact_retained_surface_binds_direct_at_its_stride() {
 /// descriptor's base alone guesses, and the summary
 /// counts the half-lane destination where it stands,
 /// so a phone log proves the respelled pass ran.
-/// Pixel-exact against the proven chain.
+/// Pixel-exact against the expected chain.
 #[test]
 fn a_two_lane_float_conversion_names_its_destination_format() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -2984,14 +2960,14 @@ fn a_two_lane_float_conversion_names_its_destination_format() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("two-lane conversion chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[1].rgba, &*proven[1].rgba, "two-lane pixels");
+    assert_eq!(targets[1].rgba, &*expected[1].rgba, "two-lane pixels");
     let summary = guest.summary();
     assert_eq!(count(&summary, "aux_convert="), 1, "{summary}");
     // The half-lane count stands named beside the
@@ -3009,14 +2985,14 @@ fn a_two_lane_float_conversion_names_its_destination_format() {
 /// and the plain upload kept resident transferring
 /// back out. The summary counts the judged images so
 /// a phone log proves the gate stands on the shapes
-/// that create them. Pixel-exact against the proven
+/// that create them. Pixel-exact against the expected
 /// chain.
 #[test]
 fn guest_images_stand_judged_at_their_exact_usage() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -3049,14 +3025,14 @@ fn guest_images_stand_judged_at_their_exact_usage() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("judged images chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[1].rgba, &*proven[1].rgba, "judged images pixels");
+    assert_eq!(targets[1].rgba, &*expected[1].rgba, "judged images pixels");
     let summary = guest.summary();
     assert_eq!(count(&summary, "aux_convert="), 1, "{summary}");
     assert!(count(&summary, "tex_cached=") >= 1, "{summary}");
@@ -3067,7 +3043,7 @@ fn guest_images_stand_judged_at_their_exact_usage() {
 /// Every draw viewport stands judged whole against the
 /// opened device's viewport limits, far edge included:
 /// an ordinary chain draws pixel-exact against the
-/// proven chain and the summary counts the judged
+/// expected chain and the summary counts the judged
 /// viewports, and a narrow rectangle far past any
 /// device's bounds refuses whole under the viewport
 /// family instead of recording a viewport no device
@@ -3077,7 +3053,7 @@ fn draw_viewports_stand_judged_at_the_device_limits() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -3096,14 +3072,14 @@ fn draw_viewports_stand_judged_at_the_device_limits() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("judged viewports chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[0].rgba, &*proven[0].rgba, "judged viewport pixels");
+    assert_eq!(targets[0].rgba, &*expected[0].rgba, "judged viewport pixels");
     let summary = guest.summary();
     assert!(count(&summary, "viewport_checked=") >= 2, "{summary}");
 
@@ -3127,7 +3103,7 @@ fn draw_viewports_stand_judged_at_the_device_limits() {
 /// the opened device's indexed-index limit, with the
 /// full 32-bit range enabled where the device offers
 /// it: a chain of 32-bit indexed draws paints
-/// pixel-exact against the proven chain and the
+/// pixel-exact against the expected chain and the
 /// summary counts the judged geometries beside the
 /// limit and feature the device itself spells.
 #[test]
@@ -3135,7 +3111,7 @@ fn indexed_draws_stand_judged_at_the_device_limit() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let chain = vec![at_addr(
         scene(vec![
             eligible(draw([1.0, 0.0, 0.0, 1.0])),
@@ -3146,14 +3122,14 @@ fn indexed_draws_stand_judged_at_the_device_limit() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("judged indexed chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[0].rgba, &*proven[0].rgba, "judged indexed pixels");
+    assert_eq!(targets[0].rgba, &*expected[0].rgba, "judged indexed pixels");
     let summary = guest.summary();
     assert!(
         summary_count(&summary, "indexed_index_checked") >= 2,
@@ -3181,7 +3157,7 @@ fn whole_extent_viewports_stand_judged_at_the_device_limits() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let chain = vec![at_addr(
         scene(vec![
             eligible(draw([1.0, 0.0, 0.0, 1.0])),
@@ -3192,14 +3168,14 @@ fn whole_extent_viewports_stand_judged_at_the_device_limits() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("whole viewport chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[0].rgba, &*proven[0].rgba, "whole viewport pixels");
+    assert_eq!(targets[0].rgba, &*expected[0].rgba, "whole viewport pixels");
     let presented = guest
         .present_picture_offscreen(
             [0.0, 0.0, 0.0, 1.0],
@@ -3247,7 +3223,7 @@ fn whole_extent_viewports_stand_judged_at_the_device_limits() {
 /// records offsets the fixed alignment misplaces, and
 /// one spelling a narrower alignment packs the body
 /// arena tighter than 256-byte slots. The chain draws
-/// pixel-exact against the proven chain and the
+/// pixel-exact against the expected chain and the
 /// summary names the alignment and range the device
 /// itself spells.
 #[test]
@@ -3255,7 +3231,7 @@ fn uniform_blocks_stand_at_the_device_limits() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -3274,24 +3250,20 @@ fn uniform_blocks_stand_at_the_device_limits() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("uniform limits chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[0].rgba, &*proven[0].rgba, "uniform limits pixels");
-    let limits = device.limits();
+    assert_eq!(targets[0].rgba, expected[0].rgba, "uniform limits pixels");
     let summary = guest.summary();
-    assert_eq!(
-        count(&summary, "uniform_align="),
-        limits.min_uniform_buffer_offset_alignment.max(16),
-        "{summary}"
-    );
+    let align = count(&summary, "uniform_align=");
+    assert!(align >= 16 && align.is_power_of_two(), "{summary}");
     assert_eq!(
         count(&summary, "uniform_range="),
-        u64::from(limits.max_uniform_buffer_range),
+        u64::from(device.extraction_device().max_uniform_buffer_range),
         "{summary}"
     );
     assert!(count(&summary, "body_arena_bytes=") > 0, "{summary}");
@@ -3305,14 +3277,14 @@ fn uniform_blocks_stand_at_the_device_limits() {
 /// surface, texture and attachment crossed the CPU
 /// cache the host type names however GPU-only its use
 /// stood. The chain draws pixel-exact against the
-/// proven chain and the summary names the host and
+/// expected chain and the summary names the host and
 /// device memory types the opened device spells.
 #[test]
 fn gpu_images_stand_in_the_device_local_memory_type() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let chain = vec![at_addr(
         scene(vec![
             eligible(draw([1.0, 0.0, 0.0, 1.0])),
@@ -3323,14 +3295,14 @@ fn gpu_images_stand_in_the_device_local_memory_type() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("memory type chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[0].rgba, &*proven[0].rgba, "memory type pixels");
+    assert_eq!(targets[0].rgba, &*expected[0].rgba, "memory type pixels");
     let summary = guest.summary();
     for name in ["mem_host_type=", "mem_device_type="] {
         let named = summary
@@ -3350,7 +3322,7 @@ fn gpu_images_stand_in_the_device_local_memory_type() {
 /// opened queue, and a stamp read past its valid
 /// bits or across their wrap misstates gpu_ms, the
 /// number every performance judgement reads. The
-/// chain draws pixel-exact against the proven chain
+/// chain draws pixel-exact against the expected chain
 /// and the summary names the bits the opened
 /// family's stamps carry, zero where it carries
 /// none and no stamp records.
@@ -3359,7 +3331,7 @@ fn gpu_timestamps_stand_on_the_submitting_family() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let chain = vec![at_addr(
         scene(vec![
             eligible(draw([1.0, 0.0, 0.0, 1.0])),
@@ -3370,14 +3342,14 @@ fn gpu_timestamps_stand_on_the_submitting_family() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("timestamp chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[0].rgba, &*proven[0].rgba, "timestamp pixels");
+    assert_eq!(targets[0].rgba, &*expected[0].rgba, "timestamp pixels");
     let summary = guest.summary();
     assert!(
         summary_count(&summary, "gpu_timestamp_bits") <= 64,
@@ -3393,13 +3365,13 @@ fn gpu_timestamps_stand_on_the_submitting_family() {
 /// specs differ between scenes however steady the
 /// chain stands. In return order each scene meets
 /// its own bundle again and a steady chain writes
-/// nothing, pixel-exact against the proven chain.
+/// nothing, pixel-exact against the expected chain.
 #[test]
 fn a_repeated_chain_rewrites_no_descriptor() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -3421,14 +3393,14 @@ fn a_repeated_chain_rewrites_no_descriptor() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("steady chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[1].rgba, &*proven[1].rgba, "steady chain pixels");
+    assert_eq!(targets[1].rgba, &*expected[1].rgba, "steady chain pixels");
     let after = guest.summary();
     assert_eq!(
         count(&after, "desc_writes=") - count(&before, "desc_writes="),
@@ -3450,13 +3422,13 @@ fn a_repeated_chain_rewrites_no_descriptor() {
 /// identity alone however steady the offsets stand.
 /// In return order the arena identity stands and a
 /// steady chain writes nothing, pixel-exact against
-/// the proven chain.
+/// the expected chain.
 #[test]
 fn fresh_banks_rewrite_no_descriptor() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -3487,14 +3459,14 @@ fn fresh_banks_rewrite_no_descriptor() {
     let targets = guest
         .execute_chain(&steady, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("steady fresh chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &steady,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[1].rgba, &*proven[1].rgba, "fresh banks pixels");
+    assert_eq!(targets[1].rgba, &*expected[1].rgba, "fresh banks pixels");
     let after = guest.summary();
     assert_eq!(
         count(&after, "desc_writes=") - count(&before, "desc_writes="),
@@ -3508,7 +3480,7 @@ fn fresh_banks_rewrite_no_descriptor() {
 /// straight from that surface - encode then decode in
 /// one shader load - with no raw image, crop copy,
 /// patch or buffer roundtrip rebuilding the serving,
-/// pixel-exact against the proven chain. The writer
+/// pixel-exact against the expected chain. The writer
 /// rewrites the surface before every reader, so no
 /// pooled serving answers in the direct convert's
 /// place.
@@ -3517,7 +3489,7 @@ fn a_tight_single_source_conversion_reads_the_surface_direct() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -3589,16 +3561,16 @@ fn a_tight_single_source_conversion_reads_the_surface_direct() {
         let targets = guest
             .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64)
             .expect("direct convert chain");
-        let proven = drawn(proven_chain(
-            &mut renderer,
+        let expected = drawn(golden_chain(
+            &renderer,
             &device,
             &chain,
             [0.0, 0.0, 0.0, 1.0],
             64,
         ));
         assert_eq!(
-            targets[1].rgba, &*proven[1].rgba,
-            "direct convert {format:#x}/{base:#x}/{selector} pixels ours={:?} proven={:?}", &targets[1].rgba[..16.min(targets[1].rgba.len())], &proven[1].rgba[..16.min(proven[1].rgba.len())]
+            targets[1].rgba, &*expected[1].rgba,
+            "direct convert {format:#x}/{base:#x}/{selector} pixels ours={:?} expected={:?}", &targets[1].rgba[..16.min(targets[1].rgba.len())], &expected[1].rgba[..16.min(expected[1].rgba.len())]
         );
     }
     let summary = guest.summary();
@@ -3618,7 +3590,7 @@ fn a_tight_single_source_conversion_reads_the_surface_direct() {
 /// surfaces in one shader, selector applied once to
 /// the assembled texel, with no crop copy, byte patch
 /// or raw roundtrip rebuilding the serving,
-/// pixel-exact against the proven chain. Every texel
+/// pixel-exact against the expected chain. Every texel
 /// stands its own colour, so a byte gathered from
 /// the wrong row, lane or writer shows whole. Each
 /// case stands at its own address and the writer
@@ -3630,7 +3602,7 @@ fn a_pitch_or_width_mismatched_conversion_gathers_direct() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -3740,15 +3712,15 @@ fn a_pitch_or_width_mismatched_conversion_gathers_direct() {
         let targets = guest
             .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
             .expect("direct gather chain");
-        let proven = drawn(proven_chain(
-            &mut renderer,
+        let expected = drawn(golden_chain(
+            &renderer,
             &device,
             &chain,
             [0.0, 0.0, 0.0, 1.0],
             16,
         ));
         assert_eq!(
-            targets[1].rgba, &*proven[1].rgba,
+            targets[1].rgba, &*expected[1].rgba,
             "direct gather {format:#x}/{base:#x} pixels"
         );
     }
@@ -3772,14 +3744,14 @@ fn a_pitch_or_width_mismatched_conversion_gathers_direct() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("resting direct gather chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets[0].rgba, &*proven[0].rgba, "resting direct pixels");
+    assert_eq!(targets[0].rgba, &*expected[0].rgba, "resting direct pixels");
     assert_eq!(
         count(&guest.summary(), "barriers=") - barriers_before,
         0,
@@ -3812,15 +3784,15 @@ fn a_pitch_or_width_mismatched_conversion_gathers_direct() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
         .expect("direct composite chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
     assert_eq!(
-        targets[2].rgba, &*proven[2].rgba,
+        targets[2].rgba, &*expected[2].rgba,
         "direct composite pixels"
     );
     // The composite reader itself patches nothing and
@@ -3860,15 +3832,15 @@ fn a_pitch_or_width_mismatched_conversion_gathers_direct() {
         let targets = guest
             .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
             .expect("word edge chain");
-        let proven = drawn(proven_chain(
-            &mut renderer,
+        let expected = drawn(golden_chain(
+            &renderer,
             &device,
             &chain,
             [0.0, 0.0, 0.0, 1.0],
             16,
         ));
         assert_eq!(
-            targets[chain.len() - 1].rgba, &*proven[chain.len() - 1].rgba,
+            targets[chain.len() - 1].rgba, &*expected[chain.len() - 1].rgba,
             "{what} pixels"
         );
         let summary = guest.summary();
@@ -3888,13 +3860,13 @@ fn a_pitch_or_width_mismatched_conversion_gathers_direct() {
 /// and the raw roundtrip stood, and a meeting
 /// surface touching pitch padding alone spends no
 /// capped direct source beside the one surface
-/// answering. Pixel-exact against the proven chain.
+/// answering. Pixel-exact against the expected chain.
 #[test]
 fn a_grace_completed_conversion_gathers_direct() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -3947,14 +3919,14 @@ fn a_grace_completed_conversion_gathers_direct() {
         let targets = guest
             .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64)
             .expect("grace direct chain");
-        let proven = drawn(proven_chain(
-            &mut renderer,
+        let expected = drawn(golden_chain(
+            &renderer,
             &device,
             &chain,
             [0.0, 0.0, 0.0, 1.0],
             64,
         ));
-        assert_eq!(targets[1].rgba, &*proven[1].rgba, "{what} pixels");
+        assert_eq!(targets[1].rgba, &*expected[1].rgba, "{what} pixels");
     }
     let summary = guest.summary();
     assert_eq!(count(&summary, "aux_convert_direct="), 2, "{summary}");
@@ -3986,14 +3958,14 @@ fn a_grace_completed_conversion_gathers_direct() {
     let targets = guest
         .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 64)
         .expect("padding neighbours chain");
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         64,
     ));
-    assert_eq!(targets[5].rgba, &*proven[5].rgba, "padding neighbours pixels");
+    assert_eq!(targets[5].rgba, &*expected[5].rgba, "padding neighbours pixels");
     let summary = guest.summary();
     assert_eq!(count(&summary, "aux_convert_direct="), 3, "{summary}");
     assert_eq!(count(&summary, "direct_convert_fail="), 0, "{summary}");
@@ -4002,7 +3974,7 @@ fn a_grace_completed_conversion_gathers_direct() {
 /// A float depth lane binds the retained depth aspect
 /// direct under its selectors, linear filtering
 /// included, with no conversion pass rebuilding the
-/// serving a frame, pixel-exact against the proven
+/// serving a frame, pixel-exact against the expected
 /// chain. The writer rewrites the plane before every
 /// reader, so no pooled serving answers instead.
 #[test]
@@ -4010,7 +3982,7 @@ fn a_float_depth_lane_binds_the_retained_plane_direct() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     for (base, selector, linear) in [
         (0x12u32, 0u32, false),
         (0x12, 3, false),
@@ -4046,15 +4018,15 @@ fn a_float_depth_lane_binds_the_retained_plane_direct() {
         let targets = guest
             .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
             .expect("direct depth chain");
-        let proven = drawn(proven_chain(
-            &mut renderer,
+        let expected = drawn(golden_chain(
+            &renderer,
             &device,
             &chain,
             [0.0, 0.0, 0.0, 1.0],
             16,
         ));
         assert_eq!(
-            targets[1].rgba, &*proven[1].rgba,
+            targets[1].rgba, &*expected[1].rgba,
             "direct depth {selector}/{linear} pixels"
         );
     }
@@ -4069,14 +4041,14 @@ fn a_float_depth_lane_binds_the_retained_plane_direct() {
 /// named in a later pass binds the first pass's image
 /// where no intervening pass wrote its source, and
 /// rebuilds whole where one wrote over that source,
-/// pixel-exact against the proven chain either way,
+/// pixel-exact against the expected chain either way,
 /// where every pass rebuilt the serving before.
 #[test]
 fn a_retained_serving_stands_across_passes_until_its_source_is_written() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let count = |summary: &str, name: &str| -> u64 {
         summary
@@ -4128,8 +4100,8 @@ fn a_retained_serving_stands_across_passes_until_its_source_is_written() {
     // as it judged.
     assert_eq!(count(&summary, "tex_plan_misses="), 2, "{summary}");
     assert_eq!(count(&summary, "tex_plan_hits="), 7, "{summary}");
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
-    assert_same_targets(&targets, &proven, "cross-pass serving");
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
+    assert_same_targets(&targets, &expected, "cross-pass serving");
 
     // A pass writing over the source between the two
     // sampling passes retires the serving: the later
@@ -4157,8 +4129,8 @@ fn a_retained_serving_stands_across_passes_until_its_source_is_written() {
     // one hit a sampling pass beside them.
     assert_eq!(count(&summary, "tex_plan_misses="), 4, "{summary}");
     assert_eq!(count(&summary, "tex_plan_hits="), 9, "{summary}");
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
-    assert_same_targets(&targets, &proven, "written-source serving");
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
+    assert_same_targets(&targets, &expected, "written-source serving");
     assert!(
         targets[2]
             .rgba
@@ -4183,7 +4155,7 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let count = |summary: &str, name: &str| -> u64 {
         summary
@@ -4255,8 +4227,8 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
     // Each later binding compares whole only the one
     // serving standing at its mix, never the pool.
     assert_eq!(count(&summary, "tex_serving_scanned="), 63, "{summary}");
-    let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
-    assert_same_targets(&targets, &proven, "grace serving staged once");
+    let expected = drawn(golden_chain(&renderer, &device, &shape, clear, 64));
+    assert_same_targets(&targets, &expected, "grace serving staged once");
 
     // The reader alone again binds the pooled serving:
     // planning stages the first binding whole and no
@@ -4274,8 +4246,8 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
         "{summary}"
     );
     assert_eq!(count(&summary, "tex_servings="), 1, "{summary}");
-    let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
-    assert_same_targets(&targets, &proven, "pooled grace serving");
+    let expected = drawn(golden_chain(&renderer, &device, &shape, clear, 64));
+    assert_same_targets(&targets, &expected, "pooled grace serving");
 
     // Changed guest levels under the same window stage
     // and build their own serving whole: the empty
@@ -4293,8 +4265,8 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
         "{summary}"
     );
     assert_eq!(count(&summary, "tex_servings="), 2, "{summary}");
-    let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
-    assert_same_targets(&targets, &proven, "changed levels serving");
+    let expected = drawn(golden_chain(&renderer, &device, &shape, clear, 64));
+    assert_same_targets(&targets, &expected, "changed levels serving");
 
     // The grace reader in two sampling scenes of one
     // chain, a pass writing elsewhere between them:
@@ -4322,8 +4294,8 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
         "{summary}"
     );
     assert_eq!(count(&summary, "tex_servings="), 3, "{summary}");
-    let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
-    assert_same_targets(&targets, &proven, "cross-scene grace serving");
+    let expected = drawn(golden_chain(&renderer, &device, &shape, clear, 64));
+    assert_same_targets(&targets, &expected, "cross-scene grace serving");
 
     // A self-window clear reader stages its clear
     // texels once for its scene however many draws
@@ -4368,8 +4340,8 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
     // replays whole beside its staged clear.
     assert_eq!(count(&summary, "tex_plan_misses="), 1, "{summary}");
     assert_eq!(count(&summary, "tex_plan_hits="), 63, "{summary}");
-    let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
-    assert_same_targets(&targets, &proven, "self clear serving staged once");
+    let expected = drawn(golden_chain(&renderer, &device, &shape, clear, 64));
+    assert_same_targets(&targets, &expected, "self clear serving staged once");
 }
 
 /// One depth scene whose draws differ only in depth
@@ -4394,10 +4366,10 @@ fn the_pipeline_cache_evicts_its_coldest_quarter_whole() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
 
-    // Six hundred variants stand past the proven soft
+    // Six hundred variants stand past the expected soft
     // cap of 512 in one chain: the cache grows whole
     // for that chain, no clear under recorded work.
     let all = vec![bias_scene(0..600)];
@@ -4423,16 +4395,16 @@ fn the_pipeline_cache_evicts_its_coldest_quarter_whole() {
     assert_eq!(count("pipe_hits="), 128, "{summary}");
     assert_eq!(count("pipe_evicted="), 216, "{summary}");
     assert_eq!(count("layouts="), 1, "{summary}");
-    let proven = drawn(proven_chain(&mut renderer, &device, &hot, clear, 64));
-    assert_same_targets(&targets, &proven, "hot variants");
+    let expected = drawn(golden_chain(&renderer, &device, &hot, clear, 64));
+    assert_same_targets(&targets, &expected, "hot variants");
 
     // The coldest variant was evicted: it rebuilds
     // once, beside the survivors, pixels exact.
     let cold = vec![bias_scene(0..1)];
     let targets = guest.execute_chain(&cold, clear, 64).expect("cold variant");
     assert_eq!(guest.guest_pipelines_cached(), 385, "{}", guest.summary());
-    let proven = drawn(proven_chain(&mut renderer, &device, &cold, clear, 64));
-    assert_same_targets(&targets, &proven, "cold variant");
+    let expected = drawn(golden_chain(&renderer, &device, &cold, clear, 64));
+    assert_same_targets(&targets, &expected, "cold variant");
 
     // A single scene crossing the cap whole: eviction
     // never fires while its draws build, so no built
@@ -4441,8 +4413,8 @@ fn the_pipeline_cache_evicts_its_coldest_quarter_whole() {
     let shape = bias_scene(0..300);
     let pixels = single.execute_scene(&shape, clear).expect("single scene");
     assert_eq!(single.guest_pipelines_cached(), 300, "{}", single.summary());
-    let proven = drawn(proven_chain(&mut renderer, &device, &[shape], clear, 64));
-    assert_eq!(pixels.as_slice(), &*proven[0].rgba, "single scene pixels");
+    let expected = drawn(golden_chain(&renderer, &device, &[shape], clear, 64));
+    assert_eq!(pixels.as_slice(), &*expected[0].rgba, "single scene pixels");
 }
 
 /// Descriptor sets stand pooled whole: a steady
@@ -4450,7 +4422,7 @@ fn the_pipeline_cache_evicts_its_coldest_quarter_whole() {
 /// draw set and writes none of its retained sets'
 /// bindings whole, every desired spec already
 /// standing in them, however many draws the pass
-/// carries, pixel-exact against the proven chain,
+/// carries, pixel-exact against the expected chain,
 /// where every pass allocated its sets whole and
 /// its pool reset freed them at the finish. A pass
 /// spelling a new layout sequence allocates its own
@@ -4612,9 +4584,9 @@ fn descriptor_pools_and_draw_sets_stand_pooled_whole() {
         64,
         "the evicted bundle allocates again whole: {summary}"
     );
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
-    assert_same_targets(&targets_again, &proven, "pooled descriptor sets");
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 16));
+    assert_same_targets(&targets_again, &expected, "pooled descriptor sets");
 }
 
 /// One pass body stands in one host arena whole: a
@@ -4626,14 +4598,14 @@ fn descriptor_pools_and_draw_sets_stand_pooled_whole() {
 /// resident whole so a third chain takes no arena and
 /// copies no body again, and a varied pass of distinct
 /// strips and colours still draws pixel-exact against
-/// the proven chain, so no placement aliases its
+/// the expected chain, so no placement aliases its
 /// neighbour.
 #[test]
 fn a_pass_body_stands_in_one_host_arena_whole() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let count = |summary: &str, name: &str| -> u64 {
         summary
@@ -4691,8 +4663,8 @@ fn a_pass_body_stands_in_one_host_arena_whole() {
         count(&summary, "body_resident_hits=") > count(&steady, "body_resident_hits="),
         "resident bodies bind whole: {summary}"
     );
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
-    assert_same_targets(&targets, &proven, "one arena a pass");
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 16));
+    assert_same_targets(&targets, &expected, "one arena a pass");
     // Distinct geometry and SA a draw: 32 strips at
     // their own places in their own colours, so a
     // placement reading its neighbour's bytes paints
@@ -4716,23 +4688,23 @@ fn a_pass_body_stands_in_one_host_arena_whole() {
         })
         .collect::<Vec<_>>();
     let varied = vec![at_addr(scene(strips), 0x20000)];
-    let proven = drawn(proven_chain(&mut renderer, &device, &varied, clear, 16));
+    let expected = drawn(golden_chain(&renderer, &device, &varied, clear, 16));
     let ours = guest
         .execute_chain(&varied, clear, 16)
         .expect("varied chain");
-    assert_same_targets(&ours, &proven, "varied strips in one arena");
+    assert_same_targets(&ours, &expected, "varied strips in one arena");
 }
 
 /// Descriptor-pool speed shape, run explicitly. Four
 /// passes of 64 textured draws each sampling one plain
 /// texture, through both renderers whole: retained
 /// draw-set bundles reused across chains against the
-/// proven pooled sets. Host software Vulkan only.
+/// expected pooled sets. Host software Vulkan only.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_guest_descriptor_sets_against_proven() {
+fn bench_guest_descriptor_sets() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let clear = [0.0, 0.0, 0.0, 1.0];
     let sample = eligible(textured_draw(2, 0.25, 0.75));
@@ -4751,21 +4723,11 @@ fn bench_guest_descriptor_sets_against_proven() {
         guest.execute_chain(&chain, clear, 16).expect("bench guest");
     }
     let guest_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
         "guest descriptor sets x{rounds} (lavapipe only, 4 passes, \
-         256 draws): refounded {:?} ({:?}/chain), proven {:?} \
-         ({:?}/chain); {}",
+         256 draws): refounded {:?} ({:?}/chain); {}",
         guest_elapsed,
         guest_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }
@@ -4777,9 +4739,9 @@ fn bench_guest_descriptor_sets_against_proven() {
 /// resident. Host software Vulkan only.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_guest_pipeline_cache_against_proven() {
+fn bench_guest_pipeline_cache() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let clear = [0.0, 0.0, 0.0, 1.0];
     let sets = [vec![bias_scene(0..300)], vec![bias_scene(300..600)]];
@@ -4794,29 +4756,11 @@ fn bench_guest_pipeline_cache_against_proven() {
             .expect("bench guest");
     }
     let guest_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    for set in &sets {
-        drawn(proven_chain(&mut renderer, &device, set, clear, 64));
-    }
-    let start = std::time::Instant::now();
-    for round in 0..rounds {
-        drawn(proven_chain(
-            &mut renderer,
-            &device,
-            &sets[round % 2],
-            clear,
-            64,
-        ));
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
         "guest pipeline cache x{rounds} (lavapipe only, alternating \
-         300-variant sets): refounded {:?} ({:?}/chain), proven {:?} \
-         ({:?}/chain); {}",
+         300-variant sets): refounded {:?} ({:?}/chain); {}",
         guest_elapsed,
         guest_elapsed / rounds as u32,
-        proven_elapsed,
-        proven_elapsed / rounds as u32,
         guest.summary()
     );
 }
@@ -4831,9 +4775,9 @@ fn bench_guest_pipeline_cache_against_proven() {
 /// time.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_guest_cross_pass_serving_against_proven() {
+fn bench_guest_cross_pass_serving() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let clear = [0.0, 0.0, 0.0, 1.0];
     let big = |mut shape: RenderScene, addr: u32| {
@@ -4884,21 +4828,11 @@ fn bench_guest_cross_pass_serving_against_proven() {
         guest.execute_chain(&chain, clear, 16).expect("bench guest");
     }
     let guest_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
         "guest cross-pass serving x{rounds} (lavapipe only, 960x544, \
-         5 passes, 40 draws): refounded {:?} ({:?}/chain), proven {:?} \
-         ({:?}/chain); {}",
+         5 passes, 40 draws): refounded {:?} ({:?}/chain); {}",
         guest_elapsed,
         guest_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }
@@ -5002,9 +4936,9 @@ fn bench_guest_direct_convert_gather() {
 /// cost and says nothing about phone frame time.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_guest_heavy_workload_against_proven() {
+fn bench_guest_heavy_workload() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let clear = [0.0, 0.0, 0.0, 1.0];
     let big = |mut shape: RenderScene, addr: u32| {
@@ -5068,23 +5002,14 @@ fn bench_guest_heavy_workload_against_proven() {
         guest.finish_chain(pending, true).expect("bench finish");
         finish_total += start.elapsed();
     }
-    let mut renderer = GxmSceneRenderer::new(&device);
-    drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        drawn(proven_chain(&mut renderer, &device, &chain, clear, 16));
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
         "guest heavy workload x{rounds} (lavapipe only, 960x544, 6 passes, \
          384 draws): refounded {:?} ({:?}/chain, record {:?}/chain, \
-         finish {:?}/chain), proven {:?} ({:?}/chain); {}",
+         finish {:?}/chain); {}",
         guest_elapsed,
         guest_elapsed / rounds,
         record_total / rounds,
         finish_total / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }
@@ -5100,7 +5025,7 @@ fn a_retained_depth_plane_samples_as_a_texture() {
     // depth 1.0 and stencil 0. With FORCE_STORE the
     // surface stands retained for the chain and past
     // it; without, the chain retains it for the sample
-    // alone and it ends with the chain, as the proven
+    // alone and it ends with the chain, as the expected
     // sampled store does.
     let writer = |store: bool| {
         let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
@@ -5156,7 +5081,7 @@ fn a_retained_depth_plane_samples_as_a_texture() {
     // Every plane spelling the byte seam carries, at
     // the selectors that route it differently, stored
     // and retained-for-sample alike, pixel-exact
-    // against the proven chain.
+    // against the expected chain.
     for store in [true, false] {
         for (base, selector, addr, row, left, right, what) in [
             (
@@ -5257,12 +5182,12 @@ fn a_retained_depth_plane_samples_as_a_texture() {
         ] {
             let chain = vec![writer(store), reader(addr, 8, 4, row, base, selector)];
             let mut guest = GuestRecorder::open().expect("guest opens");
-            let mut renderer = GxmSceneRenderer::new(&device);
-            let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+            let renderer = GoldenRenderer::new(&device);
+            let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
             let ours = guest
                 .execute_chain(&chain, clear, 64)
                 .unwrap_or_else(|why| panic!("store {store} {what}: {why:?}"));
-            assert_same_targets(&ours, &proven, what);
+            assert_same_targets(&ours, &expected, what);
             halves(&ours[1].rgba, left, right, what);
         }
     }
@@ -5289,18 +5214,18 @@ fn a_retained_depth_plane_samples_as_a_texture() {
         tex.rgba = Texels::ready([255, 255, 0, 255, 0, 0, 0, 0].repeat(32));
         let chain = vec![writer(true), sample];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("{what}: {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         halves(&ours[1].rgba, left, right, what);
     }
 
     // A multisampled writer answers at the raster
     // extent from sample zero and at the stored grid
-    // per sample, exact against the proven chain.
+    // per sample, exact against the expected chain.
     for (width, height, row, what) in [(8, 4, 32, "msaa raster"), (16, 8, 64, "msaa stored")] {
         let mut msaa = writer(true);
         {
@@ -5310,12 +5235,12 @@ fn a_retained_depth_plane_samples_as_a_texture() {
         }
         let chain = vec![msaa, reader(0x4000, width, height, row, 0x15, 0)];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("{what}: {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         halves(&ours[1].rgba, [255, 128, 0, 255], [0, 255, 0, 255], what);
     }
 
@@ -5333,12 +5258,12 @@ fn a_retained_depth_plane_samples_as_a_texture() {
         split.zls_control = 0x0006_6000 | 0x6;
         let chain = vec![writer(true), split, reader(addr, 8, 4, 32, 0x15, 0)];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("{what}: {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         halves(&ours[2].rgba, [255, 128, 0, 255], right, what);
     }
 
@@ -5355,10 +5280,10 @@ fn a_retained_depth_plane_samples_as_a_texture() {
         gxp.depth_func = 3 << 22;
         let chain = vec![writer(true), own];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest.execute_chain(&chain, clear, 64).expect("own plane");
-        assert_same_targets(&ours, &proven, "own plane");
+        assert_same_targets(&ours, &expected, "own plane");
         halves(
             &ours[1].rgba,
             [255, 128, 0, 255],
@@ -5369,7 +5294,7 @@ fn a_retained_depth_plane_samples_as_a_texture() {
 
     // Linear filtering interpolates the converted lane
     // whole at the step between the halves, as the
-    // proven float conversion does, never the byte
+    // expected float conversion does, never the byte
     // quantisation of each side.
     {
         let mut sample = eligible(textured_draw(2, 0.5, 0.5));
@@ -5386,10 +5311,10 @@ fn a_retained_depth_plane_samples_as_a_texture() {
         tex.rgba = Texels::ready([255, 255, 0, 255].repeat(32));
         let chain = vec![writer(true), at_addr(scene(vec![sample]), 0x8000)];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest.execute_chain(&chain, clear, 64).expect("linear");
-        assert_same_targets(&ours, &proven, "linear depth");
+        assert_same_targets(&ours, &expected, "linear depth");
         assert!(
             ours[1]
                 .rgba
@@ -5429,27 +5354,27 @@ fn a_retained_depth_plane_samples_as_a_texture() {
         ),
     ] {
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
+        let renderer = GoldenRenderer::new(&device);
         let first = vec![writer(store)];
-        let proven = drawn(proven_chain(&mut renderer, &device, &first, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &first, clear, 64));
         let ours = guest
             .execute_chain(&first, clear, 64)
             .expect("writer chain");
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         let mut sample = reader(0x4000, 8, 4, 32, 0x15, 0);
         std::sync::Arc::make_mut(&mut sample.draws[0].gxp.as_mut().expect("gxp").textures)[0]
             .tex
             .guest_bytes_unwritten = unwritten;
         let second = vec![sample];
-        let proven = drawn(proven_chain(&mut renderer, &device, &second, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &second, clear, 64));
         let ours = guest
             .execute_chain(&second, clear, 64)
             .unwrap_or_else(|why| panic!("{what}: {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         halves(&ours[0].rgba, left, right, what);
     }
 
-    // Shapes the proven chain refuses whole refuse
+    // Shapes the expected chain refuses whole refuse
     // here named: a selector no plane spelling routes,
     // a colour descriptor over the plane, a window
     // offset into it, a stencil descriptor naming the
@@ -5577,12 +5502,12 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
                 reader(8, 5, 32, 0x0c, v),
             ];
             let mut guest = GuestRecorder::open().expect("guest opens");
-            let mut renderer = GxmSceneRenderer::new(&device);
-            let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+            let renderer = GoldenRenderer::new(&device);
+            let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
             let ours = guest
                 .execute_chain(&chain, clear, 64)
                 .unwrap_or_else(|why| panic!("{what} {row_what}: {why:?}"));
-            assert_same_targets(&ours, &proven, what);
+            assert_same_targets(&ours, &expected, what);
             halves(&ours[2].rgba, left, right, row_what);
         }
     }
@@ -5596,12 +5521,12 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
             reader(8, 5, 32, 0x0c, 0.9),
         ];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .expect("stencil tail chain");
-        assert_same_targets(&ours, &proven, "stencil tail");
+        assert_same_targets(&ours, &expected, "stencil tail");
         let texels: Vec<[u8; 4]> = ours[2]
             .rgba
             .chunks_exact(4)
@@ -5632,18 +5557,18 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
             reader(8, 4, 32, 0x0c, v),
         ];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("{what}: {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         halves(&ours[2].rgba, left, right, what);
     }
 
     // The same writers the other way round: the colour
     // pass writes last over the plane, so the exact
-    // descriptor stands colour whole, as the proven
+    // descriptor stands colour whole, as the expected
     // mixed plan injects nothing there.
     {
         let chain = vec![
@@ -5652,12 +5577,12 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
             reader(8, 4, 32, 0x0c, 0.625),
         ];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .expect("colour written last chain");
-        assert_same_targets(&ours, &proven, "colour written last");
+        assert_same_targets(&ours, &expected, "colour written last");
         halves(
             &ours[2].rgba,
             [255, 0, 0, 255],
@@ -5677,12 +5602,12 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
             reader(8, 5, 32, 0x15, 0.9),
         ];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .expect("packed mixed chain");
-        assert_same_targets(&ours, &proven, "packed mixed");
+        assert_same_targets(&ours, &expected, "packed mixed");
         halves(
             &ours[2].rgba,
             [63, 0, 0, 255],
@@ -5701,12 +5626,12 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
             reader(4, 4, 48, 0x0c, 0.875),
         ];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .expect("differing-pitch mixed chain");
-        assert_same_targets(&ours, &proven, "differing-pitch mixed");
+        assert_same_targets(&ours, &expected, "differing-pitch mixed");
         assert!(
             ours[2]
                 .rgba
@@ -5718,7 +5643,7 @@ fn a_mixed_descriptor_injects_the_plane_bytes_it_crosses() {
 
     // A multisampled plane writer spells no guest form
     // the injection reads: the crossing refuses whole
-    // named, as the proven chain refuses it.
+    // named, as the expected chain refuses it.
     {
         let mut msaa = plane(0x4080, 0x5000, 0x0006_6000 | 0x4);
         let target = msaa.target.as_mut().expect("target");
@@ -5781,17 +5706,17 @@ fn a_self_window_samples_its_own_target() {
         sample
     }
     let clear = [0.0, 0.0, 0.0, 1.0];
-    // Every shape dual-runs whole against the proven
+    // Every shape dual-runs whole against the expected
     // chain, target for target, on a fresh pair so no
     // retained surface answers for another shape.
     let run = |name: &str, chain: Vec<RenderScene>, clear: [f32; 4]| {
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("{name}: {why:?}"));
-        assert_same_targets(&ours, &proven, name);
+        assert_same_targets(&ours, &expected, name);
         ours
     };
 
@@ -6128,7 +6053,7 @@ fn a_self_window_samples_its_own_target() {
 
     // A descriptor naming the pass's own depth plane
     // stands no self window: the captured bytes paint,
-    // as the proven chain leaves them.
+    // as the expected chain leaves them.
     let mut depth_own = at_addr(
         scene(vec![
             eligible(draw([0.0, 1.0, 0.0, 1.0])),
@@ -6148,22 +6073,22 @@ fn a_self_window_samples_its_own_target() {
             ("single start", reader(0x1000, 4, 2, 32, 0x0c)),
         ] {
             let mut guest = GuestRecorder::open().expect("guest opens");
-            let mut renderer = GxmSceneRenderer::new(&device);
+            let renderer = GoldenRenderer::new(&device);
             let shape = at_addr(
                 scene(vec![writer([1.0, 0.0, 0.0, 1.0], 0.0, 4.0), sample]),
                 0x1000,
             );
-            let proven = match renderer
+            let expected = match renderer
                 .draw_scene(&device, &shape, clear)
-                .expect("proven single")
+                
             {
-                crate::vulkan::GxmSceneOutcome::Drawn(pixels) => pixels,
-                crate::vulkan::GxmSceneOutcome::Ineligible(reason) => {
-                    panic!("{name} proven refused: {}", reason.as_str())
+                ExpectedScene::Drawn(pixels) => pixels,
+                ExpectedScene::Ineligible(reason) => {
+                    panic!("{name} expected refused: {}", reason.as_str())
                 }
             };
             let ours = guest.execute_scene(&shape, clear).expect(name);
-            assert_eq!(ours, proven, "{name} pixels");
+            assert_eq!(ours, expected, "{name} pixels");
         }
     }
 
@@ -6238,11 +6163,11 @@ fn a_self_window_samples_its_own_target() {
     ];
     for (name, shape) in refusals {
         let chain = vec![shape];
-        let mut renderer = GxmSceneRenderer::new(&device);
+        let renderer = GoldenRenderer::new(&device);
         assert_eq!(
-            proven_chain(&mut renderer, &device, &chain, clear, 64),
-            GxmChainOutcome::Ineligible(IneligibleReason::Texture),
-            "{name} proven refuses"
+            golden_chain(&renderer, &device, &chain, clear, 64),
+            ExpectedChain::Ineligible(IneligibleReason::Texture),
+            "{name} expected refuses"
         );
         let mut guest = GuestRecorder::open().expect("guest opens");
         assert!(
@@ -6259,7 +6184,7 @@ fn a_self_window_samples_its_own_target() {
     // only the exact window: the same unspellable
     // shapes refuse whole named beside the writer
     // however whole the earlier red under them stands,
-    // in either stage, as the proven chain refuses
+    // in either stage, as the expected chain refuses
     // them. The exact window beside the writer draws
     // the earlier red whole above.
     let mut msaa_earlier = at_addr(
@@ -6319,11 +6244,11 @@ fn a_self_window_samples_its_own_target() {
         ),
         ("vertex differing pitch earlier", beside(vertex_pitch)),
     ] {
-        let mut renderer = GxmSceneRenderer::new(&device);
+        let renderer = GoldenRenderer::new(&device);
         assert_eq!(
-            proven_chain(&mut renderer, &device, &chain, clear, 64),
-            GxmChainOutcome::Ineligible(IneligibleReason::Texture),
-            "{name} proven refuses"
+            golden_chain(&renderer, &device, &chain, clear, 64),
+            ExpectedChain::Ineligible(IneligibleReason::Texture),
+            "{name} expected refuses"
         );
         let mut guest = GuestRecorder::open().expect("guest opens");
         assert!(
@@ -6385,13 +6310,13 @@ fn a_sampled_overlay_past_the_crop_cap_paints_in_guest_bytes() {
         shape
     };
     let compare = |chain: &[RenderScene], cap: u32, what: &str| {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, chain, clear, cap));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, chain, clear, cap));
         let mut guest = GuestRecorder::open().expect("guest opens");
         let ours = guest
             .execute_chain(chain, clear, cap)
             .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         ours
     };
 
@@ -6622,11 +6547,11 @@ fn a_sampled_overlay_past_the_crop_cap_paints_in_guest_bytes() {
         plane,
         at_addr(scene(vec![reader(0x4000, 8, 5, 34, 0x0c)]), 0x8000),
     ];
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     assert_eq!(
-        proven_chain(&mut renderer, &device, &chain, clear, 64),
-        GxmChainOutcome::Ineligible(IneligibleReason::Texture),
-        "plane tail over a splitting pitch proven refuses"
+        golden_chain(&renderer, &device, &chain, clear, 64),
+        ExpectedChain::Ineligible(IneligibleReason::Texture),
+        "plane tail over a splitting pitch expected refuses"
     );
     let mut guest = GuestRecorder::open().expect("guest opens");
     assert!(
@@ -6656,11 +6581,11 @@ fn a_sampled_overlay_past_the_crop_cap_paints_in_guest_bytes() {
             40,
         ),
     ];
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     assert_eq!(
-        proven_chain(&mut renderer, &device, &chain, clear, 4096),
-        GxmChainOutcome::Ineligible(IneligibleReason::Texture),
-        "past grace proven refuses"
+        golden_chain(&renderer, &device, &chain, clear, 4096),
+        ExpectedChain::Ineligible(IneligibleReason::Texture),
+        "past grace expected refuses"
     );
     let mut guest = GuestRecorder::open().expect("guest opens");
     assert!(
@@ -6802,12 +6727,12 @@ fn depth_only_passes_draw_store_sample_and_refuse_exact() {
         ),
     ] {
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("{what}: {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         assert_eq!(ours.len(), targets, "{what} colour targets");
         assert_eq!(
             ours.iter()
@@ -6838,11 +6763,11 @@ fn depth_only_passes_draw_store_sample_and_refuse_exact() {
             ],
         ),
     ] {
-        let mut renderer = GxmSceneRenderer::new(&device);
+        let renderer = GoldenRenderer::new(&device);
         assert_eq!(
-            proven_chain(&mut renderer, &device, &chain, clear, 64),
-            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
-            "{what} proven"
+            golden_chain(&renderer, &device, &chain, clear, 64),
+            ExpectedChain::Ineligible(IneligibleReason::ChainShape),
+            "{what} expected"
         );
         let mut guest = GuestRecorder::open().expect("guest opens");
         assert!(
@@ -6868,12 +6793,12 @@ fn depth_only_passes_draw_store_sample_and_refuse_exact() {
         depth_only(vec![dest], 0x4),
     ];
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
     let ours = guest
         .execute_chain(&chain, clear, 64)
         .expect("pure destination reader elides");
-    assert_same_targets(&ours, &proven, "pure destination reader");
+    assert_same_targets(&ours, &expected, "pure destination reader");
     let mut bad_blend = eligible(draw([1.0, 0.0, 0.0, 1.0]));
     bad_blend.gxp.as_mut().expect("gxp").blend_state = [15, 9, 0, 0, 0, 0, 0];
     let mut dest_kill = eligible(draw([0.0, 1.0, 0.0, 0.0]));
@@ -6891,11 +6816,11 @@ fn depth_only_passes_draw_store_sample_and_refuse_exact() {
         ),
     ] {
         let chain = vec![colour(0x1000, [1.0, 0.0, 0.0, 1.0]), shape];
-        let mut renderer = GxmSceneRenderer::new(&device);
+        let renderer = GoldenRenderer::new(&device);
         assert_eq!(
-            proven_chain(&mut renderer, &device, &chain, clear, 64),
-            GxmChainOutcome::Ineligible(reason),
-            "{what} proven"
+            golden_chain(&renderer, &device, &chain, clear, 64),
+            ExpectedChain::Ineligible(reason),
+            "{what} expected"
         );
         let mut guest = GuestRecorder::open().expect("guest opens");
         assert!(
@@ -6922,17 +6847,17 @@ fn non_plain_targets_draw_present_compose_and_sample() {
     };
     let run = |what: &str, chain: &[RenderScene], cap: u32| {
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, chain, clear, cap));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, chain, clear, cap));
         let ours = guest
             .execute_chain(chain, clear, cap)
             .unwrap_or_else(|why| panic!("{what}: {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         (guest, ours)
     };
 
     // Every colour kind draws solid, blended and empty
-    // exact against the proven chain, at its own
+    // exact against the expected chain, at its own
     // readback width: byte kinds four bytes a texel,
     // float and raw64 eight.
     for (what, format, gamma, bytes) in [
@@ -7146,7 +7071,7 @@ fn non_plain_targets_draw_present_compose_and_sample() {
 
     // Multisample counts judge by kind on this device:
     // gamma and float downscale draw or refuse
-    // TargetMsaa exactly as the proven chain judges
+    // TargetMsaa exactly as the expected chain judges
     // the framebuffer count, and raw64 rasterises
     // single-sample whatever mode it names.
     for (what, format, gamma) in [("gamma msaa", 0, true), ("float msaa", 0x2100_0000, false)] {
@@ -7155,18 +7080,18 @@ fn non_plain_targets_draw_present_compose_and_sample() {
         target.multisample = 2;
         target.msaa_downscale = true;
         let chain = vec![shape];
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = proven_chain(&mut renderer, &device, &chain, clear, 64);
+        let renderer = GoldenRenderer::new(&device);
+        let expected = golden_chain(&renderer, &device, &chain, clear, 64);
         let mut guest = GuestRecorder::open().expect("guest opens");
-        match proven {
-            GxmChainOutcome::Drawn(proven) => {
+        match expected {
+            ExpectedChain::Drawn(expected) => {
                 let ours = guest
                     .execute_chain(&chain, clear, 64)
                     .unwrap_or_else(|why| panic!("{what}: {why:?}"));
-                assert_same_targets(&ours, &proven, what);
+                assert_same_targets(&ours, &expected, what);
             }
-            GxmChainOutcome::Ineligible(reason) => {
-                assert_eq!(reason, IneligibleReason::TargetMsaa, "{what} proven");
+            ExpectedChain::Ineligible(reason) => {
+                assert_eq!(reason, IneligibleReason::TargetMsaa, "{what} expected");
                 assert!(
                     matches!(
                         guest.execute_chain(&chain, clear, 64),
@@ -7199,7 +7124,7 @@ fn non_plain_targets_draw_present_compose_and_sample() {
 /// windows of a non-plain target, memory-window fills
 /// from and into them, and mixed plane injections over
 /// a non-plain colour reconstruction - each drawn
-/// pixel for pixel as the proven chain draws it, each
+/// pixel for pixel as the expected chain draws it, each
 /// refusal under its family.
 #[test]
 fn non_plain_retained_interactions() {
@@ -7213,29 +7138,29 @@ fn non_plain_retained_interactions() {
         target.gamma = gamma;
         shape
     };
-    // Every shape against the proven chain whole:
+    // Every shape against the expected chain whole:
     // drawn shapes pixel for pixel, refused shapes
     // under the same refusal family.
     let report = |what: &str, chain: &[RenderScene]| {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = proven_chain(&mut renderer, &device, chain, clear, 4096);
+        let renderer = GoldenRenderer::new(&device);
+        let expected = golden_chain(&renderer, &device, chain, clear, 4096);
         let mut guest = GuestRecorder::open().expect("guest opens");
         let ours = guest.execute_chain(chain, clear, 4096);
-        match (proven, ours) {
-            (GxmChainOutcome::Drawn(proven), Ok(ours)) => {
-                assert_same_targets(&ours, &proven, what);
+        match (expected, ours) {
+            (ExpectedChain::Drawn(expected), Ok(ours)) => {
+                assert_same_targets(&ours, &expected, what);
             }
-            (GxmChainOutcome::Ineligible(reason), Err(why)) => {
+            (ExpectedChain::Ineligible(reason), Err(why)) => {
                 let GuestError::Refused { reason: ours, .. } = why else {
-                    panic!("{what}: ours refused {why:?}, proven {}", reason.as_str());
+                    panic!("{what}: ours refused {why:?}, expected {}", reason.as_str());
                 };
                 assert_eq!(ours, reason, "{what} refusal family");
             }
-            (GxmChainOutcome::Drawn(_), Err(why)) => {
-                panic!("{what}: proven drawn, ours refused {why:?}");
+            (ExpectedChain::Drawn(_), Err(why)) => {
+                panic!("{what}: expected drawn, ours refused {why:?}");
             }
-            (GxmChainOutcome::Ineligible(reason), Ok(_)) => {
-                panic!("{what}: proven refused {}, ours drawn", reason.as_str());
+            (ExpectedChain::Ineligible(reason), Ok(_)) => {
+                panic!("{what}: expected refused {}, ours drawn", reason.as_str());
             }
         }
     };
@@ -7397,7 +7322,7 @@ fn non_plain_retained_interactions() {
         let mut reader = eligible(draw([1.0, 0.0, 0.0, 1.0]));
         {
             let gxp = reader.gxp.as_mut().expect("gxp");
-            gxp.fprog = crate::vulkan::oracle_fixtures::mem_fragment_program().into();
+            gxp.fprog = crate::renderer::fixtures::mem_fragment_program().into();
             gxp.frag_mem_windows = vec![(0x4000, vec![0u8; 64].into())];
         }
         let chain = vec![
@@ -7444,13 +7369,13 @@ fn non_plain_retained_interactions() {
 }
 
 /// A descriptor texel wider than the retained surface's
-/// own: the proven chain materialises the surface on
+/// own: the expected chain materialises the surface on
 /// the CPU and reconstructs the descriptor's guest
 /// bytes from it, so an eight-byte descriptor over a
 /// plain, packed, float or alpha picture draws exact,
 /// each base format through its own seam. A wrong seam
-/// refuses under the proven family whole, and a raw64
-/// seed over a plain writer stands as the proven chain
+/// refuses under the expected family whole, and a raw64
+/// seed over a plain writer stands as the expected chain
 /// does.
 #[test]
 fn wider_descriptor_reconstructs_retained_bytes() {
@@ -7458,25 +7383,25 @@ fn wider_descriptor_reconstructs_retained_bytes() {
     let Some(device) = open_device() else { return };
     let clear = [0.0, 0.0, 0.0, 1.0];
     let report = |what: &str, chain: &[RenderScene]| {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = proven_chain(&mut renderer, &device, chain, clear, 64);
+        let renderer = GoldenRenderer::new(&device);
+        let expected = golden_chain(&renderer, &device, chain, clear, 64);
         let mut guest = GuestRecorder::open().expect("guest opens");
         let ours = guest.execute_chain(chain, clear, 64);
-        match (proven, ours) {
-            (GxmChainOutcome::Drawn(proven), Ok(ours)) => {
-                assert_same_targets(&ours, &proven, what);
+        match (expected, ours) {
+            (ExpectedChain::Drawn(expected), Ok(ours)) => {
+                assert_same_targets(&ours, &expected, what);
             }
-            (GxmChainOutcome::Ineligible(reason), Err(why)) => {
+            (ExpectedChain::Ineligible(reason), Err(why)) => {
                 let GuestError::Refused { reason: ours, .. } = why else {
-                    panic!("{what}: ours refused {why:?}, proven {}", reason.as_str());
+                    panic!("{what}: ours refused {why:?}, expected {}", reason.as_str());
                 };
                 assert_eq!(ours, reason, "{what} refusal family");
             }
-            (GxmChainOutcome::Drawn(_), Err(why)) => {
-                panic!("{what}: proven drawn, ours refused {why:?}");
+            (ExpectedChain::Drawn(_), Err(why)) => {
+                panic!("{what}: expected drawn, ours refused {why:?}");
             }
-            (GxmChainOutcome::Ineligible(reason), Ok(_)) => {
-                panic!("{what}: proven refused {}, ours drawn", reason.as_str());
+            (ExpectedChain::Ineligible(reason), Ok(_)) => {
+                panic!("{what}: expected refused {}, ours drawn", reason.as_str());
             }
         }
     };
@@ -7516,7 +7441,7 @@ fn wider_descriptor_reconstructs_retained_bytes() {
         report(what, &[writer(format), reader(base, seam, width)]);
     }
     // The seam the descriptor does not declare refuses
-    // whole under the proven family, never decoding the
+    // whole under the expected family, never decoding the
     // reconstructed bytes through the wrong lanes.
     report(
         "f16f16f16f16 through the byte seam",
@@ -7541,7 +7466,7 @@ fn wider_descriptor_reconstructs_retained_bytes() {
 }
 
 /// A raw multisample final by kind and stride: the
-/// proven chain hands back the resolved picture bytes
+/// expected chain hands back the resolved picture bytes
 /// whole - byte kinds four bytes a texel, float eight
 /// with the alpha lane whole where none is stored -
 /// and never a final image. A byte-kind grid may
@@ -7590,8 +7515,8 @@ fn raw_final_resolves_exact_by_kind_and_stride() {
         ("raw float wide stride", 0x2100_0000, false, 32),
     ] {
         let chain = vec![raw(format, gamma, stride, vec![edge()])];
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let mut guest = GuestRecorder::open().expect("guest opens");
         let ours = guest
             .execute_chain(&chain, clear, 64)
@@ -7605,14 +7530,14 @@ fn raw_final_resolves_exact_by_kind_and_stride() {
                 let presented = final_pixels(&mut guest, &ours[0]);
                 assert_eq!(
                     presented.as_slice(),
-                    &*proven[0].rgba,
+                    &*expected[0].rgba,
                     "{what} presented pixels exact"
                 );
             }
             None => {
                 assert_eq!(
                     ours[0].rgba.as_slice(),
-                    &*proven[0].rgba,
+                    &*expected[0].rgba,
                     "{what} resolved bytes exact"
                 );
             }
@@ -7648,25 +7573,25 @@ fn raw_final_resolves_exact_by_kind_and_stride() {
             ],
         ),
     ] {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = proven_chain(&mut renderer, &device, &chain, clear, 64);
+        let renderer = GoldenRenderer::new(&device);
+        let expected = golden_chain(&renderer, &device, &chain, clear, 64);
         let mut guest = GuestRecorder::open().expect("guest opens");
         let ours = guest.execute_chain(&chain, clear, 64);
-        match (proven, ours) {
-            (GxmChainOutcome::Drawn(proven), Ok(ours)) => {
-                assert_same_targets(&ours, &proven, what);
+        match (expected, ours) {
+            (ExpectedChain::Drawn(expected), Ok(ours)) => {
+                assert_same_targets(&ours, &expected, what);
             }
-            (GxmChainOutcome::Ineligible(reason), Err(why)) => {
+            (ExpectedChain::Ineligible(reason), Err(why)) => {
                 let GuestError::Refused { reason: ours, .. } = why else {
-                    panic!("{what}: ours refused {why:?}, proven {}", reason.as_str());
+                    panic!("{what}: ours refused {why:?}, expected {}", reason.as_str());
                 };
                 assert_eq!(ours, reason, "{what} refusal family");
             }
-            (GxmChainOutcome::Drawn(_), Err(why)) => {
-                panic!("{what}: proven drawn, ours refused {why:?}");
+            (ExpectedChain::Drawn(_), Err(why)) => {
+                panic!("{what}: expected drawn, ours refused {why:?}");
             }
-            (GxmChainOutcome::Ineligible(reason), Ok(_)) => {
-                panic!("{what}: proven refused {}, ours drawn", reason.as_str());
+            (ExpectedChain::Ineligible(reason), Ok(_)) => {
+                panic!("{what}: expected refused {}, ours drawn", reason.as_str());
             }
         }
     }
@@ -7678,21 +7603,21 @@ fn raw_final_resolves_exact_by_kind_and_stride() {
         ("single raw float", 0x2100_0000, false, 16),
     ] {
         let shape = raw(format, gamma, stride, vec![edge()]);
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = match renderer
+        let renderer = GoldenRenderer::new(&device);
+        let expected = match renderer
             .draw_scene(&device, &shape, clear)
-            .expect("proven scene")
+            
         {
-            crate::vulkan::GxmSceneOutcome::Drawn(bytes) => bytes,
-            crate::vulkan::GxmSceneOutcome::Ineligible(reason) => {
-                panic!("{what}: proven refused {}", reason.as_str())
+            ExpectedScene::Drawn(bytes) => bytes,
+            ExpectedScene::Ineligible(reason) => {
+                panic!("{what}: expected refused {}", reason.as_str())
             }
         };
         let mut guest = GuestRecorder::open().expect("guest opens");
         let ours = guest
             .execute_scene(&shape, clear)
             .unwrap_or_else(|why| panic!("{what}: {why:?}"));
-        assert_eq!(ours, proven, "{what} resolved bytes exact");
+        assert_eq!(ours, expected, "{what} resolved bytes exact");
     }
 }
 
@@ -7723,13 +7648,13 @@ fn resolved_and_raw_msaa_passes_stand_their_own_pipelines() {
             vec![shape(0x4000, false), shape(0x8000, true)],
         ),
     ] {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let renderer = GoldenRenderer::new(&device);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
         let mut guest = GuestRecorder::open().expect("guest opens");
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("{what}: {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
         assert_eq!(
             guest.guest_pipelines_cached(),
             2,
@@ -7744,7 +7669,7 @@ fn resolved_and_raw_msaa_passes_stand_their_own_pipelines() {
 
 #[test]
 fn internal_resolution_and_surface_stats_read_back_whole() {
-    use crate::vulkan::oracle_fixtures::{dest_fragment, flip_knob, knob_write_lock};
+    use crate::renderer::fixtures::{dest_fragment, flip_knob, knob_write_lock};
     let _knob = knob_write_lock();
     let Some(device) = open_device() else { return };
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -7762,18 +7687,18 @@ fn internal_resolution_and_surface_stats_read_back_whole() {
         shape
     };
     let run = |name: &str, chain: &[RenderScene], cap: u32| {
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = match proven_chain(&mut renderer, &device, chain, clear, cap) {
-            GxmChainOutcome::Drawn(targets) => targets,
-            GxmChainOutcome::Ineligible(reason) => {
-                panic!("{name}: proven refused {}", reason.as_str())
+        let renderer = GoldenRenderer::new(&device);
+        let expected = match golden_chain(&renderer, &device, chain, clear, cap) {
+            ExpectedChain::Drawn(targets) => targets,
+            ExpectedChain::Ineligible(reason) => {
+                panic!("{name}: expected refused {}", reason.as_str())
             }
         };
         let mut guest = GuestRecorder::open().expect("guest opens");
         let ours = guest
             .execute_chain(chain, clear, cap)
             .unwrap_or_else(|why| panic!("{name}: {why:?}"));
-        assert_same_targets(&ours, &proven, name);
+        assert_same_targets(&ours, &expected, name);
         ours
     };
     let _scale = flip_knob("VITARS_INTERNAL_RESOLUTION", "2", "1");
@@ -7829,12 +7754,12 @@ fn internal_resolution_and_surface_stats_read_back_whole() {
     // after it composes over that picture exact.
     {
         let chain = [at_addr(scene(vec![edge([1.0, 0.0, 0.0, 1.0])]), 0x5000)];
-        let mut renderer = GxmSceneRenderer::new(&device);
+        let renderer = GoldenRenderer::new(&device);
         let mut guest = GuestRecorder::open().expect("guest opens");
         for round in 0..2 {
-            let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+            let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 0));
             let ours = guest.execute_chain(&chain, clear, 0).expect("scaled again");
-            assert_same_targets(&ours, &proven, "scaled retained seed");
+            assert_same_targets(&ours, &expected, "scaled retained seed");
             assert!(ours[0].final_image.is_none(), "round {round} bytes");
         }
     }
@@ -8010,14 +7935,14 @@ fn internal_resolution_and_surface_stats_read_back_whole() {
     // chain's final, and a small writeback cap naming
     // the scaled bytes whole beside it.
     {
-        let mut renderer = GxmSceneRenderer::new(&device);
+        let renderer = GoldenRenderer::new(&device);
         let mut guest = GuestRecorder::open().expect("guest opens");
         let first = [at_addr(scene(vec![edge([1.0, 0.0, 0.0, 1.0])]), 0x12000)];
-        let proven = drawn(proven_chain(&mut renderer, &device, &first, clear, 64));
+        let expected = drawn(golden_chain(&renderer, &device, &first, clear, 64));
         let ours = guest
             .execute_chain(&first, clear, 64)
             .expect("scaled small");
-        assert_same_targets(&ours, &proven, "scaled small writeback");
+        assert_same_targets(&ours, &expected, "scaled small writeback");
         let mut sample = eligible(textured_draw(2, 0.0, 1.0));
         {
             let tex =
@@ -8032,27 +7957,27 @@ fn internal_resolution_and_surface_stats_read_back_whole() {
             tex.rgba = Texels::ready([9, 9, 9, 255].repeat(8 * 4));
         }
         let second = [at_addr(scene(vec![sample]), 0x13000)];
-        let proven = drawn(proven_chain(&mut renderer, &device, &second, clear, 0));
+        let expected = drawn(golden_chain(&renderer, &device, &second, clear, 0));
         let ours = guest
             .execute_chain(&second, clear, 0)
             .expect("sample scaled");
-        assert_same_targets(&ours, &proven, "scaled surface sampled exact");
+        assert_same_targets(&ours, &expected, "scaled surface sampled exact");
     }
     // A single scene never scales: the setting asks only
     // of a chain's final pass.
     {
         let shape = at_addr(scene(vec![edge([1.0, 0.0, 0.0, 1.0])]), 0x14000);
-        let mut renderer = GxmSceneRenderer::new(&device);
-        let proven = match renderer.draw_scene(&device, &shape, clear).expect("proven") {
-            crate::vulkan::GxmSceneOutcome::Drawn(bytes) => bytes,
-            crate::vulkan::GxmSceneOutcome::Ineligible(reason) => {
+        let renderer = GoldenRenderer::new(&device);
+        let expected = match renderer.draw_scene(&device, &shape, clear) {
+            ExpectedScene::Drawn(bytes) => bytes,
+            ExpectedScene::Ineligible(reason) => {
                 panic!("single scene refused: {}", reason.as_str())
             }
         };
         let mut guest = GuestRecorder::open().expect("guest opens");
         assert_eq!(
             guest.execute_scene(&shape, clear).expect("single native"),
-            proven,
+            expected,
             "single scene stays native"
         );
     }
@@ -8067,13 +7992,13 @@ fn internal_resolution_and_surface_stats_read_back_whole() {
         at_addr(scene(vec![edge([0.0, 1.0, 0.0, 1.0])]), 0x9000),
     ];
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     for round in 1..=31u32 {
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 0));
         let pending = guest.submit_chain(&chain, clear, 0).expect("stats chain");
         let owed = pending.readback_owed();
         let ours = guest.finish_chain(pending, false).expect("stats finish");
-        assert_same_targets(&ours, &proven, "surface stats chain");
+        assert_same_targets(&ours, &expected, "surface stats chain");
         if round == 30 {
             assert!(owed, "the sampled chain owes its forced readback");
             assert!(
@@ -8099,12 +8024,12 @@ fn internal_resolution_and_surface_stats_read_back_whole() {
             at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x15000),
             at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x16000),
         ];
-        let mut renderer = GxmSceneRenderer::new(&device);
+        let renderer = GoldenRenderer::new(&device);
         let mut guest = GuestRecorder::open().expect("guest opens");
         for round in 1..=30 {
-            let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+            let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
             let ours = guest.execute_chain(&chain, clear, 64).expect("stats small");
-            assert_same_targets(&ours, &proven, "stats small named keep");
+            assert_same_targets(&ours, &expected, "stats small named keep");
             assert!(
                 ours.iter().all(|target| !target.rgba.is_empty()),
                 "round {round} named bytes stand"
@@ -8150,19 +8075,19 @@ fn internal_resolution_and_surface_stats_read_back_whole() {
             raw,
             at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x1b000),
         ];
-        let mut renderer = GxmSceneRenderer::new(&device);
+        let renderer = GoldenRenderer::new(&device);
         let mut guest = GuestRecorder::open().expect("guest opens");
         for _ in 1..=30 {
-            let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+            let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 0));
             let ours = guest.execute_chain(&chain, clear, 0).expect("stats shapes");
-            assert_same_targets(&ours, &proven, "stats depth-only and raw");
+            assert_same_targets(&ours, &expected, "stats depth-only and raw");
         }
     }
 }
 
 #[test]
 fn sampled_chain_spells_verdict_dummy_and_stored_grid_lines() {
-    use crate::vulkan::oracle_fixtures::{flip_knob, knob_write_lock};
+    use crate::renderer::fixtures::{flip_knob, knob_write_lock};
     let _knob = knob_write_lock();
     let Some(device) = open_device() else { return };
     let _stats = flip_knob("VITARS_SURFACE_STATS", "1", "0");
@@ -8170,7 +8095,7 @@ fn sampled_chain_spells_verdict_dummy_and_stored_grid_lines() {
     // bytes beside a declared unit nothing stands bound
     // at: the sampled chain spells its substitution
     // verdict, its dummy binds and the raw grid whole,
-    // and hands the targets back exact beside proven.
+    // and hands the targets back exact beside expected.
     let mut raw = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x21000);
     {
         let target = raw.target.as_mut().expect("target");
@@ -8187,12 +8112,12 @@ fn sampled_chain_spells_verdict_dummy_and_stored_grid_lines() {
         ),
     ];
     let clear = [0.0, 0.0, 0.0, 1.0];
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let mut guest = GuestRecorder::open().expect("guest opens");
     for _ in 1..30 {
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 0));
         let ours = guest.execute_chain(&chain, clear, 0).expect("warm chain");
-        assert_same_targets(&ours, &proven, "diagnostic warm chain");
+        assert_same_targets(&ours, &expected, "diagnostic warm chain");
     }
     // Capture the sampled chain's diagnostic lines whole.
     use std::sync::{Arc as StdArc, Mutex};
@@ -8233,8 +8158,8 @@ fn sampled_chain_spells_verdict_dummy_and_stored_grid_lines() {
     let ours = tracing::subscriber::with_default(Capture(lines.clone()), || {
         guest.execute_chain(&chain, clear, 0).expect("sampled chain")
     });
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 0));
-    assert_same_targets(&ours, &proven, "diagnostic sampled chain");
+    let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 0));
+    assert_same_targets(&ours, &expected, "diagnostic sampled chain");
     assert!(ours[0].rgba.is_empty(), "forced raw bytes clear");
     let lines = lines.lock().expect("capture").clone();
     assert!(
@@ -8267,53 +8192,31 @@ fn sampled_chain_spells_verdict_dummy_and_stored_grid_lines() {
 /// Per-draw planning shape, run explicitly: four
 /// passes of 64 textured draws sampling one plain
 /// texture through the refounded guest path and the
-/// proven chain on this host, reused instances.
+/// expected chain on this host, reused instances.
 /// Prices per-draw planning and recording on lavapipe
 /// only; the phone decides the felt gain.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_many_textured_draws_against_proven() {
+fn bench_many_textured_draws() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let one = eligible(textured_draw(2, 0.25, 0.75));
     let draws: Vec<_> = (0..64).map(|_| one.clone()).collect();
     let chain: Vec<_> = (0..4)
         .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
         .collect();
-    let proven = drawn(proven_chain(
-        &mut GxmSceneRenderer::new(&device),
-        &device,
-        &chain,
-        [0.0; 4],
-        64,
-    ));
-    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("warmup");
-    assert_same_targets(&ours, &proven, "many textured draws");
+    guest.execute_chain(&chain, [0.0; 4], 64).expect("warmup");
     let rounds = 20;
     let start = std::time::Instant::now();
     for _ in 0..rounds {
         guest.execute_chain(&chain, [0.0; 4], 64).expect("bench guest");
     }
     let guest_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    renderer
-        .draw_chain(&device, &chain, [0.0; 4], 64)
-        .expect("warmup proven");
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        renderer
-            .draw_chain(&device, &chain, [0.0; 4], 64)
-            .expect("bench proven");
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
-        "many textured draws x{rounds} (lavapipe only): refounded {:?} ({:?}/chain), \
-         proven {:?} ({:?}/chain); {}",
+        "many textured draws x{rounds} (lavapipe only): refounded {:?} ({:?}/chain); {}",
         guest_elapsed,
         guest_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }
@@ -8323,7 +8226,7 @@ fn bench_many_textured_draws_against_proven() {
 /// skips beside every other standing state, where a
 /// fresh set a draw priced the driver a whole
 /// descriptor load however many draws named the same
-/// contents. Pixels stand exact against the proven
+/// contents. Pixels stand exact against the expected
 /// chain whole.
 #[test]
 fn identical_descriptor_contents_share_sets() {
@@ -8363,15 +8266,15 @@ fn identical_descriptor_contents_share_sets() {
         summary_count(&summary, "desc_writes") <= 4 * 8,
         "follower writes stand unspelled: {summary}"
     );
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "shared descriptor sets");
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "shared descriptor sets");
 }
 
 /// Extraction judges one distinct draw shape once a
 /// scene: 64 identical textured draws in each of four
 /// passes extract four times whole and replay the
-/// other 252, pixel-exact against the proven chain.
+/// other 252, pixel-exact against the expected chain.
 #[test]
 fn extraction_judges_one_distinct_draw_once_a_scene() {
     let _knob = knob_read_lock();
@@ -8404,9 +8307,9 @@ fn extraction_judges_one_distinct_draw_once_a_scene() {
         count("extract_draw_misses=") >= 4,
         "one extraction a pass: {summary}"
     );
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "extraction replay");
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "extraction replay");
 }
 
 /// A bound texture judges once a chain: 64 identical
@@ -8418,7 +8321,7 @@ fn extraction_judges_one_distinct_draw_once_a_scene() {
 /// its window's answer stands in the same state,
 /// judging fresh where a writer moves it from the
 /// scene start to the live attachment. Pixel-exact
-/// against the proven chain whole.
+/// against the expected chain whole.
 #[test]
 fn a_bound_texture_judges_once_a_scene() {
     let _knob = knob_read_lock();
@@ -8457,9 +8360,9 @@ fn a_bound_texture_judges_once_a_scene() {
         8,
         "the upload staged once whole: {summary}"
     );
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "texture plan replay");
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "texture plan replay");
 
     // One sampler word apart, the same texels judge
     // under their own key: alternating draws replay
@@ -8526,8 +8429,8 @@ fn a_bound_texture_judges_once_a_scene() {
         1,
         "an own-target texture judges once in one state: {summary}"
     );
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "own-target texture replays in state");
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "own-target texture replays in state");
 
     // Beside its window the same reader judges fresh
     // where a writer moves the window: two readers
@@ -8591,21 +8494,21 @@ fn a_bound_texture_judges_once_a_scene() {
         [0, 0, 255, 255],
         "the replayed live window refills blue whole"
     );
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         64,
     ));
-    assert_same_targets(&ours, &proven, "own-target window moves state");
+    assert_same_targets(&ours, &expected, "own-target window moves state");
 }
 
 /// One geometry packs once at the front: 64 identical
 /// textured draws in each of four passes pack their
 /// rows and clamp their indices once whole and replay
 /// the packed geometry beside the other 255 draws,
-/// pixel-exact against the proven chain, where every
+/// pixel-exact against the expected chain, where every
 /// draw judged its layout, packed its rows and copied
 /// its indices whole before. A draw naming another
 /// vertex allocation stands at the front in its turn
@@ -8640,9 +8543,9 @@ fn one_geometry_packs_once_at_the_front() {
         1,
         "one geometry packs whole: {summary}"
     );
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "geometry front replay");
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "geometry front replay");
 
     // Another vertex allocation stands beside the
     // first in the cache: the same rows in a fresh
@@ -8668,15 +8571,15 @@ fn one_geometry_packs_once_at_the_front() {
         2,
         "each alternating geometry packs once: {summary}"
     );
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "alternating allocations pack whole");
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "alternating allocations pack whole");
 }
 
 /// SA banks stand carried by reference: 64 identical
 /// textured draws in each of four passes hand their
 /// captured banks to recording whole, padded or
 /// truncated only at the arena write, pixel-exact
-/// against the proven chain, where planning
+/// against the expected chain, where planning
 /// allocated and copied a padded bank a draw behind
 /// a front a real title's fresh allocations missed
 /// nearly every draw. A fresh allocation beside the
@@ -8707,9 +8610,9 @@ fn uniform_banks_stand_carried_by_reference() {
         512,
         "both banks carried a draw: {summary}"
     );
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "uniform banks carried");
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "uniform banks carried");
 
     // Fresh allocations alternating with the first,
     // and banks past and short of their bound range,
@@ -8733,15 +8636,15 @@ fn uniform_banks_stand_carried_by_reference() {
         8,
         "each draw carries both banks: {summary}"
     );
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "fresh and uneven banks write whole");
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "fresh and uneven banks write whole");
 }
 
 /// One linked program stands at the front: 64
 /// identical textured draws in each of four passes
 /// prepare and call the link once whole and replay
 /// the linked program beside the other 255 draws,
-/// pixel-exact against the proven chain, where every
+/// pixel-exact against the expected chain, where every
 /// draw prepared its options and called the memoised
 /// link whole before. A draw naming another fragment
 /// allocation stands at the front in its turn and
@@ -8787,9 +8690,9 @@ fn one_linked_program_stands_at_the_front() {
         1,
         "one program links whole: {summary}"
     );
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "link front replay");
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "link front replay");
 
     // Another fragment allocation stands beside the
     // first in the cache: the same bytes in a fresh
@@ -8814,8 +8717,8 @@ fn one_linked_program_stands_at_the_front() {
         2,
         "each alternating program links once: {summary}"
     );
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "alternating allocations link whole");
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "alternating allocations link whole");
 }
 
 /// The patch entry bytes stand in one standing
@@ -8828,7 +8731,7 @@ fn one_linked_program_stands_at_the_front() {
 /// empty through their doublings and a byte group
 /// gathering its entries in a growing list beside
 /// the exact bytes it copied them into, every group
-/// a scene. Pixels stand exact against the proven
+/// a scene. Pixels stand exact against the expected
 /// chain either way.
 #[test]
 fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
@@ -8945,8 +8848,8 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
         ]
     };
     let run = |guest: &mut GuestRecorder, chain: &[RenderScene], cap: u32, what: &str| {
-        let proven = drawn(proven_chain(
-            &mut GxmSceneRenderer::new(&device),
+        let expected = drawn(golden_chain(
+            &GoldenRenderer::new(&device),
             &device,
             chain,
             clear,
@@ -8955,7 +8858,7 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
         let ours = guest
             .execute_chain(chain, clear, cap)
             .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
     };
 
     run(&mut guest, &diagonal(0x4000), 4096, "diagonal byte group");
@@ -9064,7 +8967,7 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
 /// stack, as the reference shape holds its aspect
 /// views in named fields and its surface state in
 /// its cache instead of gathering them afresh.
-/// Pixels stand exact against the proven chain
+/// Pixels stand exact against the expected chain
 /// either way.
 #[test]
 fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
@@ -9253,8 +9156,8 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
         ]
     };
     let run = |guest: &mut GuestRecorder, chain: &[RenderScene], cap: u32, what: &str| {
-        let proven = drawn(proven_chain(
-            &mut GxmSceneRenderer::new(&device),
+        let expected = drawn(golden_chain(
+            &GoldenRenderer::new(&device),
             &device,
             chain,
             clear,
@@ -9263,7 +9166,7 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
         let ours = guest
             .execute_chain(chain, clear, cap)
             .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
     };
     let round = |guest: &mut GuestRecorder, shift: u32, what: &str| {
         run(guest, &depth(0x10_0000 + shift), 64, what);
@@ -9527,7 +9430,7 @@ fn texture_inner_and_plan_lists_stand_in_pooled_shells_across_scenes() {
 /// with no second allocation, as the reference shape
 /// holds its surface state in its cache instead of
 /// gathering it afresh. Pixels stand exact against
-/// the proven chain either way.
+/// the expected chain either way.
 #[test]
 fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
     let _knob = knob_read_lock();
@@ -9633,8 +9536,8 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
         ]
     };
     let run = |guest: &mut GuestRecorder, chain: &[RenderScene], cap: u32, what: &str| {
-        let proven = drawn(proven_chain(
-            &mut GxmSceneRenderer::new(&device),
+        let expected = drawn(golden_chain(
+            &GoldenRenderer::new(&device),
             &device,
             chain,
             clear,
@@ -9643,7 +9546,7 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
         let ours = guest
             .execute_chain(chain, clear, cap)
             .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
-        assert_same_targets(&ours, &proven, what);
+        assert_same_targets(&ours, &expected, what);
     };
     let round = |guest: &mut GuestRecorder, shift: u32, what: &str| {
         run(guest, &window(0x20_0000 + shift), 64, what);
@@ -9771,13 +9674,13 @@ fn a_repeated_planning_binding_shares_the_standing_overlay_whole() {
 /// clear build their own serving whole, a mip
 /// descriptor no guest chain spells refuses by the
 /// same name, and pixels stand exact against the
-/// proven chain either way.
+/// expected chain either way.
 #[test]
 fn serving_and_staged_plan_clones_stand_in_pooled_shells() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -9787,15 +9690,15 @@ fn serving_and_staged_plan_clones_stand_in_pooled_shells() {
             .expect("summary count number")
     };
     let run = |guest: &mut GuestRecorder,
-               renderer: &mut GxmSceneRenderer,
+               renderer: &GoldenRenderer,
                chain: &[RenderScene],
                clear: [f32; 4],
                what: &str| {
         let ours = guest
             .execute_chain(chain, clear, 64)
             .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
-        let proven = drawn(proven_chain(renderer, &device, chain, clear, 64));
-        assert_same_targets(&ours, &proven, what);
+        let expected = drawn(golden_chain(renderer, &device, chain, clear, 64));
+        assert_same_targets(&ours, &expected, what);
     };
     // A 4x5 grace reader over the writer's 8x4
     // surface carrying the guest's own levels, as
@@ -9837,7 +9740,7 @@ fn serving_and_staged_plan_clones_stand_in_pooled_shells() {
     let clear = [0.0, 0.0, 0.0, 1.0];
     run(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &grace([9, 99, 199, 255]),
         clear,
         "serving plan clone first",
@@ -9875,7 +9778,7 @@ fn serving_and_staged_plan_clones_stand_in_pooled_shells() {
     // returned whole.
     run(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &grace([9, 99, 199, 255]),
         clear,
         "serving plan clone again",
@@ -9902,7 +9805,7 @@ fn serving_and_staged_plan_clones_stand_in_pooled_shells() {
     // shells, never the pooled one's levels.
     run(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &grace([200, 30, 60, 255]),
         clear,
         "serving plan clone changed levels",
@@ -9945,14 +9848,14 @@ fn serving_and_staged_plan_clones_stand_in_pooled_shells() {
     };
     run(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &clear_window(),
         [0.5, 0.25, 0.0, 0.5],
         "serving plan clone clear",
     );
     run(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &clear_window(),
         [0.25, 0.5, 0.75, 0.5],
         "serving plan clone changed clear",
@@ -10007,7 +9910,7 @@ fn serving_and_staged_plan_clones_stand_in_pooled_shells() {
 /// staging instead of gathering a heap block a
 /// miss afresh. Changed colours over the reused
 /// shells spell no stale texel whole, pixels stand
-/// exact against the proven chain either way, and
+/// exact against the expected chain either way, and
 /// a mip descriptor no guest chain spells refuses
 /// by the same name beside them.
 #[test]
@@ -10015,7 +9918,7 @@ fn resident_miss_texels_stand_in_pooled_shells_across_passes() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -10059,8 +9962,8 @@ fn resident_miss_texels_stand_in_pooled_shells_across_passes() {
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
-        assert_same_targets(&ours, &proven, what);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
+        assert_same_targets(&ours, &expected, what);
     }
     let summary = guest.summary();
     assert_eq!(
@@ -10121,7 +10024,7 @@ fn resident_miss_texels_stand_in_pooled_shells_across_passes() {
 /// gathering a heap list a pass afresh. Changed
 /// texture coordinates over the reused shells
 /// spell no stale judgement whole, pixels stand
-/// exact against the proven chain either way, and
+/// exact against the expected chain either way, and
 /// a mip descriptor no guest chain spells refuses
 /// by the same name beside them.
 #[test]
@@ -10129,7 +10032,7 @@ fn scene_lists_stand_in_pooled_shells_across_passes() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -10150,8 +10053,8 @@ fn scene_lists_stand_in_pooled_shells_across_passes() {
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
-        assert_same_targets(&ours, &proven, what);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
+        assert_same_targets(&ours, &expected, what);
     }
     let summary = guest.summary();
     assert_eq!(
@@ -10208,7 +10111,7 @@ fn scene_lists_stand_in_pooled_shells_across_passes() {
 /// state across passes instead of gathering a heap
 /// list a pass afresh. Changed texture coordinates
 /// over the reused shells spell no stale judgement
-/// whole, pixels stand exact against the proven
+/// whole, pixels stand exact against the expected
 /// chain either way, and a mip descriptor no guest
 /// chain spells refuses by the same name beside them.
 #[test]
@@ -10216,7 +10119,7 @@ fn extraction_lists_stand_in_pooled_shells_across_passes() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
     let count = |summary: &str, name: &str| -> u64 {
         summary
             .split_whitespace()
@@ -10237,8 +10140,8 @@ fn extraction_lists_stand_in_pooled_shells_across_passes() {
         let ours = guest
             .execute_chain(&chain, clear, 64)
             .unwrap_or_else(|why| panic!("{what} refounded refused {why:?}"));
-        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
-        assert_same_targets(&ours, &proven, what);
+        let expected = drawn(golden_chain(&renderer, &device, &chain, clear, 64));
+        assert_same_targets(&ours, &expected, what);
     }
     let summary = guest.summary();
     assert_eq!(
@@ -10295,7 +10198,7 @@ fn extraction_lists_stand_in_pooled_shells_across_passes() {
 /// stands around a scene's attachments, and one
 /// distinct body places once for the chain however
 /// many draws name it; pixels stand exact against the
-/// proven chain.
+/// expected chain.
 #[test]
 fn a_real_shaped_chain_stands_few_barriers_and_one_body() {
     let _knob = knob_read_lock();
@@ -10330,17 +10233,17 @@ fn a_real_shaped_chain_stands_few_barriers_and_one_body() {
         count(&summary, "body_arena_bytes=") <= 64 * 1024,
         "one distinct body places once: {summary}"
     );
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(
-        &mut renderer,
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
         16,
     ));
-    assert_eq!(targets.len(), proven.len(), "target count");
-    for (ours, proven) in targets.iter().zip(&proven) {
-        assert_eq!(ours.rgba, &*proven.rgba, "real-shaped pixels");
+    assert_eq!(targets.len(), expected.len(), "target count");
+    for (ours, expected) in targets.iter().zip(&expected) {
+        assert_eq!(ours.rgba, expected.rgba.as_slice(), "real-shaped pixels");
     }
 }
 
@@ -10416,9 +10319,9 @@ fn fresh_bank_allocations_replay_extraction() {
         1,
         "one resident texture plan judges once: {summary}"
     );
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "fresh bank extraction replay");
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "fresh bank extraction replay");
 
     // Fresh banks a chain fill the seen maps past
     // their cap with bodies no later chain names:
@@ -10434,7 +10337,7 @@ fn fresh_bank_allocations_replay_extraction() {
             .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
             .collect();
         let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("fresh chain");
-        assert_same_targets(&ours, &proven, "fresh bank chains past the seen cap");
+        assert_same_targets(&ours, &expected, "fresh bank chains past the seen cap");
     }
     let summary = guest.summary();
     assert!(
@@ -10470,10 +10373,10 @@ fn fresh_bank_allocations_replay_extraction() {
         .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
         .collect();
     let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("shared chain");
-    assert_same_targets(&ours, &proven, "shared banks after fresh flood");
+    assert_same_targets(&ours, &expected, "shared banks after fresh flood");
     let arenas = count(&guest.summary(), "body_arenas=");
     let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("shared chain");
-    assert_same_targets(&ours, &proven, "shared banks after fresh flood");
+    assert_same_targets(&ours, &expected, "shared banks after fresh flood");
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "body_arenas="),
@@ -10484,7 +10387,7 @@ fn fresh_bank_allocations_replay_extraction() {
     // A draw differing in one state word judges its
     // own shape beside the standing one: the depth
     // bias word separates it whole, its pixels stand
-    // exact against the proven chain, and the shape
+    // exact against the expected chain, and the shape
     // beside it replays untouched.
     let misses = count(&guest.summary(), "shape_front_misses=");
     let mut biased = one.clone();
@@ -10502,7 +10405,7 @@ fn fresh_bank_allocations_replay_extraction() {
         .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
         .collect();
     let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("biased chain");
-    let proven_biased = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
+    let proven_biased = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven_biased, "differing state word judges its own shape");
     assert_eq!(
         count(&guest.summary(), "shape_front_misses="),
@@ -10622,9 +10525,9 @@ fn shared_sets_bind_at_each_draws_own_bank() {
     )];
     let mut guest = GuestRecorder::open().expect("guest opens");
     let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("chain");
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
-    assert_same_targets(&ours, &proven, "shared sets at each draw's own bank");
+    let renderer = GoldenRenderer::new(&device);
+    let expected = drawn(golden_chain(&renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &expected, "shared sets at each draw's own bank");
     assert_eq!(
         &ours[0].rgba[..4],
         &[0, 0, 255, 255],

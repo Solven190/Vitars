@@ -1,7 +1,0 @@
-//! Window surface and swapchain, defined in
-//! `crate::vulkan::screen` (the restructure's
-//! eleventh slice) and re-exported by the parent
-//! module, so every old call site spells it through
-//! the new module unchanged. This shell stays until
-//! the swap deletes the old tree, because push
-//! tooling cannot delete it in the same commit.

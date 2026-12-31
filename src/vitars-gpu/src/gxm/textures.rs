@@ -261,16 +261,6 @@ pub(super) fn make_gxp_sampler(device: &wgpu::Device, filters: u8, u: u32, v: u3
     })
 }
 
-/// The rounded mean of four RGBA8 texels. Where the bytes
-/// are sRGB (`srgb`), the colour channels average in linear
-/// space and re-encode, as the hardware sampler filtering
-/// an sRGB image does; alpha is never gamma coded and
-/// averages plain either way. Decode and encode thresholds
-/// are tabled once: a 2x resolve averages a whole frame, so
-/// a `powf` a channel a texel is not affordable there.
-pub(crate) fn average_rgba8(texels: [[u8; 4]; 4], srgb: bool) -> [u8; 4] {
-    weighted_average_rgba8(&texels.map(|texel| (texel, 1)), 4, srgb)
-}
 
 /// The source texels one destination texel covers on an
 /// axis halved from `src` to `dst`, with exact rational
@@ -314,7 +304,7 @@ fn axis_total(src: u32, dst: u32) -> u32 {
 
 /// The rounded weighted mean of RGBA8 texels, weights
 /// summing to `total`; sRGB colour channels average in
-/// linear space as in [`average_rgba8`].
+/// linear space.
 fn weighted_average_rgba8(texels: &[([u8; 4], u32)], total: u32, srgb: bool) -> [u8; 4] {
     if texels.iter().all(|(texel, _)| *texel == texels[0].0) {
         return texels[0].0;

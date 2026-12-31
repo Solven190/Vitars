@@ -4,7 +4,7 @@
 //!
 //! The refusal contract does not change in the refoundation:
 //! the same 21 families, the same names, the same counting,
-//! defined once in `vulkan::refusal`. What changes is where
+//! defined once in `super::refusal`. What changes is where
 //! the judgement happens. The old shape re-judged eligibility
 //! inside planning, substitution and recording, which is part
 //! of why those walks cost what the phone ledger prices. Here
@@ -53,7 +53,7 @@
 //! before planning starts. A scene eligible early can still
 //! refuse late; a scene refused early never reaches planning.
 
-use crate::vulkan::refusal::{IneligibleReason, RefusalCounts, record_refusal};
+use crate::renderer::refusal::{IneligibleReason, RefusalCounts, record_refusal};
 
 /// Everything the judgement reads, one fact per refusal
 /// family. `Some(detail)` refuses under that family and

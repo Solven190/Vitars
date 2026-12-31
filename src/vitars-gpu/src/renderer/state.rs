@@ -40,7 +40,7 @@
 
 use super::shader::DepthClamp;
 use super::vertex::{Refusal, refuse};
-use crate::vulkan::refusal::IneligibleReason;
+use crate::renderer::refusal::IneligibleReason;
 
 /// One compare function, guest and Vulkan sharing the
 /// order. `word` is the Vulkan value the pipeline key
@@ -1684,9 +1684,6 @@ pub fn depth_clear(guest: f32) -> f32 {
     }
 }
 
-#[cfg(test)]
-#[path = "state_dual_run_test.rs"]
-mod dual_run_tests;
 
 #[cfg(test)]
 mod tests {

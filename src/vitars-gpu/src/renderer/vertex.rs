@@ -70,7 +70,7 @@
 use vitars_platform::gpu::{GxpAttr, half_to_f32};
 
 use super::facts::primitive_multiple;
-use crate::vulkan::refusal::IneligibleReason;
+use crate::renderer::refusal::IneligibleReason;
 
 /// The upload ring's geometry cap: past it a scene refuses
 /// whole by name instead of growing the host allocation
@@ -879,9 +879,6 @@ impl GeometryRing {
     }
 }
 
-#[cfg(test)]
-#[path = "vertex_dual_run_test.rs"]
-mod dual_run_tests;
 
 #[cfg(test)]
 mod tests {

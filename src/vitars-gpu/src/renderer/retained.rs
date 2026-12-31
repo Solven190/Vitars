@@ -2937,5 +2937,5 @@ pub fn direct_candidate(
 }
 
 #[cfg(test)]
-#[path = "retained_dual_run_test.rs"]
-mod dual_run_tests;
+#[path = "retained_test.rs"]
+mod judgement_tests;

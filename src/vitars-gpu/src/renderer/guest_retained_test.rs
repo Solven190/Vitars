@@ -3,17 +3,17 @@
 //! composition onto the retained picture, the raw
 //! multisample grid seeding and expanding per sample,
 //! and depth and stencil hand-off between scenes,
-//! compared against the proven renderer's own sequence
+//! compared against the expected renderer's own sequence
 //! where it spells the same hand-off. Skips where no
 //! Vulkan device opens, unless `VITARS_REQUIRE_VULKAN`
 //! requires one.
 
 use super::*;
 use super::tests::{at_addr, eligible};
-use crate::vulkan::oracle_fixtures::{
+use crate::renderer::fixtures::{
     draw, knob_read_lock, open_device, scene, textured_draw, vertices_at,
 };
-use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
+use crate::renderer::golden::{ExpectedScene, GoldenRenderer};
 use vitars_platform::gpu::GxmDraw;
 
 
@@ -153,17 +153,17 @@ fn at_depth(colour: [f32; 4], z: f32) -> GxmDraw {
     d
 }
 
-fn proven_sequence(device: &Device, shapes: &[RenderScene]) -> Vec<Vec<u8>> {
-    let mut renderer = GxmSceneRenderer::new(device);
+fn golden_sequence(device: &GuestRecorder, shapes: &[RenderScene]) -> Vec<Vec<u8>> {
+    let renderer = GoldenRenderer::new(device);
     shapes
         .iter()
         .map(|shape| match renderer
             .draw_scene(device, shape, [0.0, 0.0, 0.0, 1.0])
-            .expect("proven sequence")
+            
         {
-            GxmSceneOutcome::Drawn(pixels) => pixels,
-            GxmSceneOutcome::Ineligible(reason) => {
-                panic!("proven hand-off refused: {}", reason.as_str())
+            ExpectedScene::Drawn(pixels) => pixels,
+            ExpectedScene::Ineligible(reason) => {
+                panic!("expected hand-off refused: {}", reason.as_str())
             }
         })
         .collect()
@@ -183,8 +183,8 @@ fn depth_and_stencil_hand_off_between_scenes() {
     let mut load = at_addr(scene(vec![at_depth([1.0, 0.0, 0.0, 1.0], 1.0)]), 0x2000);
     load.depth_addr = 0x4000;
     load.zls_control = 0x2;
-    let proven = proven_sequence(&device, &[store.clone(), load.clone()]);
-    for (shape, expected) in [&store, &load].into_iter().zip(&proven) {
+    let expected = golden_sequence(&device, &[store.clone(), load.clone()]);
+    for (shape, expected) in [&store, &load].into_iter().zip(&expected) {
         let recorded = guest
             .execute_scene(shape, [0.0, 0.0, 0.0, 1.0])
             .expect("depth hand-off records");
@@ -229,8 +229,8 @@ fn depth_and_stencil_hand_off_between_scenes() {
     load.depth_addr = 0x5000;
     load.stencil_addr = 0x6000;
     load.zls_control = 0x2;
-    let proven = proven_sequence(&device, &[store.clone(), load.clone()]);
-    for (shape, expected) in [&store, &load].into_iter().zip(&proven) {
+    let expected = golden_sequence(&device, &[store.clone(), load.clone()]);
+    for (shape, expected) in [&store, &load].into_iter().zip(&expected) {
         let recorded = guest
             .execute_scene(shape, [0.0, 0.0, 0.0, 1.0])
             .expect("stencil hand-off records");

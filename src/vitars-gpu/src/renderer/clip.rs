@@ -1284,5 +1284,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "clip_dual_run_test.rs"]
-mod dual_run_test;
+#[path = "clip_test.rs"]
+mod judgement_tests;

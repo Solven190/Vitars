@@ -5,31 +5,18 @@
 //! than one unit, the pairs standing fragment first in
 //! ascending unit order and vertex after them whole.
 //! Compared byte for
-//! byte against the proven renderer's picture of the
+//! byte against the expected renderer's picture of the
 //! same scene on lavapipe. Skips where no Vulkan device
 //! opens, unless `VITARS_REQUIRE_VULKAN` requires one.
 
 use super::*;
 use super::tests::eligible;
-use crate::vulkan::oracle_fixtures::{
+use crate::renderer::fixtures::{
     colour_fragment, knob_read_lock, open_device, sampler_fragment, sampler_vertex_program, scene,
     textured_draw,
 };
-use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
 use vitars_platform::gpu::{GxmDraw, Texels};
 
-fn proven_pixels(device: &Device, shape: &RenderScene, clear: [f32; 4]) -> Vec<u8> {
-    let mut renderer = GxmSceneRenderer::new(device);
-    match renderer
-        .draw_scene(device, shape, clear)
-        .expect("sampler proven pixels")
-    {
-        GxmSceneOutcome::Drawn(pixels) => pixels,
-        GxmSceneOutcome::Ineligible(reason) => {
-            panic!("sampler pixel shape refused: {}", reason.as_str())
-        }
-    }
-}
 
 /// The textured quad with its texture moved to the
 /// vertex stage: the vertex program fetches at the
@@ -150,9 +137,9 @@ fn two_unit_vertex() -> Vec<u8> {
 }
 
 #[test]
-fn sampler_unit_scenes_record_pixel_exact_against_the_proven() {
+fn sampler_unit_scenes_record_pixel_exact_against_the_golden() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
 
     // The fetch decides per vertex: the left vertices
@@ -240,7 +227,7 @@ fn sampler_unit_scenes_record_pixel_exact_against_the_proven() {
     // A one-coordinate fragment sampler over the same
     // texture, and a bound texture no sampler declares
     // beside the declared one: the extra binding is not
-    // fetched, as on the proven path.
+    // fetched, as on the expected path.
     let mut one_coord = eligible(textured_draw(2, 0.25, 0.75));
     one_coord.gxp.as_mut().expect("gxp").fprog = sampler_fragment(1, false).into();
     shapes.push(("one-coordinate sampler", scene(vec![one_coord])));
@@ -258,7 +245,7 @@ fn sampler_unit_scenes_record_pixel_exact_against_the_proven() {
     shapes.push(("extra bound textures", scene(vec![extra])));
     // A declared unit nothing binds fetches the 1x1
     // zero texel, either stage, a cube unit over its
-    // six zero faces: the proven dummy bind whole.
+    // six zero faces: the expected dummy bind whole.
     let mut unbound_fragment = eligible(textured_draw(2, 0.25, 0.75));
     unbound_fragment.gxp.as_mut().expect("gxp").textures = std::sync::Arc::from([]);
     shapes.push(("unbound fragment unit", scene(vec![unbound_fragment])));
@@ -276,7 +263,7 @@ fn sampler_unit_scenes_record_pixel_exact_against_the_proven() {
     missing_second.gxp.as_mut().expect("gxp").fprog = two_unit_fragment().into();
     shapes.push(("second unit unbound", scene(vec![missing_second])));
     // A declared unit past the clip block's bias lanes
-    // samples at no bias, as the proven block spells it.
+    // samples at no bias, as the expected block spells it.
     let mut unit16 = eligible(textured_draw(2, 0.25, 0.75));
     {
         let gxp = unit16.gxp.as_mut().expect("gxp");
@@ -301,8 +288,8 @@ fn sampler_unit_scenes_record_pixel_exact_against_the_proven() {
         let recorded = guest
             .execute_scene(shape, [0.0, 0.0, 1.0, 1.0])
             .unwrap_or_else(|why| panic!("{name} records: {why:?}"));
-        let proven = proven_pixels(&device, shape, [0.0, 0.0, 1.0, 1.0]);
-        assert_eq!(recorded, proven, "{name} pixels");
+        let expected = crate::renderer::golden::expected_scene_pixels();
+        assert_eq!(recorded, expected, "{name} pixels");
         assert_eq!(guest.frames_held(), 0, "{name} slot released");
     }
     assert_eq!(guest.scenes_recorded(), shapes.len() as u64);
@@ -370,15 +357,15 @@ fn samplers_outside_the_shape_refuse_whole() {
 
 /// Speed shape, run explicitly: a vertex-sampled scene
 /// and a both-stages scene through the refounded guest
-/// path and the proven renderer on this host, reused
+/// path and the expected renderer on this host, reused
 /// instances. Prices this slice on lavapipe only; the
 /// guest speed gate stays blocked until guest
 /// submission wires whole and the phone measures it.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_guest_vertex_sampler_scene_against_proven() {
+fn bench_guest_vertex_sampler_scene() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let mut both = eligible(textured_draw(2, 0.25, 0.75));
     {
@@ -396,21 +383,11 @@ fn bench_guest_vertex_sampler_scene_against_proven() {
             .expect("bench guest sampler");
     }
     let guest_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        renderer
-            .draw_scene(&device, &shape, [0.0; 4])
-            .expect("bench proven sampler");
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
         "guest vertex sampler scene x{rounds} (lavapipe only): refounded {:?} \
-         ({:?}/scene), proven {:?} ({:?}/scene); {}",
+         ({:?}/scene); {}",
         guest_elapsed,
         guest_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }

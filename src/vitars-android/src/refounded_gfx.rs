@@ -1,35 +1,14 @@
-//! The refounded Vulkan backend in the Android frame
-//! loop, the default where Vulkan presentation is on.
-//!
-//! `VITARS_RENDERER=proven` is the explicit opt-out to
-//! the old direct-Vulkan renderer and wgpu stays the
-//! fallback tier: this backend owns the window where
-//! the Vulkan presentation setting is on and no opt-out
-//! is set. Failure to open it falls through to the
-//! proven Vulkan attempt and then wgpu; a device
-//! failure presenting through it rebuilds wgpu on the
-//! same window. A
-//! fresh guest frame draws whole on the refounded
-//! recorder or not at all: an eligible chain's final
-//! image presents in place from its retained GPU
-//! image, a byte-kind raw final grid resolving on
-//! the GPU at present whatever stride it names, a
-//! float raw final handing back its resolved bytes
-//! whole, its small targets write back to guest
-//! memory, and a refused chain and every CPU or
-//! software picture present through the same
-//! swapchain quad. A deferrable chain holds across
-//! the guest's next frame: its predicted final image
-//! presents queued behind it, and the next present
-//! head finishes it - fence drain, fingerprint-guarded
-//! colour and depth writebacks landing one frame late,
-//! their copies queued in the passes that painted them
-//! - before anything else records, invalidates or presents a
-//! CPU picture. A chain the gate refuses finishes
-//! synchronously, as every chain did before the hold.
-//! This backend still never enters the proven
-//! renderer's present pipe: the hold overlaps the
-//! guest frame, not a present worker.
+//! The Vulkan backend in the Android frame loop, the
+//! default where Vulkan presentation is on; wgpu stays
+//! the fallback tier. A fresh guest frame draws whole
+//! on the recorder or not at all: an eligible chain's
+//! final image presents in place from its retained GPU
+//! image, its small targets write back to guest memory,
+//! and a refused chain and every CPU or software picture
+//! present through the same swapchain quad. A deferrable
+//! chain holds across the guest's next frame and the
+//! next present head finishes it, its writebacks landing
+//! one frame late under their fingerprint guard.
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -50,9 +29,10 @@ use vitars_platform::gpu::RenderScene;
 
 use crate::gfx::{
     FramePath, HeldWritebacks, OwedDepthWriteback, OwedWriteback, Scaling,
-    apply_depth_writebacks_refounded, clear_colour, crop_writeback, drawn_picture, frame_path,
-    held_writebacks_refounded, land_owed_writebacks, plan_depth_writebacks, plan_writebacks,
-    release_window, render_gxm_frame, retained_skip_allowed, sampled_addrs,
+    apply_depth_writebacks, clear_colour, drawn_picture, frame_path,
+    land_owed_writebacks, plan_depth_writebacks, plan_writebacks,
+    select_writebacks, stash_owed_writebacks,
+    release_window, render_gxm_frame, retained_skip_allowed,
 };
 
 /// Admit one refusal line to the log: once per
@@ -71,13 +51,10 @@ fn refusal_log_admit(logged: &mut HashSet<String>, shape: &str, what: &str) -> b
     true
 }
 
-/// Whether the refounded backend may attempt the
-/// window: the Vulkan presentation setting on and no
-/// explicit proven opt-out. Vulkan off keeps wgpu.
-pub(crate) fn refounded_selected(knob_on: bool, value: Option<&str>) -> bool {
+/// Whether the Vulkan backend may attempt the window:
+/// the Vulkan presentation setting on. Off keeps wgpu.
+pub(crate) fn refounded_selected(knob_on: bool) -> bool {
     knob_on
-        && vitars_gpu::renderer::select_renderer(value)
-            == vitars_gpu::renderer::RendererChoice::Refounded
 }
 
 /// GPU state bound to the Kotlin surface on the
@@ -176,9 +153,8 @@ impl RefoundedGfx {
     ) -> Result<RefoundedGfx, String> {
         #[cfg(target_os = "android")]
         {
-            let value = vitars_platform::knobs::var("VITARS_RENDERER").ok();
             let recorder =
-                GuestRecorder::open_android_selected(value.as_deref(), window, width, height, cache_dir)
+                GuestRecorder::open_android(window, width, height, cache_dir)
                     .map_err(|why| format!("{why:?}"))?;
             // A renderer bound to a previous wgpu device
             // must not survive into a backend that has
@@ -490,7 +466,7 @@ impl RefoundedGfx {
                     apply_rtt_writebacks(&writebacks, scenes, read_guest, &mut *write_guest);
                 }
                 if !vitars_core::rtt_writeback::writeback_skips_write() {
-                    apply_depth_writebacks_refounded(&targets, write_guest);
+                    apply_depth_writebacks(&targets, write_guest);
                 }
                 let Some(last) = targets.last() else {
                     return Err("refounded chain drew no targets".to_string());
@@ -584,11 +560,16 @@ impl RefoundedGfx {
         };
         let plans = std::mem::take(&mut self.pending_writebacks);
         let targets = self.take_finished(pending)?;
-        let (owed, owed_depth) = held_writebacks_refounded(&targets, &plans);
-        if !owed.is_empty() || !owed_depth.is_empty() {
+        let stashed = stash_owed_writebacks(
+            &targets,
+            &plans,
+            &mut self.owed_writebacks,
+            &mut self.owed_depth_writebacks,
+        );
+        if stashed > 0 {
             land_owed_writebacks(
-                owed,
-                owed_depth,
+                std::mem::take(&mut self.owed_writebacks),
+                std::mem::take(&mut self.owed_depth_writebacks),
                 &mut HeldWritebacks::default(),
                 read_guest,
                 write_guest,
@@ -608,19 +589,20 @@ impl RefoundedGfx {
         };
         let plans = std::mem::take(&mut self.pending_writebacks);
         let targets = self.take_finished(pending)?;
-        let (owed, owed_depth) = held_writebacks_refounded(&targets, &plans);
-        if !owed.is_empty() || !owed_depth.is_empty() {
-            if !self.owed_logged {
-                self.owed_logged = true;
-                tracing::info!(
-                    target: "vitars::gxm",
-                    "refounded present: writebacks harvested without guest \
-                     access land at the next present head, dropped where \
-                     the guest rewrote the region meanwhile"
-                );
-            }
-            self.owed_writebacks.extend(owed);
-            self.owed_depth_writebacks.extend(owed_depth);
+        let stashed = stash_owed_writebacks(
+            &targets,
+            &plans,
+            &mut self.owed_writebacks,
+            &mut self.owed_depth_writebacks,
+        );
+        if stashed > 0 && !self.owed_logged {
+            self.owed_logged = true;
+            tracing::info!(
+                target: "vitars::gxm",
+                "refounded present: writebacks harvested without guest \
+                 access land at the next present head, dropped where \
+                 the guest rewrote the region meanwhile"
+            );
         }
         Ok(true)
     }
@@ -796,54 +778,6 @@ impl Drop for RefoundedGfx {
     }
 }
 
-/// The drawn targets to put back into guest memory, as
-/// `(guest colour address, width, height, straight
-/// RGBA8)`: the same selection the proven synchronous
-/// path makes - the texel cap, the region a larger
-/// target's last draw painted, `skip=sampled`, and only
-/// the latest pass at each address. A final image
-/// carries no bytes, so it never writes back here;
-/// depth writeback planes are a later slice.
-fn select_writebacks(
-    targets: &[GuestChainTarget],
-    scenes: &[Scene],
-) -> Vec<(u32, u32, u32, Vec<u8>)> {
-    use vitars_core::rtt_writeback::{
-        rtt_writeback_texels, writeback_region, writes_back_target,
-    };
-    let cap = rtt_writeback_texels();
-    if cap == 0 {
-        return Vec::new();
-    }
-    let sampled = sampled_addrs(scenes);
-    let mut out = Vec::new();
-    for (index, target) in targets.iter().enumerate() {
-        if targets[index + 1..]
-            .iter()
-            .any(|later| later.data_addr == target.data_addr)
-        {
-            continue;
-        }
-        if target.raw_msaa
-            || target.data_addr == 0
-            || sampled.contains(&target.data_addr)
-            || !writes_back_target(scenes, target.data_addr, target.width, target.height)
-        {
-            continue;
-        }
-        let Some(region) =
-            writeback_region(scenes, target.data_addr, target.width, target.height, cap)
-        else {
-            continue;
-        };
-        if let Some(writeback) =
-            crop_writeback(target.width, target.height, &target.rgba, region)
-        {
-            out.push(writeback);
-        }
-    }
-    out
-}
 
 #[cfg(test)]
 mod tests {
@@ -878,13 +812,8 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_on_selects_the_refounded_default_unless_opted_out() {
-        assert!(refounded_selected(true, Some("refounded")));
-        assert!(!refounded_selected(false, Some("refounded")));
-        assert!(refounded_selected(true, None));
-        assert!(!refounded_selected(false, None));
-        assert!(!refounded_selected(true, Some("")));
-        assert!(!refounded_selected(true, Some("Refounded")));
-        assert!(!refounded_selected(true, Some("proven")));
+    fn vulkan_on_selects_the_vulkan_default() {
+        assert!(refounded_selected(true));
+        assert!(!refounded_selected(false));
     }
 }

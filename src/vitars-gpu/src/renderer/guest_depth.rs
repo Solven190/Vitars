@@ -249,7 +249,7 @@ mod tests {
         };
         scene
             .draws
-            .push(crate::vulkan::oracle_fixtures::draw([1.0, 0.0, 0.0, 1.0]));
+            .push(crate::renderer::fixtures::draw([1.0, 0.0, 0.0, 1.0]));
         scene
     }
 

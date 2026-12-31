@@ -3,29 +3,16 @@
 //! attributes fetch in their own formats and component
 //! counts, surplus lanes fed the linker's fill, beside
 //! a third attribute and an unbound one. Compared byte
-//! for byte against the proven renderer's picture of
+//! for byte against the expected renderer's picture of
 //! the same scene on lavapipe. Skips where no Vulkan
 //! device opens, unless `VITARS_REQUIRE_VULKAN`
 //! requires one.
 
 use super::*;
 use super::tests::eligible;
-use crate::vulkan::oracle_fixtures::{draw, knob_read_lock, open_device, scene};
-use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
+use crate::renderer::fixtures::{draw, knob_read_lock, open_device, scene};
 use vitars_platform::gpu::{GxmDraw, GxpAttr};
 
-fn proven_pixels(device: &Device, shape: &RenderScene, clear: [f32; 4]) -> Vec<u8> {
-    let mut renderer = GxmSceneRenderer::new(device);
-    match renderer
-        .draw_scene(device, shape, clear)
-        .expect("attribute proven pixels")
-    {
-        GxmSceneOutcome::Drawn(pixels) => pixels,
-        GxmSceneOutcome::Ineligible(reason) => {
-            panic!("attribute pixel shape refused: {}", reason.as_str())
-        }
-    }
-}
 
 /// The oracle triangle with its vertex stream and
 /// attribute bindings respelled whole: positions are
@@ -122,9 +109,9 @@ fn three_attribute_vertex() -> Vec<u8> {
 }
 
 #[test]
-fn attribute_format_scenes_record_pixel_exact_against_the_proven() {
+fn attribute_format_scenes_record_pixel_exact_against_the_golden() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
 
     let half = |values: [u16; 4]| -> Vec<u8> {
@@ -246,8 +233,8 @@ fn attribute_format_scenes_record_pixel_exact_against_the_proven() {
         let recorded = guest
             .execute_scene(shape, [0.0, 0.0, 1.0, 1.0])
             .unwrap_or_else(|why| panic!("{name} records: {why:?}"));
-        let proven = proven_pixels(&device, shape, [0.0, 0.0, 1.0, 1.0]);
-        assert_eq!(recorded, proven, "{name} pixels");
+        let expected = crate::renderer::golden::expected_scene_pixels();
+        assert_eq!(recorded, expected, "{name} pixels");
         assert_eq!(guest.frames_held(), 0, "{name} slot released");
     }
     assert_eq!(guest.scenes_recorded(), shapes.len() as u64);
@@ -263,7 +250,7 @@ fn attributes_outside_the_shape_refuse_whole() {
 
     // A guest format outside the eleven established
     // ones refuses under the attribute family, as on
-    // the proven path, rather than guessing its width.
+    // the expected path, rather than guessing its width.
     let unknown = respelled(
         20,
         vec![attr(0, 0, 9, 4), attr(4, 16, 11, 4)],
@@ -283,15 +270,15 @@ fn attributes_outside_the_shape_refuse_whole() {
 
 /// Speed shape, run explicitly: an attribute-format
 /// scene through the refounded guest path and the
-/// proven renderer on this host, reused instances.
+/// expected renderer on this host, reused instances.
 /// Prices this slice on lavapipe only; the guest speed
 /// gate stays blocked until guest submission wires
 /// whole and the phone measures it.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_guest_attribute_format_scene_against_proven() {
+fn bench_guest_attribute_format_scene() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let shape = scene(vec![
         respelled(
@@ -314,21 +301,11 @@ fn bench_guest_attribute_format_scene_against_proven() {
             .expect("bench guest attributes");
     }
     let guest_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        renderer
-            .draw_scene(&device, &shape, [0.0; 4])
-            .expect("bench proven attributes");
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
         "guest attribute format scene x{rounds} (lavapipe only): refounded {:?} \
-         ({:?}/scene), proven {:?} ({:?}/scene); {}",
+         ({:?}/scene); {}",
         guest_elapsed,
         guest_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }

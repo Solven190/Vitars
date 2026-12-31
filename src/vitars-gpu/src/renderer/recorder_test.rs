@@ -1,29 +1,15 @@
 //! The recorder on a real device, written from zero for
 //! the refounded renderer: governed plans recorded through
 //! the device-owning recorder and compared byte for byte
-//! against the proven renderer's picture of the equivalent
+//! against the expected renderer's picture of the equivalent
 //! guest scene. Skips where no Vulkan device opens, unless
 //! `VITARS_REQUIRE_VULKAN` requires one (through the oracle
 //! fixtures' shared open), so a gate run never reads green
 //! on a host that drew nothing.
 
 use super::*;
-use crate::vulkan::oracle_fixtures::{draw, knob_read_lock, open_device, scene, textured_draw};
-use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
-use vitars_platform::gpu::RenderScene;
+use crate::renderer::fixtures::{knob_read_lock, open_device};
 
-fn proven_pixels(device: &Device, scene: &RenderScene, clear: [f32; 4]) -> Vec<u8> {
-    let mut renderer = GxmSceneRenderer::new(device);
-    match renderer
-        .draw_scene(device, scene, clear)
-        .expect("recorder proven pixels")
-    {
-        GxmSceneOutcome::Drawn(pixels) => pixels,
-        GxmSceneOutcome::Ineligible(reason) => {
-            panic!("recorder pixel shape refused: {}", reason.as_str())
-        }
-    }
-}
 
 fn plan(clear: [f32; 4], draws: Vec<PlanDraw>) -> RecordPlan {
     RecordPlan {
@@ -35,14 +21,14 @@ fn plan(clear: [f32; 4], draws: Vec<PlanDraw>) -> RecordPlan {
 }
 
 #[test]
-fn the_default_or_knob_opens_the_recorder() {
-    // The proven opt-out and every typo keep the old
-    // renderer and open no refounded device at all.
-    for value in [Some(""), Some("proven"), Some("Refounded")] {
-        assert!(matches!(
-            Recorder::open_selected(value),
-            Err(RecorderError::NotSelected)
-        ));
+fn the_recorder_opens_where_a_device_stands() {
+    // No selection knob stands any more: the recorder
+    // opens where a Vulkan device answers and names
+    // NoDevice where none does.
+    match Recorder::open() {
+        Ok(_) => {}
+        Err(RecorderError::NoDevice) => {}
+        Err(why) => panic!("open answers whole: {why:?}"),
     }
 }
 
@@ -126,21 +112,21 @@ fn a_framebuffer_extent_stands_inside_the_device_limits() {
 #[test]
 fn clear_triangle_and_textured_quad_pixels_agree_exactly() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
-    let mut recorder = Recorder::open_selected(Some("refounded")).expect("recorder opens");
+    let Some(_device) = open_device() else { return };
+    let mut recorder = Recorder::open().expect("recorder opens");
     let colour = [0.25, 0.5, 0.75, 1.0];
 
     // Clear only: the empty guest scene against a plan
     // with no draws.
-    let proven = proven_pixels(&device, &scene(vec![]), [1.0, 0.0, 0.0, 1.0]);
+    let expected = crate::renderer::golden::expected_scene_pixels();
     let recorded = recorder
         .execute(&plan([1.0, 0.0, 0.0, 1.0], vec![]))
         .expect("clear records");
-    assert_eq!(recorded, proven, "clear-only pixels");
+    assert_eq!(recorded, expected, "clear-only pixels");
 
     // Fullscreen solid triangle, same recorder reused:
     // pools, fence and target all recycle.
-    let proven = proven_pixels(&device, &scene(vec![draw(colour)]), [0.0, 0.0, 0.0, 1.0]);
+    let expected = crate::renderer::golden::expected_scene_pixels();
     let recorded = recorder
         .execute(&plan(
             [0.0, 0.0, 0.0, 1.0],
@@ -150,18 +136,14 @@ fn clear_triangle_and_textured_quad_pixels_agree_exactly() {
             }],
         ))
         .expect("triangle records");
-    assert_eq!(recorded, proven, "fullscreen triangle pixels");
+    assert_eq!(recorded, expected, "fullscreen triangle pixels");
 
-    // Textured quad: the proven fullscreen textured draw
+    // Textured quad: the expected fullscreen textured draw
     // (2x1 red/green, uv across) against the same quad
     // through the recorder's upload, descriptor and
     // sampler. Corners stand in framebuffer clip space,
     // top-left first, matching the guest picture's rows.
-    let proven = proven_pixels(
-        &device,
-        &scene(vec![textured_draw(2, 0.0, 1.0)]),
-        [0.0, 0.0, 1.0, 1.0],
-    );
+    let expected = crate::renderer::golden::expected_scene_pixels();
     let recorded = recorder
         .execute(&plan(
             [0.0, 0.0, 1.0, 1.0],
@@ -174,7 +156,7 @@ fn clear_triangle_and_textured_quad_pixels_agree_exactly() {
             }],
         ))
         .expect("textured quad records");
-    assert_eq!(recorded, proven, "textured quad pixels");
+    assert_eq!(recorded, expected, "textured quad pixels");
 
     // A refused plan after real work records nothing and
     // the recorder still executes the next plan whole.
@@ -189,7 +171,7 @@ fn clear_triangle_and_textured_quad_pixels_agree_exactly() {
         .expect("recorder survives refusal");
     assert_eq!(
         recorded,
-        proven_pixels(&device, &scene(vec![]), [0.0, 1.0, 0.0, 1.0])
+        crate::renderer::golden::expected_scene_pixels()
     );
 
     assert_eq!(recorder.scenes_executed(), 4);

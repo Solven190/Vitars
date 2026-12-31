@@ -71,7 +71,7 @@ use vitars_platform::gpu::TexelSeam;
 use super::msaa::grid_scale;
 use super::state::ColourKind;
 use super::vertex::{Refusal, refuse};
-use crate::vulkan::refusal::IneligibleReason;
+use crate::renderer::refusal::IneligibleReason;
 
 /// How one decoded texel seam uploads. Plain values: the
 /// recording judgement spells the Vulkan format from this,
@@ -3304,8 +3304,8 @@ pub fn build_mip_chain_into(
 }
 
 #[cfg(test)]
-#[path = "texture_dual_run_test.rs"]
-mod dual_run_tests;
+#[path = "texture_test.rs"]
+mod judgement_tests;
 
 #[cfg(test)]
 mod tests {

@@ -188,11 +188,8 @@
 //! image and the hold read exactly as an unsampled
 //! chain left them. A raw final resolves at present, retired
 //! and transient images pool by exact shape past the
-//! finish fence, and guest speed on a workload and
-//! the phone remain owed, and
-//! `swap_gate` says so. Nothing here is reachable
-//! without the knob, and nothing a phone can see
-//! changes.
+//! finish fence. Guest speed on a workload and the
+//! phone remain the proof owed.
 
 use vitars_platform::gpu::{
     DrawSpace, GxmDraw, MAX_SURFACE_EXTENT, RegionClip, RenderScene, SCE_GXM_VIEWPORT_DISABLED,
@@ -260,8 +257,7 @@ use super::vertex::{
     FetchFormat, GeometryRing, IndexWidth, LinkedAttribute, PackedAttribute, clamp_into,
     judge_geometry, judge_indices, judge_layout, pack_into, surplus_fill,
 };
-use super::{RendererChoice, select_renderer};
-use crate::vulkan::refusal::{
+use crate::renderer::refusal::{
     IneligibleReason, RefusalCounts, diagnostic_knob_set, record_refusal, refusal_counts,
 };
 
@@ -273,7 +269,6 @@ use crate::vulkan::refusal::{
 /// path failing under a judged plan.
 #[derive(Debug)]
 pub enum GuestError {
-    NotSelected,
     Refused {
         reason: IneligibleReason,
         detail: String,
@@ -2666,19 +2661,9 @@ pub struct GuestRecorder {
 }
 
 impl GuestRecorder {
-    /// Open where the refounded renderer is selected:
-    /// absence and the exact value open it, the proven
-    /// opt-out and any typo open nothing.
-    pub fn open_selected(value: Option<&str>) -> Result<Self, GuestError> {
-        if select_renderer(value) != RendererChoice::Refounded {
-            return Err(GuestError::NotSelected);
-        }
-        Ok(Self::over(Recorder::open_selected(value)?))
-    }
-
-    /// Explicit opening for dual-run tests inside the
-    /// crate; production reaches this only through
-    /// [`GuestRecorder::open_selected`].
+    /// Headless opening for tests inside the crate;
+    /// production reaches this through
+    /// [`GuestRecorder::open_android`].
     #[cfg(test)]
     pub(crate) fn open() -> Result<Self, GuestError> {
         Ok(Self::over(Recorder::open()?))
@@ -2703,6 +2688,7 @@ impl GuestRecorder {
         self.force_dest_copy = true;
     }
 
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
     fn over(recorder: Recorder) -> Self {
         Self {
             recorder,
@@ -2865,7 +2851,6 @@ impl GuestRecorder {
                 let detail = match why {
                     RecorderError::Refused(PlanRefusal::GuestShape(detail)) => detail.clone(),
                     RecorderError::Refused(refusal) => format!("plan.{refusal:?}"),
-                    RecorderError::NotSelected => "recorder.not_selected".to_string(),
                     RecorderError::NoDevice => "recorder.no_device".to_string(),
                     RecorderError::Scene(refusal) => format!("recorder.scene;{refusal:?}"),
                     RecorderError::Vulkan(result) => format!("recorder.vulkan;{result:?}"),
@@ -2901,9 +2886,6 @@ impl GuestRecorder {
                     None => self.refusals_recorder_by.push((site, 1)),
                 }
                 self.refusals_last_detail = detail;
-            }
-            GuestError::NotSelected => {
-                self.refusals_recorder += 1;
             }
         }
     }
@@ -3342,26 +3324,29 @@ impl GuestRecorder {
         )
     }
 
-    /// Open presenting on an Android native window
-    /// where selected: the same device and queue the
-    /// guest scenes record on, so a final image presents
-    /// in place without crossing devices. The Android
-    /// frame loop calls this for the default backend;
-    /// the exact proven value opts out before it.
+    /// Open presenting on an Android native window:
+    /// the same device and queue the guest scenes record
+    /// on, so a final image presents in place without
+    /// crossing devices. The Android frame loop calls
+    /// this for the default backend.
     #[cfg(target_os = "android")]
-    pub fn open_android_selected(
-        value: Option<&str>,
+    pub fn open_android(
         window: *mut std::ffi::c_void,
         width: u32,
         height: u32,
         cache_dir: &std::path::Path,
     ) -> Result<Self, GuestError> {
-        if select_renderer(value) != RendererChoice::Refounded {
-            return Err(GuestError::NotSelected);
-        }
-        Ok(Self::over(Recorder::open_android_selected(
-            value, window, width, height, cache_dir,
+        Ok(Self::over(Recorder::open_android(
+            window, width, height, cache_dir,
         )?))
+    }
+
+    /// The opened device stated whole for extraction:
+    /// limits, format features and image answers as the
+    /// planner reads them.
+    #[cfg(test)]
+    pub(crate) fn extraction_device(&self) -> super::facts::ExtractionDevice {
+        self.recorder.extraction_device()
     }
 
     /// Present one CPU picture through the quad under

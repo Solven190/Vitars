@@ -1,45 +1,27 @@
 //! Android surface: the `ANativeWindow` plus the shared GXM renderer.
 //!
 //! Backends own the window one at a time, never both at once. The
-//! refounded Vulkan renderer (`refounded_gfx`) is the default where
-//! direct Vulkan presentation is on, holding a deferrable chain
-//! across the guest's next frame; `VITARS_RENDERER=proven` opts out
-//! to the old direct-Vulkan renderer, and wgpu is the fallback on
-//! present failure. With Vulkan presentation off the
-//! fallback is wgpu, mirroring the desktop window path: one surface, one device, the
-//! guest frame rendered once into the scaler stage at the guest's display
-//! size, then scaled onto the surface. By default the direct Vulkan
-//! presentation takes the window instead, before any wgpu
-//! surface exists. A fresh guest GXM frame draws through the direct
-//! Vulkan scene renderer when every scene is eligible whole - a chain
-//! whose later passes sample or compose onto earlier targets
-//! included - and its final target is presented as a textured quad,
-//! with the small targets written back to guest memory; every other
-//! frame - a CPU picture, a chain shape the renderer cannot carry, a
-//! scene it refuses - keeps the whole-frame software picture through
-//! the same quad. If Vulkan cannot open, or a present through it
-//! fails, the wgpu backend is built on the same window and carries
-//! the frame, so the default can never leave a title without a picture
-//! path. The wgpu renderer itself lives in a shared slot so the
-//! guest's `sceGxmEndScene` completion hook (installed at boot,
-//! before any surface exists) can use it too.
+//! Vulkan renderer (`refounded_gfx`) is the default where direct
+//! Vulkan presentation is on, holding a deferrable chain across the
+//! guest's next frame; wgpu is the fallback on present failure and
+//! the backend where Vulkan presentation is off. A fresh guest GXM
+//! frame draws through the Vulkan renderer when every scene is
+//! eligible whole and its final target presents in place, with the
+//! small targets written back to guest memory; every other frame
+//! keeps the whole-frame software picture through the same quad.
+//! If Vulkan cannot open, or a present through it fails, the wgpu
+//! backend is built on the same window and carries the frame, so
+//! the default can never leave a title without a picture path.
 
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
-
-use crate::frame_timing::{FrameTiming, PresentParts};
 
 use pollster::block_on;
 use vitars_core::capture::{DisplayFrame, Scene};
-use vitars_core::software_rasterizer::RenderSceneBuilder;
 use vitars_gpu::present_scale::Scaler;
-use vitars_gpu::vulkan::{
-    ChainSubmission, GxmChainTarget, GxmDepthWriteback, GxmFinalImage, GxmSceneRenderer,
-    IneligibleReason, PendingChain, PresentOutcome, PresentTransform, Presentation, SceneVertex,
-};
+use vitars_gpu::renderer::guest::{GuestChainTarget, GuestDepthWriteback};
 use vitars_gpu::{depth_format, device_limits, note_device_error, wanted_features};
 use vitars_native::{GeneralRenderer, apply_rtt_writebacks};
 
@@ -634,37 +616,6 @@ impl Drop for WgpuGfx {
     }
 }
 
-/// Which backend owns the window. The direct Vulkan presentation only
-/// takes it when the knob asks and opening it succeeded; every other
-/// combination is wgpu, including a Vulkan open that failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BackendChoice {
-    Wgpu,
-    Vulkan,
-    /// The knob asked for Vulkan and it could not open: wgpu, with the
-    /// failure logged, never a window with no backend.
-    WgpuFallback,
-}
-
-/// Open the direct Vulkan presentation when the knob asks, on the one
-/// platform with a window to hand it. `None` means no attempt was made.
-fn attempt_vulkan(
-    window: *mut c_void,
-    width: u32,
-    height: u32,
-    knob_on: bool,
-) -> Option<Result<Presentation, vitars_gpu::vulkan::VulkanError>> {
-    #[cfg(target_os = "android")]
-    {
-        knob_on.then(|| Presentation::open_android(window, width, height))
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = (window, width, height, knob_on);
-        None
-    }
-}
-
 /// Backend sets the wgpu build tries, in order: Vulkan
 /// alone, then GL alone on Android, never every backend
 /// in one instance: an all-backends retry connects the
@@ -683,22 +634,12 @@ fn wgpu_backend_attempts() -> [wgpu::Backends; 2] {
     }
 }
 
-fn backend_choice(knob_on: bool, vulkan_opened: Option<bool>) -> BackendChoice {
-    match (knob_on, vulkan_opened) {
-        (true, Some(true)) => BackendChoice::Vulkan,
-        (true, Some(false)) => BackendChoice::WgpuFallback,
-        _ => BackendChoice::Wgpu,
-    }
-}
 
 /// GPU state bound to the Kotlin surface, on whichever backend owns the
 /// window. The bridge talks to this type only; the backend choice and
 /// the fallback between them stay inside.
 pub(crate) enum Gfx {
     Wgpu(Box<WgpuGfx>),
-    // Only constructed where a window can be handed to Vulkan.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    Vulkan(Box<VulkanGfx>),
     /// The refounded renderer, the Android default; a
     /// deferrable chain
     /// holds across the guest frame, never pipelined
@@ -729,15 +670,7 @@ impl Gfx {
     ) -> Result<Gfx, String> {
         let (width, height) = (width.max(1), height.max(1));
         let knob_on = vitars_platform::knobs::flag_or("VITARS_VULKAN_PRESENT", true);
-        // The refounded renderer attempts the window
-        // first by default: success owns it synchronously;
-        // failure logs and falls through to the proven
-        // direct-Vulkan attempt below, then wgpu. The
-        // exact proven opt-out skips this attempt.
-        if crate::refounded_gfx::refounded_selected(
-            knob_on,
-            vitars_platform::knobs::var("VITARS_RENDERER").ok().as_deref(),
-        ) {
+        if crate::refounded_gfx::refounded_selected(knob_on) {
             match crate::refounded_gfx::RefoundedGfx::open(
                 window,
                 width,
@@ -749,120 +682,19 @@ impl Gfx {
                 Err(why) => {
                     tracing::warn!(
                         target: "vitars::gxm",
-                        "refounded Vulkan renderer could not open ({why}); \
-                         falling back to the proven Vulkan renderer, \
-                         then wgpu, on the same window"
+                        "Vulkan renderer could not open ({why}); \
+                         falling back to wgpu on the same window"
                     );
                 }
             }
         }
-        // The attempt happens before any wgpu surface exists, so the
-        // window never carries two swapchains; the choice below then
-        // decides who owns it from the attempt's outcome alone.
-        let attempt = attempt_vulkan(window, width, height, knob_on);
-        match backend_choice(knob_on, attempt.as_ref().map(|result| result.is_ok())) {
-            BackendChoice::Vulkan => {
-                let presentation = attempt
-                    .expect("Vulkan chosen only after an attempt")
-                    .expect("Vulkan chosen only when the attempt opened");
-                let adapter_name = presentation.device().candidate().name.clone();
-                tracing::info!(
-                    target: "vitars::gxm",
-                    "direct Vulkan presentation owns the window ({adapter_name}); \
-                     eligible GXM frames draw on Vulkan pipelines, \
-                     other frames present through Vulkan as a textured quad"
-                );
-                // Bound to the presentation's device; dropped before
-                // it in `release` and on the wgpu fallback.
-                // The Vulkan renderer uploads decoded RGBA, never BC blocks;
-                // without this the builder transcodes PVRTC/BC textures to BC
-                // on every miss and the result is thrown away.
-                vitars_platform::gpu::set_block_family(
-                    vitars_platform::gpu::BlockFamily::None,
-                );
-                let scene_renderer = if cache_dir.as_os_str().is_empty() {
-                    GxmSceneRenderer::new(presentation.device())
-                } else {
-                    GxmSceneRenderer::with_cache_dir(presentation.device(), cache_dir)
-                };
-                // A renderer bound to a previous wgpu device must not
-                // survive into a backend that has no wgpu device.
-                *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                Ok(Gfx::Vulkan(Box::new(VulkanGfx {
-                    pending: None,
-                    pending_since: None,
-                    pending_writebacks: HeldWritebacks::default(),
-                    owed_writebacks: Vec::new(),
-                    owed_depth_writebacks: Vec::new(),
-                    wait_owed: false,
-                    owed_logged: false,
-                    scene_renderer: Some(scene_renderer),
-                    presentation: Some(presentation),
-                    window,
-                    width,
-                    height,
-                    scaling: Scaling::Fit,
-                    renderer,
-                    adapter_name,
-                    last_picture: None,
-                    last_image: None,
-                    picture_seq: 0,
-                    scene_builder: RenderSceneBuilder::new(),
-                    ineligible_logged: HashSet::new(),
-                    scenes_logged: false,
-                    present_shape_log: PresentShapeLog::default(),
-                    drawn_logged: false,
-                    malformed_logged: false,
-                    pending_error: None,
-                    broken: None,
-                    cpu_warned: false,
-                    presented: None,
-                    timing: FrameTiming::default(),
-                    last_build: std::time::Duration::ZERO,
-                    last_draw: std::time::Duration::ZERO,
-                    last_finish: std::time::Duration::ZERO,
-                    last_wait: std::time::Duration::ZERO,
-                    pending_head: std::time::Duration::ZERO,
-                    pending_join_wait: std::time::Duration::ZERO,
-                    outcomes: PresentOutcomes::default(),
-                    last_source_addr: 0,
-                    picture_since: None,
-                    panel_has_picture: false,
-                    retained_no_picture_logged: false,
-                    shadow: None,
-                    shadow_checked: false,
-                })))
-            }
-            BackendChoice::WgpuFallback => {
-                let error = attempt
-                    .expect("fallback chosen only after an attempt")
-                    .err()
-                    .expect("fallback chosen only when the attempt failed");
-                tracing::warn!(
-                    target: "vitars::gxm",
-                    "direct Vulkan presentation could not open ({error}); \
-                     falling back to wgpu on the same window"
-                );
-                WgpuGfx::from_window(window, width, height, renderer)
-                    .map(|gfx| Gfx::Wgpu(Box::new(gfx)))
-            }
-            BackendChoice::Wgpu => {
-                if knob_on {
-                    tracing::warn!(
-                        target: "vitars::gxm",
-                        "direct Vulkan presentation needs an Android window; using wgpu"
-                    );
-                }
-                WgpuGfx::from_window(window, width, height, renderer)
-                    .map(|gfx| Gfx::Wgpu(Box::new(gfx)))
-            }
-        }
+        WgpuGfx::from_window(window, width, height, renderer)
+            .map(|gfx| Gfx::Wgpu(Box::new(gfx)))
     }
 
     pub fn take_pending_error(&mut self) -> Option<String> {
         match self {
             Gfx::Wgpu(gfx) => gfx.take_pending_error(),
-            Gfx::Vulkan(gfx) => gfx.pending_error.take(),
             Gfx::Refounded(gfx) => gfx.pending_error.take(),
         }
     }
@@ -872,7 +704,6 @@ impl Gfx {
             Gfx::Wgpu(gfx) => gfx.is_lost(),
             // A failed Vulkan present falls back to wgpu in place; the
             // backend itself is never reported lost to the bridge.
-            Gfx::Vulkan(_) => false,
             // A lost surface releases whole; the bridge
             // rebuilds on the next surface instead of a
             // wgpu surface on the dead window in place.
@@ -883,7 +714,6 @@ impl Gfx {
     pub fn set_scaling(&mut self, scaling: Scaling) {
         match self {
             Gfx::Wgpu(gfx) => gfx.set_scaling(scaling),
-            Gfx::Vulkan(gfx) => gfx.scaling = scaling,
             Gfx::Refounded(gfx) => gfx.scaling = scaling,
         }
     }
@@ -891,7 +721,6 @@ impl Gfx {
     pub fn window(&self) -> *mut c_void {
         match self {
             Gfx::Wgpu(gfx) => gfx.window(),
-            Gfx::Vulkan(gfx) => gfx.window,
             Gfx::Refounded(gfx) => gfx.window(),
         }
     }
@@ -899,7 +728,6 @@ impl Gfx {
     pub fn adapter_name(&self) -> &str {
         match self {
             Gfx::Wgpu(gfx) => gfx.adapter_name(),
-            Gfx::Vulkan(gfx) => &gfx.adapter_name,
             Gfx::Refounded(gfx) => gfx.adapter_name(),
         }
     }
@@ -907,7 +735,6 @@ impl Gfx {
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
         match self {
             Gfx::Wgpu(gfx) => gfx.resize(width, height),
-            Gfx::Vulkan(gfx) => gfx.resize(width, height),
             Gfx::Refounded(gfx) => gfx.resize(width, height),
         }
     }
@@ -915,7 +742,6 @@ impl Gfx {
     pub fn release(&mut self) {
         match self {
             Gfx::Wgpu(gfx) => gfx.release(),
-            Gfx::Vulkan(gfx) => gfx.release(),
             Gfx::Refounded(gfx) => gfx.release(),
         }
     }
@@ -937,22 +763,7 @@ impl Gfx {
         }
     }
 
-    /// Whether the direct Vulkan backend owns the window: only it
-    /// may present pipelined, one frame behind the guest.
-    pub fn is_vulkan(&self) -> bool {
-        matches!(self, Gfx::Vulkan(_))
-    }
 
-    /// A Vulkan failure already waiting (a resize that could not
-    /// recreate the swapchain): the pipeline head falls back
-    /// synchronously instead of enqueueing a job to fail.
-    pub fn pipe_broken(&self) -> Option<String> {
-        match self {
-            Gfx::Vulkan(gfx) => gfx.broken.clone(),
-            Gfx::Refounded(gfx) => gfx.broken.clone(),
-            Gfx::Wgpu(_) => None,
-        }
-    }
 
     /// Finish the held chain and land every owed writeback with
     /// guest access at hand: the drain, LoadExec and window-change
@@ -966,85 +777,10 @@ impl Gfx {
         read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
         write_guest: &mut impl FnMut(u32, &[u8]),
     ) -> Result<(), String> {
-        if let Gfx::Vulkan(gfx) = self {
-            let finished = gfx.finish_pending(read_guest, write_guest)?;
-            gfx.wait_owed |= finished;
+        if let Gfx::Refounded(gfx) = self {
+            gfx.finish_before_fallback(read_guest, write_guest)?;
         }
         Ok(())
-    }
-
-    /// The pipeline head's guest-touching work, first half: land
-    /// the writebacks the previous job stashed owed when it
-    /// finished the held chain at its start, guest stopped, and
-    /// refresh the still-held chain's baselines where a
-    /// landing covers their fingerprinted rows. The held
-    /// chain itself is not finished here: its fence drain
-    /// runs at the next job's
-    /// start, overlapped with the guest frame this head
-    /// releases, instead of serially in the head. Its writebacks
-    /// therefore land two heads after its submission.
-    pub fn land_owed_result(
-        &mut self,
-        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
-        write_guest: &mut impl FnMut(u32, &[u8]),
-    ) -> Result<(), String> {
-        if let Gfx::Vulkan(gfx) = self {
-            gfx.land_owed(read_guest, write_guest);
-        }
-        Ok(())
-    }
-
-    /// The pipeline head's guest-touching work, second half: plan
-    /// this frame's colour and depth writebacks and fingerprint
-    /// their guest regions before the guest resumes, so a
-    /// writeback the job stashes drops instead of overwriting a
-    /// fresher guest write. Depth is guarded exactly as colour:
-    /// the deferral gate refuses to hold a chain owing depth, so
-    /// a depth writeback only ever rides a chain the job finishes
-    /// at once and stashes, landing at the next head - never two
-    /// heads late over whatever the guest did meanwhile.
-    pub fn plan_held_writebacks(
-        &self,
-        scenes: &[Scene],
-        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
-    ) -> HeldWritebacks {
-        match self {
-            Gfx::Vulkan(_) => HeldWritebacks {
-                colour: plan_writebacks(scenes, read_guest),
-                depth: plan_depth_writebacks(scenes, read_guest),
-            },
-            // Wgpu holds no chain across presents, and
-            // the refounded backend plans its own held
-            // writebacks at submission in its synchronous
-            // present, so nothing plans owed here.
-            Gfx::Wgpu(_) | Gfx::Refounded(_) => HeldWritebacks::default(),
-        }
-    }
-
-    /// Present one eligible-scene frame on the present worker: the
-    /// head landed the owed writebacks and planned this frame's,
-    /// so this finishes the held chain, builds, waits the
-    /// previous present, submits, presents the quad and holds or
-    /// stashes what it owes. No guest access: the held chain's
-    /// writebacks stash owed and land at the next head, two heads
-    /// after its submission, as a non-deferrable chain's do one
-    /// head after its own. `Err` - the held finish included,
-    /// before anything submits - surfaces at that head, which
-    /// falls back to wgpu for its own frame; this frame's picture
-    /// may skip.
-    pub fn present_pipelined(
-        &mut self,
-        scenes: &[Scene],
-        display: (u32, u32),
-        plans: HeldWritebacks,
-    ) -> Result<bool, String> {
-        match self {
-            Gfx::Vulkan(gfx) => gfx.present_pipelined(scenes, display, plans),
-            Gfx::Wgpu(_) => Err("pipelined present on the wgpu backend".to_string()),
-            Gfx::Refounded(_) => {
-                Err("pipelined present on the refounded backend".to_string())
-            }
-        }
     }
 
     /// Present this frame through wgpu after the Vulkan path
@@ -1063,16 +799,6 @@ impl Gfx {
         write_guest: &mut impl FnMut(u32, &[u8]),
     ) -> bool {
         match self {
-            Gfx::Vulkan(_) => self.fall_back(
-                why,
-                scenes,
-                presents,
-                display,
-                fresh,
-                cpu_frame,
-                read_guest,
-                write_guest,
-            ),
             Gfx::Refounded(_) => self.fall_back_refounded(
                 why,
                 scenes,
@@ -1095,35 +821,8 @@ impl Gfx {
         }
     }
 
-    /// Pipeline counters for the frame timing line, noted at the
-    /// head while the backend is in hand.
-    pub fn note_pipeline_enqueue(&mut self) {
-        if let Gfx::Vulkan(gfx) = self {
-            gfx.timing.note_enqueue();
-        }
-    }
 
-    pub fn note_pipeline_join(
-        &mut self,
-        overlapped: std::time::Duration,
-        wait: std::time::Duration,
-    ) {
-        if let Gfx::Vulkan(gfx) = self {
-            gfx.timing.note_join(overlapped);
-            gfx.pending_join_wait += wait;
-        }
-    }
 
-    /// One pipeline head's serial preparation, noted while the
-    /// backend is in hand; the duration folds into the next
-    /// present this backend records, the job's own or the
-    /// synchronous present an aborted head fell into.
-    pub fn note_pipeline_head(&mut self, head: std::time::Duration) {
-        if let Gfx::Vulkan(gfx) = self {
-            gfx.timing.note_head();
-            gfx.pending_head += head;
-        }
-    }
 
     /// Present one guest frame on whichever backend owns the window,
     /// with the same contract as the wgpu path. A Vulkan present that
@@ -1154,26 +853,6 @@ impl Gfx {
                 write_guest,
                 )
             }
-            Gfx::Vulkan(gfx) => match gfx.present(
-                scenes,
-                display,
-                fresh,
-                cpu_frame.as_ref(),
-                &mut read_guest,
-                &mut write_guest,
-            ) {
-                Ok(ok) => ok,
-                Err(why) => self.fall_back(
-                    why,
-                    scenes,
-                    presents,
-                    display,
-                    fresh,
-                    cpu_frame,
-                    &mut read_guest,
-                    &mut write_guest,
-                ),
-            },
             Gfx::Refounded(gfx) => match gfx.present(
                 scenes,
                 display,
@@ -1305,1433 +984,8 @@ impl Gfx {
         }
     }
 
-    /// Give the window back to wgpu after the Vulkan path failed: the
-    /// presentation (and its swapchain) is dropped before any wgpu
-    /// surface is created on the window, then this frame is presented
-    /// through wgpu. Only a wgpu build failure on top of the Vulkan
-    /// failure reports false, with the error filed for the bridge.
-    #[allow(clippy::too_many_arguments)]
-    fn fall_back(
-        &mut self,
-        why: String,
-        scenes: &[Scene],
-        presents: &[u32],
-        display: (u32, u32),
-        fresh: bool,
-        cpu_frame: Option<DisplayFrame>,
-        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
-        write_guest: &mut impl FnMut(u32, &[u8]),
-    ) -> bool {
-        let Gfx::Vulkan(gfx) = self else {
-            unreachable!("fall_back is only called on the Vulkan backend");
-        };
-        tracing::warn!(
-            target: "vitars::gxm",
-            "direct Vulkan present failed ({why}); falling back to wgpu on the same window"
-        );
-        let (window, width, height, scaling) = (gfx.window, gfx.width, gfx.height, gfx.scaling);
-        let renderer = gfx.renderer.clone();
-        // A held chain finishes before its renderer and
-        // device go; its frame already presented, so the
-        // wgpu present below is this frame only, never a
-        // double present of the held one.
-        if let Err(why) = gfx.finish_pending(read_guest, write_guest) {
-            tracing::warn!(
-                target: "vitars::gxm",
-                "held Vulkan chain finish failed before fallback ({why})"
-            );
-        }
-        // The scene renderer's caches go before the device they were
-        // created on, and the swapchain before the wgpu surface
-        // exists; the window reference itself is handed over, not
-        // released.
-        drop(gfx.scene_renderer.take());
-        drop(gfx.presentation.take());
-        match WgpuGfx::from_window(window, width, height, renderer) {
-            Ok(mut wgpu) => {
-                // The window reference now belongs to wgpu; forget it
-                // here so dropping the Vulkan backend cannot release
-                // the reference wgpu owns. The retained CPU picture
-                // carries over, so a scene-less frame after the
-                // fallback still shows it instead of clearing.
-                gfx.window = std::ptr::null_mut();
-                // Completed-early scenes were never rendered by a wgpu
-                // target while Vulkan owned the window, so the wgpu
-                // present would filter them out and lose them. Clear
-                // the mark on a clone: the renderer here is newly built
-                // with empty targets and the draws are snapshotted, so
-                // rendering them now is exact, not a double render.
-                let uncompleted: Vec<Scene>;
-                let scenes = if scenes.iter().any(|scene| scene.completed_early) {
-                    uncompleted = scenes
-                        .iter()
-                        .cloned()
-                        .map(|mut scene| {
-                            scene.completed_early = false;
-                            scene
-                        })
-                        .collect();
-                    &uncompleted
-                } else {
-                    scenes
-                };
-                wgpu.last_cpu_frame = gfx.last_picture.take();
-                wgpu.set_scaling(scaling);
-                let ok = wgpu.present(
-                    scenes,
-                    presents,
-                    display,
-                    fresh,
-                    cpu_frame,
-                    read_guest,
-                    write_guest,
-                );
-                *self = Gfx::Wgpu(Box::new(wgpu));
-                ok
-            }
-            Err(message) => {
-                // from_window released the window reference on failure;
-                // forget it here so release cannot release it twice.
-                gfx.window = std::ptr::null_mut();
-                gfx.pending_error = Some(format!(
-                    "direct Vulkan present failed ({why}) and wgpu fallback failed: {message}"
-                ));
-                false
-            }
-        }
-    }
 }
 
-/// Present-shape signatures kept silent after logging.
-const PRESENT_SHAPE_LOG_CAPACITY: usize = 16;
-
-/// Bounded ring of recently logged present-shape signatures.
-/// Remembering only the last shape re-logged every frame when
-/// two shapes alternated; a signature in the ring stays silent
-/// until newer distinct shapes evict it, then it logs again.
-#[derive(Default)]
-struct PresentShapeLog {
-    signatures: [Option<u64>; PRESENT_SHAPE_LOG_CAPACITY],
-    next: usize,
-}
-
-impl PresentShapeLog {
-    /// True when `signature` is new to the ring and its shape
-    /// should log; recording it evicts the oldest signature
-    /// once the ring is full. A repeat records nothing, so
-    /// eviction stays oldest-logged first.
-    fn record_if_new(&mut self, signature: u64) -> bool {
-        if self.signatures.contains(&Some(signature)) {
-            return false;
-        }
-        self.signatures[self.next] = Some(signature);
-        self.next = (self.next + 1) % PRESENT_SHAPE_LOG_CAPACITY;
-        true
-    }
-}
-
-/// The direct Vulkan backend in the frame loop. A CPU frame and a fresh
-/// guest GXM frame both present as a textured quad at the scaling rect.
-/// A fresh frame draws on Vulkan pipelines when every scene is
-/// eligible whole, chain included; a refused chain keeps the
-/// whole-frame software picture, so no frame is ever part Vulkan and
-/// part software. The latest picture is retained for scene-less
-/// presents.
-pub(crate) struct VulkanGfx {
-    /// A drawn chain held across the guest's next frame:
-    /// submitted whole, its picture already presenting from
-    /// the predicted final image, its fence and commit owed
-    /// at the next present. Declared first so a drop idles
-    /// its flights before the renderer and device go.
-    pending: Option<PendingChain>,
-    /// When the held chain was submitted: a retained
-    /// present may skip only while the hold is young,
-    /// so an owed finish cannot strand behind a shell
-    /// loop that presents nothing new.
-    pending_since: Option<Instant>,
-    /// The colour writebacks the held chain owes guest
-    /// memory, planned from its frame's scenes at its
-    /// head. Pipelined, they stash owed at the next job's
-    /// start and land at the head after, two heads after
-    /// submission; a synchronous finish lands them at once.
-    pending_writebacks: HeldWritebacks,
-    /// Writebacks harvested where no guest access was at
-    /// hand - a resize finishing the held chain, a
-    /// pipelined job finishing the held or a
-    /// non-deferrable chain - owed to the next present
-    /// that has it, oldest first.
-    owed_writebacks: Vec<OwedWriteback>,
-    /// Depth planes owed the same way, each with the head's
-    /// baseline fingerprints of its planes: they stash whole
-    /// and land at the next head, only where the guest left
-    /// the planes exactly as the head found them.
-    owed_depth_writebacks: Vec<OwedDepthWriteback>,
-    /// A held chain was finished ahead of the next submit -
-    /// at a job's start, a drain, a window change - so that
-    /// submit owes the previous present's fence wait even
-    /// though the finish itself already happened.
-    wait_owed: bool,
-    /// The owed-writeback deferral was already logged.
-    owed_logged: bool,
-    /// The eligible-scene renderer, retained across frames and
-    /// swapchain recreations so its pipeline and sampler caches
-    /// persist; its caches name the presentation's device, so it is
-    /// dropped before the presentation in `release` and on fallback.
-    /// Declared first so field drop order agrees.
-    scene_renderer: Option<GxmSceneRenderer>,
-    presentation: Option<Presentation>,
-    window: *mut c_void,
-    width: u32,
-    height: u32,
-    scaling: Scaling,
-    /// Kept so a fallback can build the wgpu backend (and its renderer)
-    /// without the bridge handing the slot over again.
-    renderer: Arc<Mutex<Option<GeneralRenderer>>>,
-    adapter_name: String,
-    /// The latest picture - CPU-presented, Vulkan-drawn or
-    /// software-rendered GXM: one field, so precedence between them
-    /// is structural.
-    last_picture: Option<DisplayFrame>,
-    /// The latest picture still on the GPU, when the drawn
-    /// chain's final image presents directly. Mutually
-    /// exclusive with `last_picture`: whichever is set is
-    /// the retained picture a scene-less present repeats.
-    last_image: Option<GxmFinalImage>,
-    /// Identity of `last_picture`, bumped for every new
-    /// picture and kept for a retained re-present, so the
-    /// presentation can skip re-uploading an unchanged frame.
-    picture_seq: u64,
-    /// Builds the render scene an eligible frame draws from, retained
-    /// so its texture decode caches persist across frames.
-    scene_builder: RenderSceneBuilder,
-    /// Ineligibility reasons already logged: one line per reason, so
-    /// a title that never qualifies cannot fill the log per frame.
-    ineligible_logged: HashSet<IneligibleReason>,
-    scenes_logged: bool,
-    /// Recent present shapes logged, so alternating shapes
-    /// do not re-log every frame and a black frame names
-    /// its path and targets once per recent shape.
-    present_shape_log: PresentShapeLog,
-    drawn_logged: bool,
-    malformed_logged: bool,
-    pending_error: Option<String>,
-    /// A resize failure waiting for the next present to fall back on.
-    broken: Option<String>,
-    cpu_warned: bool,
-    /// The picture already on screen, as (sequence, width, height,
-    /// scaling): a retained present of the same picture at the same
-    /// size is skipped instead of re-presenting the full-screen quad
-    /// on every shell loop iteration while the guest runs.
-    presented: Option<(u64, u32, u32, Scaling)>,
-    timing: FrameTiming,
-    last_build: std::time::Duration,
-    last_draw: std::time::Duration,
-    /// The held finish and present wait inside the last
-    /// draw, for the frame timing split.
-    last_finish: std::time::Duration,
-    last_wait: std::time::Duration,
-    /// Serial head work and join wait not yet charged to a
-    /// recorded present: noted at the head, folded into the next
-    /// present's parts so no serial time is counted nowhere.
-    pending_head: std::time::Duration,
-    pending_join_wait: std::time::Duration,
-    /// Per-present quad outcomes since the last timing
-    /// line: what actually reached the panel, and every
-    /// swapchain recreation with its reason, so an
-    /// alternating black frame names its mechanism in
-    /// the timing window instead of hiding between the
-    /// presented count and the picture.
-    outcomes: PresentOutcomes,
-    /// Guest address of the surface the retained picture
-    /// came from, and when that picture was taken: a
-    /// retained re-present names its source and age.
-    last_source_addr: u32,
-    picture_since: Option<Instant>,
-    /// A picture stands on the panel through this
-    /// backend: a retained present with no picture left
-    /// must leave it there, never clear over it. Only a
-    /// landed quad sampling an image or a CPU picture
-    /// sets it - a landed clear is the absence it names,
-    /// not a picture - and a resize, a release or a
-    /// present ending with nothing landed clears it,
-    /// because each blanks the panel it describes.
-    panel_has_picture: bool,
-    retained_no_picture_logged: bool,
-    /// The refounded renderer's shadow judge, only where
-    /// the exact diagnostic value asks for it: it extracts
-    /// and tallies every submitted guest chain beside the
-    /// proven outcome and draws nothing, so the default
-    /// run constructs none and pays nothing.
-    shadow: Option<vitars_gpu::renderer::swap_gate::ShadowJudge>,
-    /// The knob was read at the first submitted chain, so
-    /// a surface created before the run knobs land still
-    /// wires the shadow, and the default run reads it once.
-    shadow_checked: bool,
-}
-
-/// Quad outcomes counted between timing lines.
-#[derive(Clone, Copy, Default)]
-struct PresentOutcomes {
-    quads: u32,
-    presented: u32,
-    suboptimal: u32,
-    out_of_date: u32,
-    recreate_suboptimal: u32,
-    recreate_out_of_date: u32,
-    /// Quad sources: GPU image, CPU picture, clear. An
-    /// alternating black frame is one of these taking
-    /// every other present, and the split names which.
-    image: u32,
-    picture: u32,
-    clear: u32,
-    retained_no_picture: u32,
-}
-
-// SAFETY: same as WgpuGfx - the window pointer and the presentation are
-// only touched through `&mut self`, and ownership moves whole between
-// the render thread and the present worker through the depth-1 pipe,
-// so no two threads ever hold it at once. The Vulkan queue and
-// swapchain are only ever used from whichever thread holds it.
-unsafe impl Send for VulkanGfx {}
-
-impl VulkanGfx {
-    fn resize(&mut self, width: u32, height: u32) -> bool {
-        let (width, height) = (width.max(1), height.max(1));
-        if width == self.width && height == self.height {
-            // The shell resizes at the same size every present; only a
-            // real change recreates the swapchain, owes the held chain
-            // its finish, and invalidates the retained-skip record.
-            // Clearing it here made every retained present redraw.
-            return false;
-        }
-        self.presented = None;
-        // A real resize recreates the swapchain, which
-        // blanks the panel: no picture stands on it until
-        // a quad presents one at the new size.
-        self.panel_has_picture = false;
-        if let Err(why) = self.finish_pending_quiet() {
-            self.broken = Some(why);
-        }
-        self.width = width;
-        self.height = height;
-        if let Some(presentation) = self.presentation.as_mut() {
-            match presentation.resize(width, height) {
-                // A zero-sized surface keeps the old swapchain; the next
-                // present's outcome asks again with a real size.
-                Ok(_) => {}
-                Err(error) => self.broken = Some(format!("Vulkan resize failed: {error}")),
-            }
-        }
-        true
-    }
-
-    fn release(&mut self) {
-        self.presented = None;
-        self.panel_has_picture = false;
-        if let Err(why) = self.finish_pending_quiet() {
-            tracing::warn!(
-                target: "vitars::gxm",
-                "held Vulkan chain finish failed at release ({why})"
-            );
-        }
-        if !self.owed_writebacks.is_empty() || !self.owed_depth_writebacks.is_empty() {
-            // No guest access ever came back for these:
-            // name the loss instead of dropping silently.
-            // The next drawn frame writes its targets back
-            // again, so the guest reads one frame stale.
-            tracing::warn!(
-                target: "vitars::gxm",
-                "dropping {} colour and {} depth writeback(s) owed at Vulkan release",
-                self.owed_writebacks.len(),
-                self.owed_depth_writebacks.len()
-            );
-            self.owed_writebacks.clear();
-            self.owed_depth_writebacks.clear();
-        }
-        // The scene renderer's caches go before the device they were
-        // created on, and the presentation and its swapchain before
-        // the window reference the caller took is released.
-        drop(self.scene_renderer.take());
-        drop(self.presentation.take());
-        release_window(std::mem::replace(&mut self.window, std::ptr::null_mut()));
-    }
-
-    /// One frame through the Vulkan swapchain. `Err` asks the caller to
-    /// fall back to wgpu and present this frame there instead.
-    fn present(
-        &mut self,
-        scenes: &[Scene],
-        display: (u32, u32),
-        fresh: bool,
-        cpu_frame: Option<&DisplayFrame>,
-        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
-        write_guest: &mut impl FnMut(u32, &[u8]),
-    ) -> Result<bool, String> {
-        if let Some(why) = self.broken.take() {
-            self.presented = None;
-            if let Err(finish_why) = self.finish_pending(read_guest, write_guest) {
-                tracing::warn!(
-                    target: "vitars::gxm",
-                    "held Vulkan chain finish failed ({finish_why})"
-                );
-            }
-            return Err(why);
-        }
-        // Mirror the wgpu path's picture choice: a CPU frame that
-        // arrived is the latest picture, a fresh GXM frame supersedes
-        // a retained one, and a retained CPU frame survives rebuilds.
-        if cpu_frame.is_none() && fresh && !scenes.is_empty() {
-            self.note_scenes_logged();
-        }
-        // The builder's frame boundary is every new picture, not only
-        // an eligible scene, so its texture caches age while CPU and
-        // multi-scene frames carry the title instead of pinning a
-        // working set nothing draws.
-        if cpu_frame.is_some() || fresh {
-            self.scene_builder.begin_frame();
-        }
-        let path = frame_path(scenes, fresh, cpu_frame.is_some());
-        if fresh {
-            self.log_present_shape(scenes, display, path, cpu_frame.is_some());
-        }
-        // The retained picture is already on screen at this size: the
-        // shell presents on every loop iteration while the guest runs,
-        // and re-presenting the same full-screen quad each time is
-        // pure GPU work competing with the frame being built.
-        if path == FramePath::Retained
-            && retained_skip_allowed(
-                self.pending_since.map(|since| since.elapsed()),
-                !self.owed_writebacks.is_empty() || !self.owed_depth_writebacks.is_empty(),
-            )
-            && self.presented
-                == Some((self.picture_seq, self.width, self.height, self.scaling))
-        {
-            let parts = PresentParts {
-                head: std::mem::take(&mut self.pending_head),
-                join_wait: std::mem::take(&mut self.pending_join_wait),
-                retained_skipped: true,
-                ..Default::default()
-            };
-            self.note_timing(parts);
-            return Ok(true);
-        }
-        self.last_build = std::time::Duration::ZERO;
-        self.last_draw = std::time::Duration::ZERO;
-        self.last_finish = std::time::Duration::ZERO;
-        self.last_wait = std::time::Duration::ZERO;
-        // A retained, CPU or software present finishes the
-        // held chain first: its commit may retire the image
-        // a retained present would sample, and no later
-        // chain may submit behind it. The eligible path
-        // finishes it after building the next scenes, so
-        // the build overlaps the held chain's GPU work.
-        if path != FramePath::EligibleScenes
-            && let Err(why) = self.finish_pending(read_guest, write_guest)
-        {
-            self.presented = None;
-            return Err(why);
-        }
-        let picture_started = Instant::now();
-        match path {
-            FramePath::EligibleScenes => {
-                self.last_picture = match self
-                    .draw_eligible_scenes(
-                        scenes,
-                        display,
-                        Some((read_guest, write_guest)),
-                        None,
-                    )
-                {
-                    Ok(picture) => picture,
-                    Err(why) => {
-                        self.presented = None;
-                        return Err(why);
-                    }
-                };
-                if self.last_picture.is_some() {
-                    self.last_image = None;
-                }
-            }
-            FramePath::Retained => {}
-            _ => {
-                self.last_image = None;
-                self.last_picture =
-                    choose_picture(self.last_picture.take(), scenes, display, fresh, cpu_frame);
-            }
-        }
-        if path != FramePath::EligibleScenes {
-            // CPU and software pictures are built here, not in the
-            // scene builder: charge the whole choice to build.
-            self.last_build = picture_started.elapsed();
-        } else {
-            // Fence waits, writebacks and any software fallback inside
-            // draw_eligible_scenes are part of drawing the frame.
-            self.last_draw += picture_started
-                .elapsed()
-                .saturating_sub(self.last_build + self.last_draw);
-        }
-        if path != FramePath::Retained {
-            self.picture_seq = self.picture_seq.wrapping_add(1);
-            self.last_source_addr = cpu_frame.map_or_else(
-                || {
-                    scenes
-                        .last()
-                        .and_then(|scene| scene.color.as_ref())
-                        .map_or(0, |color| color.data_addr)
-                },
-                |frame| frame.base,
-            );
-            self.picture_since = Some(Instant::now());
-        }
-        if retained_would_clear_black(
-            path,
-            self.last_image.is_some(),
-            self.last_picture.is_some(),
-            self.panel_has_picture,
-        ) {
-            // The held finish retired the retained image
-            // and no CPU picture stands behind it: the
-            // quad would present a black clear over the
-            // picture already on the panel. Leave the
-            // panel alone until a fresh frame lands.
-            self.outcomes.retained_no_picture += 1;
-            if !self.retained_no_picture_logged {
-                self.retained_no_picture_logged = true;
-                tracing::warn!(
-                    target: "vitars::gxm",
-                    "retained present has no picture left (source {:#x} seq {}); \
-                     leaving the panel picture instead of clearing black",
-                    self.last_source_addr,
-                    self.picture_seq
-                );
-            }
-            let parts = PresentParts {
-                head: std::mem::take(&mut self.pending_head),
-                join_wait: std::mem::take(&mut self.pending_join_wait),
-                retained_skipped: true,
-                ..Default::default()
-            };
-            self.note_timing(parts);
-            return Ok(true);
-        }
-        let present_started = Instant::now();
-        self.present_quad()?;
-        let parts = PresentParts {
-            head: std::mem::take(&mut self.pending_head),
-            join_wait: std::mem::take(&mut self.pending_join_wait),
-            build: self.last_build,
-            draw: self.last_draw,
-            finish: self.last_finish,
-            wait: self.last_wait,
-            present: present_started.elapsed(),
-            scenes: scenes.len() as u32,
-            retained_skipped: false,
-        };
-        self.note_timing(parts);
-        Ok(true)
-    }
-
-    /// One line per present shape not recently logged,
-    /// shared by the synchronous and pipelined presents.
-    fn log_present_shape(
-        &mut self,
-        scenes: &[Scene],
-        display: (u32, u32),
-        path: FramePath,
-        cpu_arrived: bool,
-    ) {
-        // One line per shape outside the recent ring: which
-        // path presents, at what display extent, and
-        // every scene target it draws - the readings
-        // that separate a black intermediate presented
-        // whole from a correct target drawn black.
-        // The final scene in full: its zls control,
-        // the blend states its draws carry and the
-        // texture bindings they sample, distinct and
-        // capped - the readings that separate a
-        // composite blended to black, a depth store
-        // aliasing it and a binding naming the wrong
-        // surface, which the target list alone cannot.
-        // Cheap signature first: formatting the shape
-        // every fresh present cost unaccounted present
-        // time; only a signature new to the ring formats it.
-        let mut sig = 0xcbf29ce484222325u64;
-        let mut mix = |v: u64| {
-            sig ^= v;
-            sig = sig.wrapping_mul(0x100000001b3);
-        };
-        mix(display.0 as u64);
-        mix(display.1 as u64);
-        mix(cpu_arrived as u64);
-        mix(path as u64);
-        for scene in scenes.iter().take(16) {
-            mix(scene.draws.len() as u64);
-            mix(scene.multisample as u64);
-            mix(scene.completed_early as u64);
-            if let Some(color) = &scene.color {
-                mix(color.data_addr as u64);
-                mix(color.width as u64);
-                mix(color.height as u64);
-                mix(color.stride_pixels as u64);
-                mix(color.format as u64);
-                mix(color.gamma as u64);
-                mix(color.scale_mode as u64);
-            }
-            if let Some(depth) = &scene.depth {
-                mix(depth.depth_addr as u64);
-                mix(depth.zls_control as u64);
-            }
-        }
-        if let Some(scene) = scenes.last() {
-            if let Some(depth) = &scene.depth {
-                mix(depth.stencil_addr as u64);
-                mix(depth.load_addr as u64);
-                mix(depth.background_depth as u64);
-                mix(depth.background_control as u64);
-            }
-            for draw in scene.draws.iter().take(24) {
-                mix(draw.blend.color_mask as u64);
-                mix(draw.blend.color_func as u64);
-                mix(draw.blend.alpha_func as u64);
-                mix(draw.blend.color_src as u64);
-                mix(draw.blend.alpha_src as u64);
-                mix(draw.blend.color_dst as u64);
-                mix(draw.blend.alpha_dst as u64);
-                let state = &draw.render_state;
-                mix(state.front_depth_func as u64);
-                mix(state.front_depth_write as u64);
-                mix(state.front_stencil_func as u64);
-                mix(state.front_stencil_ref as u64);
-                mix(state.cull_mode as u64);
-                mix(state.viewport[4].to_bits() as u64);
-                mix(state.viewport[5].to_bits() as u64);
-                for tex in draw.textures.iter().chain(draw.vertex_textures.iter()) {
-                    mix(tex.unit as u64);
-                    mix(tex.data_addr as u64);
-                    mix(tex.width as u64);
-                    mix(tex.height as u64);
-                    mix(tex.base_format as u64);
-                    mix(tex.swizzle as u64);
-                    mix(tex.gamma as u64);
-                    mix(tex.stride as u64);
-                    mix(tex.faces as u64);
-                    mix(tex.levels as u64);
-                    mix(tex.declared_levels as u64);
-                }
-            }
-        }
-        if self.present_shape_log.record_if_new(sig) {
-        let final_detail = scenes.last().map(|scene| {
-            let mut blends: Vec<String> = Vec::new();
-            let mut bindings: Vec<String> = Vec::new();
-            for draw in &scene.draws {
-                let blend = format!(
-                    "mask {:#x} func {}/{} src {}/{} dst {}/{}",
-                    draw.blend.color_mask,
-                    draw.blend.color_func,
-                    draw.blend.alpha_func,
-                    draw.blend.color_src,
-                    draw.blend.alpha_src,
-                    draw.blend.color_dst,
-                    draw.blend.alpha_dst
-                );
-                if !blends.contains(&blend) && blends.len() < 8 {
-                    blends.push(blend);
-                }
-                for tex in draw.textures.iter().chain(draw.vertex_textures.iter()) {
-                    let binding = format!(
-                        "unit {} {:#x} {}x{} base {:#x} swizzle {:#x} gamma {} stride {} faces {} levels {} declared {}",
-                        tex.unit,
-                        tex.data_addr,
-                        tex.width,
-                        tex.height,
-                        tex.base_format,
-                        tex.swizzle,
-                        tex.gamma,
-                        tex.stride,
-                        tex.faces,
-                        tex.levels,
-                        tex.declared_levels
-                    );
-                    if !bindings.contains(&binding) && bindings.len() < 16 {
-                        bindings.push(binding);
-                    }
-                }
-            }
-            // Per-draw order: which blend and state the
-            // world composite itself carries, which the
-            // distinct lists cannot separate.
-            let draws: Vec<String> = scene
-                .draws
-                .iter()
-                .take(24)
-                .enumerate()
-                .map(|(index, draw)| {
-                    let state = &draw.render_state;
-                    let unit0 = draw
-                        .textures
-                        .iter()
-                        .find(|tex| tex.unit == 0)
-                        .map_or_else(
-                            || "none".to_string(),
-                            |tex| format!("{:#x}/{:#x}", tex.data_addr, tex.base_format),
-                        );
-                    format!(
-                        "{index}: blend {}/{} {}/{} depth {:#x}/{} stencil {:#x}/{:#x} cull {:#x} vz {}/{} unit0 {unit0}",
-                        draw.blend.color_func,
-                        draw.blend.alpha_func,
-                        draw.blend.color_src,
-                        draw.blend.color_dst,
-                        state.front_depth_func,
-                        state.front_depth_write,
-                        state.front_stencil_func,
-                        state.front_stencil_ref,
-                        state.cull_mode,
-                        state.viewport[4],
-                        state.viewport[5]
-                    )
-                })
-                .collect();
-            format!(
-                " final zls {:#x} stencil {:#x} load {:#x} bg {:#x}/{:#x} blends [{}] bindings [{}] draws [{}]",
-                scene.depth.map_or(0, |depth| depth.zls_control),
-                scene.depth.map_or(0, |depth| depth.stencil_addr),
-                scene.depth.map_or(0, |depth| depth.load_addr),
-                scene.depth.map_or(0, |depth| depth.background_depth),
-                scene.depth.map_or(0, |depth| depth.background_control),
-                blends.join("; "),
-                bindings.join("; "),
-                draws.join("; ")
-            )
-        });
-        let shape = format!(
-            "present shape path {path:?} display {}x{} cpu {} scenes [{}]{}",
-            display.0,
-            display.1,
-            cpu_arrived,
-            scenes
-                .iter()
-                .take(16)
-                .map(|scene| match &scene.color {
-                    Some(color) => format!(
-                        "{} draws {:#x} {}x{} stride {} format {:#x} gamma {} scale {} msaa {} depth {:#x} zls {:#x} early {}",
-                        scene.draws.len(),
-                        color.data_addr,
-                        color.width,
-                        color.height,
-                        color.stride_pixels,
-                        color.format,
-                        color.gamma,
-                        color.scale_mode,
-                        scene.multisample,
-                        scene.depth.map_or(0, |depth| depth.depth_addr),
-                        scene.depth.map_or(0, |depth| depth.zls_control),
-                        scene.completed_early
-                    ),
-                    None => format!(
-                        "{} draws no-colour msaa {} depth {:#x} zls {:#x} early {}",
-                        scene.draws.len(),
-                        scene.multisample,
-                        scene.depth.map_or(0, |depth| depth.depth_addr),
-                        scene.depth.map_or(0, |depth| depth.zls_control),
-                        scene.completed_early
-                    ),
-                })
-                .collect::<Vec<_>>()
-                .join("; "),
-            final_detail.unwrap_or_default()
-        );
-        tracing::info!(target: "vitars::gxm", "{shape}");
-        }
-    }
-
-    /// Present the retained picture as a quad, recreating a
-    /// suboptimal or out-of-date swapchain once and
-    /// re-presenting the same picture on it. True when the
-    /// quad landed on the live swapchain: a recreation
-    /// blanks the panel until something presents on the new
-    /// swapchain, so ending a present on the recreation
-    /// itself leaves black until the next frame, however
-    /// long the guest takes to make one. Whether a picture
-    /// stands on the panel afterwards is
-    /// [`panel_picture_after`]'s answer, not this flag's:
-    /// a landed clear lands, and leaves no picture.
-    fn present_quad(&mut self) -> Result<bool, String> {
-        let mut presented = false;
-        let mut source = QuadSource::Clear;
-        for attempt in 0..2 {
-            let (outcome, attempt_source) = match self.present_once() {
-                Ok(done) => done,
-                Err(why) => {
-                    self.presented = None;
-                    return Err(why);
-                }
-            };
-            source = attempt_source;
-            self.outcomes.quads += 1;
-            match source {
-                QuadSource::Image => self.outcomes.image += 1,
-                QuadSource::Picture => self.outcomes.picture += 1,
-                QuadSource::Clear => self.outcomes.clear += 1,
-            }
-            match outcome {
-                PresentOutcome::Presented => self.outcomes.presented += 1,
-                PresentOutcome::Suboptimal => self.outcomes.suboptimal += 1,
-                PresentOutcome::OutOfDate => self.outcomes.out_of_date += 1,
-            }
-            match quad_step(outcome, attempt) {
-                QuadStep::Done(done) => {
-                    presented = done;
-                    break;
-                }
-                QuadStep::RecreateRetry => {
-                    match outcome {
-                        PresentOutcome::Suboptimal => self.outcomes.recreate_suboptimal += 1,
-                        _ => self.outcomes.recreate_out_of_date += 1,
-                    }
-                    self.recreate()?;
-                }
-            }
-        }
-        self.panel_has_picture = panel_picture_after(presented, source);
-        if presented {
-            self.presented =
-                Some((self.picture_seq, self.width, self.height, self.scaling));
-        } else {
-            self.presented = None;
-        }
-        Ok(presented)
-    }
-
-    fn note_scenes_logged(&mut self) {
-        if !self.scenes_logged {
-            self.scenes_logged = true;
-            tracing::warn!(
-                target: "vitars::gxm",
-                "direct Vulkan presentation draws eligible GXM frames \
-                 on Vulkan pipelines, writes their small targets back to \
-                 guest memory, and software-renders other GXM frames whole"
-            );
-        }
-    }
-
-    /// One eligible-scene frame on the present worker. The head
-    /// landed the owed writebacks and planned this frame's with
-    /// the guest stopped; this finishes the held chain first -
-    /// its fence drain overlapped with the guest frame the head
-    /// released, in the job's slack, instead of serially in the
-    /// head - then builds, waits the previous present, submits,
-    /// presents the quad and holds or stashes what it owes,
-    /// touching no guest memory. A held-finish error returns
-    /// before anything submits. A chain the renderer refuses
-    /// software-renders whole here, from the snapshot, as the
-    /// synchronous eligible path does.
-    fn present_pipelined(
-        &mut self,
-        scenes: &[Scene],
-        display: (u32, u32),
-        plans: HeldWritebacks,
-    ) -> Result<bool, String> {
-        if let Some(why) = self.broken.take() {
-            self.presented = None;
-            return Err(why);
-        }
-        self.note_scenes_logged();
-        // The held chain finishes at the job's start: the guest
-        // is already running its next frame, so the fence drain
-        // the head used to pay serially overlaps it. Its
-        // writebacks stash owed for the next head, and the
-        // present wait the finish owes this submit is carried
-        // into the draw, which waits after building.
-        let finish_started = Instant::now();
-        let finished = match self.finish_pending_quiet() {
-            Ok(finished) => finished,
-            Err(why) => {
-                self.presented = None;
-                return Err(why);
-            }
-        };
-        self.wait_owed |= finished;
-        let finish_elapsed = finish_started.elapsed();
-        self.scene_builder.begin_frame();
-        self.log_present_shape(scenes, display, FramePath::EligibleScenes, false);
-        self.last_build = std::time::Duration::ZERO;
-        self.last_draw = std::time::Duration::ZERO;
-        self.last_finish = std::time::Duration::ZERO;
-        self.last_wait = std::time::Duration::ZERO;
-        let picture_started = Instant::now();
-        let drawn = self.draw_eligible_scenes(scenes, display, None, Some(plans));
-        // The draw zeroes `last_finish` for its own guest-less
-        // finish split; the held finish above accumulates after
-        // it, so the timing line charges the drain to `finish`
-        // and not to the serial head it left.
-        self.last_finish += finish_elapsed;
-        self.last_picture = match drawn {
-            Ok(picture) => picture,
-            Err(why) => {
-                self.presented = None;
-                return Err(why);
-            }
-        };
-        if self.last_picture.is_some() {
-            self.last_image = None;
-        }
-        self.last_draw += picture_started
-            .elapsed()
-            .saturating_sub(self.last_build + self.last_draw);
-        self.picture_seq = self.picture_seq.wrapping_add(1);
-        self.last_source_addr = scenes
-            .last()
-            .and_then(|scene| scene.color.as_ref())
-            .map_or(0, |color| color.data_addr);
-        self.picture_since = Some(Instant::now());
-        let present_started = Instant::now();
-        self.present_quad()?;
-        let parts = PresentParts {
-            head: std::mem::take(&mut self.pending_head),
-            join_wait: std::mem::take(&mut self.pending_join_wait),
-            build: self.last_build,
-            draw: self.last_draw,
-            finish: self.last_finish,
-            wait: self.last_wait,
-            present: present_started.elapsed(),
-            scenes: scenes.len() as u32,
-            retained_skipped: false,
-        };
-        self.note_timing(parts);
-        Ok(true)
-    }
-
-    fn note_timing(&mut self, parts: PresentParts) {
-        if let Some(line) = self.timing.record(parts) {
-            let outcomes = std::mem::take(&mut self.outcomes);
-            let age_ms = self
-                .picture_since
-                .map_or(0, |since| since.elapsed().as_millis());
-            tracing::info!(
-                target: "vitars::gxm",
-                "{line}; present-outcomes quad {} presented {} suboptimal {} \
-                 out-of-date {} recreate-suboptimal {} recreate-out-of-date {} \
-                 image {} picture {} clear {} retained-no-picture {} \
-                 src {:#x} seq {} age {}ms",
-                outcomes.quads,
-                outcomes.presented,
-                outcomes.suboptimal,
-                outcomes.out_of_date,
-                outcomes.recreate_suboptimal,
-                outcomes.recreate_out_of_date,
-                outcomes.image,
-                outcomes.picture,
-                outcomes.clear,
-                outcomes.retained_no_picture,
-                self.last_source_addr,
-                self.picture_seq,
-                age_ms
-            );
-        }
-    }
-
-    /// Finish the held chain, if any, and hand back its
-    /// targets: the fence wait and commit the deferral
-    /// owed. The retained picture clears where the commit
-    /// retired the final image it named, so no later
-    /// present samples a recycled image. The targets carry
-    /// the colour readbacks the held chain owed; the
-    /// caller lands them through the planned writebacks.
-    fn take_finished_pending(&mut self) -> Result<Option<Vec<GxmChainTarget>>, String> {
-        let Some(pending) = self.pending.take() else {
-            return Ok(None);
-        };
-        self.pending_since = None;
-        let (Some(presentation), Some(renderer)) =
-            (self.presentation.as_ref(), self.scene_renderer.as_mut())
-        else {
-            // The held chain's flights drop here, idling
-            // the device through their resources.
-            drop(pending);
-            self.last_image = None;
-            return Err("held Vulkan chain outlived its presentation".to_string());
-        };
-        let targets = match renderer.finish_chain(presentation.device(), pending, true) {
-            Ok(targets) => targets,
-            Err(error) => {
-                // The failed finish invalidated the chain's
-                // surfaces; the retained picture may name a
-                // recycled image and must not present again.
-                self.last_image = None;
-                return Err(format!("held Vulkan chain finish failed: {error}"));
-            }
-        };
-        if self.last_image.is_some()
-            && targets
-                .last()
-                .and_then(|last| last.final_image)
-                .map(|image| image.image)
-                != self.last_image.map(|image| image.image)
-        {
-            self.last_image = None;
-        }
-        Ok(Some(targets))
-    }
-
-    /// Finish the held chain and write back what it owed:
-    /// the colour writebacks planned at its head, landed
-    /// here through the shared apply, and any depth
-    /// planes the gate let through (none
-    /// today - depth still refuses the hold). Writebacks
-    /// stashed owed - a quiet finish, a pipelined job's
-    /// held or non-deferrable chain - land first, so guest
-    /// memory sees them in frame order, refreshing the held
-    /// plans where a landing covers them: the held baselines
-    /// predate the owed landing, and unrefreshed they would
-    /// read it as a guest write and drop the held pixels.
-    fn finish_pending(
-        &mut self,
-        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
-        write_guest: &mut impl FnMut(u32, &[u8]),
-    ) -> Result<bool, String> {
-        let owed = std::mem::take(&mut self.owed_writebacks);
-        let owed_depth = std::mem::take(&mut self.owed_depth_writebacks);
-        let mut plans = std::mem::take(&mut self.pending_writebacks);
-        drain_owed_and_held(
-            owed,
-            owed_depth,
-            &mut plans,
-            || self.take_finished_pending(),
-            read_guest,
-            write_guest,
-        )
-    }
-
-    /// Land what the last job stashed owed, at the pipeline
-    /// head with the guest stopped, refreshing the held
-    /// chain's baselines where a landing covers their
-    /// fingerprinted rows: those plans fingerprinted their
-    /// regions before the owed pixels wrote them, so
-    /// unrefreshed they would read our own landing as a guest
-    /// write and drop the held chain's writeback at the head
-    /// after. The landing is sequential, so a non-deferrable
-    /// chain's writebacks stashed behind the held chain's in
-    /// the same job refresh the same way. Only a landing
-    /// whose guard passed and whose rows cover the whole
-    /// fingerprinted region refreshes - anything less proves
-    /// nothing about the uncovered bytes, and absorbing a
-    /// guest write there into the baseline would defeat the
-    /// held guard. The held chain itself stays held for the
-    /// job to finish.
-    fn land_owed(
-        &mut self,
-        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
-        write_guest: &mut impl FnMut(u32, &[u8]),
-    ) {
-        let owed = std::mem::take(&mut self.owed_writebacks);
-        let owed_depth = std::mem::take(&mut self.owed_depth_writebacks);
-        land_owed_writebacks(
-            owed,
-            owed_depth,
-            &mut self.pending_writebacks,
-            read_guest,
-            write_guest,
-        );
-    }
-
-    /// Finish the held chain where no guest access is at
-    /// hand - a pipelined job's start, resize, release. Its
-    /// colour and depth writebacks stash owed to the next
-    /// present with guest access instead of dropped, counted
-    /// as owed-deferred like a non-deferrable chain's.
-    fn finish_pending_quiet(&mut self) -> Result<bool, String> {
-        let plans = std::mem::take(&mut self.pending_writebacks);
-        let Some(targets) = self.take_finished_pending()? else {
-            return Ok(false);
-        };
-        self.stash_owed_writebacks(&targets, &plans);
-        Ok(true)
-    }
-
-    /// Stash a finished chain's writebacks owed to the next
-    /// head: the pipelined job has no guest access, so the
-    /// held chain's and a non-deferrable chain's colour and
-    /// depth writebacks harvest through the head's plans,
-    /// baseline-guarded both, and land at that head. Counted,
-    /// and logged once.
-    fn stash_owed_writebacks(&mut self, targets: &[GxmChainTarget], plans: &HeldWritebacks) {
-        let count = stash_owed_writebacks(
-            targets,
-            plans,
-            &mut self.owed_writebacks,
-            &mut self.owed_depth_writebacks,
-        );
-        if count == 0 {
-            return;
-        }
-        if !self.owed_logged {
-            self.owed_logged = true;
-            tracing::info!(
-                target: "vitars::gxm",
-                "pipelined present: writebacks harvested without guest \
-                 access land at the next present head, dropped where \
-                 the guest rewrote the region meanwhile"
-            );
-        }
-        self.timing.note_owed(count as u32);
-    }
-
-    /// Draw every scene of an eligible frame on Vulkan pipelines, or
-    /// software-render the whole frame when the renderer refuses the
-    /// chain or its final readback does not match the target it
-    /// names. A drawn chain's small targets are written back to
-    /// guest memory under the same cap and region rule the wgpu path
-    /// uses, so a title reading a probe target on the CPU finds the
-    /// rendered pixels whichever backend drew them. `Err` is a
-    /// Vulkan failure: the caller falls back to wgpu.
-    ///
-    /// Two modes, one chain: synchronous (`guest` at hand, no
-    /// `plans`) finishes the held chain after building and lands a
-    /// finished chain's writebacks at once, as before. Pipelined
-    /// (no `guest`, the head's `plans` in hand) already finished
-    /// the held chain at the job's start; a deferrable chain holds
-    /// with those plans, and a non-deferrable one stashes its
-    /// writebacks owed to the next head instead of touching guest
-    /// memory.
-    fn draw_eligible_scenes(
-        &mut self,
-        scenes: &[Scene],
-        display: (u32, u32),
-        mut guest: Option<(
-            &mut dyn FnMut(u32, usize) -> Vec<u8>,
-            &mut dyn FnMut(u32, &[u8]),
-        )>,
-        plans: Option<HeldWritebacks>,
-    ) -> Result<Option<DisplayFrame>, String> {
-        if scenes.is_empty() {
-            // The decision above only routes a fresh frame with scenes
-            // here; anything else keeps the whole-frame software
-            // picture rather than drawing a part of the frame on
-            // Vulkan. A held chain still finishes first, where guest
-            // access is at hand; the pipelined job already did.
-            if let Some((read_guest, write_guest)) = guest.as_mut() {
-                self.finish_pending(read_guest, write_guest)?;
-            }
-            return Ok(Some(render_gxm_frame(scenes, display)));
-        }
-        if self.presentation.is_none() {
-            return Err("Vulkan presentation was released".to_string());
-        }
-        if self.scene_renderer.is_none() {
-            return Err("Vulkan scene renderer was released".to_string());
-        }
-        let build_started = Instant::now();
-        let render_scenes: Vec<_> = scenes
-            .iter()
-            .map(|scene| self.scene_builder.build(scene))
-            .collect();
-        self.last_build = build_started.elapsed();
-        // The held chain finishes now, where guest access is at
-        // hand: the builder work above and the guest frame behind
-        // it overlapped its GPU work, so its fence should already
-        // signal. Its writebacks land before this frame's scenes
-        // submit, and a finish error falls back whole for this
-        // frame - the held frame already presented and is never
-        // presented again. Pipelined, the job finished it at its
-        // start and `wait_owed` carries the wait.
-        let draw_started = Instant::now();
-        let finish_started = Instant::now();
-        let finished_pending = match guest.as_mut() {
-            Some((read_guest, write_guest)) => {
-                self.finish_pending(read_guest, write_guest)?
-            }
-            None => false,
-        };
-        self.last_finish = finish_started.elapsed();
-        // The previous direct present sampled a retained
-        // image this chain may evict, overwrite or recycle
-        // from the pool the held commit just filled: wait
-        // its fence before submitting, after the builder
-        // and finish work overlapped the present quad.
-        if finished_pending || self.wait_owed || self.last_image.is_some() {
-            let wait_started = Instant::now();
-            let waited = self
-                .presentation
-                .as_ref()
-                .expect("presentation checked above")
-                .wait_presented()
-                .map_err(|error| format!("Vulkan present wait failed: {error}"));
-            self.last_wait = wait_started.elapsed();
-            waited?;
-        }
-        self.wait_owed = false;
-        let presentation = self
-            .presentation
-            .as_ref()
-            .expect("presentation checked above");
-        // The refounded shadow, where the knob asks for it,
-        // judges the same guest chain beside the proven
-        // outcome and tallies agreement; it draws nothing
-        // and the picture below is the proven renderer's
-        // alone. Its pre-chain store declaration snapshots
-        // the proven retained store before submission, so
-        // a surface only that store holds decides whole
-        // instead of standing undecided. An errored submit
-        // has no verdict to compare.
-        if !self.shadow_checked {
-            self.shadow_checked = true;
-            self.shadow = vitars_gpu::renderer::swap_gate::ShadowJudge::from_knob(
-                vitars_platform::knobs::var("VITARS_RENDERER")
-                    .ok()
-                    .as_deref(),
-            );
-            if self.shadow.is_some() {
-                tracing::info!(
-                    target: "vitars::gxm",
-                    "refounded shadow judge wired beside the proven \
-                     renderer; it tallies guest chains and draws nothing"
-                );
-            }
-        }
-        let renderer = self
-            .scene_renderer
-            .as_mut()
-            .expect("scene renderer checked above");
-        let shadow_store = self.shadow.as_ref().map(|_| renderer.pre_chain_store());
-        let outcome = renderer.submit_chain(
-            presentation.device(),
-            &render_scenes,
-            clear_colour(),
-            vitars_core::rtt_writeback::rtt_writeback_texels(),
-        );
-        if let Some(shadow) = self.shadow.as_mut() {
-            let proven = match &outcome {
-                Ok(ChainSubmission::Drawn(_)) => Some(None),
-                Ok(ChainSubmission::Ineligible(reason)) => Some(Some(*reason)),
-                Err(_) => None,
-            };
-            if let Some(proven) = proven {
-                let agreement = shadow.observe_chain_with_store(
-                    &render_scenes,
-                    proven,
-                    shadow_store.as_ref(),
-                );
-                if agreement
-                    == vitars_gpu::renderer::dual_run::Agreement::EligibilityDifference
-                    || shadow.chains() % 30 == 0
-                {
-                    tracing::info!(
-                        target: "vitars::gxm",
-                        "{}",
-                        shadow.summary()
-                    );
-                }
-            }
-        }
-        // A deferrable chain is held across the guest's
-        // next frame: its predicted final image presents
-        // queued behind it on the same queue, and the
-        // fence, commit and colour writebacks wait for
-        // the next present, the writebacks landing one
-        // frame late. Anything else finishes
-        // synchronously, exactly as before.
-        let outcome = match outcome {
-            Ok(ChainSubmission::Drawn(pending)) if pending.deferrable() => {
-                let image = pending
-                    .predicted_final_image()
-                    .expect("a deferrable chain predicts its final image");
-                if !self.drawn_logged {
-                    self.drawn_logged = true;
-                    tracing::info!(
-                        target: "vitars::gxm",
-                        "direct Vulkan presentation drew an eligible {}-scene \
-                         GXM frame on Vulkan pipelines ({}x{}); presenting \
-                         its retained image directly, chain held across \
-                         the next guest frame",
-                        scenes.len(),
-                        image.width,
-                        image.height
-                    );
-                }
-                self.last_image = Some(image);
-                self.pending_writebacks = match (plans, guest.as_mut()) {
-                    (Some(plans), _) => plans,
-                    (None, Some((read_guest, _))) => HeldWritebacks {
-                        colour: plan_writebacks(scenes, read_guest),
-                        depth: plan_depth_writebacks(scenes, read_guest),
-                    },
-                    (None, None) => HeldWritebacks::default(),
-                };
-                self.pending = Some(pending);
-                self.pending_since = Some(Instant::now());
-                self.last_draw = draw_started.elapsed();
-                return Ok(None);
-            }
-            Ok(ChainSubmission::Drawn(pending)) => renderer
-                .finish_chain(presentation.device(), pending, false)
-                .map(Some),
-            Ok(ChainSubmission::Ineligible(reason)) => {
-                if note_ineligible(&mut self.ineligible_logged, reason) {
-                    tracing::info!(
-                        target: "vitars::gxm",
-                        "direct Vulkan presentation: GXM frame is ineligible for \
-                         Vulkan pipelines ({}); software-rendering the whole frame",
-                        reason.as_str()
-                    );
-                }
-                self.last_draw = draw_started.elapsed();
-                return Ok(Some(render_gxm_frame(scenes, display)));
-            }
-            Err(error) => Err(error),
-        };
-        self.last_draw = draw_started.elapsed();
-        match outcome {
-            Ok(Some(targets)) => {
-                let last = targets.last().expect("a drawn chain has targets");
-                let direct = last.final_image;
-                let picture = if direct.is_some() {
-                    None
-                } else {
-                    drawn_picture(Some((last.width, last.height)), last.rgba.to_vec())
-                };
-                if direct.is_none() && picture.is_none() {
-                    if !self.malformed_logged {
-                        self.malformed_logged = true;
-                        tracing::warn!(
-                            target: "vitars::gxm",
-                            "direct Vulkan presentation: drawn GXM chain readback \
-                             does not match its target extent; software-rendering \
-                             the whole frame"
-                        );
-                    }
-                    return Ok(Some(render_gxm_frame(scenes, display)));
-                }
-                if !self.drawn_logged {
-                    self.drawn_logged = true;
-                    let (width, height) = match (direct, &picture) {
-                        (Some(image), _) => (image.width, image.height),
-                        (None, Some(frame)) => (frame.width, frame.height),
-                        (None, None) => unreachable!("malformed returned above"),
-                    };
-                    tracing::info!(
-                        target: "vitars::gxm",
-                        "direct Vulkan presentation drew an eligible {}-scene \
-                         GXM frame on Vulkan pipelines ({}x{}); presenting \
-                         {}",
-                        scenes.len(),
-                        width,
-                        height,
-                        if direct.is_some() {
-                            "its retained image directly"
-                        } else {
-                            "it as the frame picture"
-                        }
-                    );
-                }
-                match guest.as_mut() {
-                    Some((read_guest, write_guest)) => {
-                        let writebacks = select_writebacks(&targets, scenes);
-                        if !writebacks.is_empty() {
-                            apply_rtt_writebacks(
-                                &writebacks,
-                                scenes,
-                                read_guest,
-                                &mut **write_guest,
-                            );
-                        }
-                        if !vitars_core::rtt_writeback::writeback_skips_write() {
-                            apply_depth_writebacks(&targets, write_guest);
-                        }
-                    }
-                    None => {
-                        let plans = plans.unwrap_or_default();
-                        self.stash_owed_writebacks(&targets, &plans);
-                    }
-                }
-                match direct {
-                    Some(image) => {
-                        self.last_image = Some(image);
-                        Ok(None)
-                    }
-                    None => Ok(picture),
-                }
-            }
-            // Ineligible chains returned above; a missing
-            // target list here is a failure, not a picture.
-            Ok(None) => Err("Vulkan GXM chain drew no targets".to_string()),
-            Err(error) => Err(format!("Vulkan GXM chain draw failed: {error}")),
-        }
-    }
-
-    fn recreate(&mut self) -> Result<(), String> {
-        let Some(presentation) = self.presentation.as_mut() else {
-            return Err("Vulkan presentation was released".to_string());
-        };
-        presentation
-            .resize(self.width, self.height)
-            .map(|_| ())
-            .map_err(|error| format!("Vulkan swapchain recreate failed: {error}"))
-    }
-
-    fn present_once(&mut self) -> Result<(PresentOutcome, QuadSource), String> {
-        let Some(presentation) = self.presentation.as_mut() else {
-            return Err("Vulkan presentation was released".to_string());
-        };
-        // The picture is scaled against the display extent, not
-        // the image extent: under a quarter turn the image is
-        // stored swapped, and letterboxing against it would fit
-        // the picture to a portrait surface that is not there.
-        let (extent, transform) = presentation
-            .swapchain()
-            .map(|swapchain| {
-                let extent = swapchain.display_extent();
-                (
-                    (extent.width.max(1), extent.height.max(1)),
-                    swapchain.transform(),
-                )
-            })
-            .unwrap_or(((self.width, self.height), PresentTransform::Identity));
-        let clear = clear_colour();
-        if let Some(image) = self.last_image {
-            let rect = scale_rect(self.scaling, (image.width, image.height), extent);
-            let quad = quad_vertices(rect, extent, transform);
-            return presentation
-                .present_image(clear, &quad, image)
-                .map(|outcome| (outcome, QuadSource::Image))
-                .map_err(|error| format!("Vulkan final image present failed: {error}"));
-        }
-        if let Some(cpu) = self.last_picture.as_ref() {
-            let (dw, dh) = (cpu.width.max(1), cpu.height.max(1));
-            let whole = (dw as usize)
-                .checked_mul(dh as usize)
-                .and_then(|pixels| pixels.checked_mul(4))
-                .is_some_and(|bytes| bytes == cpu.rgba.len());
-            if whole {
-                let rect = scale_rect(self.scaling, (dw, dh), extent);
-                let quad = quad_vertices(rect, extent, transform);
-                return presentation
-                    .present_scene(clear, &quad, dw, dh, &cpu.rgba, Some(self.picture_seq))
-                    .map(|outcome| (outcome, QuadSource::Picture))
-                    .map_err(|error| format!("Vulkan CPU frame present failed: {error}"));
-            }
-            if !self.cpu_warned {
-                self.cpu_warned = true;
-                tracing::warn!(
-                    target: "vitars::display",
-                    "display: CPU frame is not whole RGBA8 for Vulkan present; clearing instead"
-                );
-            }
-        }
-        presentation
-            .present_clear(clear)
-            .map(|outcome| (outcome, QuadSource::Clear))
-            .map_err(|error| format!("Vulkan clear present failed: {error}"))
-    }
-}
-
-impl Drop for VulkanGfx {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-/// Which path one Vulkan present takes for its picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FramePath {
     /// A CPU frame arrived: it is the latest picture and wins over
@@ -2759,70 +1013,6 @@ pub(crate) fn retained_skip_allowed(held_age: Option<std::time::Duration>, owed:
     !owed && held_age.is_none_or(|age| age <= std::time::Duration::from_millis(100))
 }
 
-/// What one quad attempt sampled: the drawn final image, a
-/// CPU picture, or nothing - a black clear.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QuadSource {
-    Image,
-    Picture,
-    Clear,
-}
-
-/// How one quad attempt ends the present.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QuadStep {
-    /// The present ends; the flag says the quad landed on
-    /// the live swapchain, whatever it sampled.
-    Done(bool),
-    /// Recreate the swapchain and present the same picture
-    /// on it, once.
-    RecreateRetry,
-}
-
-/// One quad outcome's step. Suboptimal presented the
-/// picture, but recreating for it blanks the panel until
-/// the next present on the new swapchain, so the same
-/// picture presents again there instead of the present
-/// ending black; a second suboptimal leaves the picture
-/// standing and the next present retries the recreation.
-/// Out of date presented nothing: recreate and retry once,
-/// then skip the frame; the recreation already blanked
-/// the panel, so no old picture stands there to protect.
-fn quad_step(outcome: PresentOutcome, attempt: u32) -> QuadStep {
-    match outcome {
-        PresentOutcome::Presented => QuadStep::Done(true),
-        PresentOutcome::Suboptimal if attempt == 0 => QuadStep::RecreateRetry,
-        PresentOutcome::Suboptimal => QuadStep::Done(true),
-        PresentOutcome::OutOfDate if attempt == 0 => QuadStep::RecreateRetry,
-        PresentOutcome::OutOfDate => QuadStep::Done(false),
-    }
-}
-
-/// Whether a picture stands on the panel after a quad
-/// present ends: only a landed quad that sampled an
-/// image or a CPU picture leaves one. A landed clear
-/// leaves the clear, and an ending with nothing landed
-/// followed a recreation that blanked the panel, so
-/// both answer no whatever stood there before.
-fn panel_picture_after(landed: bool, source: QuadSource) -> bool {
-    landed && source != QuadSource::Clear
-}
-
-/// A retained present whose picture is gone - the held
-/// finish retired the final image and no CPU picture
-/// stands behind it - would clear black over the picture
-/// already on the panel. Only that case skips: a fresh
-/// frame's own clear is the guest's picture, and a first
-/// present with nothing up still clears.
-fn retained_would_clear_black(
-    path: FramePath,
-    has_image: bool,
-    has_picture: bool,
-    panel_has_picture: bool,
-) -> bool {
-    path == FramePath::Retained && !has_image && !has_picture && panel_has_picture
-}
-
 pub(crate) fn frame_path(scenes: &[Scene], fresh: bool, cpu_arrived: bool) -> FramePath {
     if cpu_arrived {
         FramePath::Cpu
@@ -2835,12 +1025,6 @@ pub(crate) fn frame_path(scenes: &[Scene], fresh: bool, cpu_arrived: bool) -> Fr
     }
 }
 
-/// Whether `reason` is newly logged: true once per reason, so the
-/// ineligibility log is bounded by the reason set, not the frame
-/// count.
-fn note_ineligible(logged: &mut HashSet<IneligibleReason>, reason: IneligibleReason) -> bool {
-    logged.insert(reason)
-}
 
 /// The drawn scene's readback as the frame picture, at the target
 /// extent the render scene named. `None` when the extent is missing
@@ -2940,8 +1124,8 @@ pub(crate) fn crop_writeback(
 /// selection the wgpu writeback makes - the texel cap, the region a
 /// larger target's last draw painted, `skip=sampled`, and only the
 /// target the frame's surface at that address names.
-fn select_writebacks(
-    targets: &[GxmChainTarget],
+pub(crate) fn select_writebacks(
+    targets: &[GuestChainTarget],
     scenes: &[Scene],
 ) -> Vec<(u32, u32, u32, Vec<u8>)> {
     use vitars_core::rtt_writeback::{
@@ -3047,7 +1231,7 @@ pub(crate) struct HeldDepthWriteback {
 /// drops the whole writeback, so half a surface never lands
 /// fresh beside a stale other half.
 pub(crate) type OwedDepthWriteback = (
-    GxmDepthWriteback,
+    GuestDepthWriteback,
     Option<(u64, usize)>,
     Option<(u64, usize)>,
 );
@@ -3139,34 +1323,14 @@ pub(crate) fn plan_writebacks(
     planned
 }
 
-/// Harvest a finished held chain's writebacks from its
-/// targets: the latest pass at each planned address,
-/// extent matching the plan, cropped by the shared rule.
-/// The same bytes `select_writebacks` would have chosen
-/// synchronously, landed at a later head.
-fn held_writebacks(targets: &[GxmChainTarget], plans: &[HeldWriteback]) -> Vec<OwedWriteback> {
-    let named: Vec<(u32, u32, u32, bool, &[u8])> = targets
-        .iter()
-        .map(|target| {
-            (
-                target.data_addr,
-                target.width,
-                target.height,
-                target.raw_msaa,
-                &target.rgba[..],
-            )
-        })
-        .collect();
-    held_writebacks_named(&named, plans)
-}
 
 /// The same harvest over the refounded chain's
 /// targets, named by the same fields: one selection
 /// rule for both renderers' held chains, so a
 /// writeback lands or drops identically whichever
 /// backend drew the frame.
-pub(crate) fn held_writebacks_refounded(
-    targets: &[vitars_gpu::renderer::guest::GuestChainTarget],
+pub(crate) fn held_writebacks(
+    targets: &[GuestChainTarget],
     plans: &HeldWritebacks,
 ) -> (Vec<OwedWriteback>, Vec<OwedDepthWriteback>) {
     let named: Vec<(u32, u32, u32, bool, &[u8])> = targets
@@ -3182,19 +1346,9 @@ pub(crate) fn held_writebacks_refounded(
         })
         .collect();
     let colour = held_writebacks_named(&named, &plans.colour);
-    let depth: Vec<GxmDepthWriteback> = targets
+    let depth: Vec<GuestDepthWriteback> = targets
         .iter()
-        .flat_map(|target| target.depth_writeback.iter())
-        .map(|writeback| GxmDepthWriteback {
-            depth_addr: writeback.depth_addr,
-            stencil_addr: writeback.stencil_addr,
-            width: writeback.width,
-            height: writeback.height,
-            stride_samples: writeback.stride_samples,
-            depth_sample_bytes: writeback.depth_sample_bytes,
-            depth: writeback.depth.clone(),
-            stencil: writeback.stencil.clone(),
-        })
+        .flat_map(|target| target.depth_writeback.iter().cloned())
         .collect();
     let depth = if vitars_core::rtt_writeback::writeback_skips_write() {
         Vec::new()
@@ -3374,7 +1528,7 @@ pub(crate) fn plan_depth_writebacks(
 /// have been taken with the guest stopped, so an unpaired
 /// plane has no proof the guest left it alone.
 fn held_depth_writebacks<'a>(
-    writebacks: impl Iterator<Item = &'a GxmDepthWriteback>,
+    writebacks: impl Iterator<Item = &'a GuestDepthWriteback>,
     plans: &[HeldDepthWriteback],
 ) -> Vec<OwedDepthWriteback> {
     let mut used = vec![false; plans.len()];
@@ -3418,20 +1572,17 @@ fn held_depth_writebacks<'a>(
 /// through the head's plans: the harvest the pipelined job
 /// runs where no guest access is at hand. Returns how many
 /// writebacks stashed, colour and depth together.
-fn stash_owed_writebacks(
-    targets: &[GxmChainTarget],
+pub(crate) fn stash_owed_writebacks(
+    targets: &[GuestChainTarget],
     plans: &HeldWritebacks,
     owed: &mut Vec<OwedWriteback>,
     owed_depth: &mut Vec<OwedDepthWriteback>,
 ) -> usize {
-    let colour = held_writebacks(targets, &plans.colour);
+    let (colour, depth) = held_writebacks(targets, plans);
     let depth = if vitars_core::rtt_writeback::writeback_skips_write() {
         Vec::new()
     } else {
-        held_depth_writebacks(
-            targets.iter().flat_map(|t| t.depth_writeback.iter()),
-            &plans.depth,
-        )
+        depth
     };
     let count = colour.len() + depth.len();
     owed.extend(colour);
@@ -3546,41 +1697,6 @@ fn rows_cover(
     true
 }
 
-/// Land the owed writebacks, then finish and land the held
-/// chain: the synchronous drain every drain, LoadExec,
-/// window-change and synchronous present runs with guest
-/// access at hand. The owed landing refreshes the held
-/// plans before the held chain is harvested, so its
-/// baselines - taken before the owed pixels landed - do
-/// not read that landing as a guest write. A finish error
-/// still leaves the owed writebacks landed, as before.
-fn drain_owed_and_held(
-    owed: Vec<OwedWriteback>,
-    owed_depth: Vec<OwedDepthWriteback>,
-    plans: &mut HeldWritebacks,
-    finish_held: impl FnOnce() -> Result<Option<Vec<GxmChainTarget>>, String>,
-    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
-    write_guest: &mut impl FnMut(u32, &[u8]),
-) -> Result<bool, String> {
-    land_owed_writebacks(owed, owed_depth, plans, read_guest, write_guest);
-    let Some(targets) = finish_held()? else {
-        return Ok(false);
-    };
-    // Held depth lands through the same baseline guard as
-    // stashed depth: the guest ran a frame since the plan
-    // and unguarded landing is not an option.
-    land_owed_writebacks(
-        held_writebacks(&targets, &plans.colour),
-        held_depth_writebacks(
-            targets.iter().flat_map(|t| t.depth_writeback.iter()),
-            &plans.depth,
-        ),
-        &mut HeldWritebacks::default(),
-        read_guest,
-        write_guest,
-    );
-    Ok(true)
-}
 
 /// Land owed writebacks, colour then depth, one at a time
 /// in frame order: the finish every head, drain and
@@ -3828,47 +1944,20 @@ fn apply_owed_writeback(
         .then_some(landed)
 }
 
-/// Write each drawn pass's read-back depth-stencil planes
-/// into guest memory, row by row at the surface's stride: the
-/// depth plane at its sample width, the stencil plane at
-/// one byte a sample. A plane whose bytes are not whole
-/// for its extent is not written at all, so a malformed readback can never
-/// shear the guest surface.
-fn apply_depth_writebacks(
-    targets: &[GxmChainTarget],
-    write_guest: &mut impl FnMut(u32, &[u8]),
-) {
-    let writebacks: Vec<&GxmDepthWriteback> = targets
-        .iter()
-        .flat_map(|target| target.depth_writeback.iter())
-        .collect();
-    apply_depth_writeback_refs(&writebacks, write_guest);
-}
 
 /// The same landing over the refounded chain's targets:
 /// one plane spelling and one stride rule for both
 /// renderers, so a depth writeback lands identically
 /// whichever backend drew the frame.
-pub(crate) fn apply_depth_writebacks_refounded(
-    targets: &[vitars_gpu::renderer::guest::GuestChainTarget],
+pub(crate) fn apply_depth_writebacks(
+    targets: &[GuestChainTarget],
     write_guest: &mut impl FnMut(u32, &[u8]),
 ) {
-    let writebacks: Vec<GxmDepthWriteback> = targets
+    let writebacks: Vec<&GuestDepthWriteback> = targets
         .iter()
         .flat_map(|target| target.depth_writeback.iter())
-        .map(|writeback| GxmDepthWriteback {
-            depth_addr: writeback.depth_addr,
-            stencil_addr: writeback.stencil_addr,
-            width: writeback.width,
-            height: writeback.height,
-            stride_samples: writeback.stride_samples,
-            depth_sample_bytes: writeback.depth_sample_bytes,
-            depth: writeback.depth.clone(),
-            stencil: writeback.stencil.clone(),
-        })
         .collect();
-    let refs: Vec<&GxmDepthWriteback> = writebacks.iter().collect();
-    apply_depth_writeback_refs(&refs, write_guest);
+    apply_depth_writeback_refs(&writebacks, write_guest);
 }
 
 /// Land one depth writeback stashed owed by a pipelined
@@ -3937,7 +2026,7 @@ fn apply_owed_depth_writeback(
 /// written only as far as they reach and never reported,
 /// so no baseline refresh absorbs a partial landing.
 fn apply_depth_writeback_refs(
-    writebacks: &[&GxmDepthWriteback],
+    writebacks: &[&GuestDepthWriteback],
     write_guest: &mut impl FnMut(u32, &[u8]),
 ) -> Vec<LandedPlane> {
     let mut landed = Vec::new();
@@ -4013,26 +2102,6 @@ fn apply_depth_writeback_refs(
     landed
 }
 
-/// The picture one Vulkan present shows off the eligible-scene path.
-/// A CPU frame that arrived is the latest picture and wins over
-/// scenes in the same take; a fresh GXM frame supersedes a retained
-/// CPU picture; a scene-less present retains the last picture
-/// instead of clearing.
-fn choose_picture(
-    retained: Option<DisplayFrame>,
-    scenes: &[Scene],
-    display: (u32, u32),
-    fresh: bool,
-    cpu_frame: Option<&DisplayFrame>,
-) -> Option<DisplayFrame> {
-    if let Some(cpu) = cpu_frame {
-        Some(cpu.clone())
-    } else if fresh {
-        Some(render_gxm_frame(scenes, display))
-    } else {
-        retained
-    }
-}
 
 /// Rasterise one fresh guest frame for direct Vulkan presentation:
 /// the whole-frame software picture a refused chain and a malformed
@@ -4069,41 +2138,6 @@ fn scene_frame_extent(display: (u32, u32)) -> (u32, u32) {
     }
 }
 
-/// The textured quad covering `rect` (display pixels) in image
-/// clip space. Vulkan clip y grows downward with a
-/// positive-height viewport, and texture v=0 is the first
-/// uploaded row, so the rect's top edge takes v=0: a CPU
-/// frame's rows are top to bottom. Each display clip point is
-/// then taken through the inverse presentation transform, so
-/// the engine's rotation or mirror lands the picture upright
-/// instead of turning the quad with it.
-fn quad_vertices(
-    rect: (u32, u32, u32, u32),
-    extent: (u32, u32),
-    transform: PresentTransform,
-) -> [SceneVertex; 6] {
-    let (x, y, w, h) = rect;
-    let (fw, fh) = (extent.0.max(1) as f32, extent.1.max(1) as f32);
-    let left = -1.0 + 2.0 * x as f32 / fw;
-    let right = -1.0 + 2.0 * (x + w) as f32 / fw;
-    let top = -1.0 + 2.0 * y as f32 / fh;
-    let bottom = -1.0 + 2.0 * (y + h) as f32 / fh;
-    let vertex = |px: f32, py: f32, u: f32, v: f32| {
-        let [px, py] = transform.inverse_clip([px, py]);
-        SceneVertex {
-            position: [px, py, 0.5],
-            uv: [u, v],
-        }
-    };
-    [
-        vertex(left, top, 0.0, 0.0),
-        vertex(right, top, 1.0, 0.0),
-        vertex(left, bottom, 0.0, 1.0),
-        vertex(right, top, 1.0, 0.0),
-        vertex(right, bottom, 1.0, 1.0),
-        vertex(left, bottom, 0.0, 1.0),
-    ]
-}
 
 /// Clear `view` to the background colour.
 fn clear_view(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
@@ -4191,173 +2225,12 @@ enum Acquire {
 mod tests {
     use super::*;
 
-    #[test]
-    fn vulkan_takes_the_window_only_when_the_knob_asks_and_it_opens() {
-        assert_eq!(backend_choice(false, None), BackendChoice::Wgpu);
-        assert_eq!(backend_choice(false, Some(true)), BackendChoice::Wgpu);
-        assert_eq!(backend_choice(true, Some(true)), BackendChoice::Vulkan);
-        // A failed Vulkan open is a wgpu window, never no backend.
-        assert_eq!(
-            backend_choice(true, Some(false)), BackendChoice::WgpuFallback
-        );
-        assert_eq!(backend_choice(true, None), BackendChoice::Wgpu);
-    }
 
-    #[test]
-    fn alternating_present_shapes_log_once_each() {
-        // A B A B: remembering only the last shape logged
-        // all four presents; the ring logs the first two.
-        let mut log = PresentShapeLog::default();
-        let logged: Vec<bool> = [1, 2, 1, 2]
-            .into_iter()
-            .map(|signature| log.record_if_new(signature))
-            .collect();
-        assert_eq!(logged, [true, true, false, false]);
-    }
 
-    #[test]
-    fn a_new_present_shape_after_alternation_still_logs() {
-        let mut log = PresentShapeLog::default();
-        let logged: Vec<bool> = [1, 2, 1, 3, 2, 3]
-            .into_iter()
-            .map(|signature| log.record_if_new(signature))
-            .collect();
-        assert_eq!(logged, [true, true, false, true, false, false]);
-    }
 
-    #[test]
-    fn oldest_present_shape_relogs_after_sixteen_newer_shapes() {
-        // Fill the ring, then one newer shape evicts the
-        // oldest: it logs again, while the shape that
-        // evicted it stays silent. Signature zero is a
-        // real signature, not an empty slot.
-        let mut log = PresentShapeLog::default();
-        for signature in 0..PRESENT_SHAPE_LOG_CAPACITY as u64 {
-            assert!(log.record_if_new(signature), "signature {signature}");
-        }
-        assert!(!log.record_if_new(0));
-        assert!(log.record_if_new(PRESENT_SHAPE_LOG_CAPACITY as u64));
-        assert!(!log.record_if_new(PRESENT_SHAPE_LOG_CAPACITY as u64));
-        assert!(log.record_if_new(0));
-    }
 
-    #[test]
-    fn a_suboptimal_quad_represents_instead_of_ending_black() {
-        // Alternating frames whose every present reports
-        // suboptimal: each present recreates once and
-        // re-presents the same picture, ending with the
-        // picture on the live swapchain, never on the
-        // recreation's blank.
-        for _frame in 0..4 {
-            let mut recreates = 0;
-            let mut presented = false;
-            for attempt in 0..2 {
-                match quad_step(PresentOutcome::Suboptimal, attempt) {
-                    QuadStep::RecreateRetry => recreates += 1,
-                    QuadStep::Done(done) => {
-                        presented = done;
-                        break;
-                    }
-                }
-            }
-            assert!(presented);
-            assert_eq!(recreates, 1);
-        }
-        // Out of date retries once, then skips the frame;
-        // a clean present is done at once.
-        assert_eq!(
-            quad_step(PresentOutcome::OutOfDate, 0),
-            QuadStep::RecreateRetry
-        );
-        assert_eq!(
-            quad_step(PresentOutcome::OutOfDate, 1),
-            QuadStep::Done(false)
-        );
-        assert_eq!(
-            quad_step(PresentOutcome::Presented, 0),
-            QuadStep::Done(true)
-        );
-    }
 
-    #[test]
-    fn a_retained_present_without_a_picture_never_clears_black() {
-        // The held finish retired the image, no CPU picture
-        // behind it, a picture already on the panel: skip.
-        assert!(retained_would_clear_black(
-            FramePath::Retained,
-            false,
-            false,
-            true
-        ));
-        // A picture in hand presents; nothing up yet clears;
-        // a fresh frame's clear is the guest's own.
-        assert!(!retained_would_clear_black(
-            FramePath::Retained,
-            true,
-            false,
-            true
-        ));
-        assert!(!retained_would_clear_black(
-            FramePath::Retained,
-            false,
-            true,
-            true
-        ));
-        assert!(!retained_would_clear_black(
-            FramePath::Retained,
-            false,
-            false,
-            false
-        ));
-        assert!(!retained_would_clear_black(
-            FramePath::Software,
-            false,
-            false,
-            true
-        ));
-        assert!(!retained_would_clear_black(
-            FramePath::EligibleScenes,
-            false,
-            false,
-            true
-        ));
-    }
 
-    #[test]
-    fn only_a_landed_picture_quad_leaves_a_picture_on_the_panel() {
-        // The whole ending table: a landed image or CPU
-        // picture stands; a landed clear is no picture,
-        // and an ending with nothing landed followed a
-        // recreation that blanked the panel, so it
-        // protects nothing either.
-        for (landed, source, stands) in [
-            (true, QuadSource::Image, true),
-            (true, QuadSource::Picture, true),
-            (true, QuadSource::Clear, false),
-            (false, QuadSource::Image, false),
-            (false, QuadSource::Picture, false),
-            (false, QuadSource::Clear, false),
-        ] {
-            assert_eq!(
-                panel_picture_after(landed, source),
-                stands,
-                "landed {landed} source {source:?}"
-            );
-            // And the retained guard follows it: a
-            // picture-less retained present skips only
-            // while a picture truly stands.
-            assert_eq!(
-                retained_would_clear_black(
-                    FramePath::Retained,
-                    false,
-                    false,
-                    panel_picture_after(landed, source)
-                ),
-                stands,
-                "guard after landed {landed} source {source:?}"
-            );
-        }
-    }
 
     #[test]
     fn wgpu_build_tries_vulkan_alone_before_every_backend() {
@@ -4373,52 +2246,7 @@ mod tests {
         assert_eq!(attempts[1], wgpu::Backends::all());
     }
 
-    #[test]
-    fn cpu_frame_quad_covers_its_rect_upright() {
-        // Letterboxed: 960x544 centred in 1920x1200 leaves 56px bars.
-        let rect = scale_rect(Scaling::Fit, (960, 544), (1920, 1200));
-        assert_eq!(rect, (0, 56, 1920, 1088));
-        let quad = quad_vertices(rect, (1920, 1200), PresentTransform::Identity);
-        // Top-left corner at the rect's top edge, sampling the frame's
-        // first row; bottom-right at its bottom edge, last row.
-        assert_eq!(quad[0].position[0], -1.0);
-        assert!((quad[0].position[1] - (-1.0 + 2.0 * 56.0 / 1200.0)).abs() < 1e-6);
-        assert_eq!(quad[0].uv, [0.0, 0.0]);
-        assert_eq!(quad[4].position[0], 1.0);
-        assert!((quad[4].position[1] - (-1.0 + 2.0 * 1144.0 / 1200.0)).abs() < 1e-6);
-        assert_eq!(quad[4].uv, [1.0, 1.0]);
-        // A full-surface rect is the whole clip square.
-        let full = quad_vertices((0, 0, 960, 544), (960, 544), PresentTransform::Identity);
-        assert_eq!(full[0].position, [-1.0, -1.0, 0.5]);
-        assert_eq!(full[4].position, [1.0, 1.0, 0.5]);
-    }
 
-    #[test]
-    fn cpu_frame_quad_counter_rotates_for_the_presentation_transform() {
-        // A landscape display whose image is stored portrait
-        // under a declared clockwise quarter turn: the rect is
-        // fitted against the landscape display extent, and the
-        // frame's top-left texel is drawn at the image point
-        // the engine turns back to the display's top left -
-        // toward the image's top right, since the engine undoes
-        // the declared turn counter-clockwise. The uv stays
-        // with its texel.
-        let rect = scale_rect(Scaling::Fit, (960, 544), (2400, 1080));
-        let left = -1.0 + 2.0 * rect.0 as f32 / 2400.0;
-        let right = -1.0 + 2.0 * (rect.0 + rect.2) as f32 / 2400.0;
-        let quad = quad_vertices(rect, (2400, 1080), PresentTransform::Rotate90);
-        assert_eq!(quad[0].uv, [0.0, 0.0]);
-        assert_eq!(quad[0].position[0], 1.0 - 2.0 * rect.1 as f32 / 1080.0);
-        assert_eq!(quad[0].position[1], left);
-        assert_eq!(quad[4].uv, [1.0, 1.0]);
-        assert_eq!(quad[4].position[1], right);
-        // A mirror flips the drawn x of every corner, uv intact.
-        let mirrored = quad_vertices(rect, (2400, 1080), PresentTransform::Mirror);
-        assert_eq!(mirrored[0].position[0], -left);
-        assert_eq!(mirrored[0].uv, [0.0, 0.0]);
-        assert_eq!(mirrored[4].position[0], -right);
-        assert_eq!(mirrored[4].uv, [1.0, 1.0]);
-    }
 
     #[test]
     fn gxm_scene_frame_renders_at_display_extent_including_completed_scenes() {
@@ -4500,21 +2328,6 @@ mod tests {
         assert_eq!(scene_frame_extent((100_000, 1)), (960, 544));
     }
 
-    #[test]
-    fn vulkan_picture_choice_matches_the_wgpu_precedence() {
-        let cpu = DisplayFrame::blackout(2, 2);
-        let scene = Scene::default();
-        // A CPU frame that arrived wins over fresh scenes in the take.
-        let shown = choose_picture(None, std::slice::from_ref(&scene), (4, 2), true, Some(&cpu));
-        assert_eq!(shown.as_ref().map(|f| (f.width, f.height)), Some((2, 2)));
-        // Fresh scenes supersede a retained CPU picture.
-        let shown = choose_picture(Some(cpu.clone()), &[scene], (4, 2), true, None);
-        assert_eq!(shown.as_ref().map(|f| (f.width, f.height)), Some((4, 2)));
-        // A scene-less present retains the last picture; with none, clear.
-        let shown = choose_picture(shown, &[], (4, 2), false, None);
-        assert_eq!(shown.as_ref().map(|f| (f.width, f.height)), Some((4, 2)));
-        assert!(choose_picture(None, &[], (4, 2), false, None).is_none());
-    }
 
     #[test]
     fn only_a_fresh_scene_frame_may_draw_on_vulkan() {
@@ -4569,7 +2382,7 @@ mod tests {
         // stays on the GPU.
         let scenes = [surface(0x1000, 2, 1), surface(0x2000, 960, 544)];
         let targets = [
-            GxmChainTarget {
+            GuestChainTarget {
                 data_addr: 0x1000,
                 width: 2,
                 height: 1,
@@ -4577,11 +2390,11 @@ mod tests {
                 format: 0,
                 gamma: false,
                 raw_msaa: false,
-                rgba: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
+                rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
                 depth_writeback: Vec::new(),
                 final_image: None,
             },
-            GxmChainTarget {
+            GuestChainTarget {
                 data_addr: 0x2000,
                 width: 960,
                 height: 544,
@@ -4589,7 +2402,7 @@ mod tests {
                 format: 0,
                 gamma: false,
                 raw_msaa: false,
-                rgba: vec![0; 960 * 544 * 4].into(),
+                rgba: vec![0; 960 * 544 * 4],
                 depth_writeback: Vec::new(),
                 final_image: None,
             },
@@ -4601,7 +2414,7 @@ mod tests {
         // A target composed into twice writes back only its latest
         // image, never the intermediate pass's.
         let composed = [
-            GxmChainTarget {
+            GuestChainTarget {
                 data_addr: 0x1000,
                 width: 2,
                 height: 1,
@@ -4609,7 +2422,7 @@ mod tests {
                 format: 0,
                 gamma: false,
                 raw_msaa: false,
-                rgba: vec![9, 9, 9, 9, 9, 9, 9, 9].into(),
+                rgba: vec![9, 9, 9, 9, 9, 9, 9, 9],
                 depth_writeback: Vec::new(),
                 final_image: None,
             },
@@ -4621,7 +2434,7 @@ mod tests {
         );
         // A target the frame's surface does not name at that extent
         // is not written, whatever was drawn.
-        let wrong = [GxmChainTarget {
+        let wrong = [GuestChainTarget {
             data_addr: 0x1000,
             width: 1,
             height: 1,
@@ -4629,7 +2442,7 @@ mod tests {
             format: 0,
             gamma: false,
             raw_msaa: false,
-            rgba: vec![9, 9, 9, 9].into(),
+            rgba: vec![9, 9, 9, 9],
             depth_writeback: Vec::new(),
             final_image: None,
         }];
@@ -4653,7 +2466,7 @@ mod tests {
             });
             scene
         };
-        let target = |addr: u32, width: u32, height: u32, rgba: Vec<u8>| GxmChainTarget {
+        let target = |addr: u32, width: u32, height: u32, rgba: Vec<u8>| GuestChainTarget {
             data_addr: addr,
             width,
             height,
@@ -4661,7 +2474,7 @@ mod tests {
             format: 0,
             gamma: false,
             raw_msaa: false,
-            rgba: rgba.into(),
+            rgba,
             depth_writeback: Vec::new(),
             final_image: None,
         };
@@ -4674,7 +2487,7 @@ mod tests {
             target(0x2000, 960, 544, vec![0; 960 * 544 * 4]),
         ];
         let held: Vec<(u32, u32, u32, Vec<u8>)> =
-            held_writebacks(&targets, &plan_writebacks(&scenes, &mut |_, len| vec![0; len]))
+            held_writebacks(&targets, &HeldWritebacks::planned(plan_writebacks(&scenes, &mut |_, len| vec![0; len]), Vec::new())).0
                 .into_iter()
                 .map(|(addr, width, height, rgba, _, _)| (addr, width, height, rgba))
                 .collect();
@@ -4688,17 +2501,17 @@ mod tests {
             targets[0].clone(),
         ];
         let held: Vec<(u32, u32, u32, Vec<u8>)> =
-            held_writebacks(&composed, &plan_writebacks(&scenes, &mut |_, len| vec![0; len]))
+            held_writebacks(&composed, &HeldWritebacks::planned(plan_writebacks(&scenes, &mut |_, len| vec![0; len]), Vec::new())).0
                 .into_iter()
                 .map(|(addr, width, height, rgba, _, _)| (addr, width, height, rgba))
                 .collect();
         assert_eq!(held, select_writebacks(&composed, &scenes));
         let wrong = [target(0x1000, 1, 1, vec![9; 4])];
-        assert!(held_writebacks(&wrong, &plan_writebacks(&scenes, &mut |_, len| vec![0; len])).is_empty());
+        assert!(held_writebacks(&wrong, &HeldWritebacks::planned(plan_writebacks(&scenes, &mut |_, len| vec![0; len]), Vec::new())).0.is_empty());
         // The harvested surface is the one the apply
         // writes through: the region's own address and
         // extent at the parent surface's stride.
-        let owed = held_writebacks(&targets, &plan_writebacks(&scenes, &mut |_, len| vec![0; len]));
+        let owed = held_writebacks(&targets, &HeldWritebacks::planned(plan_writebacks(&scenes, &mut |_, len| vec![0; len]), Vec::new())).0;
         assert_eq!(owed[0].4.data_addr, 0x1000);
         assert_eq!((owed[0].4.width, owed[0].4.height), (2, 1));
         assert_eq!(owed[0].4.stride_pixels, 2);
@@ -4730,7 +2543,7 @@ mod tests {
             gamma: 0,
         });
         let scenes = [scene];
-        let target = GxmChainTarget {
+        let target = GuestChainTarget {
             data_addr: 0x1000,
             width: 4,
             height: 4,
@@ -4738,7 +2551,7 @@ mod tests {
             format: 0,
             gamma: false,
             raw_msaa: false,
-            rgba: vec![7; 64].into(),
+            rgba: vec![7; 64],
             depth_writeback: Vec::new(),
             final_image: None,
         };
@@ -4750,8 +2563,8 @@ mod tests {
                 guest[at..(at + len).min(guest.len())].to_vec()
             }
         };
-        let plans = plan_writebacks(&scenes, &mut read(&guest));
-        let owed = held_writebacks(std::slice::from_ref(&target), &plans);
+        let plans = HeldWritebacks::planned(plan_writebacks(&scenes, &mut read(&guest)), Vec::new());
+        let owed = held_writebacks(std::slice::from_ref(&target), &plans).0;
         // The guest writes below the first row while held:
         // the stale pixels drop and its bytes survive.
         guest.borrow_mut()[3 * 16] = 9;
@@ -4766,8 +2579,8 @@ mod tests {
         assert!(writes.is_empty(), "held pixels overwrote a fresher guest write");
         // Unchanged since the hold, the same writeback lands.
         guest.borrow_mut()[3 * 16] = 0;
-        let plans = plan_writebacks(&scenes, &mut read(&guest));
-        let owed = held_writebacks(&[target], &plans);
+        let plans = HeldWritebacks::planned(plan_writebacks(&scenes, &mut read(&guest)), Vec::new());
+        let owed = held_writebacks(&[target], &plans).0;
         land_owed_writebacks(
             owed,
             Vec::new(),
@@ -4818,7 +2631,7 @@ mod tests {
                         .copy_from_slice(bytes);
                 }
             };
-            let target = |value: u8| GxmChainTarget {
+            let target = |value: u8| GuestChainTarget {
                 data_addr: addr,
                 width: 2,
                 height: 2,
@@ -4826,7 +2639,7 @@ mod tests {
                 format: 0,
                 gamma: false,
                 raw_msaa: false,
-                rgba: vec![value; 16].into(),
+                rgba: vec![value; 16],
                 depth_writeback: Vec::new(),
                 final_image: None,
             };
@@ -4948,7 +2761,7 @@ mod tests {
                     .copy_from_slice(bytes);
             }
         };
-        let target = |value: u8| GxmChainTarget {
+        let target = |value: u8| GuestChainTarget {
             data_addr: addr,
             width: 2,
             height: 2,
@@ -4956,7 +2769,7 @@ mod tests {
             format: 0,
             gamma: false,
             raw_msaa: false,
-            rgba: vec![value; 16].into(),
+            rgba: vec![value; 16],
             depth_writeback: Vec::new(),
             final_image: None,
         };
@@ -5096,7 +2909,7 @@ mod tests {
                     .copy_from_slice(bytes);
             }
         };
-        let target = |value: u8| GxmChainTarget {
+        let target = |value: u8| GuestChainTarget {
             data_addr: addr,
             width: 2,
             height: 2,
@@ -5104,7 +2917,7 @@ mod tests {
             format: 0,
             gamma: false,
             raw_msaa: false,
-            rgba: vec![value; 16].into(),
+            rgba: vec![value; 16],
             depth_writeback: Vec::new(),
             final_image: None,
         };
@@ -5178,7 +2991,7 @@ mod tests {
                     .copy_from_slice(bytes);
             }
         };
-        let target = |value: u8| GxmChainTarget {
+        let target = |value: u8| GuestChainTarget {
             data_addr: addr,
             width: 2,
             height: 2,
@@ -5186,7 +2999,7 @@ mod tests {
             format: 0,
             gamma: false,
             raw_msaa: false,
-            rgba: vec![value; 16].into(),
+            rgba: vec![value; 16],
             depth_writeback: Vec::new(),
             final_image: None,
         };
@@ -5201,22 +3014,21 @@ mod tests {
         let (mut owed, mut owed_depth) = (Vec::new(), Vec::new());
         stash_owed_writebacks(&[target(7)], &first, &mut owed, &mut owed_depth);
         let finished_guest = guest.clone();
-        let drained = drain_owed_and_held(
+        land_owed_writebacks(owed, owed_depth, &mut held, &mut read, &mut write);
+        assert_eq!(
+            finished_guest.borrow()[addr as usize..addr as usize + 16].to_vec(),
+            vec![7; 16],
+            "the owed pixels land before the held chain finishes"
+        );
+        let (mut owed, mut owed_depth) = (Vec::new(), Vec::new());
+        stash_owed_writebacks(&[target(11)], &held, &mut owed, &mut owed_depth);
+        land_owed_writebacks(
             owed,
             owed_depth,
-            &mut held,
-            move || {
-                assert_eq!(
-                    finished_guest.borrow()[addr as usize..addr as usize + 16].to_vec(),
-                    vec![7; 16],
-                    "the owed pixels land before the held chain finishes"
-                );
-                Ok(Some(vec![target(11)]))
-            },
+            &mut HeldWritebacks::default(),
             &mut read,
             &mut write,
         );
-        assert_eq!(drained, Ok(true));
         assert_eq!(
             guest.borrow()[addr as usize..addr as usize + 16].to_vec(),
             vec![11; 16],
@@ -5252,7 +3064,7 @@ mod tests {
                 });
                 scene
             };
-            let target = |(addr, width, height, _stride), value: u8| GxmChainTarget {
+            let target = |(addr, width, height, _stride), value: u8| GuestChainTarget {
                 data_addr: addr,
                 width,
                 height,
@@ -5260,7 +3072,7 @@ mod tests {
                 format: 0,
                 gamma: false,
                 raw_msaa: false,
-                rgba: vec![value; (width * height * 4) as usize].into(),
+                rgba: vec![value; (width * height * 4) as usize],
                 depth_writeback: Vec::new(),
                 final_image: None,
             };
@@ -5366,7 +3178,7 @@ mod tests {
     #[test]
     fn pipelined_stash_guards_depth_like_colour() {
         use vitars_core::capture::{ColorSurface, DepthSurface};
-        use vitars_gpu::vulkan::GxmDepthWriteback;
+        use vitars_gpu::renderer::guest::GuestDepthWriteback;
         // One head, one job, one landing through the real stash
         // and land functions: the head plans and fingerprints
         // colour and depth with the guest stopped, `mutate` is
@@ -5413,7 +3225,7 @@ mod tests {
             };
             assert_eq!(plans.depth.len(), 1, "head planned the depth planes");
             mutate(&mut guest.borrow_mut());
-            let targets = [GxmChainTarget {
+            let targets = [GuestChainTarget {
                 data_addr: colour_addr,
                 width: 2,
                 height: 2,
@@ -5421,8 +3233,8 @@ mod tests {
                 format: 0,
                 gamma: false,
                 raw_msaa: false,
-                rgba: vec![7; 16].into(),
-                depth_writeback: vec![GxmDepthWriteback {
+                rgba: vec![7; 16],
+                depth_writeback: vec![GuestDepthWriteback {
                     depth_addr,
                     stencil_addr: 0x25000,
                     width: 2,
@@ -5484,7 +3296,7 @@ mod tests {
     #[test]
     fn msaa_depth_writeback_pairs_at_the_stored_grid() {
         use vitars_core::capture::{ColorSurface, DepthSurface};
-        use vitars_gpu::vulkan::GxmDepthWriteback;
+        use vitars_gpu::renderer::guest::GuestDepthWriteback;
         // A 4x scene plans the raster extent and the 2x2
         // stored grid; the grid writeback the renderer
         // harvests pairs with the grid baseline and lands
@@ -5529,7 +3341,7 @@ mod tests {
                 "raster and stored extents planned"
             );
             mutate(&mut guest.borrow_mut());
-            let targets = [GxmChainTarget {
+            let targets = [GuestChainTarget {
                 data_addr: 0x21000,
                 width: 2,
                 height: 2,
@@ -5537,8 +3349,8 @@ mod tests {
                 format: 0,
                 gamma: false,
                 raw_msaa: false,
-                rgba: Vec::new().into(),
-                depth_writeback: vec![GxmDepthWriteback {
+                rgba: Vec::new(),
+                depth_writeback: vec![GuestDepthWriteback {
                     depth_addr: 0x24000,
                     stencil_addr: 0x25000,
                     width: 4,
@@ -5662,7 +3474,7 @@ mod tests {
                 }],
                 final_image: None,
             }];
-            let (colour, depth) = held_writebacks_refounded(&targets, &plans);
+            let (colour, depth) = held_writebacks(&targets, &plans);
             assert!(colour.is_empty(), "no colour plan stood");
             assert_eq!(depth.len(), 1, "depth harvest paired");
             let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -5692,8 +3504,8 @@ mod tests {
 
     #[test]
     fn depth_writeback_lands_at_guest_stride() {
-        use vitars_gpu::vulkan::GxmDepthWriteback;
-        let targets = [GxmChainTarget {
+        use vitars_gpu::renderer::guest::GuestDepthWriteback;
+        let targets = [GuestChainTarget {
             data_addr: 0x1000,
             width: 2,
             height: 2,
@@ -5701,8 +3513,8 @@ mod tests {
             format: 0,
             gamma: false,
             raw_msaa: false,
-            rgba: vec![0; 16].into(),
-            depth_writeback: vec![GxmDepthWriteback {
+            rgba: vec![0; 16],
+            depth_writeback: vec![GuestDepthWriteback {
                 depth_addr: 0x4000,
                 stencil_addr: 0x5000,
                 width: 2,
@@ -5729,18 +3541,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ineligibility_logs_once_per_reason() {
-        let mut logged = HashSet::new();
-        assert!(note_ineligible(&mut logged, IneligibleReason::Texture));
-        assert!(!note_ineligible(
-            &mut logged,
-            IneligibleReason::Texture
-        ));
-        assert!(note_ineligible(&mut logged, IneligibleReason::NoTarget));
-        assert!(!note_ineligible(&mut logged, IneligibleReason::NoTarget));
-        assert_eq!(logged.len(), 2);
-    }
 
     #[test]
     fn drawn_picture_validates_the_target_extent_and_forces_opaque() {

@@ -46,7 +46,7 @@ use vitars_shader::module::{
 };
 
 use super::retained::PlanListPricing;
-use crate::vulkan::refusal::IneligibleReason;
+use crate::renderer::refusal::IneligibleReason;
 
 /// The device limits one window block judges against: the
 /// binding ranges its two kinds may span, and the storage

@@ -7,28 +7,27 @@
 //! (the raw grid, or the in-place spelling denied
 //! whole), beside the dual-source and recovered-blend
 //! lowerings that blend in the unit and read nothing.
-//! Compared byte for byte against the proven renderer's
+//! Compared byte for byte against the expected renderer's
 //! picture of the same scene on lavapipe. Skips where no
 //! Vulkan device opens, unless `VITARS_REQUIRE_VULKAN`
 //! requires one.
 
 use super::*;
 use super::tests::{at_addr, eligible};
-use crate::vulkan::oracle_fixtures::{
+use crate::renderer::fixtures::{
     dest_fragment, draw, dual_dest_fragment, knob_read_lock, modulate_dest_fragment, open_device,
     scene, textured_draw, vertices_at,
 };
-use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
+use crate::renderer::golden::{ExpectedScene, GoldenRenderer};
 use vitars_platform::gpu::GxmDraw;
 
-fn proven_pixels(device: &Device, shape: &RenderScene, clear: [f32; 4]) -> Vec<u8> {
-    let mut renderer = GxmSceneRenderer::new(device);
+fn golden_pixels(device: &GuestRecorder, shape: &RenderScene, clear: [f32; 4]) -> Vec<u8> {
+    let renderer = GoldenRenderer::new(device);
     match renderer
         .draw_scene(device, shape, clear)
-        .expect("dest proven pixels")
     {
-        GxmSceneOutcome::Drawn(pixels) => pixels,
-        GxmSceneOutcome::Ineligible(reason) => {
+        ExpectedScene::Drawn(pixels) => pixels,
+        ExpectedScene::Ineligible(reason) => {
             panic!("dest pixel shape refused: {}", reason.as_str())
         }
     }
@@ -46,7 +45,7 @@ fn over_red(fprog: Vec<u8>) -> RenderScene {
 }
 
 #[test]
-fn destination_spellings_record_pixel_exact_against_the_proven() {
+fn destination_spellings_record_pixel_exact_against_the_golden() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
@@ -119,7 +118,7 @@ fn destination_spellings_record_pixel_exact_against_the_proven() {
             .unwrap_or_else(|why| panic!("{name} records: {why:?}"));
         assert_eq!(
             recorded,
-            proven_pixels(&device, shape, clear),
+            golden_pixels(&device, shape, clear),
             "{name} pixels"
         );
         assert_eq!(guest.frames_held(), 0, "{name} slot released");
@@ -132,7 +131,7 @@ fn destination_spellings_record_pixel_exact_against_the_proven() {
     let shape = at_addr(over_red(dest_fragment()), 0x9000);
     let pipelines = guest.guest_pipelines_cached();
     let recorded = guest.execute_scene(&shape, clear).expect("repeat reader");
-    assert_eq!(recorded, proven_pixels(&device, &shape, clear));
+    assert_eq!(recorded, golden_pixels(&device, &shape, clear));
     assert_eq!(guest.guest_pipelines_cached(), pipelines);
     eprintln!("{}", guest.summary());
 }
@@ -149,7 +148,7 @@ fn a_destination_reader_composes_onto_the_retained_picture() {
     // of clearing and the fragment reads it in place,
     // so destination squared plus green over red stands
     // yellow whole. A reader over the clear alone would
-    // stand green, as the proven picture above shows.
+    // stand green, as the expected picture above shows.
     let first = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000);
     let recorded = guest.execute_scene(&first, clear).expect("retained red");
     assert_eq!(&recorded[0..4], &[255, 0, 0, 255], "retained pixel");
@@ -244,21 +243,21 @@ fn a_multisampled_destination_reader_reads_in_place_pixel_exact() {
             Ok(recorded) => {
                 assert_eq!(
                     recorded,
-                    proven_pixels(&device, shape, clear),
+                    golden_pixels(&device, shape, clear),
                     "{name} pixels"
                 );
             }
             Err(GuestError::Refused { reason, .. }) => {
                 assert_eq!(reason, IneligibleReason::DestinationBlend, "{name}");
-                let mut renderer = GxmSceneRenderer::new(&device);
+                let renderer = GoldenRenderer::new(&device);
                 assert!(
                     matches!(
                         renderer.draw_scene(&device, shape, clear),
-                        Ok(GxmSceneOutcome::Ineligible(
+                        ExpectedScene::Ineligible(
                             IneligibleReason::DestinationBlend
-                        ))
+                        )
                     ),
-                    "{name} proven refusal"
+                    "{name} expected refusal"
                 );
                 return;
             }
@@ -287,7 +286,7 @@ fn a_multisampled_destination_reader_reads_in_place_pixel_exact() {
     // The raw grid through the copy: the named bytes
     // are the resolved picture at the raster extent,
     // every texel the reader's yellow, exact against
-    // the proven single-scene entry.
+    // the expected single-scene entry.
     let raw = at_addr(multisampled(over_red(dest_fragment()), false), 0x9000);
     let recorded = guest.execute_scene(&raw, clear).expect("raw copy records");
     assert_eq!(recorded.len(), 8 * 4 * 4, "raw resolved extent");
@@ -296,10 +295,10 @@ fn a_multisampled_destination_reader_reads_in_place_pixel_exact() {
         "raw resolved picture stands yellow whole"
     );
     assert!(
-        proven_pixels(&device, &raw, clear)
+        golden_pixels(&device, &raw, clear)
             .chunks_exact(4)
             .all(|px| px == [255, 255, 0, 255]),
-        "proven raw picture stands yellow whole"
+        "expected raw picture stands yellow whole"
     );
     assert_eq!(guest.scenes_recorded(), shapes.len() as u64 + 3);
     assert_eq!(guest.scenes_refused(), 0);
@@ -328,7 +327,7 @@ fn a_multisampled_reader_shades_each_sample_at_an_edge() {
     // shade per sample and read each sample's own
     // destination: shading once a pixel reads one
     // sample for every covered sample and the resolved
-    // edge stands wrong against the proven picture,
+    // edge stands wrong against the expected picture,
     // however exact a uniform picture stood. The
     // summary count proves the spelling stands where
     // a software rasteriser shades per sample anyway.
@@ -350,7 +349,7 @@ fn a_multisampled_reader_shades_each_sample_at_an_edge() {
         Ok(recorded) => {
             assert_eq!(
                 recorded,
-                proven_pixels(&device, &shape, clear),
+                golden_pixels(&device, &shape, clear),
                 "edge reader pixels"
             );
             let summary = guest.summary();
@@ -380,7 +379,7 @@ fn a_denied_single_sample_reader_copies_and_depth_survives_the_split() {
     let Some(device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     // The opt-out knob's serving, forced: every reader
-    // splits and copies at one sample. The proven
+    // splits and copies at one sample. The expected
     // picture stands in place for the same scene; the
     // guest semantics are one, so the bytes must match.
     guest.force_dest_copy();
@@ -463,7 +462,7 @@ fn a_denied_single_sample_reader_copies_and_depth_survives_the_split() {
             .unwrap_or_else(|why| panic!("{name} records: {why:?}"));
         assert_eq!(
             recorded,
-            proven_pixels(&device, shape, clear),
+            golden_pixels(&device, shape, clear),
             "{name} pixels"
         );
         assert_eq!(guest.frames_held(), 0, "{name} slot released");
@@ -531,14 +530,14 @@ fn a_denied_single_sample_reader_copies_and_depth_survives_the_split() {
 }
 
 /// Speed shape, run explicitly: the destination-reader
-/// scene through the refounded guest path and the proven
+/// scene through the refounded guest path and the expected
 /// renderer on this host, reused instances. Prices this
 /// slice on lavapipe only; no phone gain is claimed.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_destination_scene_against_proven() {
+fn bench_destination_scene() {
     let _knob = knob_read_lock();
-    let Some(device) = open_device() else { return };
+    let Some(_device) = open_device() else { return };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let shape = over_red(dest_fragment());
     guest.execute_scene(&shape, [0.0; 4]).expect("warmup");
@@ -548,21 +547,10 @@ fn bench_destination_scene_against_proven() {
         guest.execute_scene(&shape, [0.0; 4]).expect("bench guest");
     }
     let guest_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        renderer
-            .draw_scene(&device, &shape, [0.0; 4])
-            .expect("bench proven");
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
-        "guest destination scene x{rounds}: refounded {:?} ({:?}/scene), \
-         proven {:?} ({:?}/scene); {}",
+        "guest destination scene x{rounds}: refounded {:?} ({:?}/scene); {}",
         guest_elapsed,
         guest_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 
@@ -579,21 +567,10 @@ fn bench_destination_scene_against_proven() {
         guest.execute_scene(&shape, [0.0; 4]).expect("bench guest copy");
     }
     let guest_elapsed = start.elapsed();
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        renderer
-            .draw_scene(&device, &shape, [0.0; 4])
-            .expect("bench proven copy");
-    }
-    let proven_elapsed = start.elapsed();
     eprintln!(
-        "guest destination copy scene x{rounds}: refounded {:?} ({:?}/scene), \
-         proven {:?} ({:?}/scene); {}",
+        "guest destination copy scene x{rounds}: refounded {:?} ({:?}/scene); {}",
         guest_elapsed,
         guest_elapsed / rounds,
-        proven_elapsed,
-        proven_elapsed / rounds,
         guest.summary()
     );
 }

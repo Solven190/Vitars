@@ -908,12 +908,6 @@ pub(super) fn fragment_dual_plan(fprog: &std::sync::Arc<[u8]>) -> Option<std::sy
     plan
 }
 
-/// Whether this fragment blob has a dual-source plan
-/// at all: without one, no draw of it takes the
-/// dual-source pipeline whatever its gate bytes say.
-pub(crate) fn fragment_has_dual_plan(fprog: &std::sync::Arc<[u8]>) -> bool {
-    fragment_dual_plan(fprog).is_some()
-}
 
 /// Whether THIS draw takes the DUAL-SOURCE pipeline for its destination read: the blob has
 /// a plan and every gate the plan names is zero in the draw's own memory window. Asked
@@ -1154,20 +1148,6 @@ pub(crate) fn fragment_reads_dest(fprog: &std::sync::Arc<[u8]>) -> bool {
     reads
 }
 
-/// Whether a fragment blob reads its window POSITION x/y or takes an explicit
-/// derivative - see `vitars_shader::fragment_reads_window_position_or_derivative`.
-/// Memoised on the shared allocation for the reason [`fragment_reads_dest`] gives:
-/// the internal-resolution gate asks it per draw of a scaled candidate pass, and
-/// the answer needs decoding the whole program.
-pub(crate) fn fragment_window_dependent(fprog: &std::sync::Arc<[u8]>) -> bool {
-    use std::sync::{Mutex, OnceLock};
-    static MEMO: OnceLock<Mutex<BlobMemo<bool>>> = OnceLock::new();
-    let memo = MEMO.get_or_init(|| Mutex::new(BlobMemo::default()));
-    memo.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(
-        fprog,
-        vitars_shader::fragment_reads_window_position_or_derivative,
-    )
-}
 
 /// Whether a fragment blob blends against the destination at REGISTER (half/float)
 /// precision - see `vitars_shader::fragment_blends_at_register_precision` and

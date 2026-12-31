@@ -6,14 +6,14 @@
 //! chain over a packed or wide conversion of retained
 //! colour, the guest's own levels below a packed decode
 //! and a generated chain below either. Compared byte
-//! for byte against the proven chain on lavapipe.
+//! for byte against the expected chain on lavapipe.
 //! Skips where no Vulkan device opens, unless
 //! `VITARS_REQUIRE_VULKAN` requires one.
 
 use super::*;
 use super::tests::{at_addr, eligible};
-use crate::vulkan::oracle_fixtures::{draw, knob_read_lock, open_device, scene, textured_draw};
-use crate::vulkan::{Device, GxmChainOutcome, GxmSceneRenderer};
+use crate::renderer::fixtures::{draw, knob_read_lock, open_device, scene, textured_draw};
+use crate::renderer::golden::{ExpectedChain, GoldenRenderer};
 use vitars_platform::gpu::{GuestMips, GxmDraw, GxmTexture, Texels};
 
 const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -37,38 +37,38 @@ fn vp(draw: &mut GxmDraw, x: f32, y: f32, width: f32, height: f32) {
 
 /// The chain drawn on both renderers whole, every
 /// target's bytes exact.
-fn compare(device: &Device, chain: &[RenderScene], what: &str) -> Vec<GuestChainTarget> {
-    let mut renderer = GxmSceneRenderer::new(device);
-    let proven = match renderer
+fn compare(device: &GuestRecorder, chain: &[RenderScene], what: &str) -> Vec<GuestChainTarget> {
+    let renderer = GoldenRenderer::new(device);
+    let expected = match renderer
         .draw_chain(device, chain, CLEAR, 64)
-        .expect("proven")
+        
     {
-        GxmChainOutcome::Drawn(targets) => targets,
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("{what} proven refused: {}", reason.as_str())
+        ExpectedChain::Drawn(targets) => targets,
+        ExpectedChain::Ineligible(reason) => {
+            panic!("{what} expected refused: {}", reason.as_str())
         }
     };
     let mut guest = GuestRecorder::open().expect("guest opens");
     let ours = guest
         .execute_chain(chain, CLEAR, 64)
         .unwrap_or_else(|why| panic!("{what} refused: {why:?}"));
-    assert_eq!(ours.len(), proven.len(), "{what} target count");
-    for (ours, proven) in ours.iter().zip(&proven) {
-        assert_eq!(ours.data_addr, proven.data_addr, "{what} addr");
-        assert_eq!(ours.rgba.as_slice(), &*proven.rgba, "{what} bytes");
+    assert_eq!(ours.len(), expected.len(), "{what} target count");
+    for (ours, expected) in ours.iter().zip(&expected) {
+        assert_eq!(ours.data_addr, expected.data_addr, "{what} addr");
+        assert_eq!(ours.rgba.as_slice(), expected.rgba.as_slice(), "{what} bytes");
     }
     ours
 }
 
 /// The chain refused under Texture on both renderers.
-fn refuse(device: &Device, chain: &[RenderScene], what: &str) {
-    let mut renderer = GxmSceneRenderer::new(device);
+fn refuse(device: &GuestRecorder, chain: &[RenderScene], what: &str) {
+    let renderer = GoldenRenderer::new(device);
     assert_eq!(
         renderer
             .draw_chain(device, chain, CLEAR, 64)
-            .expect("proven"),
-        GxmChainOutcome::Ineligible(IneligibleReason::Texture),
-        "{what} proven refuses"
+            ,
+        ExpectedChain::Ineligible(IneligibleReason::Texture),
+        "{what} expected refuses"
     );
     let mut guest = GuestRecorder::open().expect("guest opens");
     assert!(

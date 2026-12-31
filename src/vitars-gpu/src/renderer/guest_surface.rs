@@ -451,7 +451,7 @@ impl Recorder {
                 && surface.key.overlaps_range(addr, bytes)
         }) {
             return Err(WindowRefusal {
-                reason: crate::vulkan::refusal::IneligibleReason::MemoryWindow,
+                reason: crate::renderer::refusal::IneligibleReason::MemoryWindow,
                 detail: format!(
                     "window overlaps retained non-plain surface {:#x} format {:#x}",
                     surface.key.addr, surface.key.format

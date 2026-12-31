@@ -48,7 +48,7 @@ use vitars_core::vita::services::common_dialog::SaveDataDialogPageKind;
 
 use audio::{AudioRing, DEVICE_CHANNELS, DEVICE_SAMPLE_RATE, JniAudioSink};
 use gfx::Gfx;
-use present_pipe::{HeadResult, HeadStep, JoinTiming, PresentPipe};
+use present_pipe::PresentPipe;
 use jni_bridge::{
     AndroidWorld, ImeSessionKind, SaveDataDialogKind, SaveDataDialogRequest, SaveDataSlotRequest,
     SharedInput,
@@ -181,22 +181,10 @@ impl Default for BridgeState {
     }
 }
 
-/// The present state the depth-1 pipe shuttles between the render
-/// thread and the present worker: the backend, and how the last
-/// pipelined job ended, surfaced at the next head.
+/// The present state the pipe parks between presents:
+/// the backend alone, presents running synchronously.
 struct Returned {
     gfx: Option<Gfx>,
-    outcome: Option<JobOutcome>,
-}
-
-enum JobOutcome {
-    Presented,
-    /// The job's present failed; its picture may have skipped. The
-    /// next head falls back to wgpu for its own frame.
-    Failed(String),
-    /// The job panicked; the backend went with it and the next
-    /// present rebuilds from the surface.
-    Panicked(String),
 }
 
 /// What the pipe's backend is bound to, so a present can decide
@@ -207,7 +195,6 @@ struct PipeMeta {
     window: usize,
     width: u32,
     height: u32,
-    vulkan: bool,
     epoch: u64,
     adapter: String,
 }
@@ -218,61 +205,31 @@ impl PipeMeta {
             window: gfx.window() as usize,
             width,
             height,
-            vulkan: gfx.is_vulkan(),
             epoch,
             adapter: gfx.adapter_name().to_string(),
         }
     }
 }
 
-/// `VITARS_PRESENT_PIPELINE=0` presents synchronously on the render
-/// thread, exactly as before the pipeline; unset pipelines one
-/// eligible-scene Vulkan frame behind the guest, so the build,
-/// record, submit and present quad overlap the next guest frame
-/// at the cost of one frame of latency.
-fn present_pipeline_enabled() -> bool {
-    vitars_platform::knobs::flag_or("VITARS_PRESENT_PIPELINE", true)
-}
-
 /// Which present path one `nativePresent` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresentMode {
-    /// Mid-frame slice: nothing new flipped, the retained picture
-    /// is on the panel, and a job in flight must not be joined.
+    /// Mid-frame slice: nothing new flipped and the
+    /// retained picture is on the panel.
     MidFrame,
-    /// One eligible-scene flip on the Vulkan backend: join the
-    /// previous job, land owed and plan at the head, enqueue;
-    /// the job finishes the held chain at its start.
-    Pipeline,
-    /// Everything else drains the job first and presents here:
-    /// knob off, wgpu, CPU frame, retained flip, a flip backlog
-    /// to catch up, resize, window, scaling or epoch change.
+    /// Everything else presents synchronously here.
     Sync,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn present_mode(
-    knob_on: bool,
     meta_matches: bool,
-    vulkan: bool,
     resized: bool,
     scaling_changed: bool,
     flips: usize,
-    oldest_scenes: usize,
     cpu_ready: bool,
 ) -> PresentMode {
     if meta_matches && !resized && !scaling_changed && flips == 0 && !cpu_ready {
         PresentMode::MidFrame
-    } else if knob_on
-        && meta_matches
-        && vulkan
-        && !resized
-        && !scaling_changed
-        && flips == 1
-        && oldest_scenes > 0
-        && !cpu_ready
-    {
-        PresentMode::Pipeline
     } else {
         PresentMode::Sync
     }
@@ -555,16 +512,6 @@ fn apply_run_knobs(settings: &vitars_frontend::settings::Settings) {
     }
     if !knobs.contains_key("VITARS_SIGNATURE") {
         apply_knob("VITARS_SIGNATURE", "0");
-    }
-    // Overrides are sticky: a title that named the pipeline off
-    // must not leave it off for the next title. The reset reads
-    // the environment itself, not the override table: forcing
-    // "1" here would override a process-wide
-    // VITARS_PRESENT_PIPELINE=0 opt-out, since overrides are
-    // consulted before the environment.
-    if !knobs.contains_key("VITARS_PRESENT_PIPELINE") {
-        let reset = pipeline_knob_reset(std::env::var("VITARS_PRESENT_PIPELINE").ok());
-        apply_knob("VITARS_PRESENT_PIPELINE", &reset);
     }
     // Same sticky-override reset for the stamp prover: an unnamed
     // title gets the environment's value, else the default on.
@@ -1728,23 +1675,9 @@ fn store_pipe(
     }
 }
 
-/// Drain and release a pipe whose title is gone, logging how its
-/// last job ended. The empty pipe comes back, worker and all.
+/// Release a pipe whose title is gone. The empty pipe
+/// comes back.
 fn release_pipe(mut pipe: PresentPipe<Returned>) -> PresentPipe<Returned> {
-    if let Some(joined) = pipe.join() {
-        match joined.state {
-            Ok(mut ret) => {
-                log_job_outcome(ret.outcome.take());
-                if let Some(gfx) = ret.gfx.as_mut() {
-                    gfx.release();
-                }
-            }
-            Err(why) => tracing::warn!(
-                target: "vitars::android",
-                "present job lost at release ({why})"
-            ),
-        }
-    }
     if let Some(ret) = pipe.take_idle()
         && let Some(mut gfx) = ret.gfx
     {
@@ -1753,122 +1686,38 @@ fn release_pipe(mut pipe: PresentPipe<Returned>) -> PresentPipe<Returned> {
     pipe
 }
 
-/// Drain the pipe at a title change that keeps the backend
-/// (LoadExec): join the job and land its held and owed writebacks
-/// in the old guest before the new one boots. The bridge lock is
-/// held; the job never takes it.
+/// Finish the parked backend at a title change that
+/// keeps it (LoadExec): land its held writebacks in the
+/// old guest before the new one boots.
 fn drain_pipe_finish(
     state: &mut BridgeState,
     sched: &Arc<Mutex<ThreadedScheduler<VitaEnv>>>,
 ) {
     let mut pipe = std::mem::take(&mut state.pipe);
-    match drain_pipe(&mut pipe) {
-        Drained::Ready {
-            gfx: Some(mut gfx),
-            fallback_why,
-        } => {
-            if let Some(why) = fallback_why {
-                tracing::warn!(
-                    target: "vitars::android",
-                    "pipelined present failed before LoadExec ({why}); \
-                     its picture skipped"
-                );
-            }
-            let mut read_guest = |addr, len| {
-                sched
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .read_guest(addr, len)
-            };
-            let mut write_guest = |addr, bytes: &[u8]| {
-                sched
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .write_guest(addr, bytes)
-            };
-            if let Err(why) = gfx.finish_held_result(&mut read_guest, &mut write_guest) {
-                tracing::warn!(
-                    target: "vitars::android",
-                    "held chain finish failed before LoadExec ({why})"
-                );
-            }
-            pipe.put_idle(Returned {
-                gfx: Some(gfx),
-                outcome: None,
-            });
-        }
-        Drained::Ready { gfx: None, .. } => {
-            state.pipe_meta = None;
-        }
-        Drained::Lost(why) => {
+    if let Some(mut gfx) = pipe.take_idle().and_then(|ret| ret.gfx) {
+        let mut read_guest = |addr, len| {
+            sched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .read_guest(addr, len)
+        };
+        let mut write_guest = |addr, bytes: &[u8]| {
+            sched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .write_guest(addr, bytes)
+        };
+        if let Err(why) = gfx.finish_held_result(&mut read_guest, &mut write_guest) {
             tracing::warn!(
                 target: "vitars::android",
-                "pipelined present panicked before LoadExec ({why}); \
-                 dropping GPU state for rebuild"
+                "held chain finish failed before LoadExec ({why})"
             );
-            state.pipe_meta = None;
-            if let Ok(mut renderer) = state.renderer.lock() {
-                *renderer = None;
-            }
         }
+        pipe.put_idle(Returned { gfx: Some(gfx) });
+    } else {
+        state.pipe_meta = None;
     }
     state.pipe = pipe;
-}
-
-fn log_job_outcome(outcome: Option<JobOutcome>) {
-    match outcome {
-        Some(JobOutcome::Failed(why)) => tracing::warn!(
-            target: "vitars::android",
-            "pipelined present failed ({why}); its picture skipped"
-        ),
-        Some(JobOutcome::Panicked(why)) => tracing::warn!(
-            target: "vitars::android",
-            "pipelined present panicked ({why}); its picture skipped"
-        ),
-        _ => {}
-    }
-}
-
-/// Drain the pipe for a synchronous present: join the job, note
-/// the join, and hand the backend back with the fallback a failed
-/// job asks for. A panicked job loses the backend.
-enum Drained {
-    Ready {
-        gfx: Option<Gfx>,
-        fallback_why: Option<String>,
-    },
-    Lost(String),
-}
-
-fn drain_pipe(pipe: &mut PresentPipe<Returned>) -> Drained {
-    let Some(joined) = pipe.join() else {
-        let gfx = pipe.take_idle().and_then(|ret| ret.gfx);
-        return Drained::Ready {
-            gfx,
-            fallback_why: None,
-        };
-    };
-    let mut ret = match joined.state {
-        Ok(ret) => ret,
-        Err(why) => return Drained::Lost(why),
-    };
-    if let Some(gfx) = ret.gfx.as_mut() {
-        gfx.note_pipeline_join(joined.timing.overlapped, joined.timing.wait);
-    }
-    match ret.outcome.take() {
-        Some(JobOutcome::Failed(why)) => {
-            log_job_outcome(Some(JobOutcome::Failed(why.clone())));
-            Drained::Ready {
-                gfx: ret.gfx,
-                fallback_why: Some(why),
-            }
-        }
-        Some(JobOutcome::Panicked(why)) => Drained::Lost(why),
-        _ => Drained::Ready {
-            gfx: ret.gfx,
-            fallback_why: None,
-        },
-    }
 }
 
 /// Bookkeep the bridge CPU picture for a taken frame, as the
@@ -1986,10 +1835,7 @@ fn sync_present_tail(
     }
     let meta = PipeMeta::of(&gfx, width, height, epoch);
     let mut pipe = pipe;
-    pipe.put_idle(Returned {
-        gfx: Some(gfx),
-        outcome: None,
-    });
+    pipe.put_idle(Returned { gfx: Some(gfx) });
     if let Err(pipe) = store_pipe(pipe, Some(meta), epoch) {
         let _ = release_pipe(pipe);
         return jboolean::from(ok);
@@ -2011,317 +1857,6 @@ fn sync_present_tail(
         set_error(&mut state, "present: frame not presented".to_string());
     }
     jboolean::from(ok)
-}
-
-/// Why a pipeline head aborted into the synchronous path.
-enum HeadAbort {
-    /// Present the taken frame through wgpu: the previous job
-    /// failed - its held finish included - or the backend is
-    /// broken.
-    Fallback { taken: TakenFrame, why: String },
-    /// Present the taken frame synchronously on Vulkan: it turned
-    /// out retained (a flip whose scenes are still pending).
-    Sync { taken: TakenFrame },
-    /// The job panicked and took the backend with it.
-    Panicked(String),
-}
-
-/// The head's serial preparation, guest stopped: note the join,
-/// land the owed writebacks, take the frame and fingerprint its
-/// writeback baselines. The held chain is not finished here -
-/// the job finishes it at its start, overlapped with the guest
-/// frame this head releases, so its fence drain leaves the
-/// serial head. Timed by the caller as `head`: this work never
-/// overlaps the guest, so the frame timing charges it
-/// separately from the job it enqueues.
-fn prepare_head(
-    ret: &mut Returned,
-    join: Option<JoinTiming>,
-    sched: &Arc<Mutex<ThreadedScheduler<VitaEnv>>>,
-) -> HeadStep<(TakenFrame, gfx::HeldWritebacks), HeadAbort> {
-    if let (Some(gfx), Some(join)) = (ret.gfx.as_mut(), join) {
-        gfx.note_pipeline_join(join.overlapped, join.wait);
-    }
-    let Some(gfx) = ret.gfx.as_mut() else {
-        let why = match ret.outcome.take() {
-            Some(JobOutcome::Panicked(why)) => why,
-            _ => "present job lost its GPU state".to_string(),
-        };
-        return HeadStep::Abort(HeadAbort::Panicked(why));
-    };
-    let outcome = ret.outcome.take();
-    let taken = take_frame(sched, None, true, true);
-    let mut read_guest = |addr, len| {
-        sched
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .read_guest(addr, len)
-    };
-    let mut write_guest = |addr, bytes: &[u8]| {
-        sched
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write_guest(addr, bytes)
-    };
-    // Owed writebacks land first, even when the job that
-    // stashed them failed its picture; the held chain stays
-    // held for the next job to finish at its start. Landing
-    // refreshes the held chain's baselines where a landing
-    // covers their rows, so its own writeback is not dropped at
-    // the head after for our landing under it.
-    let landed = gfx.land_owed_result(&mut read_guest, &mut write_guest);
-    if let Some(JobOutcome::Failed(why)) = outcome {
-        if let Err(land_why) = landed {
-            tracing::warn!(
-                target: "vitars::android",
-                "owed writeback landing failed after a failed \
-                 pipelined present ({land_why})"
-            );
-        }
-        log_job_outcome(Some(JobOutcome::Failed(why.clone())));
-        return HeadStep::Abort(HeadAbort::Fallback { taken, why });
-    }
-    if let Err(why) = landed {
-        return HeadStep::Abort(HeadAbort::Fallback { taken, why });
-    }
-    if let Some(why) = gfx.pipe_broken() {
-        return HeadStep::Abort(HeadAbort::Fallback { taken, why });
-    }
-    if taken.scenes.is_empty() {
-        return HeadStep::Abort(HeadAbort::Sync { taken });
-    }
-    // Baselines fingerprint before the guest resumes, after
-    // the owed writebacks landed. The held chain's pixels
-    // have not landed yet - they land at the next head,
-    // refreshing this plan's baselines where it covers them
-    // there - so a same-address probe keeps landing frame
-    // after frame instead of dropping its own predecessor.
-    let plans = gfx.plan_held_writebacks(&taken.scenes, &mut read_guest);
-    gfx.note_pipeline_enqueue();
-    HeadStep::Enqueue((taken, plans))
-}
-
-/// One pipelined present head, guest stopped: join the previous
-/// job, land its owed writebacks, fingerprint this frame's
-/// writeback baselines, enqueue the job and return so the guest
-/// resumes while it finishes the held chain, builds, records,
-/// submits and presents.
-#[allow(clippy::too_many_arguments)]
-fn present_pipelined_head(
-    mut pipe: PresentPipe<Returned>,
-    meta: PipeMeta,
-    sched: &Arc<Mutex<ThreadedScheduler<VitaEnv>>>,
-    renderer: &Arc<Mutex<Option<vitars_native::GeneralRenderer>>>,
-    scaling: gfx::Scaling,
-    epoch: u64,
-    width: u32,
-    height: u32,
-) -> jboolean {
-    let prepare_sched = sched.clone();
-    // A panic in preparation (the owed landing, the take) loses
-    // the backend with the state; contain it here so the meta
-    // clears and the next present rebuilds, as a job panic does.
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        pipe.head(
-            |ret: &mut Returned, join| {
-                // The serial head, timed whole and noted on the
-                // backend before it leaves: join-wait is separate,
-                // noted inside from the join itself.
-                let head_started = Instant::now();
-                let step = prepare_head(ret, join, &prepare_sched);
-                if let Some(gfx) = ret.gfx.as_mut() {
-                    gfx.note_pipeline_head(head_started.elapsed());
-                }
-                step
-        },
-        |mut ret, (taken, plans)| {
-            let mut gfx = ret.gfx.take().expect("head checked the backend");
-            let TakenFrame {
-                scenes,
-                presents: _presents,
-                display,
-                ..
-            } = taken;
-            let presented = catch_unwind(AssertUnwindSafe(|| {
-                gfx.present_pipelined(&scenes, display, plans)
-            }));
-            ret.outcome = Some(match presented {
-                Ok(Ok(_)) => {
-                    ret.gfx = Some(gfx);
-                    JobOutcome::Presented
-                }
-                Ok(Err(why)) => {
-                    ret.gfx = Some(gfx);
-                    JobOutcome::Failed(why)
-                }
-                Err(payload) => JobOutcome::Panicked(panic_reason(&payload)),
-            });
-            ret
-        },
-        )
-    }));
-    let result = match result {
-        Ok(result) => result,
-        Err(payload) => {
-            let why = panic_reason(&payload);
-            tracing::error!(
-                target: "vitars::android",
-                "present head panicked ({why}); dropping GPU state for rebuild"
-            );
-            if store_pipe(pipe, None, epoch).is_ok() {
-                *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                set_error(
-                    &mut lock_bridge(),
-                    format!("present panicked: {why}"),
-                );
-            }
-            return jboolean::from(false);
-        }
-    };
-    match result {
-        HeadResult::Enqueued => {
-            // Enqueued counts as presented for the shell's frame
-            // counter and the scaling record; the picture lands
-            // while the guest builds the next frame.
-            {
-                let mut state = lock_bridge();
-                if state.boot_epoch == epoch {
-                    state.last_cpu_frame = None;
-                    state.presented_scaling = Some(scaling);
-                    clear_error(&mut state);
-                }
-            }
-            if let Err(pipe) = store_pipe(pipe, Some(meta), epoch) {
-                let _ = release_pipe(pipe);
-            }
-            jboolean::from(true)
-        }
-        HeadResult::Aborted { state, abort } => match abort {
-            HeadAbort::Panicked(why) => {
-                tracing::error!(
-                    target: "vitars::android",
-                    "pipelined present panicked ({why}); dropping GPU state for rebuild"
-                );
-                drop(state);
-                if store_pipe(pipe, None, epoch).is_ok() {
-                    *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    set_error(
-                        &mut lock_bridge(),
-                        format!("present panicked: {why}"),
-                    );
-                }
-                jboolean::from(false)
-            }
-            HeadAbort::Fallback { taken, why } => {
-                let mut gfx = state.gfx.expect("fallback keeps the backend");
-                gfx.resize(width, height);
-                gfx.set_scaling(scaling);
-                note_taken_picture(&taken, epoch);
-                sync_present_tail(
-                    pipe,
-                    gfx,
-                    taken,
-                    Some(why),
-                    sched,
-                    renderer,
-                    scaling,
-                    epoch,
-                    width,
-                    height,
-                )
-            }
-            HeadAbort::Sync { taken } => {
-                let mut gfx = state.gfx.expect("sync keeps the backend");
-                gfx.resize(width, height);
-                gfx.set_scaling(scaling);
-                note_taken_picture(&taken, epoch);
-                sync_present_tail(
-                    pipe,
-                    gfx,
-                    taken,
-                    None,
-                    sched,
-                    renderer,
-                    scaling,
-                    epoch,
-                    width,
-                    height,
-                )
-            }
-        },
-        HeadResult::NoWorker { mut state, join } => {
-            // No worker could spawn and preparation never ran:
-            // the exact synchronous present, taken now, with the
-            // previous job's outcome deciding the fallback as a
-            // drain would. Nothing was enqueued or stashed.
-            if let (Some(gfx), Some(join)) = (state.gfx.as_mut(), join) {
-                gfx.note_pipeline_join(join.overlapped, join.wait);
-            }
-            let fallback_why = match state.outcome.take() {
-                Some(JobOutcome::Failed(why)) => {
-                    log_job_outcome(Some(JobOutcome::Failed(why.clone())));
-                    Some(why)
-                }
-                Some(JobOutcome::Panicked(why)) => {
-                    tracing::error!(
-                        target: "vitars::android",
-                        "pipelined present panicked ({why}); dropping GPU state for rebuild"
-                    );
-                    drop(state);
-                    if store_pipe(pipe, None, epoch).is_ok() {
-                        *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        set_error(&mut lock_bridge(), format!("present panicked: {why}"));
-                    }
-                    return jboolean::from(false);
-                }
-                _ => None,
-            };
-            let Some(mut gfx) = state.gfx else {
-                tracing::error!(
-                    target: "vitars::android",
-                    "pipelined present lost its GPU state; rebuilding next present"
-                );
-                if store_pipe(pipe, None, epoch).is_ok() {
-                    *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    set_error(
-                        &mut lock_bridge(),
-                        "present panicked: present job lost its GPU state".to_string(),
-                    );
-                }
-                return jboolean::from(false);
-            };
-            gfx.resize(width, height);
-            gfx.set_scaling(scaling);
-            let taken = take_frame(sched, None, true, false);
-            note_taken_picture(&taken, epoch);
-            sync_present_tail(
-                pipe,
-                gfx,
-                taken,
-                fallback_why,
-                sched,
-                renderer,
-                scaling,
-                epoch,
-                width,
-                height,
-            )
-        }
-        HeadResult::Lost { why } => {
-            tracing::error!(
-                target: "vitars::android",
-                "pipelined present lost its GPU state ({why}); rebuilding next present"
-            );
-            if store_pipe(pipe, None, epoch).is_ok() {
-                *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                set_error(
-                    &mut lock_bridge(),
-                    format!("present panicked: {why}"),
-                );
-            }
-            jboolean::from(false)
-        }
-    }
 }
 
 fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: jint) -> jboolean {
@@ -2385,14 +1920,12 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
     let resized = meta
         .as_ref()
         .is_some_and(|meta| meta.width != width || meta.height != height);
+    let _ = oldest_scenes;
     let mode = present_mode(
-        present_pipeline_enabled(),
         meta_matches,
-        meta.as_ref().is_some_and(|meta| meta.vulkan),
         resized,
         presented_scaling != Some(scaling),
         flips,
-        oldest_scenes,
         cpu_ready,
     );
     if mode == PresentMode::MidFrame {
@@ -2416,35 +1949,9 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
             state.last_cpu_frame.clone(),
         )
     };
-    if mode == PresentMode::Pipeline {
-        // The backend owns its window reference; this call's is new.
-        gfx::release_window(window);
-        let meta = meta.expect("pipeline mode matched the meta");
-        return present_pipelined_head(
-            pipe, meta, &sched, &renderer, scaling, epoch, width, height,
-        );
-    }
-    // Synchronous: drain any job first, so its picture, held chain
-    // and owed writebacks settle before this present touches the
-    // backend or the guest.
-    let (taken_gfx, fallback_why) = match drain_pipe(&mut pipe) {
-        Drained::Ready { gfx, fallback_why } => (gfx, fallback_why),
-        Drained::Lost(why) => {
-            gfx::release_window(window);
-            tracing::error!(
-                target: "vitars::android",
-                "pipelined present panicked ({why}); dropping GPU state for rebuild"
-            );
-            if store_pipe(pipe, None, epoch).is_ok() {
-                *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                set_error(
-                    &mut lock_bridge(),
-                    format!("present panicked: {why}"),
-                );
-            }
-            return jboolean::from(false);
-        }
-    };
+    // Synchronous: the parked backend presents here.
+    let taken_gfx = pipe.take_idle().and_then(|ret| ret.gfx);
+    let fallback_why: Option<String> = None;
     let gfx_existed = taken_gfx.as_ref().is_some_and(|g| g.window() == window);
     let mut gfx = match taken_gfx {
         Some(gfx) if gfx.window() == window => {
@@ -2503,10 +2010,7 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
         // backend, a scaling record from another title): park the
         // backend and report success, as before.
         let meta = PipeMeta::of(&gfx, width, height, epoch);
-        pipe.put_idle(Returned {
-            gfx: Some(gfx),
-            outcome: None,
-        });
+        pipe.put_idle(Returned { gfx: Some(gfx) });
         if let Err(pipe) = store_pipe(pipe, Some(meta), epoch) {
             let _ = release_pipe(pipe);
         } else {
@@ -3533,55 +3037,23 @@ mod stall_tests {
     use super::*;
 
     #[test]
-    fn present_mode_pipelines_only_the_steady_state() {
-        // (knob, meta, vulkan, resized, scaling, flips, scenes, cpu)
-        let steady = (true, true, true, false, false, 1, 7, false);
-        let mode = |args: (bool, bool, bool, bool, bool, usize, usize, bool)| {
-            present_mode(
-                args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7,
-            )
+    fn present_mode_syncs_everything_but_the_mid_frame_slice() {
+        // (meta, resized, scaling, flips, cpu)
+        let mode = |args: (bool, bool, bool, usize, bool)| {
+            present_mode(args.0, args.1, args.2, args.3, args.4)
         };
-        assert_eq!(mode(steady), PresentMode::Pipeline);
-        // Mid-frame: no flip, no CPU frame - never join the job.
+        // Steady eligible frame presents synchronously.
+        assert_eq!(mode((true, false, false, 1, false)), PresentMode::Sync);
+        // Mid-frame: no flip, no CPU frame.
         assert_eq!(
-            mode((true, true, true, false, false, 0, 0, false)),
+            mode((true, false, false, 0, false)),
             PresentMode::MidFrame
         );
-        // Knob off is the exact synchronous present.
-        assert_eq!(
-            mode((false, true, true, false, false, 1, 7, false)),
-            PresentMode::Sync
-        );
-        // CPU, retained, backlog, resize, scaling, window/epoch and
-        // wgpu all drain and present synchronously.
-        assert_eq!(
-            mode((true, true, true, false, false, 1, 7, true)),
-            PresentMode::Sync
-        );
-        assert_eq!(
-            mode((true, true, true, false, false, 1, 0, false)),
-            PresentMode::Sync
-        );
-        assert_eq!(
-            mode((true, true, true, false, false, 2, 7, false)),
-            PresentMode::Sync
-        );
-        assert_eq!(
-            mode((true, true, true, true, false, 1, 7, false)),
-            PresentMode::Sync
-        );
-        assert_eq!(
-            mode((true, true, true, false, true, 1, 7, false)),
-            PresentMode::Sync
-        );
-        assert_eq!(
-            mode((true, false, true, false, false, 1, 7, false)),
-            PresentMode::Sync
-        );
-        assert_eq!(
-            mode((true, true, false, false, false, 1, 7, false)),
-            PresentMode::Sync
-        );
+        assert_eq!(mode((true, false, false, 0, true)), PresentMode::Sync);
+        assert_eq!(mode((true, true, false, 0, false)), PresentMode::Sync);
+        assert_eq!(mode((true, false, true, 0, false)), PresentMode::Sync);
+        assert_eq!(mode((false, false, false, 0, false)), PresentMode::Sync);
+        assert_eq!(mode((true, false, false, 2, false)), PresentMode::Sync);
     }
 
     #[test]

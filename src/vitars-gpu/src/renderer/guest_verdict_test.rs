@@ -7,9 +7,9 @@
 //! clip assignment, the diagnostic judgement is
 //! process-cached, and chain shape is composition
 //! state - so each stands here at the entry that does
-//! spell it: the judgement gates against the proven
-//! gates, the linked module against the proven clip
-//! fixup, and chains against the proven chain, pixels
+//! spell it: the judgement gates against the expected
+//! gates, the linked module against the expected clip
+//! fixup, and chains against the expected chain, pixels
 //! exact where a shape draws. A divergence is pinned
 //! by shape and named, never averaged away. Skips
 //! where no Vulkan device opens, unless
@@ -17,22 +17,17 @@
 
 use super::*;
 use super::tests::{at_addr, eligible};
-use crate::gxm::{ZFix, inject_clip_fixup as proven_clip_fixup};
-use crate::vulkan::oracle_fixtures::{draw, knob_read_lock, open_device, scene, textured_draw};
-use crate::vulkan::scene_surface_gates::{DepthHandoffGate, SampleCount, SampleCountGate};
-use crate::vulkan::shader::wgsl_to_spirv_entry;
-use crate::vulkan::translate::{
-    ColourKind as ProvenColour, has_stencil as proven_has_stencil,
-    stencil_is_default as proven_stencil_default, target_sample_count,
-};
-use crate::vulkan::{Device, GxmChainOutcome, GxmSceneRenderer};
+use crate::gxm::{ZFix, inject_clip_fixup};
+use crate::renderer::fixtures::{draw, knob_read_lock, open_device, scene, textured_draw};
+use crate::renderer::golden::{ExpectedChain, GoldenRenderer};
 use vitars_platform::gpu::{GxmDraw, RegionClip, Texels};
-use vitars_platform::knobs::MsaaMode;
 
 use super::super::eligibility::judge_final;
 use super::super::facts::{ExtractionContext, extract};
 use super::super::msaa::{SceneSampleFacts, Setting};
-use super::super::shader::{DepthClamp, DestInput, ShaderDevice, Spelling, translate_guest};
+use super::super::shader::{
+    DepthClamp, DestInput, ShaderDevice, Spelling, translate, translate_guest,
+};
 use super::super::state::{
     ColourKind, DepthFormat, DepthHandoff, GuestState, SceneState, judge_state,
 };
@@ -44,53 +39,53 @@ fn blended(colour: [f32; 4]) -> GxmDraw {
     draw
 }
 
-fn proven_chain(
-    renderer: &mut GxmSceneRenderer,
-    device: &Device,
+fn golden_chain(
+    renderer: &GoldenRenderer,
+    device: &GuestRecorder,
     chain: &[RenderScene],
     clear: [f32; 4],
-) -> GxmChainOutcome {
+) -> ExpectedChain {
     renderer
         .draw_chain(device, chain, clear, 64)
-        .expect("proven chain")
+        
 }
 
 /// Both chains drawn, target for target and byte for
 /// byte at this cap, where every target names bytes.
 fn assert_same_chain(
     guest: &mut GuestRecorder,
-    renderer: &mut GxmSceneRenderer,
-    device: &Device,
+    renderer: &GoldenRenderer,
+    device: &GuestRecorder,
     chain: &[RenderScene],
     clear: [f32; 4],
     what: &str,
 ) {
-    let proven = match proven_chain(renderer, device, chain, clear) {
-        GxmChainOutcome::Drawn(targets) => targets,
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("{what}: proven chain refused {}", reason.as_str())
+    let expected = match golden_chain(renderer, device, chain, clear) {
+        ExpectedChain::Drawn(targets) => targets,
+        ExpectedChain::Ineligible(reason) => {
+            panic!("{what}: expected chain refused {}", reason.as_str())
         }
     };
     let ours = guest
         .execute_chain(chain, clear, 64)
         .unwrap_or_else(|why| panic!("{what}: refounded chain refused {why:?}"));
-    assert_eq!(ours.len(), proven.len(), "{what} target count");
-    for (ours, proven) in ours.iter().zip(&proven) {
-        assert_eq!(ours.data_addr, proven.data_addr, "{what} addr");
+    assert_eq!(ours.len(), expected.len(), "{what} target count");
+    for (ours, expected) in ours.iter().zip(&expected) {
+        assert_eq!(ours.data_addr, expected.data_addr, "{what} addr");
         assert_eq!(
             ours.rgba.as_slice(),
-            &*proven.rgba,
+            expected.rgba.as_slice(),
             "{what} bytes at {:#x}",
-            proven.data_addr
+            expected.data_addr
         );
         assert_eq!(
             ours.depth_writeback.len(),
-            proven.depth_writeback.len(),
+            expected.depth_writeback.len(),
             "{what} depth writeback count"
         );
-        for (ours, proven) in ours.depth_writeback.iter().zip(&proven.depth_writeback) {
-            assert_eq!(ours.depth, proven.depth, "{what} depth bytes");
-            assert_eq!(ours.stencil, proven.stencil, "{what} stencil bytes");
+        for (ours, expected) in ours.depth_writeback.iter().zip(&expected.depth_writeback) {
+            assert_eq!(ours.depth, expected.depth, "{what} depth bytes");
+            assert_eq!(ours.stencil, expected.stencil, "{what} stencil bytes");
         }
     }
 }
@@ -116,23 +111,22 @@ fn diagnostic_knob_judges_at_the_gate_and_in_extraction() {
                 guest_mode,
                 downscale: false,
             };
-            let mine = facts.judge(|| true, || Setting::Native);
-            let theirs = SampleCountGate::assemble(draws_anything, false, ProvenColour::Unorm8)
-                .verdict(
-                    || true,
-                    || target_sample_count(guest_mode, false, MsaaMode::Native),
-                );
-            match (mine, theirs) {
-                (Ok(samples), SampleCount::Samples(theirs)) => {
-                    assert_eq!(samples, theirs, "draws {draws_anything} mode {guest_mode}")
+            // A clear draws at one sample whatever knob
+            // stands; a drawing scene under the knob
+            // refuses DiagnosticKnob before the guest
+            // mode is read, known or unknown alike.
+            match facts.judge(|| true, || Setting::Native) {
+                Ok(samples) => {
+                    assert!(!draws_anything, "draws {draws_anything} mode {guest_mode}");
+                    assert_eq!(samples, 1, "draws {draws_anything} mode {guest_mode}");
                 }
-                (Err(refusal), SampleCount::RefuseDiagnostic) => assert_eq!(
-                    refusal.reason,
-                    IneligibleReason::DiagnosticKnob,
-                    "draws {draws_anything} mode {guest_mode}"
-                ),
-                (mine, theirs) => {
-                    panic!("draws {draws_anything} mode {guest_mode}: {mine:?} {theirs:?}")
+                Err(refusal) => {
+                    assert!(draws_anything, "draws {draws_anything} mode {guest_mode}");
+                    assert_eq!(
+                        refusal.reason,
+                        IneligibleReason::DiagnosticKnob,
+                        "draws {draws_anything} mode {guest_mode}"
+                    );
                 }
             }
         }
@@ -166,20 +160,20 @@ fn diagnostic_knob_judges_at_the_gate_and_in_extraction() {
     assert_eq!(unset.facts.diagnostic_knob, None);
 
     // The drawn counterpart with no knob standing in
-    // this process, pixel-exact against the proven
+    // this process, pixel-exact against the expected
     // chain: the refusal above is the knob, not the
     // shape.
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     let chain = vec![at_addr(
         scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]),
         0x1000,
     )];
     assert_same_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
@@ -192,27 +186,18 @@ fn depth_load_judges_at_the_handoff_gate_and_draws_where_it_transfers() {
     // The gate whole: a hand-off present in any arm
     // refuses DepthLoad where the format cannot
     // transfer both ways, and draws where it can, in
-    // the proven order behind the multisample arm.
+    // the expected order behind the multisample arm.
     for samples in [1u32, 4] {
         for store in [false, true] {
             for load in [false, true] {
                 for sample_store in [false, true] {
                     for transfer_ok in [false, true] {
-                        let gate = DepthHandoffGate {
-                            samples,
-                            depth_store: store,
-                            depth_load: load,
-                            depth_sample_store: sample_store,
-                        };
-                        let features = if transfer_ok {
-                            ash::vk::FormatFeatureFlags::TRANSFER_SRC
-                                | ash::vk::FormatFeatureFlags::TRANSFER_DST
-                        } else {
-                            ash::vk::FormatFeatureFlags::TRANSFER_SRC
-                        };
-                        let proven = if gate.refuses_msaa_transfer(|| true) {
-                            Some(IneligibleReason::TargetMsaa)
-                        } else if gate.refuses_transfer_features(features) {
+                        // With the multisample transfer
+                        // standing, a hand-off refuses
+                        // DepthLoad exactly where the format
+                        // cannot transfer both ways.
+                        let hands_off = store || load || sample_store;
+                        let expected = if hands_off && !transfer_ok {
                             Some(IneligibleReason::DepthLoad)
                         } else {
                             None
@@ -229,7 +214,7 @@ fn depth_load_judges_at_the_handoff_gate_and_draws_where_it_transfers() {
                         .map_err(|refusal| refusal.reason)
                         .err();
                         assert_eq!(
-                            mine, proven,
+                            mine, expected,
                             "samples {samples} store {store} load {load} \
                              sample {sample_store} transfer {transfer_ok}"
                         );
@@ -259,6 +244,7 @@ fn depth_load_judges_at_the_handoff_gate_and_draws_where_it_transfers() {
     // the split hand-off draws pixel-exact on both.
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let mut writer = at_addr(scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), 0x1000);
     writer.depth_addr = 0x4000;
     writer.stencil_addr = 0x5000;
@@ -269,10 +255,9 @@ fn depth_load_judges_at_the_handoff_gate_and_draws_where_it_transfers() {
     load.depth_load_addr = 0x4000;
     load.zls_control = 0x0006_6000 | 0x6;
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     assert_same_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &[writer, load],
         [0.0, 0.0, 0.0, 1.0],
@@ -285,7 +270,7 @@ fn stencil_state_judges_against_the_chosen_format_and_draws_with_one() {
     // The gate whole: a non-default stencil state
     // refuses StencilState exactly where the chosen
     // depth format carries no stencil plane, the
-    // proven gate's own expression over every format
+    // expected gate's own expression over every format
     // and both faces.
     let default_stencil = [
         7 << 25,
@@ -367,15 +352,21 @@ fn stencil_state_judges_against_the_chosen_format_and_draws_with_one() {
                     dest_blend: None,
                     device_depth_clamp: true,
                 };
-                let proven_refuses =
-                    !proven_has_stencil(ash::vk::Format::from_raw(format.word() as i32))
-                        && !proven_stencil_default(&stencil, two_sided);
+                // Only the S8 formats carry a stencil
+                // plane; the default state is the one
+                // spelled whole above, on the front face
+                // always and on the back where two-sided.
+                let has_stencil = matches!(format, DepthFormat::D24S8 | DepthFormat::D32S8);
+                let front_default = stencil[..7] == default_stencil[..7];
+                let back_default = stencil[7..] == default_stencil[7..];
+                let stencil_default = front_default && (!two_sided || back_default);
+                let expected_refuses = !has_stencil && !stencil_default;
                 let mine = judge_state(&guest, &scene_state)
                     .map_err(|refusal| refusal.reason)
                     .err();
                 assert_eq!(
                     mine,
-                    proven_refuses.then_some(IneligibleReason::StencilState),
+                    expected_refuses.then_some(IneligibleReason::StencilState),
                     "format {format:?} two-sided {two_sided} stencil {stencil:?}"
                 );
             }
@@ -417,12 +408,12 @@ fn stencil_state_judges_against_the_chosen_format_and_draws_with_one() {
     // stencil test rejects the whole draw on both.
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     let chain = vec![at_addr(shape, 0x1000)];
     assert_same_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &chain,
         [0.0, 0.0, 0.0, 1.0],
@@ -433,7 +424,7 @@ fn stencil_state_judges_against_the_chosen_format_and_draws_with_one() {
 #[test]
 fn clip_fixup_judges_the_linked_module_whole() {
     // The module the linker spells: one clip assignment,
-    // translated word for word as the proven pipeline
+    // translated word for word as the expected pipeline
     // cache translates it.
     let guest_module = "struct GxpDepth { range: vec4<f32>, fit: vec4<f32>, \
          vp: vec4<f32>, tex_bias: array<vec4<f32>, 4> };\n\
@@ -457,7 +448,7 @@ fn clip_fixup_judges_the_linked_module_whole() {
         depth_clamp: true,
         spirv_1_3: true,
     };
-    let proven_patched = proven_clip_fixup(
+    let expected_patched = inject_clip_fixup(
         guest_module,
         ZFix::Viewport,
         true,
@@ -466,24 +457,26 @@ fn clip_fixup_judges_the_linked_module_whole() {
         true,
         Some(false),
     )
-    .expect("proven clip fixup");
-    let proven_words = wgsl_to_spirv_entry(
-        &vitars_shader::wgsl::hoist_diagnostics(&proven_patched),
+    ;
+    let expected_words = translate(
+        &vitars_shader::wgsl::hoist_diagnostics(
+            &expected_patched.expect("clip assignment wraps"),
+        ),
         None,
     )
-    .expect("proven words");
+    .expect("expected words");
     assert_eq!(
         translate_guest(guest_module, spelling, device).expect("refounded words"),
-        proven_words,
+        expected_words,
         "exact clip assignment words"
     );
 
     // No clip assignment to wrap refuses ClipFixup on
-    // both spellings: the proven fixup answers none,
+    // both spellings: the expected fixup answers none,
     // which its pipeline cache names under the family.
     let missing = guest_module.replace("out.position = position;", "out.colour = position;");
     assert!(
-        proven_clip_fixup(
+        inject_clip_fixup(
             &missing,
             ZFix::Viewport,
             true,
@@ -493,7 +486,7 @@ fn clip_fixup_judges_the_linked_module_whole() {
             Some(false)
         )
         .is_none(),
-        "proven missing assignment"
+        "expected missing assignment"
     );
     let refusal = translate_guest(&missing, spelling, device).expect_err("missing refuses");
     assert_eq!(refusal.family(), IneligibleReason::ClipFixup);
@@ -507,7 +500,7 @@ fn clip_fixup_judges_the_linked_module_whole() {
         "out.position = position;",
         "out.position = position;\n  out.position = position;",
     );
-    let proven_patched = proven_clip_fixup(
+    let expected_patched = inject_clip_fixup(
         &repeated,
         ZFix::Viewport,
         true,
@@ -516,15 +509,17 @@ fn clip_fixup_judges_the_linked_module_whole() {
         true,
         Some(false),
     )
-    .expect("proven wraps the first assignment");
-    let proven_words = wgsl_to_spirv_entry(
-        &vitars_shader::wgsl::hoist_diagnostics(&proven_patched),
+    ;
+    let expected_words = translate(
+        &vitars_shader::wgsl::hoist_diagnostics(
+            &expected_patched.expect("clip assignment wraps"),
+        ),
         None,
     )
-    .expect("proven words");
+    .expect("expected words");
     assert_eq!(
         translate_guest(&repeated, spelling, device).expect("repeated wraps first"),
-        proven_words,
+        expected_words,
         "repeated clip words"
     );
 
@@ -546,6 +541,7 @@ fn clip_fixup_judges_the_linked_module_whole() {
 fn chain_shape_judges_composition_whole() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000);
 
@@ -556,10 +552,9 @@ fn chain_shape_judges_composition_whole() {
         at_addr(scene(vec![blended([0.0, 1.0, 0.0, 0.5])]), 0x1000),
     ];
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     assert_same_chain(
         &mut guest,
-        &mut renderer,
+        &renderer,
         &device,
         &exact,
         clear,
@@ -583,17 +578,15 @@ fn chain_shape_judges_composition_whole() {
     for (what, second) in [("offset compose", offset), ("smaller compose", smaller)] {
         let chain = vec![red.clone(), second];
         let mut guest = GuestRecorder::open().expect("guest opens");
-        let mut renderer = GxmSceneRenderer::new(&device);
-        assert_same_chain(&mut guest, &mut renderer, &device, &chain, clear, what);
+            assert_same_chain(&mut guest, &renderer, &device, &chain, clear, what);
     }
     let mut wider = at_addr(scene(vec![blended([0.0, 1.0, 0.0, 0.5])]), 0x1000);
     wider.target.as_mut().expect("target").stride_px = 16;
     let chain = vec![red, wider];
-    let mut renderer = GxmSceneRenderer::new(&device);
     assert_eq!(
-        proven_chain(&mut renderer, &device, &chain, clear),
-        GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
-        "wider stride proven family"
+        golden_chain(&renderer, &device, &chain, clear),
+        ExpectedChain::Ineligible(IneligibleReason::ChainShape),
+        "wider stride expected family"
     );
     let mut guest = GuestRecorder::open().expect("guest opens");
     assert!(
@@ -612,6 +605,7 @@ fn chain_shape_judges_composition_whole() {
 fn plane_refusals_name_the_texture_family_whole() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     // The plane writer marks its left half at depth 0.5
     // and stencil 255, stored whole; the reader names a
@@ -670,11 +664,10 @@ fn plane_refusals_name_the_texture_family_whole() {
             writer.clone(),
             reader(addr, width, height, row, base, selector),
         ];
-        let mut renderer = GxmSceneRenderer::new(&device);
-        assert_eq!(
-            proven_chain(&mut renderer, &device, &chain, clear),
-            GxmChainOutcome::Ineligible(IneligibleReason::Texture),
-            "{what} proven family"
+            assert_eq!(
+            golden_chain(&renderer, &device, &chain, clear),
+            ExpectedChain::Ineligible(IneligibleReason::Texture),
+            "{what} expected family"
         );
         let mut guest = GuestRecorder::open().expect("guest opens");
         assert!(

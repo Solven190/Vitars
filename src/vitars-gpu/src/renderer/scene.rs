@@ -499,3 +499,7 @@ mod tests {
 #[cfg(test)]
 #[path = "scene_device_test.rs"]
 mod device_test;
+
+#[cfg(test)]
+#[path = "scene_golden_test.rs"]
+mod golden_tests;

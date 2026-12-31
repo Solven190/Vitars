@@ -5,13 +5,13 @@
 //! submission and harvest at the chain finish, so a
 //! chain owing one holds across the guest frame
 //! instead of refusing the deferral gate. Every shape
-//! compares plane for plane against the proven chain.
+//! compares plane for plane against the expected chain.
 //! Skips where no Vulkan device opens, unless
 //! `VITARS_REQUIRE_VULKAN` requires one.
 
 use super::*;
-use crate::vulkan::oracle_fixtures::{draw, knob_read_lock, open_device, scene};
-use crate::vulkan::{Device, GxmChainOutcome, GxmChainTarget, GxmSceneRenderer};
+use crate::renderer::fixtures::{draw, knob_read_lock, open_device, scene};
+use crate::renderer::golden::{ExpectedChain, GoldenRenderer};
 use vitars_platform::gpu::RegionClip;
 
 const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -48,34 +48,34 @@ fn strip_scene(format: u32) -> RenderScene {
     writer
 }
 
-fn proven_chain(
-    renderer: &mut GxmSceneRenderer,
-    device: &Device,
+fn golden_chain(
+    renderer: &GoldenRenderer,
+    device: &GuestRecorder,
     chain: &[RenderScene],
     cap: u32,
-) -> Vec<GxmChainTarget> {
+) -> Vec<GuestChainTarget> {
     match renderer
         .draw_chain(device, chain, CLEAR, cap)
-        .expect("proven chain")
+        
     {
-        GxmChainOutcome::Drawn(targets) => targets,
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("proven chain refused: {}", reason.as_str())
+        ExpectedChain::Drawn(targets) => targets,
+        ExpectedChain::Ineligible(reason) => {
+            panic!("expected chain refused: {}", reason.as_str())
         }
     }
 }
 
-/// The refounded depth planes against the proven ones
+/// The refounded depth planes against the expected ones
 /// whole: shape, depth bytes and stencil bytes.
-fn assert_same_depth(ours: &[GuestChainTarget], proven: &[GxmChainTarget], what: &str) {
-    assert_eq!(ours.len(), proven.len(), "{what} target count");
-    for (ours, proven) in ours.iter().zip(proven) {
+fn assert_same_depth(ours: &[GuestChainTarget], expected: &[GuestChainTarget], what: &str) {
+    assert_eq!(ours.len(), expected.len(), "{what} target count");
+    for (ours, expected) in ours.iter().zip(expected) {
         assert_eq!(
             ours.depth_writeback.len(),
-            proven.depth_writeback.len(),
+            expected.depth_writeback.len(),
             "{what} depth writeback count"
         );
-        for (ours, proven) in ours.depth_writeback.iter().zip(&proven.depth_writeback) {
+        for (ours, expected) in ours.depth_writeback.iter().zip(&expected.depth_writeback) {
             assert_eq!(
                 (
                     ours.depth_addr,
@@ -86,17 +86,17 @@ fn assert_same_depth(ours: &[GuestChainTarget], proven: &[GxmChainTarget], what:
                     ours.depth_sample_bytes,
                 ),
                 (
-                    proven.depth_addr,
-                    proven.stencil_addr,
-                    proven.width,
-                    proven.height,
-                    proven.stride_samples,
-                    proven.depth_sample_bytes,
+                    expected.depth_addr,
+                    expected.stencil_addr,
+                    expected.width,
+                    expected.height,
+                    expected.stride_samples,
+                    expected.depth_sample_bytes,
                 ),
                 "{what} depth writeback shape"
             );
-            assert_eq!(ours.depth, proven.depth, "{what} depth bytes");
-            assert_eq!(ours.stencil, proven.stencil, "{what} stencil bytes");
+            assert_eq!(ours.depth, expected.depth, "{what} depth bytes");
+            assert_eq!(ours.stencil, expected.stencil, "{what} stencil bytes");
         }
     }
 }
@@ -105,12 +105,12 @@ fn assert_same_depth(ours: &[GuestChainTarget], proven: &[GxmChainTarget], what:
 fn every_guest_depth_format_harvests_exact() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     // DF32, DF32_S8, packed S8D24, D16 and S8 alone:
     // each plane form the guest names, harvested at
     // the synchronous finish of its own chain and
-    // exact against the proven chain.
+    // exact against the expected chain.
     for (format, what) in [
         (0x0004_4000, "df32"),
         (0x0006_6000, "df32_s8"),
@@ -119,11 +119,11 @@ fn every_guest_depth_format_harvests_exact() {
         (0x0002_2000, "s8"),
     ] {
         let chain = vec![strip_scene(format)];
-        let proven = proven_chain(&mut renderer, &device, &chain, 65536);
+        let expected = golden_chain(&renderer, &device, &chain, 65536);
         let ours = guest
             .execute_chain(&chain, CLEAR, 65536)
             .expect("depth chain");
-        assert_same_depth(&ours, &proven, what);
+        assert_same_depth(&ours, &expected, what);
         assert_eq!(ours[0].depth_writeback.len(), 1, "{what} plane stands");
         let writeback = &ours[0].depth_writeback[0];
         match what {
@@ -173,8 +173,8 @@ fn every_guest_depth_format_harvests_exact() {
 fn msaa_depth_harvests_at_the_stored_grid() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     // 4x downscale stores the resolve in colour and
     // the sample grid in depth; raw stores the grid in
     // both. Either way the planes harvest per sample.
@@ -191,11 +191,11 @@ fn msaa_depth_harvests_at_the_stored_grid() {
             }
         }
         let chain = vec![writer];
-        let proven = proven_chain(&mut renderer, &device, &chain, 65536);
+        let expected = golden_chain(&renderer, &device, &chain, 65536);
         let ours = guest
             .execute_chain(&chain, CLEAR, 65536)
             .expect("msaa depth chain");
-        assert_same_depth(&ours, &proven, what);
+        assert_same_depth(&ours, &expected, what);
         let writeback = &ours[0].depth_writeback[0];
         assert_eq!(
             (writeback.width, writeback.height),
@@ -211,8 +211,8 @@ fn msaa_depth_harvests_at_the_stored_grid() {
 fn superseded_and_unplanned_depth_owes_nothing() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
 
     // A later depth store over the same plane
     // supersedes the earlier plan whole.
@@ -220,11 +220,11 @@ fn superseded_and_unplanned_depth_owes_nothing() {
     let mut second = strip_scene(0x0006_6000);
     second.target.as_mut().expect("target").data_addr = 0x8000;
     let chain = vec![first, second];
-    let proven = proven_chain(&mut renderer, &device, &chain, 65536);
+    let expected = golden_chain(&renderer, &device, &chain, 65536);
     let ours = guest
         .execute_chain(&chain, CLEAR, 65536)
         .expect("superseded chain");
-    assert_same_depth(&ours, &proven, "later depth store supersedes");
+    assert_same_depth(&ours, &expected, "later depth store supersedes");
     assert!(
         ours[0].depth_writeback.is_empty(),
         "superseded plan queues no copy"
@@ -237,11 +237,11 @@ fn superseded_and_unplanned_depth_owes_nothing() {
     let mut cover = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     cover.target.as_mut().expect("target").data_addr = 0x4000;
     let chain = vec![first, cover];
-    let proven = proven_chain(&mut renderer, &device, &chain, 65536);
+    let expected = golden_chain(&renderer, &device, &chain, 65536);
     let ours = guest
         .execute_chain(&chain, CLEAR, 65536)
         .expect("covered chain");
-    assert_same_depth(&ours, &proven, "later colour supersedes");
+    assert_same_depth(&ours, &expected, "later colour supersedes");
     assert!(
         ours[0].depth_writeback.is_empty(),
         "covered plan queues no copy"
@@ -262,9 +262,9 @@ fn superseded_and_unplanned_depth_owes_nothing() {
             _ => {}
         }
         let chain = vec![writer];
-        let proven = proven_chain(&mut renderer, &device, &chain, cap);
+        let expected = golden_chain(&renderer, &device, &chain, cap);
         let ours = guest.execute_chain(&chain, CLEAR, cap).expect("unplanned");
-        assert_same_depth(&ours, &proven, what);
+        assert_same_depth(&ours, &expected, what);
         assert!(ours[0].depth_writeback.is_empty(), "{what} owes nothing");
     }
 }
@@ -273,15 +273,15 @@ fn superseded_and_unplanned_depth_owes_nothing() {
 fn a_final_depth_store_harvests_at_its_finish() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let renderer = GoldenRenderer::new(&device);
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     // The final pass itself stores depth at a size a
     // writeback names: the final is not presentable,
     // the gate refuses the hold by that family alone,
     // and the plane harvests at the synchronous finish
-    // exact against the proven chain.
+    // exact against the expected chain.
     let chain = vec![strip_scene(0x0006_6000)];
-    let proven = proven_chain(&mut renderer, &device, &chain, 32);
+    let expected = golden_chain(&renderer, &device, &chain, 32);
     let pending = guest.submit_chain(&chain, CLEAR, 32).expect("submit final");
     assert!(!pending.deferrable(), "small final does not hold");
     assert_eq!(
@@ -289,7 +289,7 @@ fn a_final_depth_store_harvests_at_its_finish() {
         Some(super::super::chain_finish::DeferRefusal::NotPresentable)
     );
     let ours = guest.finish_chain(pending, false).expect("finish final");
-    assert_same_depth(&ours, &proven, "final depth store");
+    assert_same_depth(&ours, &expected, "final depth store");
     assert_eq!(ours[0].depth_writeback.len(), 1, "final plane harvested");
     let summary = guest.summary();
     assert!(summary.contains("defer_refused=1/0"), "{summary}");
@@ -317,12 +317,12 @@ fn summary_count(summary: &str, name: &str) -> u64 {
 /// where the plain copy already stands the source in
 /// the layout both copies read. Steady barrier
 /// counts a chain, pixels and planes exact against the
-/// proven chain either way.
+/// expected chain either way.
 #[test]
 fn aux_tail_stands_no_barrier_before_its_reader() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
-    let mut renderer = GxmSceneRenderer::new(&device);
+    let renderer = GoldenRenderer::new(&device);
 
     // Raw multisample intermediate with its depth
     // planes named: the pending picture resolves
@@ -339,25 +339,25 @@ fn aux_tail_stands_no_barrier_before_its_reader() {
     let mut after = scene(vec![draw([0.0, 0.0, 1.0, 1.0])]);
     after.target.as_mut().expect("target").data_addr = 0x9000;
     let chain = vec![raw, after];
-    let proven = proven_chain(&mut renderer, &device, &chain, 65536);
+    let expected = golden_chain(&renderer, &device, &chain, 65536);
     let mut guest = GuestRecorder::open().expect("guest opens");
     let ours = guest
         .execute_chain(&chain, CLEAR, 65536)
         .expect("raw chain");
-    assert_same_depth(&ours, &proven, "raw aux tail");
+    assert_same_depth(&ours, &expected, "raw aux tail");
     assert_eq!(
         ours[0].rgba.as_slice(),
-        &*proven[0].rgba,
+        &*expected[0].rgba,
         "raw aux tail pixels"
     );
     let before = summary_count(&guest.summary(), "barriers");
     let ours = guest
         .execute_chain(&chain, CLEAR, 65536)
         .expect("raw chain steady");
-    assert_same_depth(&ours, &proven, "raw aux tail steady");
+    assert_same_depth(&ours, &expected, "raw aux tail steady");
     assert_eq!(
         ours[0].rgba.as_slice(),
-        &*proven[0].rgba,
+        &*expected[0].rgba,
         "raw aux tail steady pixels"
     );
     let raw_barriers = summary_count(&guest.summary(), "barriers") - before;
@@ -375,17 +375,17 @@ fn aux_tail_stands_no_barrier_before_its_reader() {
     split.depth_load_addr = 0x4000;
     split.zls_control = 0x0006_6000 | 0x6;
     let chain = vec![writer, split];
-    let proven = proven_chain(&mut renderer, &device, &chain, 65536);
+    let expected = golden_chain(&renderer, &device, &chain, 65536);
     let mut guest = GuestRecorder::open().expect("guest opens");
     let ours = guest
         .execute_chain(&chain, CLEAR, 65536)
         .expect("split chain");
-    assert_same_depth(&ours, &proven, "split aux tail");
+    assert_same_depth(&ours, &expected, "split aux tail");
     let before = summary_count(&guest.summary(), "barriers");
     let ours = guest
         .execute_chain(&chain, CLEAR, 65536)
         .expect("split chain steady");
-    assert_same_depth(&ours, &proven, "split aux tail steady");
+    assert_same_depth(&ours, &expected, "split aux tail steady");
     let split_barriers = summary_count(&guest.summary(), "barriers") - before;
     eprintln!("split aux tail barriers a chain: {split_barriers}");
     assert_eq!(split_barriers, 7, "split aux tail barrier count");
@@ -395,16 +395,16 @@ fn aux_tail_stands_no_barrier_before_its_reader() {
 /// depth writeback in its first pass and presenting a
 /// large final, through the refounded guest path held
 /// across the frame and finished, the same chain
-/// synchronous, and the proven chain, reused instances.
+/// synchronous, and the expected chain, reused instances.
 /// Prices this slice on lavapipe only; the guest speed
 /// gate stays blocked until the phone measures it.
 #[test]
 #[ignore = "bench: run with --ignored"]
-fn bench_depth_chain_against_proven() {
+fn bench_depth_chain() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
+    let _renderer = GoldenRenderer::new(&device);
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let mut renderer = GxmSceneRenderer::new(&device);
     let store = strip_scene(0x0006_6000);
     let mut final_pass = scene(vec![draw([0.0, 0.0, 1.0, 1.0])]);
     {
@@ -435,22 +435,14 @@ fn bench_depth_chain_against_proven() {
     }
     let sync = start.elapsed();
 
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        let proven = proven_chain(&mut renderer, &device, &chain, 32);
-        assert_eq!(proven[0].depth_writeback.len(), 1);
-    }
-    let proven = start.elapsed();
 
     eprintln!(
         "depth chain bench ({rounds} rounds): refounded deferred {:?} ({:?}/chain), \
-         refounded sync {:?} ({:?}/chain), proven {:?} ({:?}/chain)",
+         refounded sync {:?} ({:?}/chain)",
         deferred,
         deferred / rounds,
         sync,
         sync / rounds,
-        proven,
-        proven / rounds,
     );
     eprintln!("{}", guest.summary());
 }

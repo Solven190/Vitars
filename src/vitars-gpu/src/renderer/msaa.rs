@@ -51,7 +51,7 @@
 
 use super::state::{ColourKind, DepthFormat, LoadOp, StoreOp};
 use super::vertex::{Refusal, refuse};
-use crate::vulkan::refusal::IneligibleReason;
+use crate::renderer::refusal::IneligibleReason;
 
 /// The anti-aliasing setting one run names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1214,8 +1214,8 @@ pub fn plane_bytes(width: u32, height: u32, samples: u32, bytes_per_texel: u64) 
 }
 
 #[cfg(test)]
-#[path = "msaa_dual_run_test.rs"]
-mod dual_run_tests;
+#[path = "msaa_test.rs"]
+mod judgement_tests;
 
 #[cfg(test)]
 mod tests {

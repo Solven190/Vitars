@@ -1152,6 +1152,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-#[path = "input_dual_run_test.rs"]
-mod dual_run_test;
