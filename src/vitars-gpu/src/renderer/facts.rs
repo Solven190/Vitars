@@ -957,16 +957,6 @@ pub struct DestAnswer {
 }
 
 impl DestAnswer {
-    fn of(gxp: &GxpRecompile) -> Self {
-        let epoch = vitars_shader::emission_epoch();
-        let (reads_dest, gates) = dest_answers(&gxp.fprog);
-        Self {
-            epoch,
-            reads_dest,
-            dual_asked: gates_zero(gxp, gates.as_deref()),
-        }
-    }
-
     /// The reads-destination answer where the emission
     /// arms it decoded under still stand: an arm flip
     /// since extraction judges its own answer beside
@@ -2036,6 +2026,8 @@ pub(crate) fn extract_with_shells(
     out.extraction_list_allocs += pricing.allocs;
     out.extraction_list_bytes += pricing.bytes;
     out.extraction_list_reused += pricing.reused;
+    let mut link_shapes = LinkShapeCache::default();
+    let mut gate_cache = DualGateCache::default();
     extract_resource_bound(
         scene,
         context,
@@ -2044,6 +2036,8 @@ pub(crate) fn extract_with_shells(
         samples,
         &mut linked,
         &mut dest,
+        &mut link_shapes,
+        &mut gate_cache,
         &mut out,
     );
 
@@ -2059,7 +2053,6 @@ pub(crate) fn extract_with_shells(
     // it, where every bound texture scanned every
     // draw's bindings.
     let dedup = dedup_counts(scene);
-    let mut gate_cache = DualGateCache::default();
     let mut judged: Vec<(u64, DrawKey, usize, Vec<DrawEvent>)> = Vec::new();
     for (index, draw) in scene.draws.iter().enumerate() {
         if draw_rasterises(draw, extent) {
@@ -2105,6 +2098,8 @@ pub(crate) fn extract_with_shells(
                         draw,
                         &mut linked,
                         &mut dest,
+                        &mut link_shapes,
+                        &mut gate_cache,
                         &mut out,
                         &mut events,
                         &dedup,
@@ -2348,6 +2343,8 @@ fn extract_resource_bound(
     samples: u32,
     linked: &mut [Option<LinkedJudgement>],
     dest: &mut [Option<DestAnswer>],
+    link_shapes: &mut LinkShapeCache,
+    gate_cache: &mut DualGateCache,
     out: &mut ExtractedFacts,
 ) {
     if scene.target.is_none() && !draws_anything {
@@ -2408,9 +2405,10 @@ fn extract_resource_bound(
             // beside the priced pieces, generously.
             .saturating_add(4096);
         if !gxp.mem_windows.is_empty() || !gxp.frag_mem_windows.is_empty() {
-            let answer = dest_answer_at(dest, out, index, gxp);
+            let answer = dest_answer_at(dest, gate_cache, out, index, gxp);
             let judgement = judgement_at(
                 linked,
+                link_shapes,
                 out,
                 index,
                 scene,
@@ -2977,33 +2975,25 @@ pub(crate) fn dual_asked(gxp: &GxpRecompile) -> bool {
     gates_zero(gxp, gates.as_deref())
 }
 
-/// The dual-source gates one fragment blob names,
-/// from the shared memo whole: the gate list is a
-/// function of the blob and the emission epoch
-/// alone, never of the draw asking beside it.
-fn dual_gates(
-    fprog: &std::sync::Arc<[u8]>,
-) -> Option<std::sync::Arc<[(u32, u32, u8)]>> {
-    dest_answers(fprog).1
-}
-
-/// One scene's dual-source gates by fragment blob:
-/// extraction asks the dual answer a draw, and the
-/// shared memo behind it stands under a lock and a
-/// hash probe a draw however many draws name the
-/// same program. The gates stand fetched once a
-/// distinct blob a scene here instead, and each
-/// draw still judges its own bank's gate bytes
-/// whole beside them, fresh banks included. A
-/// scene naming more distinct blobs than the cache
-/// holds asks the shared memo for the rest, as it
-/// stood. An emission arm flipping under a fetch
-/// stands the gates nowhere, as the memo spells.
+/// One scene's destination answers by fragment blob:
+/// extraction asks the dual answer and the standing
+/// destination answer a draw, and the shared memo
+/// behind them stands under a lock and a hash probe
+/// a draw however many draws name the same program.
+/// The answers stand fetched once a distinct blob a
+/// scene here instead, and each draw still judges
+/// its own bank's gate bytes whole beside them,
+/// fresh banks included. A scene naming more
+/// distinct blobs than the cache holds asks the
+/// shared memo for the rest, as it stood. An
+/// emission arm flipping under a fetch stands the
+/// answers nowhere, as the memo spells.
 #[derive(Default)]
 struct DualGateCache {
     held: Vec<(
         std::sync::Arc<[u8]>,
         u64,
+        bool,
         Option<std::sync::Arc<[(u32, u32, u8)]>>,
     )>,
 }
@@ -3011,24 +3001,49 @@ struct DualGateCache {
 const DUAL_GATE_CACHE_CAP: usize = 16;
 
 impl DualGateCache {
-    fn dual_asked(&mut self, gxp: &GxpRecompile, epoch: u64) -> bool {
-        if let Some((_, _, gates)) = self
+    /// The destination answers one blob names whole:
+    /// whether it reads the destination and the gates
+    /// its dual-source plan stands under, fetched from
+    /// the shared memo once a distinct blob a scene.
+    fn answers(
+        &mut self,
+        fprog: &std::sync::Arc<[u8]>,
+        epoch: u64,
+    ) -> (bool, Option<std::sync::Arc<[(u32, u32, u8)]>>) {
+        if let Some((_, _, reads_dest, gates)) = self
             .held
             .iter()
-            .find(|(blob, held_epoch, _)| {
-                *held_epoch == epoch && std::sync::Arc::ptr_eq(blob, &gxp.fprog)
+            .find(|(blob, held_epoch, _, _)| {
+                *held_epoch == epoch && std::sync::Arc::ptr_eq(blob, fprog)
             })
         {
-            return gates_zero(gxp, gates.as_deref());
+            return (*reads_dest, gates.clone());
         }
-        let gates = dual_gates(&gxp.fprog);
-        let asked = gates_zero(gxp, gates.as_deref());
+        let answers = dest_answers(fprog);
         if self.held.len() < DUAL_GATE_CACHE_CAP
             && vitars_shader::emission_epoch() == epoch
         {
-            self.held.push((gxp.fprog.clone(), epoch, gates));
+            self.held
+                .push((fprog.clone(), epoch, answers.0, answers.1.clone()));
         }
-        asked
+        answers
+    }
+
+    fn dual_asked(&mut self, gxp: &GxpRecompile, epoch: u64) -> bool {
+        let (_, gates) = self.answers(&gxp.fprog, epoch);
+        gates_zero(gxp, gates.as_deref())
+    }
+
+    /// One draw's destination answer from the standing
+    /// blob answers beside its own gate bytes whole.
+    fn answer(&mut self, gxp: &GxpRecompile) -> DestAnswer {
+        let epoch = vitars_shader::emission_epoch();
+        let (reads_dest, gates) = self.answers(&gxp.fprog, epoch);
+        DestAnswer {
+            epoch,
+            reads_dest,
+            dual_asked: gates_zero(gxp, gates.as_deref()),
+        }
     }
 }
 
@@ -3185,6 +3200,7 @@ pub(crate) fn guest_attr_spelling(
 /// stood.
 fn dest_answer_at(
     dest: &mut [Option<DestAnswer>],
+    gate_cache: &mut DualGateCache,
     out: &mut ExtractedFacts,
     index: usize,
     gxp: &GxpRecompile,
@@ -3194,7 +3210,7 @@ fn dest_answer_at(
         return answer;
     }
     out.dest_answers += 1;
-    let answer = DestAnswer::of(gxp);
+    let answer = gate_cache.answer(gxp);
     dest[index] = Some(answer);
     answer
 }
@@ -3285,14 +3301,70 @@ fn store_window_word(
 }
 
 
+/// The link inputs one scene's draws can differ in:
+/// the program, patched and attribute allocations,
+/// the blend mask word and fragment enable the
+/// colour-mask spelling reads, the zero-bias units,
+/// the destination answer's two arms, the depth-only
+/// spelling and the emission epoch. The scene, target
+/// kind, device and sample count stand fixed across
+/// the scene whole, and which texture a unit binds
+/// never reaches the link, so draws differing only
+/// in their bound textures name one shape whole.
+#[derive(PartialEq)]
+struct LinkShapeKey {
+    epoch: u64,
+    vprog: (usize, usize),
+    fprog: (usize, usize),
+    patched: (usize, usize),
+    attributes: (usize, usize),
+    blend_mask: u8,
+    fragment_enabled: bool,
+    zero_bias_units: u64,
+    dual_asked: bool,
+    reads_dest: bool,
+    depth_only: bool,
+}
+
+impl LinkShapeKey {
+    fn of(gxp: &GxpRecompile, answer: DestAnswer, depth_only: bool) -> Self {
+        Self {
+            epoch: vitars_shader::emission_epoch(),
+            vprog: arc_key(&gxp.vprog),
+            fprog: arc_key(&gxp.fprog),
+            patched: arc_key(&gxp.fprog_patched_vprog),
+            attributes: arc_key(&gxp.attributes),
+            blend_mask: gxp.blend_state[0],
+            fragment_enabled: gxp.fragment_program_enabled,
+            zero_bias_units: zero_bias_units(gxp),
+            dual_asked: answer.dual_asked,
+            reads_dest: answer.reads_dest,
+            depth_only,
+        }
+    }
+}
+
+/// One scene's linked judgements by link shape: a
+/// shape judged once answers every later draw naming
+/// it whole beside that draw's own facts, where each
+/// distinct bound texture re-judged the same link
+/// through the global memos a draw.
+#[derive(Default)]
+struct LinkShapeCache {
+    shapes: Vec<(LinkShapeKey, LinkedJudgement)>,
+}
+
 /// The judgement one draw stands under, stood whole
 /// where it first asks and answered whole beside it:
 /// the resource pricing asks a window draw first, the
-/// draw's own sites ask beside it, and the count names
-/// each shape so a log splits judgements from asks.
+/// draw's own sites ask beside it, a draw naming a
+/// link shape the scene already judged shares that
+/// judgement whole, and the count names each shape
+/// so a log splits judgements from asks.
 #[allow(clippy::too_many_arguments)]
 fn judgement_at<'a>(
     linked: &'a mut [Option<LinkedJudgement>],
+    link_shapes: &mut LinkShapeCache,
     out: &mut ExtractedFacts,
     index: usize,
     scene: &RenderScene,
@@ -3303,14 +3375,31 @@ fn judgement_at<'a>(
     answer: DestAnswer,
 ) -> &'a LinkedJudgement {
     if linked[index].is_none() {
-        out.link_judgements += 1;
         if samples > 1 {
             // The link's multisampled-destination arm
             // reads the standing answer whole, where it
             // asked the memo beside the dual ask before.
             out.dest_shared += 1;
         }
-        linked[index] = Some(link_draw(scene, context, depth_only, samples, gxp, answer, out));
+        let key = LinkShapeKey::of(gxp, answer, depth_only);
+        match link_shapes
+            .shapes
+            .iter()
+            .find(|(held, _)| *held == key)
+            .map(|(_, judgement)| judgement.clone())
+        {
+            Some(judgement) => {
+                out.link_shared += 1;
+                linked[index] = Some(judgement);
+            }
+            None => {
+                out.link_judgements += 1;
+                let judgement =
+                    link_draw(scene, context, depth_only, samples, gxp, answer, out);
+                link_shapes.shapes.push((key, judgement.clone()));
+                linked[index] = Some(judgement);
+            }
+        }
     } else {
         out.link_shared += 1;
     }
@@ -3830,10 +3919,10 @@ fn gather_identity(words: &[u64]) -> u64 {
 /// and the answer stands in the key beside it.
 /// Equal identities mix equal; the bucket's shapes
 /// still prove equality whole at the lookup, so the
-/// mix gathers each word group into one fold where
-/// folding every descriptor and state word whole
-/// priced some fifty multiplies a draw for a bucket
-/// alone. A word the mix leaves out (a raw chain's
+/// mix gathers each word group rotated into one
+/// standing word avalanched once, where folding
+/// every descriptor and state word whole priced
+/// some fifty multiplies a draw for a bucket alone. A word the mix leaves out (a raw chain's
 /// linearity, a guest mip count) can only stand two
 /// shapes in one bucket, where the key beside it
 /// still separates them whole.
@@ -3843,18 +3932,24 @@ fn draw_identity(
     dual_asked: bool,
     max_draw_indexed_index_value: u32,
 ) -> u64 {
-    let mut hash = epoch;
-    let mut fold = |word: u64| {
-        hash ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        hash = hash.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    // One rotated xor a word group into the standing
+    // gather, avalanched once at the end: a multiply
+    // a group priced the bucket alone a draw, where
+    // the key beside it still proves equality whole
+    // and a collision only stands two shapes in one
+    // bucket for that proof to separate.
+    let mut hash = epoch ^ 0x9e37_79b9_7f4a_7c15;
+    let mut gather = |word: u64, turn: u32| {
+        hash ^= word.rotate_left(turn);
     };
-    fold(
+    gather(
         u64::from(matches!(draw.space, DrawSpace::Mvp(_)))
             | u64::from(dual_asked) << 1,
+        3,
     );
     let Some(gxp) = draw.gxp.as_ref() else {
-        fold(u64::from(draw.index_count));
-        return hash;
+        gather(u64::from(draw.index_count), 19);
+        return hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     };
     let mut programs = 0u64;
     for held in [
@@ -3872,7 +3967,7 @@ fn draw_identity(
         let held = arc_key(&gxp.frag_sa);
         programs ^= (held.0 as u64).rotate_left(41) ^ (held.1 as u64).rotate_left(53);
     }
-    fold(programs);
+    gather(programs, 7);
     let mut windows = 0u64;
     for list in [
         &gxp.mem_windows,
@@ -3887,59 +3982,75 @@ fn draw_identity(
                 ^ (bytes.len() as u64).rotate_left(37);
         }
     }
-    fold(windows);
-    for bound_list in [&gxp.textures, &gxp.vertex_textures] {
-        fold(bound_list.len() as u64);
+    gather(windows, 13);
+    for (at, bound_list) in [&gxp.textures, &gxp.vertex_textures].into_iter().enumerate() {
+        gather(bound_list.len() as u64, 17 + at as u32 * 6);
         for bound in bound_list.iter() {
             let tex = &bound.tex;
-            fold(gather_identity(&[
-                tex.key,
-                u64::from(tex.data_addr),
-                u64::from(tex.width) | u64::from(tex.height) << 32,
-                u64::from(tex.faces) | u64::from(tex.row_bytes) << 32,
-                u64::from(tex.base_format) | u64::from(tex.swizzle) << 32,
-                u64::from(tex.levels) | u64::from(tex.mip_filter) << 32,
-                u64::from(tex.addr_mode_u) | u64::from(tex.addr_mode_v) << 32,
-                u64::from(tex.lod_min)
-                    | u64::from(bound.unit) << 32
-                    | u64::from(bound.lod_bias == 0.0) << 40
-                    | u64::from(tex.texel as u8) << 48
-                    | u64::from(tex.gamma) << 56
-                    | u64::from(tex.guest_bytes_unwritten) << 57
-                    | u64::from(tex.min_filter_linear) << 58
-                    | u64::from(tex.mag_filter_linear) << 59
-                    | u64::from(tex.compressed.is_some()) << 60
-                    | u64::from(tex.planar_yuv.is_some()) << 61,
-            ]));
+            gather(
+                gather_identity(&[
+                    tex.key,
+                    u64::from(tex.data_addr),
+                    u64::from(tex.width) | u64::from(tex.height) << 32,
+                    u64::from(tex.faces) | u64::from(tex.row_bytes) << 32,
+                    u64::from(tex.base_format) | u64::from(tex.swizzle) << 32,
+                    u64::from(tex.levels) | u64::from(tex.mip_filter) << 32,
+                    u64::from(tex.addr_mode_u) | u64::from(tex.addr_mode_v) << 32,
+                    u64::from(tex.lod_min)
+                        | u64::from(bound.unit) << 32
+                        | u64::from(bound.lod_bias == 0.0) << 40
+                        | u64::from(tex.texel as u8) << 48
+                        | u64::from(tex.gamma) << 56
+                        | u64::from(tex.guest_bytes_unwritten) << 57
+                        | u64::from(tex.min_filter_linear) << 58
+                        | u64::from(tex.mag_filter_linear) << 59
+                        | u64::from(tex.compressed.is_some()) << 60
+                        | u64::from(tex.planar_yuv.is_some()) << 61,
+                ]),
+                23 + at as u32 * 6,
+            );
         }
     }
-    fold(match index_mismatch(gxp) {
-        Some((len, count)) => (len as u64) ^ u64::from(count).rotate_left(31),
-        None => 0,
-    });
-    fold(match indexed_limit_key(gxp, max_draw_indexed_index_value) {
-        Some(((indices, len), count, vertex_count)) => {
-            (indices as u64)
-                ^ (len as u64).rotate_left(17)
-                ^ u64::from(count).rotate_left(31)
-                ^ (vertex_count as u64).rotate_left(47)
-        }
-        None => 0,
-    });
+    gather(
+        match index_mismatch(gxp) {
+            Some((len, count)) => (len as u64) ^ u64::from(count).rotate_left(31),
+            None => 0,
+        },
+        31,
+    );
+    gather(
+        match indexed_limit_key(gxp, max_draw_indexed_index_value) {
+            Some(((indices, len), count, vertex_count)) => {
+                (indices as u64)
+                    ^ (len as u64).rotate_left(17)
+                    ^ u64::from(count).rotate_left(31)
+                    ^ (vertex_count as u64).rotate_left(47)
+            }
+            None => 0,
+        },
+        37,
+    );
     let mut blend = [0u8; 8];
     blend[..7].copy_from_slice(&gxp.blend_state);
-    fold(gather_identity(&[
-        u64::from(gxp.index_u32)
-            | u64::from(gxp.vertex_stride) << 8
-            | u64::from(gxp.primitive) << 40
-            | u64::from(gxp.fragment_program_enabled) << 56
-            | u64::from(gxp.two_sided) << 57,
-        u64::from(gxp.cull_mode) | u64::from(gxp.viewport_enable) << 32,
-        u64::from_le_bytes(blend),
-    ]));
-    fold(gather_identity(&gxp.viewport.map(|word| u64::from(word.to_bits()))));
-    fold(gather_identity(&gxp.stencil.map(u64::from)));
-    hash
+    gather(
+        gather_identity(&[
+            u64::from(gxp.index_u32)
+                | u64::from(gxp.vertex_stride) << 8
+                | u64::from(gxp.primitive) << 40
+                | u64::from(gxp.fragment_program_enabled) << 56
+                | u64::from(gxp.two_sided) << 57,
+            u64::from(gxp.cull_mode) | u64::from(gxp.viewport_enable) << 32,
+            u64::from_le_bytes(blend),
+        ]),
+        41,
+    );
+    gather(
+        gather_identity(&gxp.viewport.map(|word| u64::from(word.to_bits()))),
+        47,
+    );
+    gather(gather_identity(&gxp.stencil.map(u64::from)), 53);
+    hash ^= hash >> 29;
+    hash.wrapping_mul(0xbf58_476d_1ce4_e5b9)
 }
 
 /// How many bindings in the scene name each texture
@@ -3998,6 +4109,8 @@ fn extract_draw(
     draw: &GxmDraw,
     linked: &mut [Option<LinkedJudgement>],
     dest: &mut [Option<DestAnswer>],
+    link_shapes: &mut LinkShapeCache,
+    gate_cache: &mut DualGateCache,
     out: &mut ExtractedFacts,
     events: &mut Vec<DrawEvent>,
     dedup: &DedupCounts,
@@ -4044,10 +4157,11 @@ fn extract_draw(
 
     let target = scene.target.as_ref();
     let raw64 = target.is_some_and(|target| raw64_color_format(target.format));
-    let answer = dest_answer_at(dest, out, index, gxp);
+    let answer = dest_answer_at(dest, gate_cache, out, index, gxp);
     let dual_unknown = answer.dual_asked && device.dual_source_blend.is_none() && !raw64;
     let judgement = judgement_at(
         linked,
+        link_shapes,
         out,
         index,
         scene,

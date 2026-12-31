@@ -701,9 +701,10 @@ fn extraction_and_planning_share_one_linked_judgement_a_draw() {
     );
 
     // A window draw asks in the resource pricing first,
-    // one judgement a draw there; the first draw's
-    // facts and plan ask it beside it, and identical
-    // draws replay the front link.
+    // one judgement a link shape there however many
+    // draws name it; the first draw's facts and plan
+    // ask it beside it, and identical draws replay
+    // the front link.
     let mut bytes = vec![0u8; 64];
     for (at, value) in [0.0f32, 1.0, 0.0, 1.0].into_iter().enumerate() {
         bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
@@ -729,13 +730,61 @@ fn extraction_and_planning_share_one_linked_judgement_a_draw() {
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "link_judgements="),
-        1 + 64,
-        "window pricing judges once a draw beside the textured: {summary}"
+        1 + 1,
+        "window pricing judges once a link shape beside the textured: {summary}"
     );
     assert_eq!(
         count(&summary, "link_shared="),
-        1 + 2,
+        1 + 65,
         "resource, facts and planning share whole: {summary}"
+    );
+}
+
+/// Draws naming one program pair and state whole
+/// under distinct bound textures stand one linked
+/// judgement a scene: the link reads the programs,
+/// attributes, blend mask and zero-bias units, never
+/// which texture a unit binds, so extraction misses
+/// a distinct texture judge the link once and share
+/// it beside their own bound-texture facts. Pixels
+/// stand exact against the proven chain either way.
+#[test]
+fn distinct_textures_share_one_linked_judgement_a_scene() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name}: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let sample = eligible(textured_draw(2, 0.0, 1.0));
+    let draws = (0..64u32)
+        .map(|at| {
+            let mut draw = sample.clone();
+            let tex = &mut std::sync::Arc::make_mut(
+                &mut draw.gxp.as_mut().expect("gxp").textures,
+            )[0]
+                .tex;
+            tex.key = 0x5eed + u64::from(at);
+            tex.data_addr = 0x40_0000 + at * 0x1_0000;
+            draw
+        })
+        .collect();
+    let shape = scene(draws);
+    let proven = proven_pixels(&device, &shape, [0.0, 0.0, 1.0, 1.0]);
+    let ours = guest
+        .execute_chain(std::slice::from_ref(&shape), [0.0, 0.0, 1.0, 1.0], 64)
+        .expect("textured chain");
+    assert_eq!(ours[0].rgba, proven, "textured pixels");
+    let summary = guest.summary();
+    assert_eq!(
+        count(&summary, "link_judgements="),
+        1,
+        "one linked judgement a program shape: {summary}"
     );
 }
 

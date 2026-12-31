@@ -10705,3 +10705,142 @@ fn summary_splits_plan_ms_by_family() {
         "family split {split:.1}ms stands beside plan_ms {plan:.1}ms: {summary}"
     );
 }
+
+/// Plan-family audit at the phone load shape, run
+/// explicitly: eight scenes and 274 draws a chain -
+/// the shape a Mali log prices at about 7.9 scenes and
+/// 274 draws - mixing plain, blended and textured
+/// draws over 75 distinct textures, so the summary's
+/// plan split names the dominant CPU prep family at
+/// real load instead of one total. Host lavapipe: it
+/// bounds host planning cost and says nothing about
+/// phone frame time.
+#[test]
+#[ignore = "bench: run with --ignored"]
+fn bench_plan_families_at_phone_load() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // Programs and attributes stand shared by capture
+    // design on a real title, so the templates clone:
+    // a fresh program allocation a draw would price
+    // extraction misses no phone chain pays.
+    // Geometry at a real draw's size: 192 vertices and
+    // 288 indices a draw, where the fixture quad's
+    // three vertices price no packing a phone pays.
+    let expand = |mut draw: GxmDraw| {
+        let gxp = draw.gxp.as_mut().expect("gxp");
+        let row = gxp.vertex_stride as usize;
+        let rows = gxp.vertices.len() / row;
+        let mut vertices = Vec::with_capacity(row * 192);
+        for at in 0..192 {
+            vertices.extend_from_slice(&gxp.vertices[(at % rows) * row..(at % rows + 1) * row]);
+        }
+        gxp.vertices = vertices.into();
+        gxp.indices = (0..288u32)
+            .flat_map(|at| (at % 192).to_le_bytes())
+            .collect::<Vec<_>>()
+            .into();
+        gxp.index_count = 288;
+        draw
+    };
+    let textured_template = expand(eligible(textured_draw(2, 0.25, 0.75)));
+    let plain_template = expand(eligible(draw([1.0, 0.0, 0.0, 1.0])));
+    let blended_template = expand(blended([0.0, 0.0, 1.0, 0.5]));
+    // Vertex, index and bank allocations stand fresh a
+    // draw on a real title, however shared its programs
+    // stand: a cloned allocation would price front
+    // hits no phone chain pays.
+    let freshen = |mut draw: GxmDraw| {
+        let gxp = draw.gxp.as_mut().expect("gxp");
+        gxp.vertices = gxp.vertices.to_vec().into();
+        gxp.indices = gxp.indices.to_vec().into();
+        gxp.vert_sa = vec![0u8; 512].into();
+        gxp.frag_sa = vec![0u8; 512].into();
+        draw
+    };
+    // One decode allocation a distinct texture, shared
+    // by every binding of it, as a captured title's
+    // decode cache hands the same handle whole.
+    let slot_texels: Vec<Texels> = (0..75)
+        .map(|slot| Texels::ready(vec![slot as u8; 64 * 64 * 4]))
+        .collect();
+    let mut at = 0usize;
+    let mut chain = Vec::new();
+    for scene_at in 0..8 {
+        let count = if scene_at < 6 { 34 } else { 35 };
+        let mut draws = Vec::new();
+        for _ in 0..count {
+            let draw = match at % 3 {
+                0 => {
+                    let mut sample = freshen(textured_template.clone());
+                    let tex = &mut std::sync::Arc::make_mut(
+                        &mut sample.gxp.as_mut().expect("gxp").textures,
+                    )[0]
+                        .tex;
+                    let slot = (at / 3) % 75;
+                    tex.key = 0x5eed + slot as u64;
+                    tex.data_addr = 0x40_0000 + slot as u32 * 0x1_0000;
+                    tex.width = 64;
+                    tex.height = 64;
+                    tex.row_bytes = 256;
+                    tex.rgba = slot_texels[slot].clone();
+                    sample
+                }
+                1 => freshen(plain_template.clone()),
+                _ => freshen(blended_template.clone()),
+            };
+            draws.push(draw);
+            at += 1;
+        }
+        chain.push(at_addr(scene(draws), 0x1000 + scene_at as u32 * 0x8000));
+    }
+    assert_eq!(at, 274, "phone load draw count");
+    guest.execute_chain(&chain, clear, 16).expect("warmup");
+    let before = guest.summary();
+    let rounds = 20;
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest.execute_chain(&chain, clear, 16).expect("bench chain");
+    }
+    let elapsed = start.elapsed();
+    let after = guest.summary();
+    let ms = |summary: &str, name: &str| {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("summary names {name}"))
+            .parse::<f64>()
+            .expect("millisecond number")
+    };
+    let per_chain = |name: &str| (ms(&after, name) - ms(&before, name)) / rounds as f64;
+    eprintln!(
+        "plan families at phone load x{rounds} (lavapipe only, 8 scenes, 274 draws): \
+         wall {:.2}ms/chain plan={:.2} setup={:.2} extract={:.2} judge={:.2} link={:.2} \
+         window={:.2} shape={:.2} geom={:.2} tex={:.2} uniform={:.2} draw_other={:.2} \
+         record={:.2} build={:.2} record_pass={:.2} submit={:.2} extract_hits={:.0} extract_misses={:.0} link_judgements={:.0} link_shared={:.0} tex_hits={:.0} tex_misses={:.0}",
+        elapsed.as_secs_f64() * 1000.0 / rounds as f64,
+        per_chain("plan_ms"),
+        per_chain("plan_setup_ms"),
+        per_chain("plan_extract_ms"),
+        per_chain("plan_judge_ms"),
+        per_chain("plan_link_ms"),
+        per_chain("plan_window_ms"),
+        per_chain("plan_shape_ms"),
+        per_chain("plan_geom_ms"),
+        per_chain("plan_tex_ms"),
+        per_chain("plan_uniform_ms"),
+        per_chain("plan_draw_other_ms"),
+        per_chain("record_ms"),
+        per_chain("build_ms"),
+        per_chain("record_pass_ms"),
+        per_chain("submit_ms"),
+        per_chain("extract_draw_hits"),
+        per_chain("extract_draw_misses"),
+        per_chain("link_judgements"),
+        per_chain("link_shared"),
+        per_chain("tex_plan_hits"),
+        per_chain("tex_plan_misses"),
+    );
+}
