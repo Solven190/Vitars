@@ -759,6 +759,11 @@ pub struct Recorder {
     /// per-stage sampled images, set samplers, set
     /// sampled images, read once at opening.
     sampler_limits: (u32, u32, u32, u32),
+    /// Dynamic descriptor limits per set: uniform and
+    /// storage, read once at opening. Where they carry
+    /// the counts a guest set needs, its buffer bindings
+    /// spell dynamic and draws share sets by offset.
+    dynamic_limits: (u32, u32),
     /// The device-memory allocation count the opened
     /// device spells, read once at opening, with the
     /// live allocations this recorder stands and their
@@ -1987,6 +1992,10 @@ impl Recorder {
                 limits.max_per_stage_descriptor_sampled_images,
                 limits.max_descriptor_set_samplers,
                 limits.max_descriptor_set_sampled_images,
+            ),
+            dynamic_limits: (
+                limits.max_descriptor_set_uniform_buffers_dynamic,
+                limits.max_descriptor_set_storage_buffers_dynamic,
             ),
             alloc_max: limits.max_memory_allocation_count,
             alloc_live: std::cell::Cell::new(0),

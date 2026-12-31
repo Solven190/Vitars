@@ -8238,6 +8238,43 @@ fn bench_many_textured_draws_against_proven() {
     );
 }
 
+/// Draws naming identical descriptor contents bind
+/// the first draw's sets whole: the descriptor bind
+/// skips beside every other standing state, where a
+/// fresh set a draw priced the driver a whole
+/// descriptor load however many draws named the same
+/// contents. Pixels stand exact against the proven
+/// chain whole.
+#[test]
+fn identical_descriptor_contents_share_sets() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let one = eligible(textured_draw(2, 0.25, 0.75));
+    let draws: Vec<_> = (0..64).map(|_| one.clone()).collect();
+    let chain: Vec<_> = (0..4)
+        .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
+        .collect();
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("chain");
+    let summary = guest.summary();
+    let skips: u64 = summary
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("bind_skips="))
+        .expect("summary count")
+        .parse()
+        .expect("summary count number");
+    // Seven binds a draw can skip - viewport, scissor,
+    // stencil where depth stands, pipeline, descriptor
+    // sets, vertex and index - so 256 draws sharing
+    // sets whole skip at least the descriptor bind of
+    // every draw past each pass's first, beside the
+    // state they already shared.
+    assert!(skips >= 252 * 5, "shared sets skip binds: {summary}");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &proven, "shared descriptor sets");
+}
+
 /// Extraction judges one distinct draw shape once a
 /// scene: 64 identical textured draws in each of four
 /// passes extract four times whole and replay the

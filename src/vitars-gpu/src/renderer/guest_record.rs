@@ -342,6 +342,10 @@ pub(super) struct GuestPipeline {
     pub(super) set_layouts: [vk::DescriptorSetLayout; 4],
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
+    /// Buffer bindings spell dynamic, so draws naming
+    /// the same descriptor contents share these sets
+    /// and differ only in offset.
+    dynamic: bool,
 }
 
 /// One pipeline's identity whole: every state word
@@ -695,6 +699,12 @@ const GUEST_SAMPLER_CAP: usize = 256;
 pub(crate) struct GuestObjects {
     pipeline: usize,
     sets: [vk::DescriptorSet; 4],
+    /// Dynamic offsets in layout order where the sets
+    /// spell dynamic buffers: each SA bank and the clip
+    /// block at its arena placement, a window at zero
+    /// in its own buffer. Empty where plain.
+    offsets: [u32; 5],
+    offset_count: usize,
     buffers: Vec<super::HostBuffer>,
     /// The window block buffer each stage binds, where
     /// one stands: the destination a retained-surface
@@ -1344,6 +1354,103 @@ fn return_shell<T>(
     shell.clear();
     if shell.capacity() > 0 && shell.capacity() <= max_capacity && pool.len() < max_shells {
         pool.push(shell);
+    }
+}
+
+/// One write spec as the sharing judgement reads it:
+/// the set's place in its draw, binding, kind and
+/// contents whole, with an SA or clip bank's identity
+/// standing as its arena buffer alone - the bank
+/// itself rides the dynamic offset, so two draws
+/// naming one arena at one range spell one content
+/// however their banks stand apart in it. Every other
+/// identity stands whole, so a window buffer, a view
+/// or a sampler of another draw never shares.
+fn shared_spec_words(
+    object: &GuestObjects,
+    writes: &GuestDescriptorWrites,
+    spec: &GuestDescriptorWrite,
+) -> [u64; 7] {
+    use ash::vk::Handle as _;
+    let place = object
+        .sets
+        .iter()
+        .position(|set| *set == spec.set)
+        .unwrap_or(usize::MAX) as u64;
+    let bank = spec.binding == 0 && spec.ty == vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC;
+    match spec.info {
+        GuestDescriptorInfo::Buffer(at) => {
+            let info = writes.buffers[at];
+            [
+                place,
+                u64::from(spec.binding),
+                spec.ty.as_raw() as u64,
+                if bank {
+                    info.buffer.as_raw()
+                } else {
+                    spec.identity
+                },
+                info.buffer.as_raw(),
+                info.range,
+                info.offset,
+            ]
+        }
+        GuestDescriptorInfo::Image(at) => {
+            let info = writes.images[at];
+            [
+                place,
+                u64::from(spec.binding),
+                spec.ty.as_raw() as u64,
+                spec.identity,
+                info.image_view.as_raw(),
+                info.sampler.as_raw(),
+                info.image_layout.as_raw() as u64,
+            ]
+        }
+    }
+}
+
+/// Point every draw at the first draw's sets where
+/// their descriptor contents stand identical whole
+/// under one layout, as the build spells beside the
+/// call. Groups answer by a hash of the contents
+/// whole, verified spec by spec before a set moves,
+/// so a collision shares nothing.
+fn share_guest_sets(
+    objects: &mut [GuestObjects],
+    writes: &GuestDescriptorWrites,
+    spec_ranges: &[(usize, usize)],
+    pipelines: &[GuestPipeline],
+) {
+    use ash::vk::Handle as _;
+    let mut leaders: Vec<(u64, usize)> = Vec::new();
+    for at in 0..objects.len() {
+        let (start, end) = spec_ranges[at];
+        let mut hash = pipelines[objects[at].pipeline].layout.as_raw();
+        for spec in &writes.specs[start..end] {
+            for word in shared_spec_words(&objects[at], writes, spec) {
+                hash ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                hash = hash.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            }
+        }
+        let leader = leaders.iter().find(|&&(held, leader)| {
+            held == hash && {
+                let (held_start, held_end) = spec_ranges[leader];
+                pipelines[objects[leader].pipeline].layout == pipelines[objects[at].pipeline].layout
+                    && held_end - held_start == end - start
+                    && writes.specs[held_start..held_end]
+                        .iter()
+                        .zip(&writes.specs[start..end])
+                        .all(|(held, spec)| {
+                            shared_spec_words(&objects[leader], writes, held)
+                                == shared_spec_words(&objects[at], writes, spec)
+                        })
+            }
+        });
+        match leader {
+            Some(&(_, leader)) => objects[at].sets = objects[leader].sets,
+            None => leaders.push((hash, at)),
+        }
     }
 }
 
@@ -3039,8 +3146,11 @@ impl Recorder {
         // its SA bank where the program loads guest
         // memory, a sampler pair a stage where a texture
         // binds, the vertex pair after the fragment pair,
-        // the clip set always. Plain (not dynamic)
-        // descriptors: sets are per-scene here. The set
+        // the clip set always. Dynamic buffer
+        // descriptors where the device carries the
+        // counts, so draws through one layout share
+        // sets and differ only in offset; plain where
+        // it does not. The set
         // and pipeline layouts cache by that shape
         // whole, shared as the proven cache shares them,
         // so a variant of a held shape creates the
@@ -3057,8 +3167,8 @@ impl Recorder {
             vertex_samplers: draw.vertex_textures.len(),
             needs_dest: draw.needs_dest,
             dest_input: plan.dest_input,
-            max_uniform_dynamic: 0,
-            max_storage_dynamic: 0,
+            max_uniform_dynamic: self.dynamic_limits.0,
+            max_storage_dynamic: self.dynamic_limits.1,
         };
         let (set_layouts, layout) = match self
             .guest_layouts
@@ -3077,13 +3187,17 @@ impl Recorder {
                                 vk::DescriptorSetLayoutBinding::default()
                                     .binding(binding.binding)
                                     .descriptor_type(match binding.kind {
-                                        DescriptorKind::Uniform
-                                        | DescriptorKind::UniformDynamic => {
+                                        DescriptorKind::Uniform => {
                                             vk::DescriptorType::UNIFORM_BUFFER
                                         }
-                                        DescriptorKind::Storage
-                                        | DescriptorKind::StorageDynamic => {
+                                        DescriptorKind::UniformDynamic => {
+                                            vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+                                        }
+                                        DescriptorKind::Storage => {
                                             vk::DescriptorType::STORAGE_BUFFER
+                                        }
+                                        DescriptorKind::StorageDynamic => {
+                                            vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
                                         }
                                         DescriptorKind::SampledImage => {
                                             vk::DescriptorType::SAMPLED_IMAGE
@@ -3342,6 +3456,7 @@ impl Recorder {
             set_layouts,
             layout,
             pipeline,
+            dynamic: shape.max_uniform_dynamic >= 2 && shape.max_storage_dynamic >= 1,
         });
         Ok(self.guest_pipelines.len() - 1)
     }
@@ -7587,16 +7702,25 @@ impl Recorder {
             // reference shape spells its pool sizes in
             // a standing array, where a heap list
             // allocated and died a pass.
+            let dynamic = self.dynamic_limits.0 >= 2 && self.dynamic_limits.1 >= 1;
             let draw_pool_sizes = [
                 vk::DescriptorPoolSize {
                     // Three SA and clip blocks, and a
                     // uniform window beside each SA
                     // bank, a draw.
-                    ty: vk::DescriptorType::UNIFORM_BUFFER,
+                    ty: if dynamic {
+                        vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+                    } else {
+                        vk::DescriptorType::UNIFORM_BUFFER
+                    },
                     descriptor_count: (draws * 5).max(1),
                 },
                 vk::DescriptorPoolSize {
-                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    ty: if dynamic {
+                        vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+                    } else {
+                        vk::DescriptorType::STORAGE_BUFFER
+                    },
                     descriptor_count: (draws * 2).max(1),
                 },
                 vk::DescriptorPoolSize {
@@ -7647,6 +7771,10 @@ impl Recorder {
         }
         let mut writes = std::mem::take(&mut self.guest_desc_writes);
         writes.clear();
+        // Each draw's write specs in the gathered list,
+        // in draw order: the sharing judgement below
+        // compares descriptor contents whole from them.
+        let mut spec_ranges: Vec<(usize, usize)> = Vec::new();
         if built.is_ok() {
             writes.reserve_for(&plan);
             let held_sets: &[[vk::DescriptorSet; 4]] = match &draw_sets {
@@ -7660,6 +7788,7 @@ impl Recorder {
                 .zip(held_sets)
                 .zip(&placements)
             {
+                let spec_start = writes.specs.len();
                 match self.guest_objects(
                     pool.pool,
                     &plan,
@@ -7671,12 +7800,15 @@ impl Recorder {
                     *placement,
                     &mut writes,
                 ) {
-                    Ok(built_draw) => push_priced(
-                        &mut objects,
-                        built_draw,
-                        &mut self.guest_object_allocs,
-                        &mut self.guest_object_bytes,
-                    ),
+                    Ok(built_draw) => {
+                        spec_ranges.push((spec_start, writes.specs.len()));
+                        push_priced(
+                            &mut objects,
+                            built_draw,
+                            &mut self.guest_object_allocs,
+                            &mut self.guest_object_bytes,
+                        );
+                    }
                     Err(why) => {
                         built = Err(why);
                         break;
@@ -7696,6 +7828,25 @@ impl Recorder {
             GUEST_OBJECTS_SHELL_CAPACITY,
         );
         if built.is_ok() {
+            // Share descriptor sets whole: a draw whose
+            // descriptor contents stand identical to an
+            // earlier draw's - same layout, same buffers
+            // at zero, same views and samplers, the SA
+            // and clip banks differing only in the
+            // dynamic offset the bind carries - binds
+            // that draw's sets instead of its own.
+            // Binding a fresh set a draw priced the
+            // driver a whole descriptor load a draw,
+            // however many draws named the same
+            // contents; binding the standing sets at a
+            // new offset, or skipping where the offset
+            // stands too, is the proven shape. A window
+            // buffer stands its own a draw, so a window
+            // draw shares nothing, exactly as its
+            // contents spell.
+            if self.dynamic_limits.0 >= 2 && self.dynamic_limits.1 >= 1 {
+                share_guest_sets(&mut objects, &writes, &spec_ranges, &self.guest_pipelines);
+            }
             let held = draw_sets.as_mut().map(|held| &mut held.written);
             let (called, desired, spelled, skipped) = writes.flush(&self.device, held);
             if called {
@@ -8770,8 +8921,9 @@ impl Recorder {
         // The buffer list whole: the window blocks
         // standing beside the pass body arena, reserved
         // exact once in a pooled shell.
-        let buffer_count = usize::from(draw.vert_window.is_some())
-            + usize::from(draw.frag_window.is_some());
+        let dynamic = self.guest_pipelines[pipeline].dynamic;
+        let buffer_count =
+            usize::from(draw.vert_window.is_some()) + usize::from(draw.frag_window.is_some());
         let mut buffers = take_shell(
             &mut self.guest_object_buffer_shells,
             buffer_count,
@@ -8787,11 +8939,25 @@ impl Recorder {
             let Some((buffer, offset, identity)) = placed else {
                 continue;
             };
+            // Dynamic spelling: the descriptor names the
+            // arena whole at zero and the draw's offset
+            // rides the bind, so a draw naming the same
+            // contents binds this set at its own bank.
             let info = vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
-                .offset(offset)
+                .offset(if dynamic { 0 } else { offset })
                 .range(range);
-            writes.buffer(set, 0, vk::DescriptorType::UNIFORM_BUFFER, identity, info);
+            writes.buffer(
+                set,
+                0,
+                if dynamic {
+                    vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+                } else {
+                    vk::DescriptorType::UNIFORM_BUFFER
+                },
+                identity,
+                info,
+            );
         }
         // The memory window beside each SA bank, at
         // binding 1, in the kind the window judgement
@@ -8804,10 +8970,11 @@ impl Recorder {
             .enumerate()
         {
             let Some(block) = block else { continue };
-            let kind = if block.storage {
-                vk::DescriptorType::STORAGE_BUFFER
-            } else {
-                vk::DescriptorType::UNIFORM_BUFFER
+            let kind = match (block.storage, dynamic) {
+                (true, true) => vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+                (true, false) => vk::DescriptorType::STORAGE_BUFFER,
+                (false, true) => vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+                (false, false) => vk::DescriptorType::UNIFORM_BUFFER,
             };
             // Transfer-destination beside the descriptor
             // use: a retained-surface fill copies into
@@ -9038,9 +9205,32 @@ impl Recorder {
                 &mut self.guest_object_bytes,
             );
         }
+        // Dynamic offsets in layout order: set 0, set 1
+        // and set 3, binding order in each. A window
+        // stands at zero in its own buffer, which also
+        // keeps its draw from sharing sets below.
+        let mut offsets = [0u32; 5];
+        let mut offset_count = 0usize;
+        if dynamic {
+            for offset in [
+                placement.vert_sa.map(|(_, offset, _)| offset),
+                draw.vert_window.as_ref().map(|_| 0),
+                placement.frag_sa.map(|(_, offset, _)| offset),
+                draw.frag_window.as_ref().map(|_| 0),
+                Some(placement.clip.1),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                offsets[offset_count] = offset as u32;
+                offset_count += 1;
+            }
+        }
         Ok(GuestObjects {
             pipeline,
             sets,
+            offsets,
+            offset_count,
             buffers,
             window_buffers,
             geometry,
@@ -11021,6 +11211,7 @@ impl Recorder {
                 [u64; 4],
                 (u64, u64),
                 (u64, u64, i32),
+                ([u32; 5], usize),
             )> = None;
             for (draw, object) in plan.draws.iter().zip(objects) {
                 let dest_copy = draw.needs_dest && !plan.dest_input;
@@ -11111,6 +11302,7 @@ impl Recorder {
                         geometry_offset + draw.vertex_bytes as u64,
                         index_type.as_raw(),
                     ),
+                    (object.offsets, object.offset_count),
                 );
                 let last = bound.replace(state);
                 let mut skips = 0u64;
@@ -11191,7 +11383,7 @@ impl Recorder {
                             entry.layout,
                             0,
                             &object.sets,
-                            &[],
+                            &object.offsets[..object.offset_count],
                         );
                     }
                     if last.as_ref().map(|last| last.6) == Some(state.6) {
