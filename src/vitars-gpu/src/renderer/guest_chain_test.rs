@@ -3235,6 +3235,51 @@ fn a_pitch_or_width_mismatched_conversion_gathers_direct() {
         count(&before, "aux_convert_direct=") + 1,
         "{summary}"
     );
+    // A later writer covering only part of one guest
+    // word, and a descriptor row running from the
+    // tight rows into pitch padding whole: the word
+    // gather must fall back to each byte's last writer
+    // there, never taking the whole word from either
+    // surface or the padding texels beside it.
+    for (chain, what) in [
+        (
+            vec![
+                writer(0x18_0000, 0, false, false),
+                writer(0x18_0022, 0x3000_0000, false, true),
+                reader(0x18_0000, 0, 4, 2, 32, 0x0d, 0, TexelSeam::Rgba16Float, false),
+            ],
+            "partial word composite",
+        ),
+        (
+            vec![
+                writer(0x1c_0000, 0, false, false),
+                reader(0x1c_0000, 0, 16, 2, 64, 0x0d, 0, TexelSeam::Rgba16Float, false),
+            ],
+            "padding word grace",
+        ),
+    ] {
+        let before = guest.summary();
+        let targets = guest
+            .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+            .expect("word edge chain");
+        let proven = drawn(proven_chain(
+            &mut renderer,
+            &device,
+            &chain,
+            [0.0, 0.0, 0.0, 1.0],
+            16,
+        ));
+        assert_eq!(
+            targets[chain.len() - 1].rgba, &*proven[chain.len() - 1].rgba,
+            "{what} pixels"
+        );
+        let summary = guest.summary();
+        assert_eq!(
+            count(&summary, "aux_convert_direct="),
+            count(&before, "aux_convert_direct=") + 1,
+            "{what}: {summary}"
+        );
+    }
 }
 
 /// A conversion the zero grace completes - tight
@@ -4197,6 +4242,94 @@ fn bench_guest_cross_pass_serving_against_proven() {
         guest_elapsed / rounds,
         proven_elapsed,
         proven_elapsed / rounds,
+        guest.summary()
+    );
+}
+
+/// Direct conversion speed shape, run explicitly.
+/// Synthetic lavapipe workload at the phone log's
+/// measured extents: a plain 1440x408 surface read as
+/// 720x408 half texels from one source, then composed
+/// with a second writer over its right half and read
+/// as 1440x408 signed bytes from two sources, the
+/// writers rewriting before every reader so no pooled
+/// serving answers. Host software Vulkan: it bounds
+/// the gather shader's host cost and says nothing
+/// about phone frame time.
+#[test]
+#[ignore = "bench: run with --ignored"]
+fn bench_guest_direct_convert_gather() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let _ = &device;
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let big = |mut shape: RenderScene, addr: u32, width: u32, height: u32, stride_px: u32| {
+        let target = shape.target.as_mut().expect("target");
+        target.data_addr = addr;
+        target.width = width;
+        target.height = height;
+        target.stride_px = stride_px;
+        for draw in &mut shape.draws {
+            draw.viewport = [
+                width as f32 / 2.0,
+                width as f32 / 2.0,
+                height as f32 / 2.0,
+                -(height as f32) / 2.0,
+                0.5,
+                0.5,
+            ];
+            if let Some(gxp) = draw.gxp.as_mut() {
+                gxp.viewport = draw.viewport;
+            }
+        }
+        shape
+    };
+    let reader = |addr: u32, width: u32, base: u32, seam: vitars_platform::gpu::TexelSeam| {
+        let mut sample = eligible(textured_draw(2, 0.0, 1.0));
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut sample.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x400000;
+        tex.width = width;
+        tex.height = 408;
+        tex.row_bytes = 1440 * 4;
+        tex.base_format = base;
+        tex.texel = seam;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0u8; (width * 408) as usize * seam.bytes_per_texel()]);
+        big(scene(vec![sample]), addr, width, 408, width)
+    };
+    use vitars_platform::gpu::TexelSeam;
+    let chain = vec![
+        big(
+            scene(vec![eligible(draw([0.25, 0.5, 0.75, 1.0]))]),
+            0x400000,
+            1440,
+            408,
+            1440,
+        ),
+        reader(0x800000, 720, 0x1b, TexelSeam::Rgba16Float),
+        big(
+            scene(vec![eligible(draw([0.75, 0.5, 0.25, 1.0]))]),
+            0x400000 + 720 * 4,
+            720,
+            408,
+            1440,
+        ),
+        reader(0xc00000, 1440, 0x0d, TexelSeam::Rgba16Float),
+    ];
+    let rounds = 10;
+    guest.execute_chain(&chain, clear, 16).expect("warmup");
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        guest.execute_chain(&chain, clear, 16).expect("bench guest");
+    }
+    let elapsed = start.elapsed();
+    eprintln!(
+        "guest direct convert gather x{rounds} (lavapipe only, \
+         720x408 half from one source, 1440x408 signed from two): \
+         {elapsed:?} ({:?}/chain); {}",
+        elapsed / rounds,
         guest.summary()
     );
 }

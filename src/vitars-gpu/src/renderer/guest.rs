@@ -2358,6 +2358,12 @@ pub struct GuestRecorder {
     depth_direct_miss: u64,
     convert_shapes: Vec<(String, u64)>,
     depth_shapes: Vec<(String, u64)>,
+    /// Planned direct conversions whose descriptor
+    /// texel and a source texel both stand a whole
+    /// number of guest words, so the gather loads each
+    /// word its last writer holds whole in one texel
+    /// instead of gathering its bytes one by one.
+    convert_word_plans: u64,
 }
 
 impl GuestRecorder {
@@ -2486,6 +2492,7 @@ impl GuestRecorder {
             depth_direct_miss: 0,
             convert_shapes: Vec::new(),
             depth_shapes: Vec::new(),
+            convert_word_plans: 0,
         }
     }
 
@@ -2745,7 +2752,7 @@ impl GuestRecorder {
              object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} sampler_list_allocs={} sampler_list_bytes={} sampler_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} shape_front_hits={} shape_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
-             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}]",
+             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={}",
             u8::from(self.recorder.decision().features.shader_float16),
             self.scenes_recorded,
             self.draws_recorded,
@@ -2961,6 +2968,7 @@ impl GuestRecorder {
                 .map(|(shape, count)| format!("{shape}:{count}"))
                 .collect::<Vec<_>>()
                 .join(","),
+            self.convert_word_plans,
         )
     }
 
@@ -6897,6 +6905,14 @@ impl GuestRecorder {
             self.direct_convert_fail += 1;
         }
         if let Some(convert) = &direct_convert {
+            if desc_bpp.is_multiple_of(4)
+                && convert.sources().any(|source| {
+                    guest_bytes_per_pixel(source.key.format)
+                        .is_some_and(|guest_bpp| guest_bpp.is_multiple_of(4))
+                })
+            {
+                self.convert_word_plans += 1;
+            }
             record_shape(
                 &mut self.convert_shapes,
                 format!(

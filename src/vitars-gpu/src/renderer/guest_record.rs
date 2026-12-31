@@ -9899,6 +9899,14 @@ impl Recorder {
                                 .convert
                                 .as_ref()
                                 .expect("direct conversion stands");
+                            // Every source transitions in
+                            // one barrier whole, its stages
+                            // the union of the layouts they
+                            // stand in, where each source
+                            // recorded a barrier of its own.
+                            let mut transitions = [vk::ImageMemoryBarrier::default(); 4];
+                            let mut transition_count = 0usize;
+                            let mut src_stages = vk::PipelineStageFlags::empty();
                             for (source, held) in direct
                                 .sources()
                                 .zip(convert.sources[..usize::from(convert.source_count)].iter())
@@ -9911,23 +9919,28 @@ impl Recorder {
                                     .guest_plain_source(source.key)
                                     .map(|(_, _, layout)| layout)
                                     .unwrap_or(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                                src_stages |= layout_sync(from).0;
+                                transitions[transition_count] = colour_barrier(
+                                    image,
+                                    from,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                )
+                                .src_access_mask(layout_sync(from).1)
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ);
+                                transition_count += 1;
+                                shader_read.push(image);
+                            }
+                            if transition_count > 0 {
                                 self.guest_barriers.set(self.guest_barriers.get() + 1);
                                 self.device.cmd_pipeline_barrier(
                                     self.prerender,
-                                    layout_sync(from).0,
+                                    src_stages,
                                     vk::PipelineStageFlags::FRAGMENT_SHADER,
                                     vk::DependencyFlags::empty(),
                                     &[],
                                     &[],
-                                    &[colour_barrier(
-                                        image,
-                                        from,
-                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                    )
-                                    .src_access_mask(layout_sync(from).1)
-                                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                                    &transitions[..transition_count],
                                 );
-                                shader_read.push(image);
                             }
                             self.record_guest_convert(self.prerender, convert);
                             self.scene.note_prerender_op()?;

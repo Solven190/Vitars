@@ -323,7 +323,11 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32, float_output: bool
 /// a gamma surface's stored texels encode as the
 /// bytes they stand, never sRGB-decoded first. One
 /// aligned source loads one texel a descriptor texel
-/// whole instead of gathering its bytes one by one.
+/// whole instead of gathering its bytes one by one,
+/// and an unaligned gather loads each four-byte word
+/// its last writer holds whole in one texel, falling
+/// back to that word's bytes at a writer boundary or
+/// a tight row's edge.
 /// `sources` names each surface's guest format, kind
 /// and guest bytes a texel in record order;
 /// `desc_bpp` is the descriptor texel's guest width.
@@ -941,26 +945,35 @@ fn convert_wgsl(
                     encodes[0]
                 )
             } else {
-                // Every descriptor byte gathered whole:
-                // its guest offset relative to each
-                // source, the last source whose tight
-                // rows hold it answering - the record
-                // order the reconstruction painted in -
-                // its texel encoded and the byte's lane
-                // taken, assembled little-endian into
-                // the words the decode reads.
-                let mut load = "var w = 0u;\n   var w2 = 0u;\n".to_string();
-                for byte in 0..*desc_bpp {
-                    load.push_str("   {\n");
+                // Every descriptor word gathered whole
+                // where its last writer holds it whole:
+                // a four-byte word standing aligned in
+                // one source texel of four or eight guest
+                // bytes loads that texel once and takes
+                // the word its encode spells, where the
+                // byte gather loaded and encoded the same
+                // texel four times a word. The last
+                // source touching any byte of the word
+                // decides, as the reconstruction painted
+                // in record order: where it holds only
+                // part of the word - a writer boundary, a
+                // tight row's edge, pitch padding - or no
+                // source touches it, every byte gathers
+                // from its own last writer exactly as
+                // before, the grace's zero included.
+                // Narrower descriptor texels keep the
+                // byte gather whole.
+                let byte_gather = |byte: u32, target: &str| -> String {
+                    let mut gather = "   {\n".to_string();
                     for at in 0..sources.len() {
-                        load.push_str(&format!(
+                        gather.push_str(&format!(
                             "   let rel{at} = push.s{at}_offset + i32(u32(pos.y) \
                              * push.row_bytes + u32(pos.x) * {desc_bpp}u + {byte}u);\n"
                         ));
                     }
-                    load.push_str("   var gathered = 0u;\n");
+                    gather.push_str("   var gathered = 0u;\n");
                     for (at, (_, _, guest_bpp)) in sources.iter().enumerate().rev() {
-                        load.push_str(&format!(
+                        gather.push_str(&format!(
                             "   {}if rel{at} >= 0 \
                              && u32(rel{at}) / push.s{at}_pitch < push.s{at}_height \
                              && u32(rel{at}) % push.s{at}_pitch < push.s{at}_tight {{\n\
@@ -976,10 +989,68 @@ fn convert_wgsl(
                             encodes[at]
                         ));
                     }
-                    load.push_str(&format!(
-                        "\n   {} |= gathered << {}u;\n   }}\n",
-                        if byte < 4 { "w" } else { "w2" },
+                    gather.push_str(&format!(
+                        "\n   {target} |= gathered << {}u;\n   }}\n",
                         (byte % 4) * 8
+                    ));
+                    gather
+                };
+                let word_gather =
+                    desc_bpp.is_multiple_of(4) && sources.iter().any(|(_, _, guest_bpp)| guest_bpp.is_multiple_of(4));
+                let mut load = "var w = 0u;\n   var w2 = 0u;\n".to_string();
+                for chunk in 0..desc_bpp.div_ceil(4) {
+                    let base_byte = chunk * 4;
+                    let chunk_len = (desc_bpp - base_byte).min(4);
+                    if !word_gather || chunk_len < 4 {
+                        for byte in base_byte..base_byte + chunk_len {
+                            load.push_str(&byte_gather(byte, if byte < 4 { "w" } else { "w2" }));
+                        }
+                        continue;
+                    }
+                    load.push_str(&format!(
+                        "   {{\n   let base = i32(u32(pos.y) * push.row_bytes \
+                         + u32(pos.x) * {desc_bpp}u + {base_byte}u);\n\
+                         \x20   var gathered_word = 0u;\n\
+                         \x20   var word_done = false;\n\
+                         \x20   var decided = false;\n"
+                    ));
+                    for (at, (_, _, guest_bpp)) in sources.iter().enumerate().rev() {
+                        load.push_str(&format!(
+                            "   if !decided {{\n\
+                             \x20      let rel = push.s{at}_offset + base;\n\
+                             \x20      let row = select(0, rel / i32(push.s{at}_pitch), rel >= 0);\n\
+                             \x20      let col = select(0, rel % i32(push.s{at}_pitch), rel >= 0);\n\
+                             \x20      let touches = select(rel + 3 >= 0, \
+                             row < i32(push.s{at}_height) && (col < i32(push.s{at}_tight) \
+                             || (col + 3 >= i32(push.s{at}_pitch) \
+                             && row + 1 < i32(push.s{at}_height))), rel >= 0);\n\
+                             \x20      if touches {{\n\
+                             \x20         decided = true;\n"
+                        ));
+                        if guest_bpp.is_multiple_of(4) {
+                            load.push_str(&format!(
+                                "         if rel >= 0 && (rel & 3) == 0 \
+                                 && row < i32(push.s{at}_height) \
+                                 && col + 4 <= i32(push.s{at}_tight) {{\n\
+                                 \x20            let texel = textureLoad(src{at}, \
+                                 vec2<i32>(col / {guest_bpp}, row), 0);\n\
+                                 \x20            {}\n\
+                                 \x20            gathered_word = select(guest.x, guest.y, \
+                                 (col % {guest_bpp}) >= 4);\n\
+                                 \x20            word_done = true;\n\
+                                 \x20         }}\n",
+                                encodes[at]
+                            ));
+                        }
+                        load.push_str("      }\n   }\n");
+                    }
+                    load.push_str("   if !word_done {\n");
+                    for byte in base_byte..base_byte + 4 {
+                        load.push_str(&byte_gather(byte, "gathered_word"));
+                    }
+                    load.push_str(&format!(
+                        "   }}\n   {} = gathered_word;\n   }}\n",
+                        if base_byte < 4 { "w" } else { "w2" }
                     ));
                 }
                 load
