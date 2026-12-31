@@ -2173,8 +2173,7 @@ pub(super) fn judged_accesses(accesses: Accesses) -> vk::AccessFlags {
 /// a pooled transient's last scene, the prerender
 /// copies and conversions - before the load, clear and
 /// seed draw, and the exit makes the stored picture
-/// available to its resting readers, the sampled,
-/// compute, present, copy and next-load uses alike.
+/// available to the readers its final layouts name.
 /// The layout transitions ride them, so no explicit
 /// barrier stands around the pass.
 ///
@@ -2192,7 +2191,32 @@ pub(super) fn judged_accesses(accesses: Accesses) -> vk::AccessFlags {
 /// An attachment that does not stand names no stage
 /// or access either: a depthless pass orders no
 /// fragment test, a depth-only pass no colour output.
-pub(super) fn guest_dependencies(colour: bool, depth: bool) -> [vk::SubpassDependency; 2] {
+///
+/// The exit destination stands from the stored
+/// attachments' final layouts alone, never from the
+/// attachments standing: a discarded attachment has
+/// no reader past the pass, whatever layout it names,
+/// and a stored one rests for exactly the use its
+/// layout spells - shader-read for the sampled and
+/// present readers in any shader stage, transfer
+/// source for the readback copy, the colour
+/// attachment layout for a split segment's copy and
+/// continuation load at colour output, depth
+/// read-only for the fragment tests and the sampled
+/// readers alike, and the depth attachment layout
+/// for the hand-off copy and continuation the
+/// fragment tests order. Where every attachment
+/// discards, no reader stands at all: the exit gates
+/// the bottom of the pipe and names no access, so
+/// nothing past the pass waits on contents nobody
+/// keeps. A stored layout no spelling here names
+/// keeps every reader stage and access, rather than
+/// guessing a narrower rest.
+pub(super) fn guest_dependencies(
+    colour: bool,
+    depth: bool,
+    attachments: &[vk::AttachmentDescription],
+) -> [vk::SubpassDependency; 2] {
     use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
     let colour_stages = if colour {
         Stage::COLOR_ATTACHMENT_OUTPUT
@@ -2221,6 +2245,60 @@ pub(super) fn guest_dependencies(colour: bool, depth: bool) -> [vk::SubpassDepen
     } else {
         Access::empty()
     };
+    // The exit destination from the stored
+    // attachments' final layouts alone.
+    let mut exit_stages = Stage::empty();
+    let mut exit_access = Access::empty();
+    for attachment in attachments {
+        if attachment.store_op != vk::AttachmentStoreOp::STORE
+            && attachment.stencil_store_op != vk::AttachmentStoreOp::STORE
+        {
+            continue;
+        }
+        let (stages, access) = match attachment.final_layout {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+                Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | Stage::COMPUTE_SHADER,
+                Access::SHADER_READ,
+            ),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => {
+                (Stage::TRANSFER, Access::TRANSFER_READ)
+            }
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+                Stage::COLOR_ATTACHMENT_OUTPUT,
+                Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE,
+            ),
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
+                Stage::EARLY_FRAGMENT_TESTS
+                    | Stage::LATE_FRAGMENT_TESTS
+                    | Stage::VERTEX_SHADER
+                    | Stage::FRAGMENT_SHADER
+                    | Stage::COMPUTE_SHADER,
+                Access::DEPTH_STENCIL_ATTACHMENT_READ | Access::SHADER_READ,
+            ),
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+                Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS,
+                Access::DEPTH_STENCIL_ATTACHMENT_READ
+                    | Access::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            ),
+            _ => (
+                Stage::TRANSFER
+                    | Stage::COMPUTE_SHADER
+                    | Stage::VERTEX_SHADER
+                    | Stage::FRAGMENT_SHADER
+                    | attach_stages,
+                Access::TRANSFER_READ
+                    | Access::SHADER_READ
+                    | colour_access
+                    | depth_access
+                    | input_access,
+            ),
+        };
+        exit_stages |= stages;
+        exit_access |= access;
+    }
+    if exit_stages.is_empty() {
+        exit_stages = Stage::BOTTOM_OF_PIPE;
+    }
     [
         vk::SubpassDependency::default()
             .src_subpass(vk::SUBPASS_EXTERNAL)
@@ -2246,29 +2324,9 @@ pub(super) fn guest_dependencies(colour: bool, depth: bool) -> [vk::SubpassDepen
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
             .src_stage_mask(attach_stages)
-            .dst_stage_mask(
-                Stage::TRANSFER
-                    | Stage::COMPUTE_SHADER
-                    | Stage::VERTEX_SHADER
-                    | Stage::FRAGMENT_SHADER
-                    | attach_stages,
-            )
+            .dst_stage_mask(exit_stages)
             .src_access_mask(attach_access)
-            .dst_access_mask(
-                Access::TRANSFER_READ
-                    | Access::SHADER_READ
-                    | if colour {
-                        Access::COLOR_ATTACHMENT_READ
-                    } else {
-                        Access::empty()
-                    }
-                    | if depth {
-                        Access::DEPTH_STENCIL_ATTACHMENT_READ
-                    } else {
-                        Access::empty()
-                    }
-                    | input_access,
-            ),
+            .dst_access_mask(exit_access),
     ]
 }
 
@@ -2692,7 +2750,7 @@ impl Recorder {
         // attachments standing, beside the destination
         // reader's self-dependency where it stands.
         let mut dependencies: Vec<vk::SubpassDependency> =
-            guest_dependencies(!plan.depth_only, depth_format.is_some()).into();
+            guest_dependencies(!plan.depth_only, depth_format.is_some(), &attachments).into();
         dependencies.extend(spelling.self_dependency.map(|dependency| {
             vk::SubpassDependency::default()
                 .src_subpass(dependency.src_subpass)
@@ -2908,36 +2966,152 @@ impl Recorder {
 mod tests {
     use super::guest_dependencies;
     use ash::vk;
+    use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+
+    fn attachment(store: bool, final_layout: Layout) -> vk::AttachmentDescription {
+        vk::AttachmentDescription::default()
+            .store_op(if store {
+                vk::AttachmentStoreOp::STORE
+            } else {
+                vk::AttachmentStoreOp::DONT_CARE
+            })
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .final_layout(final_layout)
+    }
+
+    #[test]
+    fn guest_exit_dependency_follows_stored_final_layouts_alone() {
+        // The exit destination whole from the stored
+        // attachments' final layouts: a discarded
+        // attachment names no reader however its final
+        // layout spells, and a stored one names only
+        // the stages and access its resting layout's
+        // readers use.
+        let shader_stages =
+            Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | Stage::COMPUTE_SHADER;
+        let depth_stages = Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS;
+        let cases: &[(&str, bool, bool, &[vk::AttachmentDescription], Stage, Access)] = &[
+            (
+                "retained colour rests shader-read, depth discarded",
+                true,
+                true,
+                &[
+                    attachment(true, Layout::SHADER_READ_ONLY_OPTIMAL),
+                    attachment(false, Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                ],
+                shader_stages,
+                Access::SHADER_READ,
+            ),
+            (
+                "readback resolve rests transfer-source, samples discarded",
+                true,
+                false,
+                &[
+                    attachment(false, Layout::COLOR_ATTACHMENT_OPTIMAL),
+                    attachment(true, Layout::TRANSFER_SRC_OPTIMAL),
+                ],
+                Stage::TRANSFER,
+                Access::TRANSFER_READ,
+            ),
+            (
+                "split segment stores colour and depth in attachment layouts",
+                true,
+                true,
+                &[
+                    attachment(true, Layout::COLOR_ATTACHMENT_OPTIMAL),
+                    attachment(true, Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                    attachment(true, Layout::COLOR_ATTACHMENT_OPTIMAL),
+                ],
+                Stage::COLOR_ATTACHMENT_OUTPUT | depth_stages,
+                Access::COLOR_ATTACHMENT_READ
+                    | Access::COLOR_ATTACHMENT_WRITE
+                    | Access::DEPTH_STENCIL_ATTACHMENT_READ
+                    | Access::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            ),
+            (
+                "adopted depth rests read-only, colour discarded",
+                true,
+                true,
+                &[
+                    attachment(false, Layout::COLOR_ATTACHMENT_OPTIMAL),
+                    attachment(true, Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+                ],
+                depth_stages | shader_stages,
+                Access::DEPTH_STENCIL_ATTACHMENT_READ | Access::SHADER_READ,
+            ),
+            (
+                "depth hand-off stores in attachment layout alone",
+                false,
+                true,
+                &[attachment(true, Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)],
+                depth_stages,
+                Access::DEPTH_STENCIL_ATTACHMENT_READ
+                    | Access::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            ),
+            (
+                "retained colour and depth rest in their reader layouts",
+                true,
+                true,
+                &[
+                    attachment(true, Layout::SHADER_READ_ONLY_OPTIMAL),
+                    attachment(true, Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+                ],
+                depth_stages | shader_stages,
+                Access::DEPTH_STENCIL_ATTACHMENT_READ | Access::SHADER_READ,
+            ),
+            (
+                "every attachment discarded",
+                true,
+                true,
+                &[
+                    attachment(false, Layout::SHADER_READ_ONLY_OPTIMAL),
+                    attachment(false, Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+                    attachment(false, Layout::TRANSFER_SRC_OPTIMAL),
+                ],
+                Stage::BOTTOM_OF_PIPE,
+                Access::empty(),
+            ),
+        ];
+        for (name, colour, depth, attachments, stages, access) in cases {
+            let [_, exit] = guest_dependencies(*colour, *depth, attachments);
+            assert_eq!(exit.dst_stage_mask, *stages, "{name}: stages");
+            assert_eq!(exit.dst_access_mask, *access, "{name}: access");
+        }
+        // A stencil plane stored alone still rests for
+        // its readers, where the depth store discards.
+        let stencil = vk::AttachmentDescription::default()
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::STORE)
+            .final_layout(Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        let [_, exit] = guest_dependencies(false, true, &[stencil]);
+        assert_eq!(exit.dst_stage_mask, depth_stages | shader_stages);
+        assert_eq!(
+            exit.dst_access_mask,
+            Access::DEPTH_STENCIL_ATTACHMENT_READ | Access::SHADER_READ
+        );
+    }
 
     #[test]
     fn guest_dependencies_name_attachment_stages_alone() {
         // Colour and depth standing: the entry orders
         // prior work before the attachment stages
         // alone, and the exit orders the attachment
-        // stages before every resting reader. Fragment
-        // shading neither waits the entry nor gates
-        // the exit: it writes no attachment, and a
-        // destination reader's own by-region barrier
-        // orders its input read.
-        let [entry, exit] = guest_dependencies(true, true);
-        let attach = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        // stages before the stored picture's readers.
+        // Fragment shading neither waits the entry nor
+        // writes an attachment, and a destination
+        // reader's own by-region barrier orders its
+        // input read.
+        let attachments = [
+            attachment(true, Layout::SHADER_READ_ONLY_OPTIMAL),
+            attachment(true, Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+        ];
+        let [entry, exit] = guest_dependencies(true, true, &attachments);
+        let attach = Stage::COLOR_ATTACHMENT_OUTPUT
+            | Stage::EARLY_FRAGMENT_TESTS
+            | Stage::LATE_FRAGMENT_TESTS;
         assert_eq!(entry.dst_stage_mask, attach);
         assert_eq!(exit.src_stage_mask, attach);
-        assert!(
-            entry
-                .src_stage_mask
-                .contains(vk::PipelineStageFlags::COMPUTE_SHADER)
-        );
-        assert!(
-            exit.dst_stage_mask
-                .contains(vk::PipelineStageFlags::COMPUTE_SHADER)
-        );
-        assert!(
-            exit.dst_stage_mask
-                .contains(vk::PipelineStageFlags::FRAGMENT_SHADER)
-        );
+        assert!(entry.src_stage_mask.contains(Stage::COMPUTE_SHADER));
         assert!(
             !entry
                 .dst_access_mask
@@ -2948,6 +3122,11 @@ mod tests {
                 .dst_access_mask
                 .contains(vk::AccessFlags::INPUT_ATTACHMENT_READ)
         );
+        assert!(
+            !exit
+                .dst_access_mask
+                .contains(vk::AccessFlags::INPUT_ATTACHMENT_READ)
+        );
     }
 
     #[test]
@@ -2955,56 +3134,43 @@ mod tests {
         // Depthless: no fragment-test stage or depth
         // access stands for an attachment that is not
         // there.
-        let [entry, exit] = guest_dependencies(true, false);
-        assert_eq!(
-            entry.dst_stage_mask,
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-        );
-        assert_eq!(
-            exit.src_stage_mask,
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-        );
+        let colour = [attachment(true, Layout::SHADER_READ_ONLY_OPTIMAL)];
+        let [entry, exit] = guest_dependencies(true, false, &colour);
+        assert_eq!(entry.dst_stage_mask, Stage::COLOR_ATTACHMENT_OUTPUT);
+        assert_eq!(exit.src_stage_mask, Stage::COLOR_ATTACHMENT_OUTPUT);
         assert!(
             !entry
                 .src_stage_mask
-                .contains(vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS)
+                .contains(Stage::EARLY_FRAGMENT_TESTS)
         );
-        assert!(
-            !exit
-                .dst_stage_mask
-                .contains(vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
-        );
+        assert!(!exit.dst_stage_mask.contains(Stage::LATE_FRAGMENT_TESTS));
         assert!(
             !entry
                 .src_access_mask
-                .contains(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .contains(Access::DEPTH_STENCIL_ATTACHMENT_WRITE)
         );
         // Depth alone: no colour stage or access
         // stands either.
-        let [entry, exit] = guest_dependencies(false, true);
-        let depth = vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
-        assert_eq!(entry.dst_stage_mask, depth);
-        assert_eq!(exit.src_stage_mask, depth);
+        let depth = [attachment(true, Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+        let [entry, exit] = guest_dependencies(false, true, &depth);
+        let depth_stages = Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS;
+        assert_eq!(entry.dst_stage_mask, depth_stages);
+        assert_eq!(exit.src_stage_mask, depth_stages);
         assert!(
             !entry
                 .src_stage_mask
-                .contains(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .contains(Stage::COLOR_ATTACHMENT_OUTPUT)
         );
         assert!(
             !exit
                 .dst_stage_mask
-                .contains(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .contains(Stage::COLOR_ATTACHMENT_OUTPUT)
         );
         assert!(
             !entry
                 .src_access_mask
-                .contains(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .contains(Access::COLOR_ATTACHMENT_WRITE)
         );
-        assert!(
-            !exit
-                .dst_access_mask
-                .contains(vk::AccessFlags::INPUT_ATTACHMENT_READ)
-        );
+        assert!(!exit.dst_access_mask.contains(Access::INPUT_ATTACHMENT_READ));
     }
 }
