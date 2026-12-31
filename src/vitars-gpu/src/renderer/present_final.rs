@@ -29,7 +29,7 @@ use ash::vk;
 use super::super::present::{PresentPlan, PresentRefusal};
 use super::super::retained::ColourKey;
 use super::super::state::ColourKind;
-use super::guest_surface_aux::{AuxCount, AuxDraw, AuxKind};
+use super::guest_surface_aux::{AuxCount, AuxDraw, AuxKind, AuxPassSpelling};
 use super::{Recorder, RecorderError, colour_format, colour_range};
 
 /// The resolved picture a raw final presents through:
@@ -134,7 +134,8 @@ impl Recorder {
             _ => (AuxKind::Resolve { colour: kind }, views.1, false),
         };
         let pass = self.aux_pass(aux_kind, 1, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
-        let at = self.aux_pipeline(aux_kind, samples, true, pass, false)?;
+        let spelling = AuxPassSpelling::single(colour_format(kind), 1);
+        let at = self.aux_pipeline(aux_kind, samples, true, pass, spelling)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)

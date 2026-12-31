@@ -44,6 +44,7 @@ use super::super::texture::{
 };
 use super::super::vertex::{FetchFormat, FetchKind, IndexWidth, PackedAttribute};
 use super::guest_surface::{GuestImage, ImageShape};
+use super::guest_surface_aux::AuxPassSpelling;
 use super::{PlanRefusal, Recorder, RecorderError, colour_format};
 
 /// The most retained-surface crops one texture's
@@ -1089,6 +1090,18 @@ impl GuestScenePlan {
     /// for the pass to load back.
     pub fn seeds_in_pass(&self) -> bool {
         self.load_colour && (self.samples > 1 || self.scale > 1)
+    }
+
+    /// The attachments this plan's pass stands, as an
+    /// auxiliary pipeline spelling whole.
+    pub(super) fn aux_pass_spelling(&self) -> AuxPassSpelling {
+        AuxPassSpelling::guest(
+            self.colour_kind,
+            self.samples,
+            self.raw,
+            self.depth.map(|depth| depth.format),
+            self.dest_input,
+        )
     }
 
     /// Whether any reader splits the pass segment: a

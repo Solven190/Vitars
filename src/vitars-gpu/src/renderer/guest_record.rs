@@ -7237,7 +7237,7 @@ impl Recorder {
                 patch.scratch.buffer,
                 u64::from(plan.seed_word_width()) * u64::from(plan.colour_key.height) * 4,
                 pass,
-                plan.depth.is_some(),
+                plan.aux_pass_spelling(),
                 plan.width,
                 plan.height,
                 plan.seed_word_width(),

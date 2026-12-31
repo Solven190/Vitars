@@ -1059,13 +1059,31 @@ fn msaa_seed_in_pass_matches_proven_and_counts_aux_by_kind() {
         &mut guest,
         &mut renderer,
         &device,
-        &[red.clone(), over],
+        &[red.clone(), over.clone()],
         clear,
         "msaa seed in pass with depth",
     );
+    // The same composition mid-chain, a later writer
+    // standing over its surface: the pass spelling
+    // differs in the resolve's final layout alone, the
+    // attachments a pipeline stands compatible with
+    // whole the same, so the seed pipeline stands one.
+    assert_same_chain(
+        &mut guest,
+        &mut renderer,
+        &device,
+        &[
+            red.clone(),
+            over,
+            at_addr(scene(vec![eligible(draw([0.0, 0.0, 1.0, 1.0]))]), 0x1000),
+        ],
+        clear,
+        "msaa seed in pass mid-chain",
+    );
     let summary = guest.summary();
     for needle in [
-        "aux_seed=1",
+        "aux_seed=2",
+        "aux_pipelines=1",
         "aux_expand=0",
         "aux_resolve=0",
         "aux_convert=0",

@@ -28,7 +28,7 @@ use super::super::msaa::{
     MultisampleSpelling, contract_spelling, contract_wgsl, crop_wgsl, expand_spelling,
     expand_wgsl, resolve_msaa_wgsl, resolve_wgsl, sample_flag_word,
 };
-use super::super::state::ColourKind;
+use super::super::state::{ColourKind, DepthFormat};
 use super::super::texture::{
     DepthSpelling, colour_patch_wgsl, depth_convert_wgsl, direct_convert_wgsl, plane_patch_wgsl,
     retained_convert_wgsl, seed_direct_wgsl,
@@ -269,6 +269,59 @@ pub(super) fn aux_dependencies(final_layout: vk::ImageLayout) -> [vk::SubpassDep
     ]
 }
 
+/// The attachments one auxiliary pipeline stands
+/// compatible with whole: the colour format and sample
+/// count it paints, the depth format beside it where
+/// one stands, and whether a resolve or an input
+/// reference names the colour attachment. Load and
+/// store operations and the layouts either side spell
+/// no part of it, so passes differing in those alone
+/// share the pipeline, as guest pipelines share by
+/// their state whole.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct AuxPassSpelling {
+    colour_format: u32,
+    samples: u32,
+    depth_format: u32,
+    resolve: bool,
+    input: bool,
+}
+
+impl AuxPassSpelling {
+    /// One colour attachment alone, as every auxiliary
+    /// pass of its own stands.
+    pub(super) fn single(colour_format: vk::Format, samples: u32) -> Self {
+        Self {
+            colour_format: colour_format.as_raw() as u32,
+            samples,
+            depth_format: 0,
+            resolve: false,
+            input: false,
+        }
+    }
+
+    /// The guest pass a seed draws inside: its colour
+    /// at the plan's sample count, resolving in-pass
+    /// where multisampled and not raw, depth beside it
+    /// where the plan stands one, and the colour its
+    /// own input where a reader stands in place.
+    pub(super) fn guest(
+        colour: ColourKind,
+        samples: u32,
+        raw: bool,
+        depth_format: Option<DepthFormat>,
+        dest_input: bool,
+    ) -> Self {
+        Self {
+            colour_format: colour_format(colour).as_raw() as u32,
+            samples,
+            depth_format: depth_format.map_or(0, DepthFormat::word),
+            resolve: samples > 1 && !raw,
+            input: dest_input,
+        }
+    }
+}
+
 /// One cached auxiliary pipeline with its set layout: one
 /// sampled image in the fragment stage, no vertex input,
 /// dynamic viewport and scissor.
@@ -276,12 +329,7 @@ pub(super) struct AuxPipeline {
     kind: AuxKind,
     samples: u32,
     raw: bool,
-    /// The pass spelling the pipeline was built
-    /// against: an auxiliary pass of its own, or the
-    /// guest pass a seed draws inside, whose depth
-    /// and resolve attachments the pipeline must
-    /// stand compatible with whole.
-    pass: vk::RenderPass,
+    spelling: AuxPassSpelling,
     pub(super) set_layout: vk::DescriptorSetLayout,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
@@ -529,6 +577,14 @@ impl Recorder {
         self.guest_aux_counts.get()
     }
 
+    /// Auxiliary pipelines held whole, the depth plane
+    /// expansions beside the colour families, for the
+    /// summary line.
+    pub(crate) fn aux_pipeline_count(&self) -> usize {
+        self.guest_surfaces.aux_pipelines.len()
+            + self.guest_surfaces.depth_aux_pipelines.len()
+    }
+
     pub(super) fn aux_pass(
         &mut self,
         kind: AuxKind,
@@ -579,10 +635,13 @@ impl Recorder {
         samples: u32,
         raw: bool,
         pass: vk::RenderPass,
-        depth: bool,
+        spelling: AuxPassSpelling,
     ) -> Result<usize, RecorderError> {
         if let Some(at) = self.guest_surfaces.aux_pipelines.iter().position(|held| {
-            held.kind == kind && held.samples == samples && held.raw == raw && held.pass == pass
+            held.kind == kind
+                && held.samples == samples
+                && held.raw == raw
+                && held.spelling == spelling
         }) {
             return Ok(at);
         }
@@ -632,7 +691,7 @@ impl Recorder {
                 ..
             } => depth_convert_wgsl(spelling, source_samples, expand),
         };
-        let spelling = match kind {
+        let multisample = match kind {
             AuxKind::Seed { .. } | AuxKind::SeedCrop { .. } | AuxKind::SeedDirect { .. } => {
                 contract_spelling(samples, raw)
             }
@@ -664,20 +723,13 @@ impl Recorder {
             AuxKind::SeedDirect { .. } => vk::DescriptorType::STORAGE_BUFFER,
             _ => vk::DescriptorType::SAMPLED_IMAGE,
         };
-        let (set_layout, layout, pipeline) = self.build_aux_pipeline(
-            &wgsl,
-            spelling,
-            pass,
-            bindings,
-            binding_type,
-            depth,
-            push,
-        )?;
+        let (set_layout, layout, pipeline) =
+            self.build_aux_pipeline(&wgsl, multisample, pass, bindings, binding_type, push)?;
         self.guest_surfaces.aux_pipelines.push(AuxPipeline {
             kind,
             samples,
             raw,
-            pass,
+            spelling,
             set_layout,
             layout,
             pipeline,
@@ -702,7 +754,6 @@ impl Recorder {
         pass: vk::RenderPass,
         bindings: &[u32],
         binding_type: vk::DescriptorType,
-        depth: bool,
         push: u32,
     ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), RecorderError> {
         let layout_bindings: Vec<vk::DescriptorSetLayoutBinding> = bindings
@@ -790,10 +841,11 @@ impl Recorder {
             // A seed inside the guest pass stands a
             // depth attachment it must neither test nor
             // write: the state stands disabled whole,
-            // and stands absent where the pass carries
-            // no depth attachment at all.
+            // beside every auxiliary pass carrying no
+            // depth attachment at all, where it spells
+            // nothing.
             let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
-            let mut info = vk::GraphicsPipelineCreateInfo::default()
+            let info = vk::GraphicsPipelineCreateInfo::default()
                 .stages(&stages)
                 .vertex_input_state(&vertex_input)
                 .input_assembly_state(&input_assembly)
@@ -801,12 +853,10 @@ impl Recorder {
                 .dynamic_state(&dynamic_state)
                 .rasterization_state(&rasterization)
                 .multisample_state(&multisample)
+                .depth_stencil_state(&depth_stencil)
                 .color_blend_state(&colour_blend)
                 .layout(layout)
                 .render_pass(pass);
-            if depth {
-                info = info.depth_stencil_state(&depth_stencil);
-            }
             let created = unsafe {
                 self.device
                     .create_graphics_pipelines(self.driver_pipeline_cache, &[info], None)
@@ -898,7 +948,8 @@ impl Recorder {
             | AuxKind::DepthConvert { .. } => 1,
         };
         let pass = self.aux_pass(kind, pass_samples, final_layout)?;
-        let at = self.aux_pipeline(kind, samples, raw, pass, false)?;
+        let spelling = AuxPassSpelling::single(aux_pass_format(kind), pass_samples);
+        let at = self.aux_pipeline(kind, samples, raw, pass, spelling)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)
@@ -966,8 +1017,8 @@ impl Recorder {
     }
 
     /// Prepare the seed or one seed crop as the guest
-    /// pass's first draws: the cached pipeline built
-    /// against that pass whole, depth attachment and
+    /// pass's first draws: the cached pipeline for
+    /// that pass's attachments whole, depth and
     /// resolve included, and a descriptor set naming
     /// the retained picture or crop source. No
     /// framebuffer or pass of its own stands: the
@@ -982,13 +1033,13 @@ impl Recorder {
         raw: bool,
         source_view: vk::ImageView,
         pass: vk::RenderPass,
-        depth: bool,
+        spelling: AuxPassSpelling,
         width: u32,
         height: u32,
         area: Option<AuxRect>,
         push: Option<([u32; 17], u32)>,
     ) -> Result<AuxDraw, RecorderError> {
-        let at = self.aux_pipeline(kind, samples, raw, pass, depth)?;
+        let at = self.aux_pipeline(kind, samples, raw, pass, spelling)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)
@@ -1029,8 +1080,8 @@ impl Recorder {
     }
 
     /// Prepare the direct seed as the guest pass's
-    /// first draw: the cached pipeline built against
-    /// that pass whole, depth attachment and resolve
+    /// first draw: the cached pipeline for that pass's
+    /// attachments whole, depth and resolve
     /// included, and a descriptor set naming the
     /// scratch rows its byte groups painted, the row's
     /// word width pushed whole. No framebuffer or pass
@@ -1046,12 +1097,12 @@ impl Recorder {
         scratch: vk::Buffer,
         scratch_bytes: u64,
         pass: vk::RenderPass,
-        depth: bool,
+        spelling: AuxPassSpelling,
         width: u32,
         height: u32,
         word_width: u32,
     ) -> Result<AuxDraw, RecorderError> {
-        let at = self.aux_pipeline(kind, samples, raw, pass, depth)?;
+        let at = self.aux_pipeline(kind, samples, raw, pass, spelling)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)
@@ -1110,7 +1161,9 @@ impl Recorder {
             return Err(RecorderError::Refused(super::PlanRefusal::GuestShape(format!("aux.depth_convert_kind;kind={kind:?}"))));
         };
         let pass = self.depth_aux_pass(format_word, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
-        let at = self.aux_pipeline(kind, 1, false, pass, false)?;
+        let spelling =
+            AuxPassSpelling::single(vk::Format::from_raw(format_word as i32), 1);
+        let at = self.aux_pipeline(kind, 1, false, pass, spelling)?;
         let (set_layout, layout, pipeline) = {
             let held = &self.guest_surfaces.aux_pipelines[at];
             (held.set_layout, held.layout, held.pipeline)

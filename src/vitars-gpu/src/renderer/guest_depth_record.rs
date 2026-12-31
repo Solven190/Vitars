@@ -51,7 +51,6 @@ pub(super) struct DepthAuxPipeline {
     samples: u32,
     depth: bool,
     format_word: u32,
-    pass: vk::RenderPass,
     set_layout: vk::DescriptorSetLayout,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
@@ -228,10 +227,7 @@ impl Recorder {
             .depth_aux_pipelines
             .iter()
             .position(|held| {
-                held.samples == samples
-                    && held.depth == depth
-                    && held.format_word == format_word
-                    && held.pass == pass
+                held.samples == samples && held.depth == depth && held.format_word == format_word
             })
         {
             return Ok(at);
@@ -243,7 +239,6 @@ impl Recorder {
             pass,
             if depth { &[0] } else { &[1] },
             vk::DescriptorType::SAMPLED_IMAGE,
-            false,
             0,
         )?;
         self.guest_surfaces
@@ -252,7 +247,6 @@ impl Recorder {
                 samples,
                 depth,
                 format_word,
-                pass,
                 set_layout,
                 layout,
                 pipeline,
