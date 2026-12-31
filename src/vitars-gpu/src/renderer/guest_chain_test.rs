@@ -8273,6 +8273,19 @@ fn identical_descriptor_contents_share_sets() {
     // every draw past each pass's first, beside the
     // state they already shared.
     assert!(skips >= 252 * 5, "shared sets skip binds: {summary}");
+    // Only each pass's leader binds its sets, so only
+    // its writes stand desired whole: a follower's own
+    // sets bind nowhere, and spelling their writes
+    // priced the flush and the driver a whole update
+    // a draw for descriptors no draw reads.
+    assert!(
+        summary_count(&summary, "desc_writes_desired") <= 4 * 8,
+        "follower writes stand undesired: {summary}"
+    );
+    assert!(
+        summary_count(&summary, "desc_writes") <= 4 * 8,
+        "follower writes stand unspelled: {summary}"
+    );
     let mut renderer = GxmSceneRenderer::new(&device);
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven, "shared descriptor sets");

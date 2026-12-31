@@ -1419,15 +1419,19 @@ fn shared_spec_words(
 /// under one layout, as the build spells beside the
 /// call. Groups answer by a hash of the contents
 /// whole, verified spec by spec before a set moves,
-/// so a collision shares nothing.
+/// so a collision shares nothing. Answers which draws
+/// follow a leader whole: a follower binds the leader's
+/// sets, so its own sets bind nowhere and their writes
+/// stand undesired beside the leader's.
 fn share_guest_sets(
     objects: &mut [GuestObjects],
     writes: &GuestDescriptorWrites,
     spec_ranges: &[(usize, usize)],
     pipelines: &[GuestPipeline],
-) {
+) -> Vec<bool> {
     use ash::vk::Handle as _;
     let mut leaders: Vec<(u64, usize)> = Vec::new();
+    let mut followers = vec![false; objects.len()];
     for at in 0..objects.len() {
         let (start, end) = spec_ranges[at];
         let mut hash = pipelines[objects[at].pipeline].layout.as_raw();
@@ -1452,12 +1456,17 @@ fn share_guest_sets(
             }
         });
         match leader {
-            Some(&(_, leader)) => objects[at].sets = objects[leader].sets,
+            Some(&(_, leader)) => {
+                objects[at].sets = objects[leader].sets;
+                followers[at] = true;
+            }
             None => leaders.push((hash, at)),
         }
     }
+    followers
 }
 
+#[derive(Clone, Copy)]
 struct GuestDescriptorWrite {
     set: vk::DescriptorSet,
     binding: u32,
@@ -1466,6 +1475,7 @@ struct GuestDescriptorWrite {
     info: GuestDescriptorInfo,
 }
 
+#[derive(Clone, Copy)]
 enum GuestDescriptorInfo {
     Buffer(usize),
     Image(usize),
@@ -1481,6 +1491,30 @@ impl GuestDescriptorWrites {
         self.writes.clear();
         self.allocs = 0;
         self.bytes = 0;
+    }
+
+    /// Keep only the leader draws' specs whole, in draw
+    /// order: a follower binds its leader's sets, so its
+    /// own specs name sets no draw binds, and spelling
+    /// them priced the flush's standing search and the
+    /// driver's update a whole write a binding for
+    /// descriptors nothing reads. The infos the kept
+    /// specs name by place stand unmoved beside them,
+    /// and a follower set a later pass leads with
+    /// spells its writes then, its standing entry
+    /// naming whatever it last truly wrote.
+    fn keep_leader_specs(&mut self, ranges: &[(usize, usize)], followers: &[bool]) {
+        let mut kept = 0usize;
+        for (&(start, end), &follower) in ranges.iter().zip(followers) {
+            if follower {
+                continue;
+            }
+            for at in start..end {
+                self.specs[kept] = self.specs[at];
+                kept += 1;
+            }
+        }
+        self.specs.truncate(kept);
     }
 
     /// Capacity bytes the four lists stand at whole.
@@ -7851,9 +7885,15 @@ impl Recorder {
             // stands too, is the proven shape. A window
             // buffer stands its own a draw, so a window
             // draw shares nothing, exactly as its
-            // contents spell.
+            // contents spell. Only a leader's writes
+            // stand desired beside it: a follower's own
+            // sets bind nowhere, and their writes priced
+            // the flush and the update whole for
+            // descriptors no draw reads.
             if self.dynamic_limits.0 >= 2 && self.dynamic_limits.1 >= 1 {
-                share_guest_sets(&mut objects, &writes, &spec_ranges, &self.guest_pipelines);
+                let followers =
+                    share_guest_sets(&mut objects, &writes, &spec_ranges, &self.guest_pipelines);
+                writes.keep_leader_specs(&spec_ranges, &followers);
             }
             let held = draw_sets.as_mut().map(|held| &mut held.written);
             let (called, desired, spelled, skipped) = writes.flush(&self.device, held);
