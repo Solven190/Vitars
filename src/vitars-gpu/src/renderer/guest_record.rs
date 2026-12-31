@@ -1203,6 +1203,13 @@ const GUEST_PLAN_CROP_SHELL_CAPACITY: usize = 128;
 const GUEST_PLAN_GROUP_SHELL_CAPACITY: usize = 8;
 const GUEST_PLAN_SEGMENT_SHELL_CAP: usize = 64;
 const GUEST_PLAN_SEGMENT_SHELL_CAPACITY: usize = 4096;
+/// Sampler plan list shells beside them: one list a
+/// draw stage, held at the chain's whole draw count
+/// where a finished chain returns every draw's list
+/// at once, each at the declared samplers a stage
+/// binds whole, past which a returned shell drops.
+const GUEST_TEXTURE_PLAN_SHELL_CAP: usize = 1024;
+const GUEST_TEXTURE_PLAN_SHELL_CAPACITY: usize = 32;
 /// Serving plan shells beside the plan list shells
 /// above: upload copies at a whole chain's levels,
 /// proof-less texels held fewer where each stands
@@ -1758,6 +1765,21 @@ impl Recorder {
         )
     }
 
+    /// Sampler plan list counts whole, for the
+    /// summary line: each draw stage's texture list
+    /// in its pooled shell, their allocation events,
+    /// allocated capacity bytes and takes a standing
+    /// capacity answered with no allocation beside
+    /// it, counted apart from the plan lists inside
+    /// each texture whole.
+    pub(crate) fn guest_sampler_list_summary(&self) -> (u64, u64, u64) {
+        (
+            self.guest_sampler_list_allocs,
+            self.guest_sampler_list_bytes,
+            self.guest_sampler_list_reused,
+        )
+    }
+
     /// Price one planning fill whole: the allocation
     /// events and capacity bytes its pushes and
     /// reserves stood, and the lists a standing
@@ -2179,6 +2201,44 @@ impl Recorder {
         );
     }
 
+    /// One empty sampler plan list shell whole at
+    /// `needed` declared samplers: a returned shell
+    /// whose standing capacity answers with no
+    /// allocation, or one exact reserve priced beside
+    /// the sampler list counts, where every draw stage
+    /// allocated its texture list afresh and dropped
+    /// it with the pass. The shell stands empty: it
+    /// returned only where nothing submitted names
+    /// its contents. The pool pops whole instead of
+    /// taking the widest shell, as a chain returns a
+    /// list a draw and a widest scan a take would
+    /// price the pool a draw beside the allocation
+    /// it saves.
+    pub(crate) fn take_texture_plan_shell(
+        &mut self,
+        needed: usize,
+    ) -> Vec<GuestTexturePlan> {
+        take_shell(
+            &mut self.guest_texture_plan_shells,
+            needed,
+            &mut self.guest_sampler_list_allocs,
+            &mut self.guest_sampler_list_bytes,
+            &mut self.guest_sampler_list_reused,
+        )
+    }
+
+    /// Return one emptied sampler plan list shell
+    /// whole, under its caps; its textures' own
+    /// lists return beside it first.
+    pub(crate) fn return_texture_plan_shell(&mut self, shell: Vec<GuestTexturePlan>) {
+        return_shell(
+            &mut self.guest_texture_plan_shells,
+            shell,
+            GUEST_TEXTURE_PLAN_SHELL_CAP,
+            GUEST_TEXTURE_PLAN_SHELL_CAPACITY,
+        );
+    }
+
     /// One empty plan byte-group shell whole, as
     /// [`Self::take_plan_crop_shell`] spells.
     pub(crate) fn take_plan_group_shell(&mut self) -> Vec<GuestSeedBytes> {
@@ -2399,7 +2459,7 @@ impl Recorder {
             serving_stage: plan.serving_stage,
             proof: plan.proof.clone(),
             serving_builds: plan.serving_builds,
-            direct_convert: plan.direct_convert,
+            direct_convert: plan.direct_convert.clone(),
         }
     }
 
@@ -2570,6 +2630,8 @@ impl Recorder {
                     GUEST_TEXEL_SHELL_CAPACITY,
                 );
             }
+            self.return_texture_plan_shell(std::mem::take(&mut draw.fragment_textures));
+            self.return_texture_plan_shell(std::mem::take(&mut draw.vertex_textures));
             return_shell(
                 &mut self.guest_window_fill_shells,
                 std::mem::take(&mut draw.window_fills),
@@ -3318,6 +3380,35 @@ impl Recorder {
         layers: u32,
         cube: bool,
     ) -> bool {
+        self.resident_hit_at(identity, width, height, format, levels, layers, cube, None)
+            .0
+    }
+
+    /// [`Self::resident_hit`] beside the place its
+    /// last proof stood: a replaying texture plan
+    /// names that place whole, and the entry standing
+    /// there still proves by the key and the decode
+    /// whole before it answers, so a cache that moved
+    /// or evicted entries between proofs falls back
+    /// to the scan and names the new place beside
+    /// its answer. Every sampler a draw re-proved
+    /// its resident hit by scanning every resident
+    /// texture whole, so planning priced the cache's
+    /// whole working set a sampler a draw; the touch
+    /// - the clock and the epoch - stands exactly as
+    /// the scan spelled it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resident_hit_at(
+        &mut self,
+        identity: &GuestResidentIdentity,
+        width: u32,
+        height: u32,
+        format: UploadFormat,
+        levels: u32,
+        layers: u32,
+        cube: bool,
+        hint: Option<usize>,
+    ) -> (bool, Option<usize>) {
         let key = ResidentKey {
             identity: identity.identity,
             decode_id: identity.decode_id,
@@ -3331,17 +3422,27 @@ impl Recorder {
             spelling: identity.spelling,
             texels_len: identity.staged_len,
         };
-        let Some(at) = self
-            .guest_textures
-            .iter()
-            .position(|entry| entry.key == key && entry.proves(identity))
-        else {
-            return false;
+        let at = match hint {
+            Some(at)
+                if self
+                    .guest_textures
+                    .get(at)
+                    .is_some_and(|entry| entry.key == key && entry.proves(identity)) =>
+            {
+                Some(at)
+            }
+            _ => self
+                .guest_textures
+                .iter()
+                .position(|entry| entry.key == key && entry.proves(identity)),
+        };
+        let Some(at) = at else {
+            return (false, None);
         };
         self.guest_texture_clock += 1;
         self.guest_textures[at].last_used = self.guest_texture_clock;
         self.guest_textures[at].epoch = self.guest_texture_epoch;
-        true
+        (true, Some(at))
     }
 
     /// Open the resident epoch a single scene plans
@@ -3721,6 +3822,7 @@ impl Recorder {
             usize::from(plan.source.is_some())
                 + plan
                     .direct_convert
+                    .as_ref()
                     .map_or(0, |direct| usize::from(direct.count))
                 + plan.crops.len()
                 + plan.overlay_bytes.len(),
@@ -4727,7 +4829,7 @@ impl Recorder {
         // staging buffer.
         let built = (|| -> Result<GuestTextureObjects, RecorderError> {
             let sampler = self.guest_sampler(plan.sampler)?;
-            let convert_spelling = match (plan.retained, plan.direct_convert) {
+            let convert_spelling = match (plan.retained, plan.direct_convert.as_deref()) {
                 (
                     Some(RetainedSpelling::Convert {
                         base_format,
@@ -4814,7 +4916,7 @@ impl Recorder {
                         // reconstruction spells its raw rows
                         // beside it otherwise.
                         let (raw, sources, source_count, kind, source_views, view_count, push) =
-                            if let Some(direct) = plan.direct_convert {
+                            if let Some(direct) = plan.direct_convert.as_deref() {
                                 let mut sources = [None; 4];
                                 let mut source_views = [vk::ImageView::null(); 4];
                                 let mut spellings =
@@ -6964,7 +7066,13 @@ impl Recorder {
                     }
                     Some(_) => 1,
                     None if texture.direct_convert.is_some() => {
-                        u32::from(texture.direct_convert.expect("direct stands").count)
+                        u32::from(
+                            texture
+                                .direct_convert
+                                .as_ref()
+                                .expect("direct stands")
+                                .count,
+                        )
                     }
                     None if matches!(texture.retained, Some(RetainedSpelling::Convert { .. })) => 1,
                     None => 0,
@@ -9786,7 +9894,7 @@ impl Recorder {
                         // generation blits down, after the
                         // decode as the reconstruction's
                         // chain does.
-                        if let Some(direct) = texture_plan.direct_convert {
+                        if let Some(direct) = texture_plan.direct_convert.as_deref() {
                             let convert = texture
                                 .convert
                                 .as_ref()

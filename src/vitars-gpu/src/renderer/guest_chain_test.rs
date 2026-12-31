@@ -9436,6 +9436,16 @@ fn fresh_bank_allocations_replay_extraction() {
         1,
         "resident texture plan stands across chains: {summary}"
     );
+    // Each draw stage's sampler list stands in a
+    // pooled shell whole: forty chains of 288 draws
+    // take their fragment lists from shells a
+    // finished chain returned, not a fresh allocation
+    // a draw. The counters stand process-wide, so a
+    // parallel test can only add beside it.
+    assert!(
+        count(&summary, "sampler_list_reused=") >= 288,
+        "sampler lists stand in pooled shells: {summary}"
+    );
     assert!(
         count(&summary, "shape_front_misses=") <= 4,
         "shape stands across chains: {summary}"

@@ -574,6 +574,13 @@ struct TexturePlanMemo {
     anisotropy: u32,
     plan: GuestTexturePlan,
     pending: bool,
+    /// Where the resident entry this plan last
+    /// proved against stands in the cache, where a
+    /// proof stood: the replay names it whole and
+    /// the entry there still proves by key and
+    /// decode before it answers, a moved or evicted
+    /// entry falling back to the scan beside it.
+    resident_at: Option<usize>,
     /// The next memo in this mix's bucket chain.
     next: Option<usize>,
 }
@@ -2686,6 +2693,8 @@ impl GuestRecorder {
             self.recorder.guest_inner_list_summary();
         let (plan_list_allocs, plan_list_bytes, plan_list_reused) =
             self.recorder.guest_plan_list_summary();
+        let (sampler_list_allocs, sampler_list_bytes, sampler_list_reused) =
+            self.recorder.guest_sampler_list_summary();
         let (serving_plan_allocs, serving_plan_bytes, serving_plan_reused) =
             self.recorder.guest_serving_plan_summary();
         let (row_cover_allocs, row_cover_bytes, row_cover_reused) =
@@ -2733,7 +2742,7 @@ impl GuestRecorder {
              desc_sets_allocated={} desc_write_allocs={} \
              desc_write_bytes={} desc_write_reused={} desc_writes_desired={} \
              desc_writes={} desc_writes_skipped={} object_allocs={} \
-             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} shape_front_hits={} shape_front_misses={} frames_held={} \
+             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} sampler_list_allocs={} sampler_list_bytes={} sampler_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} shape_front_hits={} shape_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}]",
@@ -2912,6 +2921,9 @@ impl GuestRecorder {
             plan_list_allocs,
             plan_list_bytes,
             plan_list_reused,
+            sampler_list_allocs,
+            sampler_list_bytes,
+            sampler_list_reused,
             serving_plan_allocs,
             serving_plan_bytes,
             serving_plan_reused,
@@ -6865,7 +6877,7 @@ impl GuestRecorder {
                 tex.row_bytes,
                 spelling,
             )
-            .map(|shape| GuestDirectConvert {
+            .map(|shape| Box::new(GuestDirectConvert {
                 sources: shape.sources,
                 count: shape.count,
                 base_format: tex.base_format,
@@ -6877,7 +6889,7 @@ impl GuestRecorder {
                 // gather's tight test answers zero
                 // there whole.
                 aligned: shape.aligned && !zero_base,
-            })
+            }))
         } else {
             None
         };
@@ -7446,9 +7458,19 @@ impl GuestRecorder {
         in_chain: bool,
         self_read: &SelfRead<'_>,
     ) -> Result<Vec<GuestTexturePlan>, GuestError> {
-        let mut plans = Vec::with_capacity(declared.len());
+        // The stage's list stands in a pooled shell
+        // whole, as the plan lists beside it stand:
+        // every draw stage allocated its texture list
+        // afresh and dropped it with the pass, however
+        // many draws spelled the same samplers.
+        let mut plans = if declared.is_empty() {
+            Vec::new()
+        } else {
+            self.recorder.take_texture_plan_shell(declared.len())
+        };
         for sampler in declared {
             if sampler.raw || (!sampler.cube && sampler.coords > 2) {
+                self.recorder.return_texture_plan_shell(plans);
                 return Err(unsupported("sampler is not a plain 2D sampler"));
             }
             match bound.iter().find(|texture| texture.unit == sampler.unit) {
@@ -7508,12 +7530,12 @@ impl GuestRecorder {
                             && source_proves
                             && mips_proves
                         {
-                            replay = Some((memo.plan.clone(), memo.pending));
+                            replay = Some((memo.plan.clone(), memo.pending, place, memo.resident_at));
                             break;
                         }
                     }
                     let replay = replay
-                        .map(|(mut plan, pending)| {
+                        .map(|(mut plan, pending, place, resident_at)| {
                             // The memo stands its identity
                             // handles stripped, pinning no
                             // decode across chains; the
@@ -7529,24 +7551,41 @@ impl GuestRecorder {
                                     .as_ref()
                                     .map(|mips| mips.texels.clone());
                             }
-                            (plan, pending)
-                        })
-                        .filter(|(plan, pending)| {
-                            *pending
-                                || match &plan.resident {
-                                    Some(identity) => self.recorder.resident_hit(
-                                        identity,
-                                        plan.width,
-                                        plan.height,
-                                        plan.format,
-                                        plan.levels,
-                                        plan.layers,
-                                        plan.cube,
-                                    ),
-                                    None => true,
+                            (plan, pending, place, resident_at)
+                        });
+                    // The resident proof names the place
+                    // it last stood whole beside the
+                    // plan, so a replay proves at that
+                    // entry instead of scanning every
+                    // resident texture a sampler a draw;
+                    // the place the proof answers from
+                    // stands in the memo for the next
+                    // replay, moved or not.
+                    let replay = match replay {
+                        Some((plan, true, _, _)) => Some(plan),
+                        Some((plan, false, place, resident_at)) => match &plan.resident {
+                            Some(identity) => {
+                                let (hit, at) = self.recorder.resident_hit_at(
+                                    identity,
+                                    plan.width,
+                                    plan.height,
+                                    plan.format,
+                                    plan.levels,
+                                    plan.layers,
+                                    plan.cube,
+                                    resident_at,
+                                );
+                                if hit {
+                                    self.texture_plans[place].resident_at = at;
+                                    Some(plan)
+                                } else {
+                                    None
                                 }
-                        })
-                        .map(|(plan, _)| plan);
+                            }
+                            None => Some(plan),
+                        },
+                        None => None,
+                    };
                     let mut plan = match replay {
                         Some(plan) => {
                             self.tex_plan_hits += 1;
@@ -7554,13 +7593,19 @@ impl GuestRecorder {
                         }
                         None => {
                             self.tex_plan_misses += 1;
-                            let (plan, replayable) = self.plan_texture(
+                            let (plan, replayable) = match self.plan_texture(
                                 texture,
                                 sampler.cube,
                                 ranges,
                                 in_chain,
                                 self_read,
-                            )?;
+                            ) {
+                                Ok(judged) => judged,
+                                Err(refusal) => {
+                                    self.recorder.return_texture_plan_shell(plans);
+                                    return Err(refusal);
+                                }
+                            };
                             // A staged resident upload the
                             // cache admits stands stripped
                             // and pending beside its first
@@ -7600,6 +7645,7 @@ impl GuestRecorder {
                                     anisotropy: ranges.anisotropy,
                                     plan: memo_plan,
                                     pending,
+                                    resident_at: None,
                                     next: None,
                                 };
                                 // A stale entry under the

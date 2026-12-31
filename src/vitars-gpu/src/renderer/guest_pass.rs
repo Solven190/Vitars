@@ -449,8 +449,13 @@ pub struct GuestTexturePlan {
     /// direct, where it stands; no source, crops,
     /// overlay bytes, injections or zero base stand
     /// beside it, and the guest levels below level 0
-    /// stage or generate as a conversion's do.
-    pub direct_convert: Option<GuestDirectConvert>,
+    /// stage or generate as a conversion's do. It
+    /// stands boxed whole: its source array priced
+    /// every sampler plan's clone and move a draw,
+    /// resident and dummy plans included, where a
+    /// direct conversion stands beside few bindings
+    /// whole.
+    pub direct_convert: Option<Box<GuestDirectConvert>>,
 }
 
 impl GuestTexturePlan {
@@ -1716,7 +1721,7 @@ pub(crate) fn judge_guest_plan(
                 // aligned spelling stands only where one
                 // source's texel width, alignment and
                 // pitch step match the descriptor's.
-                || texture.direct_convert.is_some_and(|direct| {
+                || texture.direct_convert.as_ref().is_some_and(|direct| {
                     let desc_bpp = descriptor_bytes(direct.base_format);
                     let span = i64::from(texture.height.saturating_sub(1))
                         * i64::from(direct.row_bytes)

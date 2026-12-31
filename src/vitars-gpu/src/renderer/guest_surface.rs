@@ -1396,7 +1396,7 @@ impl Recorder {
                     if let Some(key) = texture.source {
                         note_read(&mut reads, key, None);
                     }
-                    if let Some(direct) = texture.direct_convert {
+                    if let Some(direct) = texture.direct_convert.as_deref() {
                         // The rectangle each source's bytes
                         // stand in: the window whole where
                         // one aligned source walks at its
@@ -1562,7 +1562,7 @@ impl Recorder {
                     .chain(&draw.vertex_textures)
                     .any(|texture| {
                         texture.source == Some(plan.colour_key)
-                            || texture.direct_convert.is_some_and(|direct| {
+                            || texture.direct_convert.as_ref().is_some_and(|direct| {
                                 direct.sources().any(|source| source.key == plan.colour_key)
                             })
                             || texture.crops.iter().any(|crop| crop.key == plan.colour_key)
