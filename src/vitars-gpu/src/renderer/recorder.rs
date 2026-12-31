@@ -842,11 +842,14 @@ pub struct Recorder {
     guest_build_total: std::time::Duration,
     guest_record_pass_total: std::time::Duration,
     /// GPU timestamp state: the query pool and its
-    /// two stamp buffers where the queue supports
-    /// timestamps, the period in nanoseconds, and the
-    /// accumulated chain GPU time in milliseconds.
+    /// two stamp buffers where the submitting queue
+    /// family supports timestamps, that family's
+    /// valid-bit count the stamps mask to, the period
+    /// in nanoseconds, and the accumulated chain GPU
+    /// time in milliseconds.
     guest_timestamp_pool: vk::QueryPool,
     guest_timestamp_buffers: Option<(vk::CommandBuffer, vk::CommandBuffer)>,
+    guest_timestamp_valid_bits: u32,
     guest_timestamp_period_ns: f32,
     guest_gpu_ms_total: f64,
     /// Samplers kept by their exact state, with the
@@ -1351,6 +1354,7 @@ impl Recorder {
                     graphics: family.queue_flags.contains(vk::QueueFlags::GRAPHICS),
                     present,
                     queue_count: family.queue_count,
+                    timestamp_valid_bits: family.timestamp_valid_bits,
                 });
             }
             // The usable version is the lesser of what
@@ -1821,6 +1825,7 @@ impl Recorder {
             guest_record_pass_total: std::time::Duration::ZERO,
             guest_timestamp_pool: vk::QueryPool::null(),
             guest_timestamp_buffers: None,
+            guest_timestamp_valid_bits: 0,
             guest_timestamp_period_ns: 0.0,
             guest_gpu_ms_total: 0.0,
             guest_samplers: Vec::new(),

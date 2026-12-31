@@ -1617,6 +1617,26 @@ fn address_mode(mode: AddressMode) -> vk::SamplerAddressMode {
     }
 }
 
+/// One chain's GPU milliseconds from its bracketing
+/// stamps whole, at the submitting family's valid
+/// bits: bits past them spell nothing the family
+/// named, and the counter wraps at them, so the
+/// difference masks to them before the period
+/// prices it. Zero bits spell no stamp and price
+/// nothing.
+fn timestamp_delta_ms(start: u64, end: u64, valid_bits: u32, period_ns: f32) -> f64 {
+    if valid_bits == 0 || period_ns <= 0.0 || !period_ns.is_finite() {
+        return 0.0;
+    }
+    let mask = if valid_bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << valid_bits) - 1
+    };
+    let ticks = end.wrapping_sub(start) & mask;
+    ticks as f64 * f64::from(period_ns) / 1_000_000.0
+}
+
 impl Recorder {
     /// Whether this device fetches one judged format
     /// from a vertex buffer; where it cannot, the layout
@@ -3625,6 +3645,14 @@ impl Recorder {
         self.guest_gpu_ms_total
     }
 
+    /// The valid bits the bracketing stamps carry,
+    /// for the summary line: the submitting family's
+    /// own count where stamps record, zero where
+    /// none do.
+    pub(crate) fn guest_timestamp_valid_bits(&self) -> u32 {
+        self.guest_timestamp_valid_bits
+    }
+
     /// Guest pass build and record CPU time in
     /// milliseconds whole, for the summary line.
     pub(crate) fn guest_build_record_ms(&self) -> (f64, f64) {
@@ -3635,30 +3663,25 @@ impl Recorder {
     }
 
     /// The two timestamp stamp buffers bracketing one
-    /// guest submission, created once where the queue
-    /// supports timestamps: the start resets the pool
-    /// and stamps query 0 at the top of the pipe, the
-    /// end stamps query 1 at the bottom, so the finish
-    /// reads the chain's GPU time whole beside the
-    /// fence wait. `None` where unsupported, and the
-    /// summary's gpu_ms stands still there.
+    /// guest submission, created once where the
+    /// submitting queue family supports timestamps
+    /// whole: its own valid bits from the device
+    /// decision, never another graphics family's, so
+    /// no stamp records on a queue that spells none.
+    /// The start resets the pool and stamps query 0
+    /// at the top of the pipe, the end stamps query 1
+    /// at the bottom, so the finish reads the chain's
+    /// GPU time whole beside the fence wait. `None`
+    /// where unsupported, and the summary's gpu_ms
+    /// stands still there.
     fn guest_timestamp_buffers(&mut self) -> Option<(vk::CommandBuffer, vk::CommandBuffer)> {
         if let Some(buffers) = self.guest_timestamp_buffers {
             return Some(buffers);
         }
+        let valid_bits = self.decision.queues.timestamp_valid_bits;
         let properties = unsafe { self.instance.get_physical_device_properties(self.physical) };
         let period = properties.limits.timestamp_period;
-        let supported = period > 0.0
-            && unsafe {
-                self.instance
-                    .get_physical_device_queue_family_properties(self.physical)
-            }
-            .iter()
-            .any(|family| {
-                family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
-                    && family.timestamp_valid_bits > 0
-            });
-        if !supported {
+        if valid_bits == 0 || period <= 0.0 || !period.is_finite() {
             return None;
         }
         let pool = unsafe {
@@ -3670,15 +3693,20 @@ impl Recorder {
             )
         }
         .ok()?;
-        let buffers = unsafe {
+        let buffers = match unsafe {
             self.device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(self.prerender_pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(2),
             )
-        }
-        .ok()?;
+        } {
+            Ok(buffers) => buffers,
+            Err(_) => {
+                unsafe { self.device.destroy_query_pool(pool, None) };
+                return None;
+            }
+        };
         let (start, end) = (buffers[0], buffers[1]);
         let record = |buffer: vk::CommandBuffer, query: u32, stage: vk::PipelineStageFlags| unsafe {
             self.device
@@ -3692,20 +3720,27 @@ impl Recorder {
         if record(start, 0, vk::PipelineStageFlags::TOP_OF_PIPE).is_err()
             || record(end, 1, vk::PipelineStageFlags::BOTTOM_OF_PIPE).is_err()
         {
-            unsafe { self.device.destroy_query_pool(pool, None) };
+            unsafe {
+                self.device.free_command_buffers(self.prerender_pool, &buffers);
+                self.device.destroy_query_pool(pool, None);
+            }
             return None;
         }
         self.guest_timestamp_pool = pool;
+        self.guest_timestamp_valid_bits = valid_bits;
         self.guest_timestamp_period_ns = period;
         self.guest_timestamp_buffers = Some((start, end));
         Some((start, end))
     }
 
     /// Read the bracketing stamps after the fence
-    /// drained and accumulate the chain GPU time.
+    /// drained and accumulate the chain GPU time,
+    /// masked to the submitting family's valid bits
+    /// whole: a chain crossing their wrap prices its
+    /// ticks, never drops or reads past them.
     fn harvest_guest_timestamps(&mut self) {
         if self.guest_timestamp_pool == vk::QueryPool::null()
-            || self.guest_timestamp_period_ns <= 0.0
+            || self.guest_timestamp_valid_bits == 0
         {
             return;
         }
@@ -3718,10 +3753,13 @@ impl Recorder {
                 vk::QueryResultFlags::TYPE_64,
             )
         };
-        if read.is_ok() && stamps[1] >= stamps[0] {
-            self.guest_gpu_ms_total += (stamps[1] - stamps[0]) as f64
-                * f64::from(self.guest_timestamp_period_ns)
-                / 1_000_000.0;
+        if read.is_ok() {
+            self.guest_gpu_ms_total += timestamp_delta_ms(
+                stamps[0],
+                stamps[1],
+                self.guest_timestamp_valid_bits,
+                self.guest_timestamp_period_ns,
+            );
         }
     }
 
@@ -11436,5 +11474,43 @@ impl Recorder {
             return Err(why);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::timestamp_delta_ms;
+
+    #[test]
+    fn stamps_mask_to_the_submitting_familys_valid_bits() {
+        // A 36-bit counter crossing its wrap: ten
+        // ticks before it to five past prices fifteen
+        // ticks whole, where the raw order dropped
+        // the chain and the raw difference priced
+        // nothing sane.
+        let wrap = 1u64 << 36;
+        assert_eq!(
+            timestamp_delta_ms(wrap - 10, 5, 36, 1000.0),
+            0.015
+        );
+        // Bits past the valid count spell nothing:
+        // garbage standing there on either stamp
+        // changes no price.
+        assert_eq!(
+            timestamp_delta_ms(
+                (0xdead_u64 << 36) | 100,
+                (0xbeef_u64 << 36) | 250,
+                36,
+                1000.0
+            ),
+            0.15
+        );
+        // The full width prices its difference whole,
+        // and zero bits or a dead period price
+        // nothing.
+        assert_eq!(timestamp_delta_ms(100, 250, 64, 1000.0), 0.15);
+        assert_eq!(timestamp_delta_ms(100, 250, 0, 1000.0), 0.0);
+        assert_eq!(timestamp_delta_ms(100, 250, 36, 0.0), 0.0);
+        assert_eq!(timestamp_delta_ms(100, 250, 36, f32::NAN), 0.0);
     }
 }

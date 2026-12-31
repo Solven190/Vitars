@@ -68,6 +68,9 @@ pub struct QueueFamily {
     pub graphics: bool,
     pub present: bool,
     pub queue_count: u32,
+    /// Timestamp bits this family spells valid; zero
+    /// where its queues write no timestamp at all.
+    pub timestamp_valid_bits: u32,
 }
 
 /// Feature bits as read off the driver. Plain values: the
@@ -128,6 +131,12 @@ pub enum DeviceRefusal {
 pub struct QueueChoice {
     pub graphics_family: usize,
     pub present_family: Option<usize>,
+    /// The chosen graphics family's own timestamp
+    /// valid bits, whole: the stamps a submission on
+    /// that queue writes mask to these, and zero
+    /// records no stamp however another family spells
+    /// its own.
+    pub timestamp_valid_bits: u32,
 }
 
 /// The feature gates as decided: what creation enables, and
@@ -209,6 +218,7 @@ pub fn choose_queues(candidate: &Candidate) -> Result<QueueChoice, DeviceRefusal
         return Ok(QueueChoice {
             graphics_family: index,
             present_family: Some(index),
+            timestamp_valid_bits: candidate.queues[index].timestamp_valid_bits,
         });
     }
     let graphics = candidate
@@ -223,6 +233,7 @@ pub fn choose_queues(candidate: &Candidate) -> Result<QueueChoice, DeviceRefusal
     Ok(QueueChoice {
         graphics_family: graphics,
         present_family: present,
+        timestamp_valid_bits: candidate.queues[graphics].timestamp_valid_bits,
     })
 }
 
@@ -305,6 +316,7 @@ mod tests {
                 graphics: true,
                 present: true,
                 queue_count: 1,
+                timestamp_valid_bits: 64,
             }],
             features: FeatureBits {
                 dual_source_blend: true,
@@ -329,6 +341,7 @@ mod tests {
             graphics: false,
             present: true,
             queue_count: 1,
+            timestamp_valid_bits: 64,
         }];
         assert_eq!(
             judge_candidate(&headless_compute),
@@ -384,23 +397,30 @@ mod tests {
                 graphics: true,
                 present: false,
                 queue_count: 1,
+                timestamp_valid_bits: 36,
             },
             QueueFamily {
                 graphics: false,
                 present: true,
                 queue_count: 1,
+                timestamp_valid_bits: 64,
             },
             QueueFamily {
                 graphics: true,
                 present: true,
                 queue_count: 1,
+                timestamp_valid_bits: 0,
             },
         ];
         assert_eq!(
             choose_queues(&split).expect("queues"),
             QueueChoice {
                 graphics_family: 2,
-                present_family: Some(2)
+                present_family: Some(2),
+                // The submitting family's own bits
+                // whole: zero here, however the other
+                // graphics family spells 36 of its own.
+                timestamp_valid_bits: 0,
             }
         );
         // Without a shared family, graphics and present split.
@@ -409,7 +429,8 @@ mod tests {
             choose_queues(&split).expect("queues"),
             QueueChoice {
                 graphics_family: 0,
-                present_family: Some(1)
+                present_family: Some(1),
+                timestamp_valid_bits: 36,
             }
         );
         // Without any present family the device is headless,
@@ -419,7 +440,8 @@ mod tests {
             choose_queues(&split).expect("queues"),
             QueueChoice {
                 graphics_family: 0,
-                present_family: None
+                present_family: None,
+                timestamp_valid_bits: 36,
             }
         );
     }

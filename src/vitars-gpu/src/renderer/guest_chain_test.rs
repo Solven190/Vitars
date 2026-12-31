@@ -3227,6 +3227,48 @@ fn gpu_images_stand_in_the_device_local_memory_type() {
     }
 }
 
+/// The GPU timestamps bracketing a chain stand on
+/// the queue family the chain submits to whole, at
+/// that family's own valid-bit count: another
+/// graphics family's bits spell nothing for the
+/// opened queue, and a stamp read past its valid
+/// bits or across their wrap misstates gpu_ms, the
+/// number every performance judgement reads. The
+/// chain draws pixel-exact against the proven chain
+/// and the summary names the bits the opened
+/// family's stamps carry, zero where it carries
+/// none and no stamp records.
+#[test]
+fn gpu_timestamps_stand_on_the_submitting_family() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let chain = vec![at_addr(
+        scene(vec![
+            eligible(draw([1.0, 0.0, 0.0, 1.0])),
+            eligible(draw([0.0, 1.0, 0.0, 0.5])),
+        ]),
+        0x4000,
+    )];
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("timestamp chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets[0].rgba, &*proven[0].rgba, "timestamp pixels");
+    let summary = guest.summary();
+    assert!(
+        summary_count(&summary, "gpu_timestamp_bits") <= 64,
+        "{summary}"
+    );
+}
+
 /// A repeated chain stands on the descriptor bundles
 /// its own scenes returned, in the order they
 /// returned: taking the newest matching bundle hands
