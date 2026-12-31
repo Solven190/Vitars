@@ -3123,6 +3123,49 @@ fn draw_viewports_stand_judged_at_the_device_limits() {
     );
 }
 
+/// Every draw geometry stands judged whole against
+/// the opened device's indexed-index limit, with the
+/// full 32-bit range enabled where the device offers
+/// it: a chain of 32-bit indexed draws paints
+/// pixel-exact against the proven chain and the
+/// summary counts the judged geometries beside the
+/// limit and feature the device itself spells.
+#[test]
+fn indexed_draws_stand_judged_at_the_device_limit() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let chain = vec![at_addr(
+        scene(vec![
+            eligible(draw([1.0, 0.0, 0.0, 1.0])),
+            eligible(draw([0.0, 1.0, 0.0, 0.5])),
+        ]),
+        0x4000,
+    )];
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("judged indexed chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets[0].rgba, &*proven[0].rgba, "judged indexed pixels");
+    let summary = guest.summary();
+    assert!(
+        summary_count(&summary, "indexed_index_checked") >= 2,
+        "{summary}"
+    );
+    assert!(
+        summary_count(&summary, "indexed_index_max") >= (1 << 24) - 1,
+        "{summary}"
+    );
+    let _ = summary_count(&summary, "full_draw_index_uint32");
+}
+
 /// Whole-extent viewports beside the guest draws - the
 /// auxiliary passes and the present quad, each
 /// rasterising at its destination extent whole - stand

@@ -234,6 +234,7 @@ pub struct ExtractionDevice {
     pub max_vertex_input_attributes: u32,
     pub max_vertex_input_binding_stride: u32,
     pub max_vertex_input_attribute_offset: u32,
+    pub max_draw_indexed_index_value: u32,
     pub max_per_stage_samplers: u32,
     pub max_per_stage_sampled_images: u32,
     pub max_set_samplers: u32,
@@ -284,6 +285,7 @@ impl ExtractionDevice {
         max_vertex_input_attributes: 16,
         max_vertex_input_binding_stride: 2048,
         max_vertex_input_attribute_offset: 2047,
+        max_draw_indexed_index_value: (1 << 24) - 1,
         max_per_stage_samplers: 16,
         max_per_stage_sampled_images: 16,
         max_set_samplers: 32,
@@ -2067,9 +2069,10 @@ pub(crate) fn extract_with_shells(
                 .gxp
                 .as_ref()
                 .is_some_and(|gxp| gate_cache.dual_asked(gxp, epoch));
-            let hash = draw_identity(draw, epoch, dual);
+            let hash = draw_identity(draw, epoch, dual, device.max_draw_indexed_index_value);
             match judged.iter().find(|(held_hash, held, _, _)| {
-                *held_hash == hash && key_matches(held, draw, epoch, dual)
+                *held_hash == hash
+                    && key_matches(held, draw, epoch, dual, device.max_draw_indexed_index_value)
             }) {
                 Some((_, _, first, events)) => {
                     EXTRACT_DRAW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2106,7 +2109,12 @@ pub(crate) fn extract_with_shells(
                         &mut events,
                         &dedup,
                     );
-                    judged.push((hash, draw_key(draw, epoch, dual), index, events));
+                    judged.push((
+                        hash,
+                        draw_key(draw, epoch, dual, device.max_draw_indexed_index_value),
+                        index,
+                        events,
+                    ));
                 }
             }
         }
@@ -3483,11 +3491,13 @@ pub(crate) fn extract_draw_counts() -> (u64, u64) {
 /// bank and window allocations in the identity,
 /// where per-draw reach reads the bank's words
 /// whole; windows stand on almost no program. The
-/// index count names itself only where the index
-/// bytes mismatch it, the one fact spelling it.
-/// Anything else a draw carries (its vertices, its
-/// uniforms past the dual gates, its clip) extraction
-/// never reads.
+/// index count names itself where the index bytes
+/// mismatch it, and the index allocation and vertex
+/// count name themselves only where a 32-bit stream stands
+/// wider than the indexed-index limit, the one shape
+/// whose submitted values extraction walks. Anything
+/// else a draw carries (its uniforms past the dual
+/// gates, its clip) extraction never reads.
 #[derive(PartialEq)]
 struct DrawKey {
     epoch: u64,
@@ -3510,6 +3520,7 @@ struct GxpKey {
     textures: Vec<BoundKey>,
     vertex_textures: Vec<BoundKey>,
     index_mismatch: Option<(usize, u32)>,
+    indexed_limit: Option<((usize, usize), u32, usize)>,
     index_u32: bool,
     vertex_stride: u32,
     primitive: u32,
@@ -3649,7 +3660,35 @@ fn index_mismatch(gxp: &GxpRecompile) -> Option<(usize, u32)> {
         .then_some((gxp.indices.len(), gxp.index_count))
 }
 
-fn draw_key(draw: &GxmDraw, epoch: u64, dual_asked: bool) -> DrawKey {
+fn indexed_limit_key(
+    gxp: &GxpRecompile,
+    max_draw_indexed_index_value: u32,
+) -> Option<((usize, usize), u32, usize)> {
+    if !gxp.index_u32
+        || gxp.vertex_stride == 0
+        || primitive_multiple(gxp.primitive).is_none()
+        || index_mismatch(gxp).is_some()
+    {
+        return None;
+    }
+    // The wide test multiplies first: a stream inside
+    // the limit never pays the division for its count.
+    let wide_at = (u64::from(max_draw_indexed_index_value) + 1) * u64::from(gxp.vertex_stride);
+    (gxp.vertices.len() as u64 >= wide_at).then(|| {
+        (
+            arc_key(&gxp.indices),
+            gxp.index_count,
+            gxp.vertices.len() / gxp.vertex_stride as usize,
+        )
+    })
+}
+
+fn draw_key(
+    draw: &GxmDraw,
+    epoch: u64,
+    dual_asked: bool,
+    max_draw_indexed_index_value: u32,
+) -> DrawKey {
     DrawKey {
         epoch,
         no_gxp_index_count: if draw.gxp.is_none() {
@@ -3674,6 +3713,7 @@ fn draw_key(draw: &GxmDraw, epoch: u64, dual_asked: bool) -> DrawKey {
             textures: gxp.textures.iter().map(bound_key).collect(),
             vertex_textures: gxp.vertex_textures.iter().map(bound_key).collect(),
             index_mismatch: index_mismatch(gxp),
+            indexed_limit: indexed_limit_key(gxp, max_draw_indexed_index_value),
             index_u32: gxp.index_u32,
             vertex_stride: gxp.vertex_stride,
             primitive: gxp.primitive,
@@ -3692,7 +3732,13 @@ fn draw_key(draw: &GxmDraw, epoch: u64, dual_asked: bool) -> DrawKey {
 /// compared field for field with no list gathered
 /// beside it: a replaying draw allocates nothing
 /// for its identity.
-fn key_matches(key: &DrawKey, draw: &GxmDraw, epoch: u64, dual_asked: bool) -> bool {
+fn key_matches(
+    key: &DrawKey,
+    draw: &GxmDraw,
+    epoch: u64,
+    dual_asked: bool,
+    max_draw_indexed_index_value: u32,
+) -> bool {
     if key.epoch != epoch
         || key.mvp != matches!(draw.space, DrawSpace::Mvp(_))
         || key.no_gxp_index_count
@@ -3748,6 +3794,7 @@ fn key_matches(key: &DrawKey, draw: &GxmDraw, epoch: u64, dual_asked: bool) -> b
                     .zip(gxp.vertex_textures.iter())
                     .all(|(held, bound)| bound_matches(held, bound))
                 && held.index_mismatch == index_mismatch(gxp)
+                && held.indexed_limit == indexed_limit_key(gxp, max_draw_indexed_index_value)
                 && held.index_u32 == gxp.index_u32
                 && held.vertex_stride == gxp.vertex_stride
                 && held.primitive == gxp.primitive
@@ -3790,7 +3837,12 @@ fn gather_identity(words: &[u64]) -> u64 {
 /// linearity, a guest mip count) can only stand two
 /// shapes in one bucket, where the key beside it
 /// still separates them whole.
-fn draw_identity(draw: &GxmDraw, epoch: u64, dual_asked: bool) -> u64 {
+fn draw_identity(
+    draw: &GxmDraw,
+    epoch: u64,
+    dual_asked: bool,
+    max_draw_indexed_index_value: u32,
+) -> u64 {
     let mut hash = epoch;
     let mut fold = |word: u64| {
         hash ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -3863,6 +3915,15 @@ fn draw_identity(draw: &GxmDraw, epoch: u64, dual_asked: bool) -> u64 {
     }
     fold(match index_mismatch(gxp) {
         Some((len, count)) => (len as u64) ^ u64::from(count).rotate_left(31),
+        None => 0,
+    });
+    fold(match indexed_limit_key(gxp, max_draw_indexed_index_value) {
+        Some(((indices, len), count, vertex_count)) => {
+            (indices as u64)
+                ^ (len as u64).rotate_left(17)
+                ^ u64::from(count).rotate_left(31)
+                ^ (vertex_count as u64).rotate_left(47)
+        }
         None => 0,
     });
     let mut blend = [0u8; 8];
@@ -4063,6 +4124,31 @@ fn extract_draw(
                 gxp.index_u32
             ),
         );
+    } else if gxp.index_u32
+        && gxp.vertex_stride != 0
+        && let Some(multiple) = primitive_multiple(gxp.primitive)
+    {
+        // The submitted value never passes the zero
+        // vertex, so only a stream wider than the limit
+        // walks its whole primitives here.
+        let vertex_count = gxp.vertices.len() / gxp.vertex_stride as usize;
+        if vertex_count > device.max_draw_indexed_index_value as usize {
+            let whole_count = gxp.index_count - gxp.index_count % multiple;
+            let submitted =
+                super::vertex::submitted_index_max(&gxp.indices, whole_count, vertex_count);
+            if submitted > u64::from(device.max_draw_indexed_index_value) {
+                draw_past_limit(out, events, base,
+                    context,
+                    base + 19,
+                    IneligibleReason::Index,
+                    submitted,
+                    format!(
+                        "index value {submitted} past device limit {} vertex_count {vertex_count} index_count {}",
+                        device.max_draw_indexed_index_value, gxp.index_count
+                    ),
+                );
+            }
+        }
     }
     // The clamped-index arm decides whole: a 16-bit index
     // past the captured stream clamps to the zero vertex,

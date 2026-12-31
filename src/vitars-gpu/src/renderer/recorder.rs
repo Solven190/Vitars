@@ -560,6 +560,7 @@ fn extraction_device(
         max_vertex_input_attributes: limits.max_vertex_input_attributes,
         max_vertex_input_binding_stride: limits.max_vertex_input_binding_stride,
         max_vertex_input_attribute_offset: limits.max_vertex_input_attribute_offset,
+        max_draw_indexed_index_value: limits.max_draw_indexed_index_value,
         max_per_stage_samplers: limits.max_per_stage_descriptor_samplers,
         max_per_stage_sampled_images: limits.max_per_stage_descriptor_sampled_images,
         max_set_samplers: limits.max_descriptor_set_samplers,
@@ -834,6 +835,11 @@ pub struct Recorder {
     /// limits, named in the summary beside the
     /// viewport gate.
     framebuffer_checked: std::cell::Cell<u64>,
+    /// Draw geometries judged whole against the opened
+    /// device's indexed-index limit, named in the
+    /// summary beside that limit and the full-range
+    /// feature creation enabled.
+    indexed_index_checked: std::cell::Cell<u64>,
     /// The device answers fact extraction judges
     /// against, read once at opening whole.
     extraction_device: ExtractionDevice,
@@ -1608,6 +1614,7 @@ impl Recorder {
                     sample_rate_shading: features.sample_rate_shading != 0,
                     sampler_anisotropy: features.sampler_anisotropy != 0,
                     sampler_mirror_clamp_to_edge,
+                    full_draw_index_uint32: features.full_draw_index_uint32 != 0,
                 },
                 float16_extension_offered,
                 mirror_clamp_extension_offered,
@@ -1668,7 +1675,8 @@ impl Recorder {
             .dual_src_blend(enabled.dual_source_blend)
             .depth_clamp(enabled.depth_clamp)
             .sample_rate_shading(enabled.sample_rate_shading)
-            .sampler_anisotropy(enabled.sampler_anisotropy > 1.0);
+            .sampler_anisotropy(enabled.sampler_anisotropy > 1.0)
+            .full_draw_index_uint32(enabled.full_draw_index_uint32);
         let priorities = [1.0f32];
         let family = decision.queues.graphics_family as u32;
         let mut device_extensions: Vec<*const std::ffi::c_char> = if surface.is_some() {
@@ -1958,6 +1966,7 @@ impl Recorder {
                 max_attributes: limits.max_vertex_input_attributes,
                 max_binding_stride: limits.max_vertex_input_binding_stride,
                 max_attribute_offset: limits.max_vertex_input_attribute_offset,
+                max_draw_indexed_index_value: limits.max_draw_indexed_index_value,
             },
             sampler_limits: (
                 limits.max_per_stage_descriptor_samplers,
@@ -1990,6 +1999,7 @@ impl Recorder {
                 limits.max_framebuffer_layers,
             ],
             framebuffer_checked: std::cell::Cell::new(0),
+            indexed_index_checked: std::cell::Cell::new(0),
             extraction_device,
             device,
             driver_pipeline_cache,
@@ -2625,6 +2635,27 @@ impl Recorder {
     /// spells, as the summary names them.
     pub(crate) fn framebuffer_max(&self) -> [u32; 3] {
         self.framebuffer_max
+    }
+
+    /// One draw's geometry stood judged whole against
+    /// the opened device's indexed-index limit, as
+    /// planning spells it.
+    pub(crate) fn note_indexed_index_checked(&self) {
+        self.indexed_index_checked
+            .set(self.indexed_index_checked.get() + 1);
+    }
+
+    /// Draw geometries judged whole against that
+    /// limit, for the summary line.
+    pub(crate) fn indexed_index_checked(&self) -> u64 {
+        self.indexed_index_checked.get()
+    }
+
+    /// Whether creation enabled the full 32-bit
+    /// indexed-draw range, as the device judgement
+    /// spelled it.
+    pub(crate) fn full_draw_index_uint32(&self) -> bool {
+        self.decision.features.full_draw_index_uint32
     }
 
     /// The compute workgroup count limits the opened

@@ -42,8 +42,11 @@
 //!   stream clamps to the appended zero vertex, the fetch
 //!   robust access would have read; a 16-bit spelling that
 //!   cannot name that vertex refuses by name where any
-//!   index actually clamps. Index bytes that do not match
-//!   the stated count refuse, as does an unknown primitive;
+//!   index actually clamps. A submitted 32-bit value, the
+//!   clamped zero vertex included, past the device's
+//!   indexed-index limit refuses by name whole. Index
+//!   bytes that do not match the stated count refuse, as
+//!   does an unknown primitive;
 //! - geometry lands in the frame slot's upload ring whole:
 //!   vertices at a whole-row offset, so recording binds the
 //!   ring base and spells the placement as a vertex offset
@@ -244,6 +247,7 @@ pub struct VertexLimits {
     pub max_attributes: u32,
     pub max_binding_stride: u32,
     pub max_attribute_offset: u32,
+    pub max_draw_indexed_index_value: u32,
 }
 
 /// A named refusal: its family, and the detail word the log
@@ -650,6 +654,7 @@ pub fn judge_indices(
     indices: &[u8],
     index_u32: bool,
     vertex_count: usize,
+    limits: VertexLimits,
 ) -> Result<IndexPlan, Refusal> {
     let Some(multiple) = primitive_multiple(primitive) else {
         return Err(refuse(IneligibleReason::Primitive, u64::from(primitive)));
@@ -666,12 +671,35 @@ pub fn judge_indices(
         // past what a 16-bit spelling can name.
         return Err(refuse(IneligibleReason::Index, u64::from(index_count)));
     }
+    let whole_count = index_count - index_count % multiple;
+    // A submitted value never passes the zero vertex, so
+    // a stream inside the limit needs no second walk. Past
+    // it, the whole primitives alone submit: a trailing
+    // partial index draws nothing and refuses nothing.
+    if width == IndexWidth::U32 && vertex_count > limits.max_draw_indexed_index_value as usize {
+        let submitted = submitted_index_max(indices, whole_count, vertex_count);
+        if submitted > u64::from(limits.max_draw_indexed_index_value) {
+            return Err(refuse(IneligibleReason::Index, submitted));
+        }
+    }
     Ok(IndexPlan {
-        whole_count: index_count - index_count % multiple,
+        whole_count,
         upload_bytes: indices.len(),
         width,
         clamped,
     })
+}
+
+/// The widest 32-bit index value the whole primitives
+/// submit, an index past the captured stream standing at
+/// the appended zero vertex it clamps to.
+pub(super) fn submitted_index_max(indices: &[u8], whole_count: u32, vertex_count: usize) -> u64 {
+    indices
+        .chunks_exact(IndexWidth::U32.bytes())
+        .take(whole_count as usize)
+        .map(|chunk| u64::from(read_index(chunk, IndexWidth::U32)).min(vertex_count as u64))
+        .max()
+        .unwrap_or(0)
 }
 
 fn read_index(chunk: &[u8], width: IndexWidth) -> u32 {
@@ -884,6 +912,7 @@ mod tests {
             max_attributes: 16,
             max_binding_stride: 2048,
             max_attribute_offset: 2047,
+            max_draw_indexed_index_value: (1 << 24) - 1,
         }
     }
 
@@ -956,7 +985,7 @@ mod tests {
             .iter()
             .flat_map(|i| i.to_le_bytes())
             .collect();
-        let plan = judge_indices(0, 5, &indices, false, 4).expect("whole triangle");
+        let plan = judge_indices(0, 5, &indices, false, 4, limits()).expect("whole triangle");
         assert_eq!(plan.whole_count, 3);
         assert_eq!(plan.upload_bytes, 10);
         assert!(plan.clamped, "the partial tail's index still clamps");
@@ -966,13 +995,13 @@ mod tests {
         // Bytes that do not match the count, and an unknown
         // primitive, refuse by name.
         assert_eq!(
-            judge_indices(0, 6, &indices, false, 4)
+            judge_indices(0, 6, &indices, false, 4, limits())
                 .expect_err("short index bytes")
                 .reason,
             IneligibleReason::Index
         );
         assert_eq!(
-            judge_indices(0x2000_0000, 3, &indices[..6], false, 4)
+            judge_indices(0x2000_0000, 3, &indices[..6], false, 4, limits())
                 .expect_err("unknown primitive")
                 .reason,
             IneligibleReason::Primitive
@@ -987,10 +1016,50 @@ mod tests {
             .iter()
             .flat_map(|i| i.to_le_bytes())
             .collect();
-        assert!(judge_indices(0, 3, &far, false, 70_000).is_ok());
-        let plan = judge_indices(0, 3, &far, false, u16::MAX as usize)
+        assert!(judge_indices(0, 3, &far, false, 70_000, limits()).is_ok());
+        let plan = judge_indices(0, 3, &far, false, u16::MAX as usize, limits())
             .expect("clamp names the zero vertex");
         assert!(plan.clamped);
+    }
+
+    #[test]
+    fn indexed_values_stand_inside_the_device_limit() {
+        let narrow = VertexLimits {
+            max_draw_indexed_index_value: 7,
+            ..limits()
+        };
+        let wide: Vec<u8> = [0u32, 1, 8]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        assert_eq!(
+            judge_indices(0, 3, &wide, true, 9, narrow)
+                .expect_err("index past the device limit"),
+            refuse(IneligibleReason::Index, 8)
+        );
+        let clamped: Vec<u8> = [0u32, 1, 99]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        assert_eq!(
+            judge_indices(0, 3, &clamped, true, 9, narrow)
+                .expect_err("zero vertex past the device limit"),
+            refuse(IneligibleReason::Index, 9)
+        );
+        // A stream wider than the limit still draws where
+        // every submitted value stands inside it, and a
+        // trailing partial index submits nothing.
+        let inside: Vec<u8> = [0u32, 1, 7, 99]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        assert!(judge_indices(0, 4, &inside, true, 9, narrow).is_ok());
+        // The limit spells 32-bit indices alone.
+        let short: Vec<u8> = [0u16, 1, 8]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        assert!(judge_indices(0, 3, &short, false, 9, narrow).is_ok());
     }
 
     #[test]

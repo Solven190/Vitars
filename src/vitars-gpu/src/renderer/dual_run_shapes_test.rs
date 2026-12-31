@@ -219,6 +219,7 @@ fn extraction_device(device: &Device) -> ExtractionDevice {
         max_vertex_input_attributes: limits.max_vertex_input_attributes,
         max_vertex_input_binding_stride: limits.max_vertex_input_binding_stride,
         max_vertex_input_attribute_offset: limits.max_vertex_input_attribute_offset,
+        max_draw_indexed_index_value: limits.max_draw_indexed_index_value,
         max_per_stage_samplers: limits.max_per_stage_descriptor_samplers,
         max_per_stage_sampled_images: limits.max_per_stage_descriptor_sampled_images,
         max_set_samplers: limits.max_descriptor_set_samplers,

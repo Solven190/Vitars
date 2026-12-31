@@ -25,8 +25,9 @@
 //!   when the hardware does not force it;
 //! - feature gates degrade, they do not refuse. Dual-source
 //!   blending, native shader float16, depth clamp, sample-rate
-//!   shading, sampler anisotropy and sampler mirror
-//!   clamp are each enabled when the device offers them and named as a fallback path when it
+//!   shading, sampler anisotropy, sampler mirror clamp
+//!   and full 32-bit indexed draws are each enabled when
+//!   the device offers them and named as a fallback path when it
 //!   does not, so a missing feature changes one spelling, not
 //!   whether the game runs. Anisotropy is clamped to the
 //!   device limit, never requested past it;
@@ -83,6 +84,7 @@ pub struct FeatureBits {
     pub sample_rate_shading: bool,
     pub sampler_anisotropy: bool,
     pub sampler_mirror_clamp_to_edge: bool,
+    pub full_draw_index_uint32: bool,
 }
 
 /// Limits the gates read. Plain values from the limit query.
@@ -166,6 +168,11 @@ pub struct EnabledFeatures {
     /// Enabling mirror clamp must also enable its
     /// extension: only below the 1.2 promotion.
     pub sampler_mirror_clamp_to_edge_extension: bool,
+    /// The full 32-bit indexed-draw range creation
+    /// enables where the device offers it; where this
+    /// stands false the indexed-index limit judges
+    /// every submitted 32-bit value whole.
+    pub full_draw_index_uint32: bool,
     /// SPIR-V 1.3 spelling allowed (API 1.1+); otherwise the
     /// 1.0 floor spelling stands.
     pub spirv_1_3: bool,
@@ -220,6 +227,7 @@ pub fn judge_features(candidate: &Candidate) -> EnabledFeatures {
         sampler_mirror_clamp_to_edge,
         sampler_mirror_clamp_to_edge_extension: sampler_mirror_clamp_to_edge
             && candidate.api_version < (1, 2),
+        full_draw_index_uint32: bits.full_draw_index_uint32,
         spirv_1_3: candidate.api_version >= (1, 1),
     }
 }
@@ -345,6 +353,7 @@ mod tests {
                 sample_rate_shading: true,
                 sampler_anisotropy: true,
                 sampler_mirror_clamp_to_edge: true,
+                full_draw_index_uint32: true,
             },
             float16_extension_offered: true,
             mirror_clamp_extension_offered: true,
@@ -480,6 +489,7 @@ mod tests {
         assert!(!features.sample_rate_shading);
         assert_eq!(features.sampler_anisotropy, 1.0);
         assert!(!features.sampler_mirror_clamp_to_edge);
+        assert!(!features.full_draw_index_uint32);
         assert!(!features.spirv_1_3, "API 1.0 keeps the floor spelling");
         // The bare device is still accepted whole.
         assert!(matches!(
@@ -560,6 +570,7 @@ mod tests {
         core.api_version = (1, 2);
         core.mirror_clamp_extension_offered = false;
         let features = judge_features(&core);
+        assert!(features.full_draw_index_uint32);
         assert!(features.sampler_mirror_clamp_to_edge);
         assert!(!features.sampler_mirror_clamp_to_edge_extension);
         // Below 1.2 with the extension offered: enabled,

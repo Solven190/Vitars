@@ -2763,7 +2763,7 @@ impl GuestRecorder {
              object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} sampler_list_allocs={} sampler_list_bytes={} sampler_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} shape_front_hits={} shape_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
-             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={} viewport_checked={} whole_viewport_checked={} framebuffer_checked={} framebuffer_max_w={} framebuffer_max_h={} framebuffer_max_layers={} dest_sampled_checked={} stage_sampled_max={} patch_dispatch_checked={} compute_group_max_x={} compute_group_max_y={} patch_storage_checked={} storage_range={} uniform_align={} uniform_range={} mem_host_type={} mem_device_type={} gpu_timestamp_bits={} alloc_live={} alloc_peak={} alloc_max={} alloc_trimmed={} alloc_refused={} alloc_size_max={} alloc_size_refused={} alloc_heap_peak_permille={} alloc_heap_refused={}",
+             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={} viewport_checked={} whole_viewport_checked={} framebuffer_checked={} framebuffer_max_w={} framebuffer_max_h={} framebuffer_max_layers={} indexed_index_checked={} indexed_index_max={} full_draw_index_uint32={} dest_sampled_checked={} stage_sampled_max={} patch_dispatch_checked={} compute_group_max_x={} compute_group_max_y={} patch_storage_checked={} storage_range={} uniform_align={} uniform_range={} mem_host_type={} mem_device_type={} gpu_timestamp_bits={} alloc_live={} alloc_peak={} alloc_max={} alloc_trimmed={} alloc_refused={} alloc_size_max={} alloc_size_refused={} alloc_heap_peak_permille={} alloc_heap_refused={}",
             u8::from(self.recorder.decision().features.shader_float16),
             self.scenes_recorded,
             self.draws_recorded,
@@ -2992,6 +2992,9 @@ impl GuestRecorder {
             self.recorder.framebuffer_max()[0],
             self.recorder.framebuffer_max()[1],
             self.recorder.framebuffer_max()[2],
+            self.recorder.indexed_index_checked(),
+            self.recorder.vertex_limits().max_draw_indexed_index_value,
+            u8::from(self.recorder.full_draw_index_uint32()),
             self.recorder.dest_sampled_checked(),
             self.recorder.sampler_limits().1,
             self.recorder.patch_dispatch_checked(),
@@ -7878,6 +7881,7 @@ impl GuestRecorder {
             front
         {
             self.geometry_front_hits += 1;
+            self.recorder.note_indexed_index_checked();
             self.geometry
                 .place(
                     packed_bytes,
@@ -7946,14 +7950,19 @@ impl GuestRecorder {
             &gxp.indices,
             gxp.index_u32,
             geometry.vertex_count,
+            limits,
         )
         .map_err(|refusal| GuestError::Refused {
             reason: refusal.reason,
-            detail: format!("index detail {}", refusal.detail),
+            detail: format!(
+                "index detail {} max_draw_indexed_index_value {}",
+                refusal.detail, limits.max_draw_indexed_index_value
+            ),
         })?;
         if index_plan.whole_count == 0 {
             return Err(unsupported("draw assembles no whole primitive"));
         }
+        self.recorder.note_indexed_index_checked();
         self.geometry
             .place(
                 geometry.packed_bytes,

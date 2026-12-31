@@ -94,6 +94,7 @@ fn limits() -> VertexLimits {
         max_attributes: 16,
         max_binding_stride: 2048,
         max_attribute_offset: 2047,
+        max_draw_indexed_index_value: (1 << 24) - 1,
     }
 }
 
@@ -350,6 +351,7 @@ fn index_shapes_match_the_proven_clamp_exactly() {
             &indices,
             *index_u32,
             *vertex_count,
+            limits(),
         )
         .unwrap_or_else(|refusal| panic!("{name} refused: {refusal:?}"));
         let mut mine = vec![0xffu8; indices.len()];
@@ -569,6 +571,7 @@ fn geometry_pixel_shapes_match_the_proven_picture_on_a_device() {
                 &shape.indices,
                 shape.index_u32,
                 geometry.vertex_count,
+                limits(),
             )
             .expect("indices");
             // The ring placement the recording binds: one

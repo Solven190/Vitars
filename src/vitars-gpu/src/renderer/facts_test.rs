@@ -520,6 +520,22 @@ fn stated_device_limits_decide_and_unstated_floors_stay_open() {
         )
     );
 
+    // A submitted 32-bit index past the stated device
+    // limit is the index fact, word exact.
+    let stated = ExtractionContext {
+        device: Some(ExtractionDevice {
+            max_draw_indexed_index_value: 1,
+            ..ExtractionDevice::FLOORS
+        }),
+        ..single()
+    };
+    let extracted = extract(&scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), &stated);
+    assert_eq!(extracted.facts.index, Some(2));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::Index),
+        Some("index value 2 past device limit 1 vertex_count 3 index_count 3")
+    );
+
     // A target past the stated extent is the resource
     // fact; the same target inside the floor decides.
     let stated = ExtractionContext {
@@ -1485,6 +1501,8 @@ fn draw_identity_buckets_by_shape_and_the_key_separates_whole() {
         gxp.frag_sa = frag_sa.into();
         gxp.textures = Arc::from(&*gxp.textures);
         gxp.vertex_textures = Arc::from(&*gxp.vertex_textures);
+        gxp.vertices = Arc::from(&*gxp.vertices);
+        gxp.indices = Arc::from(&*gxp.indices);
     }
     let epoch = vitars_shader::emission_epoch();
     let mut gates = DualGateCache::default();
@@ -1500,15 +1518,27 @@ fn draw_identity_buckets_by_shape_and_the_key_separates_whole() {
         "a fresh bank judges its own gate bytes beside the cached gates"
     );
     assert_eq!(
-        draw_identity(&one, epoch, dual),
-        draw_identity(&fresh, epoch, dual),
+        draw_identity(&one, epoch, dual, (1 << 24) - 1),
+        draw_identity(&fresh, epoch, dual, (1 << 24) - 1),
         "fresh allocations mix as the standing shape"
     );
-    let key = draw_key(&one, epoch, dual);
-    assert!(key_matches(&key, &fresh, epoch, dual), "fresh shape matches");
+    let key = draw_key(&one, epoch, dual, (1 << 24) - 1);
     assert!(
-        !key_matches(&key, &fresh, epoch, !dual),
+        key_matches(&key, &fresh, epoch, dual, (1 << 24) - 1),
+        "fresh shape matches"
+    );
+    assert!(
+        !key_matches(&key, &fresh, epoch, !dual, (1 << 24) - 1),
         "the dual answer stands in the key whole"
+    );
+    // Past a narrow indexed-index limit the index
+    // allocation names itself whole: a fresh allocation
+    // with the same values never replays the standing
+    // draw's submitted-value judgement.
+    let wide_key = draw_key(&one, epoch, dual, 1);
+    assert!(
+        !key_matches(&wide_key, &fresh, epoch, dual, 1),
+        "wide indexed shape separates"
     );
     // A draw differing in one state or descriptor word
     // never matches the standing key, however the mix
@@ -1516,22 +1546,28 @@ fn draw_identity_buckets_by_shape_and_the_key_separates_whole() {
     // neighbour's judgement over its own shape.
     let mut stencil = fresh.clone();
     stencil.gxp.as_mut().expect("gxp").stencil[3] ^= 1;
-    assert!(!key_matches(&key, &stencil, epoch, dual), "stencil separates");
+    assert!(
+        !key_matches(&key, &stencil, epoch, dual, (1 << 24) - 1),
+        "stencil separates"
+    );
     let mut viewport = fresh.clone();
     viewport.gxp.as_mut().expect("gxp").viewport[1] += 1.0;
     assert!(
-        !key_matches(&key, &viewport, epoch, dual),
+        !key_matches(&key, &viewport, epoch, dual, (1 << 24) - 1),
         "viewport separates"
     );
     let mut mode = fresh.clone();
     Arc::make_mut(&mut mode.gxp.as_mut().expect("gxp").textures)[0]
         .tex
         .addr_mode_u = 9;
-    assert!(!key_matches(&key, &mode, epoch, dual), "descriptor separates");
+    assert!(
+        !key_matches(&key, &mode, epoch, dual, (1 << 24) - 1),
+        "descriptor separates"
+    );
     let mut bias = fresh.clone();
     Arc::make_mut(&mut bias.gxp.as_mut().expect("gxp").textures)[0].lod_bias = 0.5;
     assert!(
-        !key_matches(&key, &bias, epoch, dual),
+        !key_matches(&key, &bias, epoch, dual, (1 << 24) - 1),
         "zero-bias answer separates"
     );
 }
