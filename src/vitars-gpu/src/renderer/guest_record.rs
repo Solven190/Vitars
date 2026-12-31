@@ -239,16 +239,15 @@ pub(super) struct GuestServing {
 }
 
 impl GuestServing {
-    /// Destroy the pooled owned image whole, where one
-    /// stands; the caller proved nothing submitted
-    /// names it.
-    pub(super) fn destroy_owned(self, recorder: &Recorder) {
+    /// Return the pooled owned image whole to the
+    /// texture image pool, where one stands; the
+    /// caller proved nothing submitted names it, so a
+    /// later chain's rebuild of the same shape takes
+    /// the image, memory and view whole instead of
+    /// creating them beside the decode it must redo.
+    pub(super) fn destroy_owned(self, recorder: &mut Recorder) {
         if let Some((image, memory, view)) = self.owned {
-            unsafe {
-                recorder.device.destroy_image_view(view, None);
-                recorder.device.destroy_image(image, None);
-            }
-            recorder.free_allocation(memory);
+            recorder.recycle_texture_image(image, memory, view);
         }
     }
 
@@ -256,6 +255,79 @@ impl GuestServing {
         Recorder::resident_bytes(&self.plan)
     }
 }
+
+/// The exact shape one owned texture image stands
+/// created under: extent, levels, layers, cube view,
+/// format, usage and component routing whole, so a
+/// pooled image answers a later ask only where every
+/// word creation baked stands the same. The mutable
+/// spelling derives from the format alone, as
+/// creation spells it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TextureImageShape {
+    width: u32,
+    height: u32,
+    levels: u32,
+    layers: u32,
+    cube: bool,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    components: Option<[u32; 4]>,
+}
+
+impl TextureImageShape {
+    /// Priced bytes at the format's texel size over
+    /// every level and layer, never under: the pool
+    /// cap prices whole, an unlisted format at the
+    /// widest guest texel beside the rest.
+    fn bytes(self) -> u64 {
+        let texel = match self.format {
+            vk::Format::R8_UNORM | vk::Format::R8_SNORM => 1,
+            vk::Format::R16_UNORM
+            | vk::Format::R16_SNORM
+            | vk::Format::R16_SFLOAT
+            | vk::Format::R8G8_UNORM
+            | vk::Format::R8G8_SNORM => 2,
+            vk::Format::R8G8B8A8_UNORM
+            | vk::Format::R8G8B8A8_SNORM
+            | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::R16G16_UNORM
+            | vk::Format::R16G16_SNORM
+            | vk::Format::R16G16_SFLOAT
+            | vk::Format::R32_SFLOAT => 4,
+            _ => 8,
+        };
+        let mut bytes = 0u64;
+        for level in 0..self.levels.max(1) {
+            bytes = bytes.saturating_add(
+                u64::from((self.width >> level).max(1))
+                    .saturating_mul(u64::from((self.height >> level).max(1)))
+                    .saturating_mul(u64::from(self.layers.max(1)))
+                    .saturating_mul(texel),
+            );
+        }
+        bytes
+    }
+}
+
+/// One owned texture image held past its chain's
+/// fence by exact shape, with the memory and view
+/// creation bound whole.
+pub(super) struct PooledTextureImage {
+    shape: TextureImageShape,
+    pub(super) image: vk::Image,
+    pub(super) memory: vk::DeviceMemory,
+    pub(super) view: vk::ImageView,
+}
+
+/// Owned texture images held whole and their priced
+/// bytes: a chain's conversion, depth conversion and
+/// window destinations beside each other, the oldest
+/// evicting where a return stands past either cap,
+/// so one-off upload shapes never starve the shapes
+/// every chain rebuilds.
+const TEXTURE_IMAGE_POOL_CAP: usize = 32;
+const TEXTURE_IMAGE_POOL_BYTES: u64 = 64 << 20;
 
 /// Whether two guest ranges meet whole: both named,
 /// both standing, and their bytes overlapping.
@@ -1077,6 +1149,14 @@ struct GuestTextureConvert {
     /// one level whole where the owned image carries
     /// a chain below it.
     dest_view: vk::ImageView,
+    /// The destination view stands separate from the
+    /// owned image's sampled view - a gamma plain
+    /// spelling, one level of a chain, a seed picture
+    /// - and dies with the conversion; where it is
+    /// the owned view whole, that view stands pooled
+    /// or serving beside its image and the
+    /// framebuffer over it pools beside it.
+    dest_view_separate: bool,
     draw: AuxDraw,
 }
 
@@ -1096,6 +1176,12 @@ struct GuestDepthConvert {
     source: vk::Image,
     aspect: vk::ImageAspectFlags,
     views: Vec<vk::ImageView>,
+    /// The destination view the conversion attaches,
+    /// and whether it stands separate from the owned
+    /// image's sampled view, as the colour conversion
+    /// spells it beside its own.
+    dest_view: vk::ImageView,
+    dest_view_separate: bool,
     draw: AuxDraw,
 }
 
@@ -4142,6 +4228,24 @@ impl Recorder {
     /// holders standing on a pressured heap evict,
     /// never useful holders a wide heap beside it
     /// carries whole.
+    /// Destroy pooled owned texture images oldest
+    /// first while allocation pressure stands, their
+    /// framebuffers beside them: idle destinations a
+    /// later chain would reuse evict before resident
+    /// or serving pictures a later chain may bind.
+    fn trim_texture_image_pool(&mut self, target: u32) {
+        while self.alloc_live.get() > target || self.heap_pressure_stands() {
+            let Some(at) = self.guest_texture_image_pool.iter().position(|held| {
+                self.alloc_live.get() > target
+                    || self.allocation_on_pressured_heap(held.memory)
+            }) else {
+                break;
+            };
+            let held = self.guest_texture_image_pool.remove(at);
+            self.destroy_texture_image_now(held.image, held.memory, held.view);
+        }
+    }
+
     fn trim_allocation_pressure(&mut self) {
         let target = allocation_pressure_target(self.alloc_max);
         if self.alloc_live.get() <= target && !self.heap_pressure_stands() {
@@ -4166,6 +4270,7 @@ impl Recorder {
             let image = self.guest_surfaces.pool.remove(at);
             self.destroy_guest_image(image);
         }
+        self.trim_texture_image_pool(target);
         while self.alloc_live.get() > target || self.heap_pressure_stands() {
             let Some(at) = self
                 .guest_textures
@@ -4184,7 +4289,7 @@ impl Recorder {
             let entry = self.guest_textures.remove(at);
             self.guest_texture_bytes -= entry.bytes;
             self.guest_texture_evicted += 1;
-            self.destroy_texture_image(entry.image, entry.memory, entry.view);
+            self.destroy_texture_image_now(entry.image, entry.memory, entry.view);
         }
         while self.alloc_live.get() > target || self.heap_pressure_stands() {
             let Some(at) = self
@@ -4205,6 +4310,11 @@ impl Recorder {
             self.guest_serving_evicted += 1;
             self.reclaim_serving(serving);
         }
+        // Servings evicted above returned their images
+        // to the pool whole; pressure still standing
+        // destroys those returns here rather than
+        // holding them beside the trim that named them.
+        self.trim_texture_image_pool(target);
         while self.alloc_live.get() > target || self.heap_pressure_stands() {
             let Some((shape, at)) = self.host_pool.iter().find_map(|(shape, held)| {
                 held.iter()
@@ -4676,6 +4786,43 @@ impl Recorder {
             vk::ImageCreateFlags::empty()
         };
         self.judge_image_use(format, width, height, levels, layers, 1, usage, flags)?;
+        // A pooled image of exactly this shape stands
+        // whole past its chain's fence: its contents
+        // and layout are whatever its last chain left,
+        // and every caller spells its start whole - a
+        // conversion pass loading nothing, a barrier
+        // from undefined, a clear - exactly as it does
+        // for a created image, so the image, memory
+        // and view answer here with no creation beside
+        // the work the chain must redo.
+        let shape = TextureImageShape {
+            width,
+            height,
+            levels,
+            layers,
+            cube,
+            format,
+            usage,
+            components: components.map(|mapping| {
+                [
+                    mapping.r.as_raw() as u32,
+                    mapping.g.as_raw() as u32,
+                    mapping.b.as_raw() as u32,
+                    mapping.a.as_raw() as u32,
+                ]
+            }),
+        };
+        if let Some(at) = self
+            .guest_texture_image_pool
+            .iter()
+            .position(|held| held.shape == shape)
+        {
+            let held = self.guest_texture_image_pool.swap_remove(at);
+            self.guest_texture_image_reused += 1;
+            self.guest_texture_image_shapes.push((held.image, shape));
+            return Ok((held.image, held.memory, held.view));
+        }
+        self.guest_texture_image_created += 1;
         let image = unsafe {
             self.device.create_image(
                 &vk::ImageCreateInfo::default()
@@ -4730,7 +4877,10 @@ impl Recorder {
             }
         })();
         match built {
-            Ok((memory, view)) => Ok((image, memory, view)),
+            Ok((memory, view)) => {
+                self.guest_texture_image_shapes.push((image, shape));
+                Ok((image, memory, view))
+            }
             Err(why) => {
                 unsafe { self.device.destroy_image(image, None) };
                 Err(why)
@@ -4738,17 +4888,99 @@ impl Recorder {
         }
     }
 
-    pub(super) fn destroy_texture_image(
-        &self,
+    /// Return one owned texture image to the pool by
+    /// the shape it stands created under, evicting
+    /// the oldest held images where the return stands
+    /// past the pool caps whole. The caller proved
+    /// nothing submitted names it: the finish fence
+    /// completed, the device idled, or it never
+    /// recorded. An image no standing shape names
+    /// destroys here, never pooling under a guessed
+    /// shape.
+    pub(super) fn recycle_texture_image(
+        &mut self,
         image: vk::Image,
         memory: vk::DeviceMemory,
         view: vk::ImageView,
     ) {
+        let Some(at) = self
+            .guest_texture_image_shapes
+            .iter()
+            .position(|(held, _)| *held == image)
+        else {
+            self.destroy_texture_image_now(image, memory, view);
+            return;
+        };
+        let (_, shape) = self.guest_texture_image_shapes.swap_remove(at);
+        if shape.bytes() > TEXTURE_IMAGE_POOL_BYTES {
+            self.destroy_texture_image_now(image, memory, view);
+            return;
+        }
+        while self.guest_texture_image_pool.len() >= TEXTURE_IMAGE_POOL_CAP
+            || self
+                .guest_texture_image_pool
+                .iter()
+                .map(|held| held.shape.bytes())
+                .sum::<u64>()
+                + shape.bytes()
+                > TEXTURE_IMAGE_POOL_BYTES
+        {
+            let oldest = self.guest_texture_image_pool.remove(0);
+            self.destroy_texture_image_now(oldest.image, oldest.memory, oldest.view);
+        }
+        self.guest_texture_image_pool.push(PooledTextureImage {
+            shape,
+            image,
+            memory,
+            view,
+        });
+    }
+
+    /// Destroy one owned texture image whole now,
+    /// its pooled framebuffers beside it, where
+    /// allocation pressure or the pool caps name it
+    /// rather than a later chain's reuse.
+    pub(super) fn destroy_texture_image_now(
+        &mut self,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        view: vk::ImageView,
+    ) {
+        self.drop_aux_framebuffers(view);
+        if let Some(at) = self
+            .guest_texture_image_shapes
+            .iter()
+            .position(|(held, _)| *held == image)
+        {
+            self.guest_texture_image_shapes.swap_remove(at);
+        }
         unsafe {
             self.device.destroy_image_view(view, None);
             self.device.destroy_image(image, None);
             self.free_allocation(memory);
         }
+    }
+
+    /// One finished owned texture image stands
+    /// pooled by shape past its fence, as
+    /// [`Self::recycle_texture_image`] spells.
+    pub(super) fn destroy_texture_image(
+        &mut self,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        view: vk::ImageView,
+    ) {
+        self.recycle_texture_image(image, memory, view);
+    }
+
+    /// Pooled owned texture images held and the
+    /// created and reused counts, for the summary.
+    pub(crate) fn guest_texture_image_summary(&self) -> (usize, u64, u64) {
+        (
+            self.guest_texture_image_pool.len(),
+            self.guest_texture_image_created,
+            self.guest_texture_image_reused,
+        )
     }
 
     fn guest_texture(
@@ -5155,7 +5387,17 @@ impl Recorder {
                     // conversion attaches, beside the
                     // routed view the draw samples; it
                     // dies with the aspect views whole.
-                    let dest_view = match unsafe {
+                    // Where the sampled view already
+                    // spells that plain view whole - one
+                    // level, no routing - it attaches
+                    // direct and stands pooled beside
+                    // its image, framebuffer and all.
+                    let dest_view_separate = plan.levels != 1
+                        || Self::depth_convert_components(sample.spelling).is_some();
+                    let dest_view = if !dest_view_separate {
+                        view
+                    } else {
+                        match unsafe {
                         self.device.create_image_view(
                             &vk::ImageViewCreateInfo::default()
                                 .image(image)
@@ -5184,6 +5426,7 @@ impl Recorder {
                                 GUEST_VIEW_SHELL_CAPACITY,
                             );
                             return Err(why.into());
+                        }
                         }
                     };
                     let draw = match self.prepare_depth_convert(
@@ -5224,6 +5467,8 @@ impl Recorder {
                         source,
                         aspect: vk::ImageAspectFlags::from_raw(source_format.aspect_word()),
                         views,
+                        dest_view,
+                        dest_view_separate,
                         draw,
                     })
                 })();
@@ -5451,22 +5696,34 @@ impl Recorder {
                         // The decode renders level 0 through
                         // its own view: the plain spelling
                         // under a gamma image, one level
-                        // whole under a chain.
+                        // whole under a chain. Where the
+                        // sampled view already spells that
+                        // view whole - one level, no gamma
+                        // spelling beside it - it attaches
+                        // direct and stands pooled beside
+                        // its image, framebuffer and all,
+                        // instead of a fresh view beside
+                        // every rebuild.
                         let dest_format = if plan.format.is_srgb() {
                             super::FORMAT
                         } else {
                             vk_upload_format(plan.format)
                         };
-                        let dest_view = unsafe {
-                            self.device.create_image_view(
-                                &vk::ImageViewCreateInfo::default()
-                                    .image(image)
-                                    .view_type(vk::ImageViewType::TYPE_2D)
-                                    .format(dest_format)
-                                    .subresource_range(colour_range()),
-                                None,
-                            )
-                        }?;
+                        let dest_view_separate = plan.levels != 1 || plan.format.is_srgb();
+                        let dest_view = if dest_view_separate {
+                            unsafe {
+                                self.device.create_image_view(
+                                    &vk::ImageViewCreateInfo::default()
+                                        .image(image)
+                                        .view_type(vk::ImageViewType::TYPE_2D)
+                                        .format(dest_format)
+                                        .subresource_range(colour_range()),
+                                    None,
+                                )
+                            }?
+                        } else {
+                            view
+                        };
                         // A direct conversion reads its
                         // retained surfaces through their
                         // plain views whole - mandatory, so
@@ -5487,9 +5744,12 @@ impl Recorder {
                                     let Some((image, view, _)) =
                                         self.guest_plain_source(source.key)
                                     else {
-                                        unsafe {
-                                            self.device.destroy_image_view(dest_view, None)
-                                        };
+                                        if dest_view_separate {
+                                            unsafe {
+                                                self.device
+                                                    .destroy_image_view(dest_view, None)
+                                            };
+                                        }
                                         return Err(RecorderError::Refused(
                                             PlanRefusal::GuestShape(format!(
                                                 "record.direct_convert_source_gone;key={:?}",
@@ -5563,9 +5823,12 @@ impl Recorder {
                                 ) {
                                     Ok(raw) => raw,
                                     Err(why) => {
-                                        unsafe {
-                                            self.device.destroy_image_view(dest_view, None)
-                                        };
+                                        if dest_view_separate {
+                                            unsafe {
+                                                self.device
+                                                    .destroy_image_view(dest_view, None)
+                                            };
+                                        }
                                         return Err(why);
                                     }
                                 };
@@ -5602,7 +5865,11 @@ impl Recorder {
                         ) {
                             Ok(draw) => draw,
                             Err(why) => {
-                                unsafe { self.device.destroy_image_view(dest_view, None) };
+                                if dest_view_separate {
+                                    unsafe {
+                                        self.device.destroy_image_view(dest_view, None)
+                                    };
+                                }
                                 if let Some((raw_image, raw_memory, raw_view)) = raw {
                                     self.destroy_texture_image(
                                         raw_image, raw_memory, raw_view,
@@ -5617,6 +5884,7 @@ impl Recorder {
                             sources,
                             source_count,
                             dest_view,
+                            dest_view_separate,
                             draw,
                         })
                     })();
@@ -6132,6 +6400,7 @@ impl Recorder {
                         sources: [None; 4],
                         source_count: 0,
                         dest_view,
+                        dest_view_separate: true,
                         draw,
                     })
                 })();
@@ -7251,14 +7520,22 @@ impl Recorder {
     }
 
     /// Destroy one conversion whole: its framebuffer
-    /// and destination view, and its raw rows where
-    /// they stand; a direct conversion's retained
-    /// source stands untouched.
+    /// returns pooled where its destination view
+    /// stands owned beside its image, a separate
+    /// destination view destroys, and its raw rows
+    /// pool by shape where they stand; a direct
+    /// conversion's retained source stands untouched.
     fn destroy_guest_convert(&mut self, convert: GuestTextureConvert) {
-        unsafe {
-            self.device
-                .destroy_framebuffer(convert.draw.framebuffer, None);
-            self.device.destroy_image_view(convert.dest_view, None);
+        self.return_aux_framebuffer(
+            convert.draw.pass,
+            convert.dest_view,
+            convert.draw.width,
+            convert.draw.height,
+            convert.draw.framebuffer,
+            !convert.dest_view_separate,
+        );
+        if convert.dest_view_separate {
+            unsafe { self.device.destroy_image_view(convert.dest_view, None) };
         }
         if let Some((raw_image, raw_memory, raw_view)) = convert.raw {
             self.destroy_texture_image(raw_image, raw_memory, raw_view);
@@ -7274,8 +7551,14 @@ impl Recorder {
                 self.destroy_guest_convert(convert);
             }
             if let Some(mut convert) = texture.depth_convert.take() {
-                self.device
-                    .destroy_framebuffer(convert.draw.framebuffer, None);
+                self.return_aux_framebuffer(
+                    convert.draw.pass,
+                    convert.dest_view,
+                    convert.draw.width,
+                    convert.draw.height,
+                    convert.draw.framebuffer,
+                    !convert.dest_view_separate,
+                );
                 for view in convert.views.drain(..) {
                     self.device.destroy_image_view(view, None);
                 }

@@ -2518,6 +2518,24 @@ pub fn direct_exact(
     gamma: bool,
     spelling: Option<RetainedSpelling>,
 ) -> bool {
+    direct_exact_fail_mask(key, addr, width, height, row_bytes, gamma, spelling) == 0
+}
+
+/// Why one descriptor does not bind `key` direct, as
+/// a bit mask beside [`direct_exact`]'s judgement
+/// whole, so a phone log splits a conversion shape
+/// by the condition that held its exact bind back:
+/// pairing 1, address 2, extent 4, pitch 8, gamma
+/// 16. Zero stands exactly where the bind stands.
+pub fn direct_exact_fail_mask(
+    key: ColourKey,
+    addr: u32,
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    gamma: bool,
+    spelling: Option<RetainedSpelling>,
+) -> u32 {
     let gamma_ok = match spelling {
         Some(RetainedSpelling::Convert {
             base_format: 0x19 | 0x1a | 0x9a,
@@ -2533,13 +2551,25 @@ pub fn direct_exact(
         }) => gamma == key.gamma,
         _ => true,
     };
-    gamma_ok
-        && direct_source_pairing(key, spelling)
-        && key.addr == addr
-        && key.width == width
-        && key.height == height
-        && guest_bytes_per_pixel(key.format)
-            .is_some_and(|bpp| u64::from(row_bytes) == u64::from(key.pitch_px()) * bpp as u64)
+    let mut mask = 0u32;
+    if !direct_source_pairing(key, spelling) {
+        mask |= 1;
+    }
+    if key.addr != addr {
+        mask |= 2;
+    }
+    if key.width != width || key.height != height {
+        mask |= 4;
+    }
+    if !guest_bytes_per_pixel(key.format)
+        .is_some_and(|bpp| u64::from(row_bytes) == u64::from(key.pitch_px()) * bpp as u64)
+    {
+        mask |= 8;
+    }
+    if !gamma_ok {
+        mask |= 16;
+    }
+    mask
 }
 
 /// The most retained surfaces one direct conversion

@@ -1006,6 +1006,30 @@ pub struct Recorder {
     /// cross-chain hit and eviction counts.
     guest_serving_pool: Vec<guest_record::GuestServing>,
     guest_serving_graveyard: Vec<guest_record::GuestServing>,
+    /// Owned texture images a finished chain returned
+    /// whole, held by exact shape for a later chain's
+    /// conversion, depth conversion or window image:
+    /// a source rewritten every chain rebuilds its
+    /// decode every chain, but the destination image,
+    /// its memory and view stand pooled past the fence
+    /// instead of creating and destroying beside every
+    /// rebuild. The standing shapes name every live
+    /// owned image whole, so a return pools by the
+    /// shape it was created under. Created and reused
+    /// counts stand beside them for the summary.
+    guest_texture_image_pool: Vec<guest_record::PooledTextureImage>,
+    guest_texture_image_shapes: Vec<(vk::Image, guest_record::TextureImageShape)>,
+    guest_texture_image_created: u64,
+    guest_texture_image_reused: u64,
+    /// Auxiliary framebuffers a finished conversion
+    /// returned, held by pass, destination view and
+    /// extent: the pooled destination view stands
+    /// stable across chains, so its framebuffer stands
+    /// beside it instead of creating beside every
+    /// rebuild. Created and reused counts beside them.
+    guest_aux_framebuffers: Vec<guest_surface_aux::PooledAuxFramebuffer>,
+    guest_aux_framebuffer_created: u64,
+    guest_aux_framebuffer_reused: u64,
     guest_serving_hits: u64,
     guest_serving_evicted: u64,
     /// Whole-plan serving compares a binding priced,
@@ -2100,6 +2124,13 @@ impl Recorder {
             guest_texture_scanned: 0,
             guest_serving_pool: Vec::new(),
             guest_serving_graveyard: Vec::new(),
+            guest_texture_image_pool: Vec::new(),
+            guest_texture_image_shapes: Vec::new(),
+            guest_texture_image_created: 0,
+            guest_texture_image_reused: 0,
+            guest_aux_framebuffers: Vec::new(),
+            guest_aux_framebuffer_created: 0,
+            guest_aux_framebuffer_reused: 0,
             guest_serving_hits: 0,
             guest_serving_evicted: 0,
             guest_serving_scanned: 0,
@@ -3956,6 +3987,16 @@ impl Drop for Recorder {
             for entry in servings {
                 entry.destroy_owned(self);
             }
+            for held in self.guest_aux_framebuffers.drain(..) {
+                self.device.destroy_framebuffer(held.framebuffer, None);
+            }
+            let pooled_images = std::mem::take(&mut self.guest_texture_image_pool);
+            for held in pooled_images {
+                self.device.destroy_image_view(held.view, None);
+                self.device.destroy_image(held.image, None);
+                self.free_allocation(held.memory);
+            }
+            self.guest_texture_image_shapes.clear();
             if self.guest_timestamp_pool != vk::QueryPool::null() {
                 self.device
                     .destroy_query_pool(self.guest_timestamp_pool, None);

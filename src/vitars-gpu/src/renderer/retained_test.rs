@@ -230,3 +230,50 @@ fn row_aligned_conversion_walks_the_descriptor_rows() {
         .expect("pitched conversion stands");
     assert!(!pitched.row_aligned, "another pitch gathers");
 }
+
+#[test]
+fn direct_exact_fail_mask_names_each_condition() {
+    let surface = key(0x1000, 8, 4);
+    let spelling = Some(RetainedSpelling::Convert {
+        base_format: 0x0d,
+        selector: 0,
+    });
+    let mask = |addr, width, height, row_bytes, gamma, spelling| {
+        direct_exact_fail_mask(surface, addr, width, height, row_bytes, gamma, spelling)
+    };
+    assert_eq!(mask(0x1000, 8, 4, 32, false, spelling), 0);
+    assert!(direct_exact(surface, 0x1000, 8, 4, 32, false, spelling));
+    assert_eq!(mask(0x1004, 8, 4, 32, false, spelling), 2, "address");
+    assert_eq!(mask(0x1000, 4, 4, 32, false, spelling), 4, "extent");
+    assert_eq!(mask(0x1000, 8, 4, 16, false, spelling), 8, "pitch");
+    assert_eq!(
+        mask(
+            0x1000,
+            8,
+            4,
+            32,
+            false,
+            Some(RetainedSpelling::Convert {
+                base_format: 0x00,
+                selector: 0,
+            })
+        ),
+        1,
+        "pairing"
+    );
+    assert_eq!(
+        mask(
+            0x1000,
+            8,
+            4,
+            32,
+            true,
+            Some(RetainedSpelling::Convert {
+                base_format: 0x0f,
+                selector: 0,
+            })
+        ),
+        16,
+        "gamma"
+    );
+}

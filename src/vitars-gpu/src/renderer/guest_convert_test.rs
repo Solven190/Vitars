@@ -539,3 +539,69 @@ fn gamma_and_mip_over_wide_conversion_paint_exact() {
     tex.lod_min = 2;
     compare(&device, &retained_chain(sample), "wide mip exact generated");
 }
+
+/// A conversion whose source rewrites every chain
+/// rebuilds its decode every chain - the pixels are
+/// new - but its destination image and framebuffer
+/// stand pooled by exact shape past the finish
+/// fence, so steady chains create neither again.
+/// The writer's colour changes each chain and the
+/// one-lane reader's first row spells its bytes
+/// whole, so a stale pooled picture paints wrong.
+#[test]
+fn a_rewritten_conversion_reuses_its_pooled_destination() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary count {name} in {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    let mut created = Vec::new();
+    let mut reused = Vec::new();
+    let mut fb_reused = Vec::new();
+    let mut converts = Vec::new();
+    for (colour, reds) in [
+        ([1.0, 0.0, 0.0, 1.0], [255, 255, 0, 0, 0, 0, 255, 255]),
+        ([0.0, 1.0, 0.0, 1.0], [0, 0, 255, 255, 0, 0, 255, 255]),
+        ([0.0, 0.0, 1.0, 1.0], [0, 0, 0, 0, 255, 255, 255, 255]),
+        ([1.0, 1.0, 1.0, 1.0], [255; 8]),
+    ] {
+        let chain = vec![
+            at_addr(scene(vec![eligible(draw(colour))]), 0x1000),
+            at_addr(scene(vec![retained_reader(0x00, 4)]), 0x2000),
+        ];
+        let ours = guest
+            .execute_chain(&chain, CLEAR, 64)
+            .expect("conversion chain");
+        let row = &ours[1].rgba[..32];
+        let got: Vec<u8> = row.chunks_exact(4).map(|texel| texel[0]).collect();
+        assert_eq!(got, reds, "pooled destination pixels {colour:?}");
+        assert!(
+            row.chunks_exact(4)
+                .all(|texel| texel[1] == 0 && texel[2] == 0 && texel[3] == 255),
+            "one-lane routing {colour:?}: {row:?}"
+        );
+        let summary = guest.summary();
+        created.push(count(&summary, "tex_img_created="));
+        reused.push(count(&summary, "tex_img_reused="));
+        fb_reused.push(count(&summary, "aux_fb_reused="));
+        converts.push(count(&summary, "aux_convert="));
+    }
+    // The decode itself stands every chain; only the
+    // allocation work drops out once the pool holds
+    // the destination shape.
+    assert!(
+        converts.windows(2).all(|pair| pair[1] > pair[0]),
+        "convert every chain {converts:?}"
+    );
+    assert_eq!(created[3], created[2], "no image created steady {created:?}");
+    assert_eq!(created[2], created[1], "no image created steady {created:?}");
+    assert!(reused[3] > reused[2], "image reused steady {reused:?}");
+    assert!(reused[2] > reused[1], "image reused steady {reused:?}");
+    assert!(fb_reused[3] > fb_reused[2], "framebuffer reused {fb_reused:?}");
+}

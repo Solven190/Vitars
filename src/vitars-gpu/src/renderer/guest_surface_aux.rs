@@ -484,6 +484,27 @@ pub(super) struct AuxDraw {
     pub(super) push: Option<([u32; 17], u32)>,
 }
 
+/// One auxiliary framebuffer held past its chain's
+/// fence by pass, destination view and extent whole:
+/// a pooled destination image's view stands stable
+/// across chains, so the framebuffer over it stands
+/// beside it instead of creating and destroying
+/// beside every conversion rebuild. It dies only
+/// where its destination view dies or the pool cap
+/// evicts it, never under recorded work.
+pub(super) struct PooledAuxFramebuffer {
+    pub(super) pass: vk::RenderPass,
+    pub(super) dest_view: vk::ImageView,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) framebuffer: vk::Framebuffer,
+}
+
+/// Auxiliary framebuffers held whole: a chain's
+/// conversions and depth conversions beside each
+/// other, past which the oldest returns destroy.
+const AUX_FRAMEBUFFER_POOL_CAP: usize = 32;
+
 /// Which guest bytes one patch paints into the
 /// scratch: a retained plane's, encoded as its guest
 /// format and plane spell them, or a retained colour
@@ -644,6 +665,94 @@ impl Recorder {
     pub(crate) fn aux_pipeline_count(&self) -> usize {
         self.guest_surfaces.aux_pipelines.len()
             + self.guest_surfaces.depth_aux_pipelines.len()
+    }
+
+    /// One auxiliary framebuffer over `dest_view` at
+    /// this extent under `pass`: a pooled framebuffer
+    /// where one stands for that view whole, created
+    /// where none does, counted either way.
+    pub(super) fn aux_framebuffer(
+        &mut self,
+        pass: vk::RenderPass,
+        dest_view: vk::ImageView,
+        width: u32,
+        height: u32,
+    ) -> Result<vk::Framebuffer, RecorderError> {
+        if let Some(at) = self.guest_aux_framebuffers.iter().position(|held| {
+            held.pass == pass
+                && held.dest_view == dest_view
+                && held.width == width
+                && held.height == height
+        }) {
+            self.guest_aux_framebuffer_reused += 1;
+            return Ok(self.guest_aux_framebuffers.swap_remove(at).framebuffer);
+        }
+        self.guest_aux_framebuffer_created += 1;
+        Ok(unsafe {
+            self.device.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(pass)
+                    .attachments(&[dest_view])
+                    .width(width)
+                    .height(height)
+                    .layers(1),
+                None,
+            )
+        }?)
+    }
+
+    /// Return one finished auxiliary framebuffer to
+    /// the pool whole, where its destination view
+    /// stands owned by a pooled or serving image and
+    /// so outlives the chain; a framebuffer over a
+    /// view dying with its texture destroys here, as
+    /// one past the pool cap does. The caller proved
+    /// nothing submitted names it.
+    pub(super) fn return_aux_framebuffer(
+        &mut self,
+        pass: vk::RenderPass,
+        dest_view: vk::ImageView,
+        width: u32,
+        height: u32,
+        framebuffer: vk::Framebuffer,
+        dest_stands: bool,
+    ) {
+        if !dest_stands || self.guest_aux_framebuffers.len() >= AUX_FRAMEBUFFER_POOL_CAP {
+            unsafe { self.device.destroy_framebuffer(framebuffer, None) };
+            return;
+        }
+        self.guest_aux_framebuffers.push(PooledAuxFramebuffer {
+            pass,
+            dest_view,
+            width,
+            height,
+            framebuffer,
+        });
+    }
+
+    /// Destroy every pooled framebuffer naming
+    /// `dest_view`, where that view itself destroys:
+    /// no pooled framebuffer outlives its attachment.
+    pub(super) fn drop_aux_framebuffers(&mut self, dest_view: vk::ImageView) {
+        let mut at = 0;
+        while at < self.guest_aux_framebuffers.len() {
+            if self.guest_aux_framebuffers[at].dest_view == dest_view {
+                let held = self.guest_aux_framebuffers.swap_remove(at);
+                unsafe { self.device.destroy_framebuffer(held.framebuffer, None) };
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    /// Pooled auxiliary framebuffers held and the
+    /// created and reused counts, for the summary.
+    pub(crate) fn guest_aux_framebuffer_summary(&self) -> (usize, u64, u64) {
+        (
+            self.guest_aux_framebuffers.len(),
+            self.guest_aux_framebuffer_created,
+            self.guest_aux_framebuffer_reused,
+        )
     }
 
     pub(super) fn aux_pass(
@@ -1047,17 +1156,7 @@ impl Recorder {
             self.device
                 .update_descriptor_sets(&writes[..source_views.len()], &[]);
         }
-        let framebuffer = unsafe {
-            self.device.create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(pass)
-                    .attachments(&[dest_view])
-                    .width(width)
-                    .height(height)
-                    .layers(1),
-                None,
-            )
-        }?;
+        let framebuffer = self.aux_framebuffer(pass, dest_view, width, height)?;
         Ok(AuxDraw {
             count: AuxCount::of(kind),
             count_also: match kind {
@@ -1259,17 +1358,7 @@ impl Recorder {
                 );
             }
         }
-        let framebuffer = unsafe {
-            self.device.create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(pass)
-                    .attachments(&[dest_view])
-                    .width(width)
-                    .height(height)
-                    .layers(1),
-                None,
-            )
-        }?;
+        let framebuffer = self.aux_framebuffer(pass, dest_view, width, height)?;
         Ok(AuxDraw {
             count: AuxCount::DepthConvert,
             count_also: None,

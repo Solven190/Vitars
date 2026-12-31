@@ -228,7 +228,7 @@ use super::retained::{
     ANCHOR_SLACK, ColourKey, DepthKey, DepthSource, MAX_INTERVALS, MixedScratch, PlaneWriter,
     RowIntervals, SampleDescriptor, Seam, SeedNeed, SelfDecision, SelfWindowSource,
     SurfaceGeometry, TargetFacts, classify_self_window, descriptor_bytes, direct_convert_window,
-    direct_exact, descriptor_tight_intersects_range, guest_bytes_per_pixel, intervals_intersect,
+    direct_exact, direct_exact_fail_mask, descriptor_tight_intersects_range, guest_bytes_per_pixel, intervals_intersect,
     mixed_overlay_plan_scratch, overlay_covers_scratch, overlay_shape, plane_intersects,
     rect_covers_window, resolve_depth, seed_need, self_window_may_convert, self_window_rect,
     self_window_wins, surface_tight_intersects_descriptor, tight_intervals,
@@ -3085,6 +3085,10 @@ impl GuestRecorder {
         let (presented, suboptimal, out_of_date) = self.recorder.present_outcomes();
         let (pool_held, pool_created, pool_reused, pool_transient) =
             self.recorder.guest_pool_summary();
+        let (tex_img_pool, tex_img_created, tex_img_reused) =
+            self.recorder.guest_texture_image_summary();
+        let (aux_fb_pool, aux_fb_created, aux_fb_reused) =
+            self.recorder.guest_aux_framebuffer_summary();
         let (
             host_held,
             host_created,
@@ -3164,7 +3168,7 @@ impl GuestRecorder {
              refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} refused_recorder_by=[{}] refused_detail=[{}] refused_memo_hits={} final_gone={} \
              pending={} deferred={} finished_deferred={} deferred_readback={} \
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
-             graveyard={} pool={} pool_created={} pool_reused={} pool_transient={} \
+             graveyard={} pool={} pool_created={} pool_reused={} pool_transient={} tex_img_pool={} tex_img_created={} tex_img_reused={} aux_fb_pool={} aux_fb_created={} aux_fb_reused={} \
              host_pool={} host_created={} host_reused={} host_pool_bytes={} host_maps={} host_writes={} host_reads={} body_arenas={} body_arena_bytes={} body_resident={} body_resident_hits={} body_resident_bytes={} dummy_binds={} finish_wait_ms={:.1} \
              record_ms={:.1} wait_present_ms={:.1} plan_ms={:.1} plan_setup_ms={:.1} plan_setup_calls={} plan_extract_ms={:.1} plan_extract_calls={} plan_judge_ms={:.1} plan_judge_calls={} plan_link_ms={:.1} plan_link_calls={} plan_window_ms={:.1} plan_window_calls={} plan_shape_ms={:.1} plan_shape_calls={} plan_geom_ms={:.1} plan_geom_calls={} plan_tex_ms={:.1} plan_tex_calls={} plan_uniform_ms={:.1} plan_uniform_calls={} plan_draw_other_ms={:.1} plan_draw_other_calls={} build_ms={:.1} record_pass_ms={:.1} submit_ms={:.1} gpu_ms={:.1} barriers={} bind_skips={} \
              aux_seed={} aux_expand={} aux_resolve={} aux_convert={} \
@@ -3237,6 +3241,12 @@ impl GuestRecorder {
             pool_created,
             pool_reused,
             pool_transient,
+            tex_img_pool,
+            tex_img_created,
+            tex_img_reused,
+            aux_fb_pool,
+            aux_fb_created,
+            aux_fb_reused,
             host_held,
             host_created,
             host_reused,
@@ -6716,16 +6726,40 @@ impl GuestRecorder {
                     1
                 };
                 if !direct {
+                    // The shape names the plane's format
+                    // and why no direct bind answered it
+                    // whole: a spelling no view binds 1,
+                    // levels 2, multisample 4, expansion
+                    // 8, anisotropy 16, linear filtering
+                    // the plane cannot spell 32, and this
+                    // scene attaching the plane 64.
+                    let direct_mask =
+                        if matches!(spelling.base_format, 0x09 | 0x12 | 0x13) {
+                            0
+                        } else {
+                            1
+                        } | if shape.levels != 1 { 2 } else { 0 }
+                            | if key.samples != 1 { 4 } else { 0 }
+                            | if expand { 8 } else { 0 }
+                            | if anisotropy > 1 { 16 } else { 0 }
+                            | if linear && !depth_filter { 32 } else { 0 }
+                            | if ranges.depth.iter().any(|&(addr, _)| addr == tex.data_addr) {
+                                64
+                            } else {
+                                0
+                            };
                     record_shape(
                         &mut self.depth_shapes,
                         format!(
-                            "{:#04x}:{}x{}:s{}:e{}:l{}",
+                            "{:#04x}:{}x{}:s{}:e{}:l{}:f{}:x{}",
                             spelling.base_format,
                             tex.width,
                             tex.height,
                             key.samples,
                             u8::from(expand),
-                            u8::from(linear)
+                            u8::from(linear),
+                            key.format_word,
+                            direct_mask
                         ),
                     );
                 }
@@ -7668,10 +7702,52 @@ impl GuestRecorder {
             {
                 self.convert_word_plans += 1;
             }
+            // The shape names its writers and why no
+            // exact bind answered it whole, so a phone
+            // log splits the conversion by source kind
+            // and the condition holding the bind back:
+            // the retained mask's pairing, address,
+            // extent, pitch and gamma bits, then levels
+            // 32, no direct view or filter 64, a
+            // neighbour or own target beside the exact
+            // surface 128, and plane injections 256.
+            let exact_mask = meeting.last().map_or(0, |key| {
+                direct_exact_fail_mask(
+                    *key,
+                    tex.data_addr,
+                    tex.width,
+                    tex.height,
+                    tex.row_bytes,
+                    tex.gamma,
+                    spelling,
+                )
+            }) | if shape.levels != 1 { 32 } else { 0 }
+                | if direct { 0 } else { 64 }
+                | if exact.is_some_and(|key| key == own || meeting.last() != Some(&key))
+                    || meeting.len() > 1
+                {
+                    128
+                } else {
+                    0
+                }
+                | if injections.is_empty() { 0 } else { 256 };
+            let writers = convert
+                .sources()
+                .map(|source| {
+                    let kind = match source.key.kind() {
+                        ColourKind::Unorm8 => 'u',
+                        ColourKind::Srgb8 => 's',
+                        ColourKind::Float16 => 'f',
+                        ColourKind::Raw64 => 'r',
+                    };
+                    format!("{kind}{:x}", source.key.format)
+                })
+                .collect::<Vec<_>>()
+                .join("+");
             record_shape(
                 &mut self.convert_shapes,
                 format!(
-                    "{:#04x}:{}x{}:src{}:a{}:r{}:l{}:g{}",
+                    "{:#04x}:{}x{}:src{}:a{}:r{}:l{}:g{}:w{}:x{}",
                     tex.base_format,
                     tex.width,
                     tex.height,
@@ -7679,7 +7755,9 @@ impl GuestRecorder {
                     u8::from(convert.aligned),
                     u8::from(convert.row_aligned),
                     u8::from(tex.min_filter_linear || tex.mag_filter_linear),
-                    u8::from(tex.gamma)
+                    u8::from(tex.gamma),
+                    writers,
+                    exact_mask
                 ),
             );
         }
