@@ -515,6 +515,12 @@ fn a_denied_single_sample_reader_copies_and_depth_survives_the_split() {
     assert!(count("alloc_max=") >= 4096, "{summary}");
     assert!(count("alloc_live=") <= count("alloc_max="), "{summary}");
     assert!(count("alloc_peak=") <= count("alloc_max="), "{summary}");
+    // The single-allocation size the opened device
+    // spells stands in the summary whole, at the
+    // maintenance3 floor or past it, and no allocation
+    // these shapes stood refused at that size.
+    assert!(count("alloc_size_max=") >= 1024 * 1024 * 1024, "{summary}");
+    assert_eq!(count("alloc_size_refused="), 0, "{summary}");
     eprintln!("{summary}");
 }
 

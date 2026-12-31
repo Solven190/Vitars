@@ -347,6 +347,14 @@ fn live_allocations_stand_inside_the_device_count() {
     assert_eq!(allocation_pressure_target(64), 56);
     assert_eq!(allocation_pressure_target(1), 0);
     assert_eq!(allocation_pressure_target(0), 0);
+    // The size judgement whole: an allocation at the
+    // device size stands, one byte past it stands
+    // none, and a maximum spelling zero carries no
+    // allocation whole.
+    let gib = 1024 * 1024 * 1024;
+    assert!(allocation_size_stands(gib, gib));
+    assert!(!allocation_size_stands(gib + 1, gib));
+    assert!(!allocation_size_stands(256, 0));
 }
 
 #[test]
@@ -354,7 +362,7 @@ fn allocation_pressure_trims_idle_holders_before_the_chain() {
     let _knob = knob_read_lock();
     let Some(_device) = open_device() else { return };
     let mut recorder = Recorder::open().expect("recorder opens");
-    let (live, peak, max, trimmed, refused) = recorder.allocation_summary();
+    let (live, peak, max, trimmed, refused, ..) = recorder.allocation_summary();
     assert!(max >= 4096, "device count stands at the floor: {max}");
     assert_eq!((live, peak, trimmed, refused), (0, 0, 0, 0));
 
@@ -364,7 +372,7 @@ fn allocation_pressure_trims_idle_holders_before_the_chain() {
         .execute(&plan([1.0, 0.0, 0.0, 1.0], vec![]))
         .expect("clear records");
     assert!(pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
-    let (live, peak, _, _, _) = recorder.allocation_summary();
+    let (live, peak, ..) = recorder.allocation_summary();
     assert!(live > 0 && peak >= live, "live {live} peak {peak}");
 
     // Idle pooled buffers stand live allocations
@@ -378,7 +386,7 @@ fn allocation_pressure_trims_idle_holders_before_the_chain() {
     for buffer in held {
         recorder.release_host_buffer(buffer);
     }
-    let (pooled_live, _, _, _, _) = recorder.allocation_summary();
+    let (pooled_live, ..) = recorder.allocation_summary();
     assert_eq!(pooled_live, live + 64, "pooled buffers stand live");
     assert_eq!(recorder.guest_host_pool_summary().0, 64);
 
@@ -398,14 +406,14 @@ fn allocation_pressure_trims_idle_holders_before_the_chain() {
         )
         .expect_err("past the count refuses");
     assert!(matches!(why, RecorderError::Vulkan(vk::Result::ERROR_TOO_MANY_OBJECTS)), "{why:?}");
-    let (live_after, _, _, _, refused) = recorder.allocation_summary();
+    let (live_after, _, _, _, refused, ..) = recorder.allocation_summary();
     assert_eq!((live_after, refused), (pooled_live, 1));
 
     // Opening the chain trims idle holders to the
     // pressure target instead of refusing the chain
     // whole at its first allocation.
     let recording = recorder.begin_guest_chain().expect("chain opens");
-    let (trimmed_live, peak, max, trimmed, _) = recorder.allocation_summary();
+    let (trimmed_live, peak, max, trimmed, ..) = recorder.allocation_summary();
     assert_eq!(trimmed_live, allocation_pressure_target(max));
     assert!(trimmed >= 8, "idle holders trimmed: {trimmed}");
     assert!(peak <= max, "peak {peak} inside count {max}");
@@ -418,7 +426,63 @@ fn allocation_pressure_trims_idle_holders_before_the_chain() {
         .execute(&plan([1.0, 0.0, 0.0, 1.0], vec![]))
         .expect("clear records after trim");
     assert!(pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
-    let (live, peak, max, _, _) = recorder.allocation_summary();
+    let (live, peak, max, ..) = recorder.allocation_summary();
     assert!(live <= max && peak <= max, "live {live} peak {peak} max {max}");
     eprintln!("alloc_live={live} alloc_peak={peak} alloc_max={max}");
+}
+
+#[test]
+fn an_allocation_past_the_device_size_refuses_before_the_driver() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut recorder = Recorder::open().expect("recorder opens");
+    let (.., size_max, size_refused) = recorder.allocation_summary();
+    assert!(
+        size_max >= 1024 * 1024 * 1024,
+        "device size stands at the floor: {size_max}"
+    );
+    assert_eq!(size_refused, 0);
+
+    // A drawn plan stands pixel-exact inside the size
+    // whole before the size narrows.
+    let pixels = recorder
+        .execute(&plan([1.0, 0.0, 0.0, 1.0], vec![]))
+        .expect("clear records");
+    assert!(pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+    let (live, ..) = recorder.allocation_summary();
+
+    // The device size stands one byte under the ask
+    // whole: the allocation refuses by its size before
+    // the driver, and the live set stands unchanged.
+    recorder.alloc_size_max = 255;
+    let why = recorder
+        .allocate(
+            vk::MemoryRequirements {
+                size: 256,
+                alignment: 256,
+                memory_type_bits: u32::MAX,
+            },
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .expect_err("past the size refuses");
+    assert!(
+        matches!(why, RecorderError::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)),
+        "{why:?}"
+    );
+    let (live_after, .., size_max_after, size_refused) = recorder.allocation_summary();
+    assert_eq!((live_after, size_max_after, size_refused), (live, 255, 1));
+
+    // The same plan draws pixel-exact once the size
+    // stands whole again.
+    recorder.alloc_size_max = size_max;
+    let pixels = recorder
+        .execute(&plan([1.0, 0.0, 0.0, 1.0], vec![]))
+        .expect("clear records after size refusal");
+    assert!(pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+    let (live, peak, max, .., size_max, size_refused) = recorder.allocation_summary();
+    assert!(live <= max && peak <= max, "live {live} peak {peak} max {max}");
+    eprintln!(
+        "alloc_live={live} alloc_peak={peak} alloc_max={max} \
+         alloc_size_max={size_max} alloc_size_refused={size_refused}"
+    );
 }

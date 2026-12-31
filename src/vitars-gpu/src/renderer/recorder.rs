@@ -225,6 +225,18 @@ pub(super) fn allocation_stands(live: u32, max: u32) -> bool {
     live < max
 }
 
+/// Whether one allocation stands inside the single
+/// size the opened device spells whole: a surface,
+/// texture or arena past that size refuses by its own
+/// result before the driver, where the count judgement
+/// beside it answered for how many allocations stand
+/// and never how large one stands. A maximum spelling
+/// zero carries no allocation whole. Pure, so refusal
+/// is testable without a device.
+pub(super) fn allocation_size_stands(size: u64, max: u64) -> bool {
+    size <= max
+}
+
 /// The live count a chain or scene opens at or below:
 /// the device count less a reserve for the transient
 /// allocations recording stands - attachments, staged
@@ -752,6 +764,14 @@ pub struct Recorder {
     alloc_peak: std::cell::Cell<u32>,
     alloc_trimmed: std::cell::Cell<u64>,
     alloc_refused: std::cell::Cell<u64>,
+    /// The single-allocation size the opened device
+    /// spells, read once at opening where maintenance3
+    /// stands in core, with the allocations refused at
+    /// that size or past every heap their type stands
+    /// on before the driver, named in the summary
+    /// beside the count whole.
+    alloc_size_max: u64,
+    alloc_size_refused: std::cell::Cell<u64>,
     /// Destination copies judged whole as one sampled
     /// image in the fragment stage beside the sampler
     /// pairs, named in the summary beside the stage
@@ -1870,6 +1890,30 @@ impl Recorder {
         }?;
 
         let limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
+        // The single-allocation size, where maintenance3
+        // stands in core at effective 1.1: below it no
+        // size stands spelled and the heap judgement at
+        // the allocate site answers alone, so the size
+        // stands unbounded here rather than guessed. A
+        // size spelling zero stands unadvertised the
+        // same way, never a refusal of every allocation.
+        let alloc_size_max = if decision.features.spirv_1_3 {
+            let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
+            let mut properties2 =
+                vk::PhysicalDeviceProperties2::default().push_next(&mut maintenance3);
+            // SAFETY: physical came from this instance's
+            // enumeration, the instance declared 1.1 or
+            // newer where spirv_1_3 stands, and
+            // properties2 with its chain outlives the
+            // call.
+            unsafe { instance.get_physical_device_properties2(physical, &mut properties2) };
+            match maintenance3.max_memory_allocation_size {
+                0 => u64::MAX,
+                size => size,
+            }
+        } else {
+            u64::MAX
+        };
         let extraction_device =
             extraction_device(&instance, physical, limits, framebuffer_counts, decision);
         Ok(Self {
@@ -1900,6 +1944,8 @@ impl Recorder {
             alloc_peak: std::cell::Cell::new(0),
             alloc_trimmed: std::cell::Cell::new(0),
             alloc_refused: std::cell::Cell::new(0),
+            alloc_size_max,
+            alloc_size_refused: std::cell::Cell::new(0),
             dest_sampled_checked: std::cell::Cell::new(0),
             compute_group_max: [
                 limits.max_compute_work_group_count[0],
@@ -2619,7 +2665,7 @@ impl Recorder {
         self.decision.features.sampler_mirror_clamp_to_edge
     }
 
-    fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
+    fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags, size: u64) -> Option<u32> {
         // Scored whole, not first match: a host-visible
         // allocation prefers a cached type, then a
         // device-local one, where the first coherent type
@@ -2634,7 +2680,9 @@ impl Recorder {
         crate::vulkan::device_resources::choose_memory_type(
             bits,
             wanted,
+            size,
             &self.memory.memory_types[..self.memory.memory_type_count as usize],
+            &self.memory.memory_heaps[..self.memory.memory_heap_count as usize],
         )
     }
 
@@ -2644,8 +2692,9 @@ impl Recorder {
     /// each stand on where every type stands usable,
     /// -1 where the device offers none.
     pub(crate) fn memory_type_summary(&self) -> (i64, i64) {
-        let named =
-            |wanted: vk::MemoryPropertyFlags| self.memory_type(u32::MAX, wanted).map_or(-1, i64::from);
+        let named = |wanted: vk::MemoryPropertyFlags| {
+            self.memory_type(u32::MAX, wanted, 1).map_or(-1, i64::from)
+        };
         (
             named(
                 vk::MemoryPropertyFlags::HOST_VISIBLE
@@ -2658,13 +2707,19 @@ impl Recorder {
     /// The one allocation site every image and buffer
     /// this recorder creates crosses whole, judged
     /// against the opened device's allocation count
-    /// before the driver: at the count the allocation
-    /// refuses by its own result and no driver call
-    /// stands past the limit, where the caches' byte
-    /// caps together could cross it unnamed. A landed
-    /// allocation stands live and raises the peak
-    /// whole; `free_allocation` is its pair at every
-    /// free site.
+    /// and single-allocation size before the driver:
+    /// at either limit the allocation refuses by its
+    /// own result and no driver call stands past it,
+    /// where the caches' byte caps together could
+    /// cross the count unnamed and one wide surface
+    /// could cross the size alone. The memory type
+    /// stands only where its heap holds the size
+    /// whole, falling to the next scored type on a
+    /// heap that holds it; past every heap the
+    /// allocation refuses by its size the same way.
+    /// A landed allocation stands live and raises the
+    /// peak whole; `free_allocation` is its pair at
+    /// every free site.
     fn allocate(
         &self,
         requirements: vk::MemoryRequirements,
@@ -2674,9 +2729,30 @@ impl Recorder {
             self.alloc_refused.set(self.alloc_refused.get() + 1);
             return Err(vk::Result::ERROR_TOO_MANY_OBJECTS.into());
         }
-        let index = self
-            .memory_type(requirements.memory_type_bits, wanted)
-            .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
+        if !allocation_size_stands(requirements.size, self.alloc_size_max) {
+            self.alloc_size_refused
+                .set(self.alloc_size_refused.get() + 1);
+            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
+        }
+        let index = match self.memory_type(
+            requirements.memory_type_bits,
+            wanted,
+            requirements.size,
+        ) {
+            Some(index) => index,
+            // A type carrying the ask stands, but no heap
+            // under one holds the size whole: the refusal
+            // is the size, not a missing feature.
+            None if self
+                .memory_type(requirements.memory_type_bits, wanted, 1)
+                .is_some() =>
+            {
+                self.alloc_size_refused
+                    .set(self.alloc_size_refused.get() + 1);
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
+            }
+            None => return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT.into()),
+        };
         let memory = unsafe {
             self.device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
@@ -2707,16 +2783,20 @@ impl Recorder {
     }
 
     /// Live and peak allocations, the opened device's
-    /// count whole, and the idle holders trimmed and
-    /// allocations refused at that count, for the
-    /// summary line.
-    pub(crate) fn allocation_summary(&self) -> (u32, u32, u32, u64, u64) {
+    /// count whole, the idle holders trimmed and
+    /// allocations refused at that count, and the
+    /// single-allocation size whole with the
+    /// allocations refused at it, for the summary
+    /// line.
+    pub(crate) fn allocation_summary(&self) -> (u32, u32, u32, u64, u64, u64, u64) {
         (
             self.alloc_live.get(),
             self.alloc_peak.get(),
             self.alloc_max,
             self.alloc_trimmed.get(),
             self.alloc_refused.get(),
+            self.alloc_size_max,
+            self.alloc_size_refused.get(),
         )
     }
 
@@ -2736,9 +2816,11 @@ impl Recorder {
         preferred: vk::MemoryPropertyFlags,
         fallback: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, RecorderError> {
-        if self
-            .memory_type(requirements.memory_type_bits, preferred)
-            .is_some()
+        if allocation_stands(self.alloc_live.get(), self.alloc_max)
+            && allocation_size_stands(requirements.size, self.alloc_size_max)
+            && self
+                .memory_type(requirements.memory_type_bits, preferred, requirements.size)
+                .is_some()
             && let Ok(memory) = self.allocate(requirements, preferred)
         {
             return Ok(memory);
