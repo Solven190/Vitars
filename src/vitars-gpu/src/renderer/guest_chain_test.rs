@@ -7040,6 +7040,52 @@ fn raw_final_resolves_exact_by_kind_and_stride() {
 }
 
 #[test]
+fn resolved_and_raw_msaa_passes_stand_their_own_pipelines() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // One draw whole in both spellings: a resolved
+    // multisample pass carries a resolve attachment
+    // and a raw pass carries none, so the passes are
+    // not pipeline-compatible and one cached pipeline
+    // cannot serve both, whichever records first.
+    let shape = |addr: u32, downscale: bool| {
+        let mut shape = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), addr);
+        let target = shape.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = downscale;
+        shape
+    };
+    for (what, chain) in [
+        (
+            "resolved then raw",
+            vec![shape(0x4000, true), shape(0x8000, false)],
+        ),
+        (
+            "raw then resolved",
+            vec![shape(0x4000, false), shape(0x8000, true)],
+        ),
+    ] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let proven = drawn(proven_chain(&mut renderer, &device, &chain, clear, 64));
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let ours = guest
+            .execute_chain(&chain, clear, 64)
+            .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        assert_same_targets(&ours, &proven, what);
+        assert_eq!(
+            guest.guest_pipelines_cached(),
+            2,
+            "{what}: each pass spelling stands its own pipeline"
+        );
+        assert!(
+            guest.summary().contains("resolve_draws=1"),
+            "{what}: the summary names the resolved draw"
+        );
+    }
+}
+
+#[test]
 fn internal_resolution_and_surface_stats_read_back_whole() {
     use crate::vulkan::oracle_fixtures::{dest_fragment, flip_knob, knob_write_lock};
     let _knob = knob_write_lock();

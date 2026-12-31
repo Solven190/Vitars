@@ -383,6 +383,13 @@ struct GuestPipelineState {
     needs_dest: bool,
     dual_source: bool,
     dest_input: bool,
+    /// The pass carries a resolve attachment: a
+    /// multisampled colour pass resolving in-pass,
+    /// where a raw pass stores its sample grid and
+    /// carries none. The two passes are not
+    /// pipeline-compatible, so the key names it
+    /// beside the sample count it already spells.
+    resolve: bool,
     topology: u32,
     colour_format: u32,
     depth_only: bool,
@@ -502,6 +509,7 @@ impl GuestPipelineState {
             needs_dest: draw.needs_dest,
             dual_source: draw.dual_source,
             dest_input: plan.dest_input,
+            resolve: plan.samples > 1 && !plan.raw && !plan.depth_only,
             topology: draw.topology.word(),
             colour_format: plan.colour_kind.format_word(),
             depth_only: plan.depth_only,
@@ -2897,7 +2905,7 @@ impl Recorder {
     /// allocations, bytes and shared answers whole.
     pub(crate) fn guest_pipeline_summary(
         &self,
-    ) -> (usize, u64, u64, u64, usize, u64, u64, u64, u64) {
+    ) -> (usize, u64, u64, u64, usize, u64, u64, u64, u64, u64) {
         (
             self.guest_pipelines.len(),
             self.guest_pipeline_hits,
@@ -2908,6 +2916,7 @@ impl Recorder {
             self.guest_pipeline_attr_bytes,
             self.guest_pipeline_attr_shared,
             self.guest_sample_shaded_draws,
+            self.guest_resolve_draws,
         )
     }
 
@@ -2934,6 +2943,9 @@ impl Recorder {
         let state = GuestPipelineState::of(plan, draw);
         if sample_shaded(plan, draw) {
             self.guest_sample_shaded_draws += 1;
+        }
+        if state.resolve {
+            self.guest_resolve_draws += 1;
         }
         self.guest_pipeline_clock += 1;
         let clock = self.guest_pipeline_clock;
