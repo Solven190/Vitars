@@ -5250,6 +5250,63 @@ enum BoundJudgement {
 /// (depth load, stencil) are the plane judgement's
 /// to name, not this one's to guess.
 #[allow(clippy::too_many_arguments)]
+/// The zero grace over one bound descriptor whole:
+/// anchored within the alias slack past a standing
+/// surface's base, its pitch padding and the one
+/// guest row past its end cover as zero beside its
+/// tight rows. Judged only where a verdict reads it:
+/// an exact surface, a covered overlay and every
+/// refusal spelled before it decide without walking
+/// the descriptor's rows or gathering the covered
+/// list, as planning's grace already stands gated
+/// behind its crops and segments covering short.
+fn bound_grace(
+    earlier: &[EarlierColourSurface],
+    tex: &vitars_platform::gpu::GxmTexture,
+    tight_span: u64,
+    sample_descriptor: &SampleDescriptor,
+    out: &mut ExtractedFacts,
+) -> bool {
+    let answers = |surface: &EarlierColourSurface| {
+        surface.standing && (tex.guest_bytes_unwritten || surface.chain_written)
+    };
+    let anchored = earlier.iter().any(|surface| {
+        answers(surface)
+            && surface.addr <= tex.data_addr
+            && tex.data_addr - surface.addr <= ANCHOR_SLACK
+    });
+    anchored && {
+        let hi = u64::from(tex.data_addr)
+            .saturating_add(tight_span)
+            .saturating_sub(1);
+        let standing: Vec<ColourKey> = earlier
+            .iter()
+            .filter(|surface| {
+                answers(surface)
+                    && surface.addr != 0
+                    && surface.bytes() > 0
+                    && 1 < u64::from(surface.addr).saturating_add(surface.bytes())
+                    && u64::from(surface.addr) < 1u64.saturating_add(hi)
+            })
+            .map(|surface| surface.key())
+            .collect();
+        let mut pricing = PlanListPricing::default();
+        let covered = overlay_shape(sample_descriptor, &standing).is_some_and(|shape| {
+            overlay_covers_scratch(
+                &shape,
+                &standing,
+                &[],
+                &mut out.extraction_shells.row_cover,
+                &mut pricing,
+            )
+        });
+        out.row_cover_allocs += pricing.allocs;
+        out.row_cover_bytes += pricing.bytes;
+        out.row_cover_reused += pricing.reused;
+        covered
+    }
+}
+
 fn judge_bound_texture(
     scene: &RenderScene,
     context: &ExtractionContext,
@@ -5527,48 +5584,11 @@ fn judge_bound_texture(
             "texture samples a retained depth plane away from a colour base".to_string(),
         );
     }
-    let grace = {
-        let anchored = earlier.iter().any(|surface| {
-            answers(surface)
-                && surface.addr <= tex.data_addr
-                && tex.data_addr - surface.addr <= ANCHOR_SLACK
-        });
-        anchored && {
-            let standing: Vec<ColourKey> = earlier
-                .iter()
-                .filter(|surface| {
-                    answers(surface)
-                        && meet(
-                            1,
-                            u64::from(tex.data_addr)
-                                .saturating_add(tight_span)
-                                .saturating_sub(1),
-                            surface.addr,
-                            surface.bytes(),
-                        )
-                })
-                .map(|surface| surface.key())
-                .collect();
-            {
-                let mut pricing = PlanListPricing::default();
-                let covered = overlay_shape(&sample_descriptor, &standing).is_some_and(|shape| {
-                    overlay_covers_scratch(
-                        &shape,
-                        &standing,
-                        &[],
-                        &mut out.extraction_shells.row_cover,
-                        &mut pricing,
-                    )
-                });
-                out.row_cover_allocs += pricing.allocs;
-                out.row_cover_bytes += pricing.bytes;
-                out.row_cover_reused += pricing.reused;
-                covered
-            }
-        }
-    };
+    let mut grace: Option<bool> = None;
     if meeting.is_empty() {
-        if grace {
+        if *grace.get_or_insert_with(|| {
+            bound_grace(earlier, tex, tight_span, &sample_descriptor, out)
+        }) {
             return BoundJudgement::Decided;
         }
         if superseded_claim && !priced_touch {
@@ -5647,7 +5667,7 @@ fn judge_bound_texture(
     // decides; anything else refuses inexact named
     // by the meeting surfaces' spelling, exactly as
     // the fresh lists judged it beside them.
-    let verdict = |covered: bool, spelled: bool| {
+    let verdict = |covered: bool, spelled: bool, grace: bool| {
         if covered || (grace && spelled) {
             BoundJudgement::Decided
         } else if nonplain {
@@ -5659,7 +5679,7 @@ fn judge_bound_texture(
         }
     };
     if exact {
-        return verdict(true, true);
+        return verdict(true, true, false);
     }
     // A standing overlay over this descriptor and
     // meeting set answers whole: a repeated binding
@@ -5696,7 +5716,12 @@ fn judge_bound_texture(
         let spelled = standing.crops.is_some() || standing.byte_groups.is_some();
         standing.asks = standing.asks.saturating_add(1);
         out.overlay_shared += 1;
-        return verdict(covered, spelled);
+        let grace = !covered
+            && spelled
+            && *grace.get_or_insert_with(|| {
+                bound_grace(earlier, tex, tight_span, &sample_descriptor, out)
+            });
+        return verdict(covered, spelled, grace);
     }
     // The overlay lists spell into the lent shells
     // whole and stand in the judgement for planning
@@ -5777,7 +5802,12 @@ fn judge_bound_texture(
         byte_groups,
         asks: 1,
     });
-    verdict(covered, spelled)
+    let grace = !covered
+        && spelled
+        && *grace.get_or_insert_with(|| {
+            bound_grace(earlier, tex, tight_span, &sample_descriptor, out)
+        });
+    verdict(covered, spelled, grace)
 }
 
 fn gate_refusal(

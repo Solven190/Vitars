@@ -2913,6 +2913,12 @@ fn an_exact_retained_surface_binds_direct_at_its_stride() {
     let summary = guest.summary();
     assert_eq!(count(&summary, "aux_convert="), 0, "{summary}");
     assert_eq!(count(&summary, "aux_patch="), 0, "{summary}");
+    // An exact retained binding decides whole without
+    // the zero-grace row walk: no covered list stands
+    // gathered or reused beside it, however many
+    // spellings bind the surface exact.
+    assert_eq!(count(&summary, "row_cover_allocs="), 0, "{summary}");
+    assert_eq!(count(&summary, "row_cover_reused="), 0, "{summary}");
 }
 
 /// A two-lane float descriptor over a retained plain
