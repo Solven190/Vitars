@@ -154,6 +154,53 @@ fn facts_accumulate_whole_with_first_details() {
 }
 
 #[test]
+fn a_far_viewport_judges_its_far_edge_at_the_stated_limits() {
+    // A narrow rectangle far right: origin and extent
+    // alone stood inside every floor, its far edge past
+    // them whole.
+    let mut far = draw([1.0, 0.0, 0.0, 1.0]);
+    far.gxp.as_mut().expect("gxp").viewport = [20000.0, 4.0, 2.0, -2.0, 0.5, 0.5];
+    far.viewport = far.gxp.as_ref().expect("gxp").viewport;
+    let extracted = extract(&scene(vec![far.clone()]), &single());
+    assert_eq!(extracted.facts.viewport, Some(20000));
+    // A stated device whose bounds carry the far edge
+    // carries the draw; one whose bounds end short of
+    // it refuses under the same family.
+    let wide = ExtractionContext {
+        device: Some(ExtractionDevice {
+            viewport_limits: super::super::transform::ViewportLimits {
+                max_width: 32768,
+                max_height: 32768,
+                bounds_min: -32768,
+                bounds_max: 32767,
+            },
+            ..ExtractionDevice::FLOORS
+        }),
+        ..single()
+    };
+    assert_eq!(
+        extract(&scene(vec![far.clone()]), &wide).facts.viewport,
+        None
+    );
+    let narrow = ExtractionContext {
+        device: Some(ExtractionDevice {
+            viewport_limits: super::super::transform::ViewportLimits {
+                max_width: 8192,
+                max_height: 8192,
+                bounds_min: -8192,
+                bounds_max: 8191,
+            },
+            ..ExtractionDevice::FLOORS
+        }),
+        ..single()
+    };
+    assert_eq!(
+        extract(&scene(vec![far]), &narrow).facts.viewport,
+        Some(20000)
+    );
+}
+
+#[test]
 fn draw_facts_spell_their_details_exactly() {
     let mut without_gxp = draw([1.0, 0.0, 0.0, 1.0]);
     without_gxp.gxp = None;

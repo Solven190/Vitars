@@ -231,6 +231,12 @@ fn extraction_device(device: &Device) -> ExtractionDevice {
         max_set_storage_buffers: limits.max_descriptor_set_storage_buffers,
         max_per_stage_input_attachments: limits.max_per_stage_descriptor_input_attachments,
         max_set_input_attachments: limits.max_descriptor_set_input_attachments,
+        viewport_limits: super::super::transform::ViewportLimits {
+            max_width: limits.max_viewport_dimensions[0],
+            max_height: limits.max_viewport_dimensions[1],
+            bounds_min: limits.viewport_bounds_range[0].ceil() as i32,
+            bounds_max: limits.viewport_bounds_range[1].floor() as i32,
+        },
         framebuffer_colour_counts: counts(limits.framebuffer_color_sample_counts),
         framebuffer_depth_counts: counts(limits.framebuffer_depth_sample_counts),
         framebuffer_stencil_counts: counts(limits.framebuffer_stencil_sample_counts),

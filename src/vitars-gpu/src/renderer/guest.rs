@@ -252,7 +252,9 @@ use super::texture::{
     judge_descriptor, judge_format, judge_mips, judge_sampler, owned_image_use, plan_upload,
     retained_spelling, stage_into,
 };
-use super::transform::{GuestGeometry, Orientation, SceneTransform, judge as judge_transform};
+use super::transform::{
+    GuestGeometry, Orientation, SceneTransform, TransformRefusal, judge as judge_transform,
+};
 use super::uniforms::{SaStage, UniformLimits, UniformRing, judge_sa, sa_range};
 use super::vertex::{
     FetchFormat, GeometryRing, IndexWidth, LinkedAttribute, PackedAttribute, clamp_into,
@@ -2754,7 +2756,7 @@ impl GuestRecorder {
              object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} sampler_list_allocs={} sampler_list_bytes={} sampler_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} shape_front_hits={} shape_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
-             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={}",
+             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={} viewport_checked={}",
             u8::from(self.recorder.decision().features.shader_float16),
             self.scenes_recorded,
             self.draws_recorded,
@@ -2977,6 +2979,7 @@ impl GuestRecorder {
             self.recorder.guest_attachment_passes(),
             self.recorder.aux_pipeline_count(),
             self.recorder.guest_format_use_checked(),
+            self.recorder.guest_viewport_checked(),
         )
     }
 
@@ -5086,6 +5089,7 @@ impl GuestRecorder {
             orientation: Orientation::Identity,
             guest_extent: (width, height),
             scale,
+            viewport_limits: self.recorder.extraction_device().viewport_limits,
         };
         // The guest ranges a memory window may not read
         // captured bytes over: this scene's own colour
@@ -8611,6 +8615,11 @@ impl GuestRecorder {
         }
 
         // Transform: viewport, scissor and clip factors.
+        // The recorded viewport stands judged whole
+        // against the opened device's limits at the
+        // scene's scale; past them the draw refuses
+        // under the viewport family extraction names,
+        // with the limits beside the registers.
         let transform = judge_transform(
             context,
             &GuestGeometry {
@@ -8619,7 +8628,17 @@ impl GuestRecorder {
                 region_clip: draw.region_clip,
             },
         )
-        .map_err(|_| unsupported("viewport does not spell"))?;
+        .map_err(|why| match why {
+            TransformRefusal::ViewportOutOfBounds { detail } => GuestError::Refused {
+                reason: IneligibleReason::Viewport,
+                detail: format!(
+                    "viewport detail {detail} registers {:?} scale {} limits {:?}",
+                    draw.viewport, context.scale, context.viewport_limits
+                ),
+            },
+            TransformRefusal::NoTarget => unsupported("viewport does not spell"),
+        })?;
+        self.recorder.note_viewport_checked();
         let (clip, fit) = self.clip.feed(
             &decision,
             pair_key,

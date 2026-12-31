@@ -245,6 +245,10 @@ pub struct ExtractionDevice {
     pub max_set_storage_buffers: u32,
     pub max_per_stage_input_attachments: u32,
     pub max_set_input_attachments: u32,
+    /// The viewport rectangle the device spells whole:
+    /// its dimensions and bounds range, far edge
+    /// included, as `transform` judges it.
+    pub viewport_limits: super::transform::ViewportLimits,
     /// Framebuffer sample counts as a mask, bit `n` for
     /// `n` samples, per attachment kind.
     pub framebuffer_colour_counts: u32,
@@ -291,6 +295,7 @@ impl ExtractionDevice {
         max_set_storage_buffers: 4,
         max_per_stage_input_attachments: 4,
         max_set_input_attachments: 4,
+        viewport_limits: super::transform::ViewportLimits::FLOOR,
         framebuffer_colour_counts: 1 << 1,
         framebuffer_depth_counts: 1 << 1,
         framebuffer_stencil_counts: 1 << 1,
@@ -4063,9 +4068,11 @@ fn extract_draw(
     // which a 16-bit spelling names wherever the stream
     // holds at most 65535 vertices, and past that count
     // every 16-bit index already stands inside the stream.
-    if let Some(detail) =
-        super::transform::viewport_refusal_detail(gxp.viewport_enable, &gxp.viewport)
-    {
+    if let Some(detail) = super::transform::viewport_refusal_detail(
+        gxp.viewport_enable,
+        &gxp.viewport,
+        device.viewport_limits,
+    ) {
         draw_fact(out, events, base,
             base + 24,
             IneligibleReason::Viewport,

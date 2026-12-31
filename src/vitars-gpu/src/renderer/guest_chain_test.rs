@@ -3064,6 +3064,65 @@ fn guest_images_stand_judged_at_their_exact_usage() {
     assert!(count(&summary, "format_use_checked=") >= 3, "{summary}");
 }
 
+/// Every draw viewport stands judged whole against the
+/// opened device's viewport limits, far edge included:
+/// an ordinary chain draws pixel-exact against the
+/// proven chain and the summary counts the judged
+/// viewports, and a narrow rectangle far past any
+/// device's bounds refuses whole under the viewport
+/// family instead of recording a viewport no device
+/// spells.
+#[test]
+fn draw_viewports_stand_judged_at_the_device_limits() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let chain = vec![at_addr(
+        scene(vec![
+            eligible(draw([1.0, 0.0, 0.0, 1.0])),
+            eligible(draw([0.0, 1.0, 0.0, 0.5])),
+        ]),
+        0x4000,
+    )];
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("judged viewports chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets[0].rgba, &*proven[0].rgba, "judged viewport pixels");
+    let summary = guest.summary();
+    assert!(count(&summary, "viewport_checked=") >= 2, "{summary}");
+
+    let mut far = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    far.gxp.as_mut().expect("gxp").viewport = [1_000_000.0, 4.0, 2.0, -2.0, 0.5, 0.5];
+    far.viewport = far.gxp.as_ref().expect("gxp").viewport;
+    let chain = vec![at_addr(scene(vec![far]), 0x8000)];
+    assert!(
+        matches!(
+            guest.execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16),
+            Err(GuestError::Refused {
+                reason: IneligibleReason::Viewport,
+                ..
+            })
+        ),
+        "far viewport refuses whole"
+    );
+}
+
 /// A conversion one retained surface tight-covers at
 /// the descriptor's own texel width and pitch decodes
 /// straight from that surface - encode then decode in

@@ -647,6 +647,7 @@ fn clear_and_triangle_pixels_agree_exactly() {
             orientation: Orientation::Identity,
             guest_extent: (8, 4),
             scale: 1,
+            viewport_limits: super::super::transform::ViewportLimits::FLOOR,
         },
         &GuestGeometry {
             viewport_enable: 0,
@@ -706,6 +707,7 @@ fn guest_shape_agrees(
             orientation: Orientation::Identity,
             guest_extent: (8, 4),
             scale: 1,
+            viewport_limits: super::super::transform::ViewportLimits::FLOOR,
         },
         &GuestGeometry {
             viewport_enable,

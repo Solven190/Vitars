@@ -600,6 +600,7 @@ mod tests {
             orientation: Orientation::Identity,
             guest_extent: (960, 544),
             scale: 1,
+            viewport_limits: super::super::transform::ViewportLimits::FLOOR,
         };
         let guest = GuestGeometry {
             viewport_enable: 0,

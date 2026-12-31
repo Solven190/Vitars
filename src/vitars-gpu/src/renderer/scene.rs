@@ -404,6 +404,7 @@ mod tests {
             orientation: Orientation::Rotate90,
             guest_extent: (8, 4),
             scale: 1,
+            viewport_limits: super::super::transform::ViewportLimits::FLOOR,
         };
         let guest = GuestGeometry {
             viewport_enable: 0,

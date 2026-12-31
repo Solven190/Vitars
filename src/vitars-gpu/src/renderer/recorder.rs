@@ -505,6 +505,15 @@ fn extraction_device(
         max_set_storage_buffers: limits.max_descriptor_set_storage_buffers,
         max_per_stage_input_attachments: limits.max_per_stage_descriptor_input_attachments,
         max_set_input_attachments: limits.max_descriptor_set_input_attachments,
+        // The bounds range rounds inward whole, so a
+        // rectangle judged inside it stands inside the
+        // float range the device named.
+        viewport_limits: super::transform::ViewportLimits {
+            max_width: limits.max_viewport_dimensions[0],
+            max_height: limits.max_viewport_dimensions[1],
+            bounds_min: limits.viewport_bounds_range[0].ceil() as i32,
+            bounds_max: limits.viewport_bounds_range[1].floor() as i32,
+        },
         framebuffer_colour_counts: framebuffer_counts.0,
         framebuffer_depth_counts: framebuffer_counts.1,
         framebuffer_stencil_counts: framebuffer_counts.2,
@@ -774,6 +783,10 @@ pub struct Recorder {
     /// summary so a phone log proves the gate stands
     /// on the shapes that create them.
     guest_format_use_checked: u64,
+    /// Draw viewports judged whole against the opened
+    /// device's viewport limits at the recorded scale,
+    /// named in the summary beside the image gate.
+    guest_viewport_checked: u64,
     /// Plain uploaded textures kept resident across
     /// scenes, and the evicted or invalidated ones
     /// awaiting the finish fence in the graveyard.
@@ -1766,6 +1779,7 @@ impl Recorder {
             guest_resolve_draws: 0,
             guest_image_use_answers: Vec::new(),
             guest_format_use_checked: 0,
+            guest_viewport_checked: 0,
             guest_textures: Vec::new(),
             guest_texture_graveyard: Vec::new(),
             guest_texture_bytes: 0,
@@ -2263,6 +2277,19 @@ impl Recorder {
     /// the summary line.
     pub(crate) fn guest_format_use_checked(&self) -> u64 {
         self.guest_format_use_checked
+    }
+
+    /// One draw's viewport stood judged whole against
+    /// the opened device's limits at its recorded
+    /// scale, as planning spells it.
+    pub(crate) fn note_viewport_checked(&mut self) {
+        self.guest_viewport_checked += 1;
+    }
+
+    /// Draw viewports judged whole, for the summary
+    /// line.
+    pub(crate) fn guest_viewport_checked(&self) -> u64 {
+        self.guest_viewport_checked
     }
 
     /// The anisotropy ceiling creation enabled, floored

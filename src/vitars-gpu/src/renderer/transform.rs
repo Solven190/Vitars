@@ -22,9 +22,12 @@
 //!   height always. A disabled viewport, the all-zero
 //!   never-set sentinel, a non-finite component and a zero
 //!   x or y scale all cover the whole target; only a
-//!   rectangle past the Vulkan viewport floor (origin
-//!   below -16384, extent past 16384) refuses, under the
-//!   viewport family. The rectangle may leave the
+//!   rectangle the opened device cannot spell refuses,
+//!   under the viewport family: the recorded rectangle,
+//!   resolution scale included, stands whole inside the
+//!   device's viewport dimensions and bounds range, far
+//!   edge included, never origin and extent alone. The
+//!   rectangle may leave the
 //!   framebuffer; the scissor clips it, so it is exact
 //!   where a clamped spelling would move the picture.
 //! - The vertical sense lives in the clip correction, not
@@ -77,11 +80,16 @@
 //!   landscape display); `INHERIT` names no geometry and
 //!   refuses to spell.
 //!
-//! Resolution scale multiplies the judged guest rectangles
-//! whole, after judgement: eligibility and the foreign
-//! scissor test read guest extents, recording binds scaled
-//! ones, and the window-pixel factors read the scaled
-//! target the pixels were written against.
+//! Resolution scale multiplies the guest rectangles
+//! whole: eligibility and the foreign scissor test read
+//! guest extents, recording binds scaled ones, and the
+//! window-pixel factors read the scaled target the pixels
+//! were written against. The viewport limits judge the
+//! scaled rectangle recording binds, so a rectangle the
+//! guest spelling carries can still refuse at the scale
+//! the scene records; eligibility reads the unscaled
+//! rectangle against the same limits, a necessary
+//! condition the scaled judgement then decides whole.
 
 use vitars_platform::gpu::{MAX_SURFACE_EXTENT, RegionClip, SCE_GXM_VIEWPORT_DISABLED};
 
@@ -276,16 +284,59 @@ impl ClipTransform {
     }
 }
 
+/// The viewport limits the opened device carries, as
+/// plain values from its limit query: the widest
+/// rectangle it spells and the bounds range both edges
+/// stand inside. Bounds stand whole: the caller rounds
+/// the device's float range inward, so a rectangle this
+/// judgement admits stands inside the range the device
+/// named, never past a fractional edge it spelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewportLimits {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub bounds_min: i32,
+    pub bounds_max: i32,
+}
+
+impl ViewportLimits {
+    /// The floor spelling eligibility judges against
+    /// where no device stands stated: the rectangle the
+    /// proven gate admitted, far edge now included.
+    pub const FLOOR: Self = Self {
+        max_width: 16384,
+        max_height: 16384,
+        bounds_min: -16384,
+        bounds_max: 16384,
+    };
+
+    /// Whether one recorded rectangle stands whole
+    /// inside these limits: extent within the device's
+    /// dimensions, origin and far edge alike within its
+    /// bounds range.
+    pub fn carries(self, rect: [f32; 4]) -> bool {
+        let [x, y, width, height] = rect;
+        width <= self.max_width as f32
+            && height <= self.max_height as f32
+            && x >= self.bounds_min as f32
+            && y >= self.bounds_min as f32
+            && x + width <= self.bounds_max as f32
+            && y + height <= self.bounds_max as f32
+    }
+}
+
 /// The scene-wide half of the transform: the orientation
 /// the scene presents under, the guest extent it records
-/// at and the resolution scale. Fixed for the scene; a
-/// draw judged against another context refuses in the
-/// scene lifecycle rather than recording turned.
+/// at, the resolution scale and the viewport limits the
+/// opened device carries. Fixed for the scene; a draw
+/// judged against another context refuses in the scene
+/// lifecycle rather than recording turned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SceneTransform {
     pub orientation: Orientation,
     pub guest_extent: (u32, u32),
     pub scale: u32,
+    pub viewport_limits: ViewportLimits,
 }
 
 impl SceneTransform {
@@ -333,9 +384,10 @@ pub struct DrawTransform {
 /// spells the condition; a refused draw records nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransformRefusal {
-    /// The guest viewport rectangle passes every device's
-    /// viewport bounds. `detail` is the largest component
-    /// magnitude, the viewport family's detail word.
+    /// The recorded viewport rectangle stands past the
+    /// opened device's viewport limits. `detail` is the
+    /// largest component magnitude, the viewport family's
+    /// detail word.
     ViewportOutOfBounds { detail: u64 },
     /// The scene context names no target: a zero guest
     /// extent or a zero scale records nowhere.
@@ -343,25 +395,35 @@ pub enum TransformRefusal {
 }
 
 /// The viewport family's refusal detail where the guest
-/// rectangle passes every device's bounds, or `None`
-/// where it spells (whole-target shapes included). The
-/// one statement of the rule: fact extraction and the
-/// transform judgement both read it here.
-pub fn viewport_refusal_detail(enable: u32, viewport: &[f32; 6]) -> Option<u64> {
+/// rectangle stands past `limits`, or `None` where it
+/// spells (whole-target shapes included). Eligibility
+/// reads the unscaled rectangle here, a necessary
+/// condition at any scale at or past one; the transform
+/// judgement reads the scaled rectangle recording binds
+/// against the same limits whole.
+pub fn viewport_refusal_detail(
+    enable: u32,
+    viewport: &[f32; 6],
+    limits: ViewportLimits,
+) -> Option<u64> {
     if !viewport_spelled(enable, viewport) {
         return None;
     }
     let (x, y, width, height) = guest_viewport_rect(enable, viewport, (0, 0));
-    if x >= -16384.0 && y >= -16384.0 && width <= 16384.0 && height <= 16384.0 {
+    if limits.carries([x, y, width, height]) {
         return None;
     }
-    Some(
-        viewport
-            .iter()
-            .map(|value| value.abs() as u64)
-            .max()
-            .unwrap_or(0),
-    )
+    Some(viewport_detail(viewport))
+}
+
+/// The viewport family's detail word: the largest
+/// register magnitude, as extraction spells it.
+fn viewport_detail(viewport: &[f32; 6]) -> u64 {
+    viewport
+        .iter()
+        .map(|value| value.abs() as u64)
+        .max()
+        .unwrap_or(0)
 }
 
 /// The guest viewport rectangle in guest pixels, or the
@@ -441,13 +503,23 @@ pub fn judge(
     if context.guest_extent.0 == 0 || context.guest_extent.1 == 0 || context.scale == 0 {
         return Err(TransformRefusal::NoTarget);
     }
-    if let Some(detail) = viewport_refusal_detail(guest.viewport_enable, &guest.viewport) {
-        return Err(TransformRefusal::ViewportOutOfBounds { detail });
-    }
     let scale = context.scale as f32;
     let (vx, vy, vw, vh) =
         guest_viewport_rect(guest.viewport_enable, &guest.viewport, context.guest_extent);
     let viewport = [vx * scale, vy * scale, vw * scale, vh * scale];
+    // The recorded rectangle whole against the opened
+    // device's limits: a spelled rectangle eligibility
+    // carried unscaled can still stand past them at the
+    // scene's scale, and a whole-target rectangle stands
+    // under the same limits as any other.
+    if !context.viewport_limits.carries(viewport) {
+        let detail = if viewport_spelled(guest.viewport_enable, &guest.viewport) {
+            viewport_detail(&guest.viewport)
+        } else {
+            u64::from(context.target_extent().0.max(context.target_extent().1))
+        };
+        return Err(TransformRefusal::ViewportOutOfBounds { detail });
+    }
 
     let ((sx, sy, sw, sh), scissor_foreign) =
         guest_scissor(&guest.region_clip, context.guest_extent);
@@ -496,6 +568,7 @@ mod tests {
             orientation: Orientation::Identity,
             guest_extent: (8, 4),
             scale: 1,
+            viewport_limits: ViewportLimits::FLOOR,
         }
     }
 
@@ -598,20 +671,71 @@ mod tests {
             shape.viewport_enable = enable;
             let judged = judge(context(), &shape).expect("whole target");
             assert_eq!(judged.viewport, [0.0, 0.0, 8.0, 4.0], "{viewport:?}");
-            assert_eq!(viewport_refusal_detail(enable, &viewport), None);
+            assert_eq!(viewport_refusal_detail(enable, &viewport, ViewportLimits::FLOOR), None);
         }
         // Past the floor refuses with the largest magnitude
         // as detail, exactly the extraction spelling.
         let huge = [20000.0, 20000.0, 20000.0, -20000.0, 0.5, 0.5];
-        assert_eq!(viewport_refusal_detail(0, &huge), Some(20000));
+        assert_eq!(viewport_refusal_detail(0, &huge, ViewportLimits::FLOOR), Some(20000));
         assert_eq!(
             judge(context(), &guest(huge)),
+            Err(TransformRefusal::ViewportOutOfBounds { detail: 20000 })
+        );
+        // A narrow rectangle far past the floor's far
+        // edge refuses too: origin and extent alone
+        // passing never spelled its far edge inside.
+        let far = [20000.0, 4.0, 20000.0, -2.0, 0.5, 0.5];
+        assert_eq!(viewport_refusal_detail(0, &far, ViewportLimits::FLOOR), Some(20000));
+        assert_eq!(
+            judge(context(), &guest(far)),
             Err(TransformRefusal::ViewportOutOfBounds { detail: 20000 })
         );
         // At the floor it spells: extent 16384, origin
         // -16384.
         let edge = judge(context(), &guest([0.0, 8192.0, 0.0, -8192.0, 0.0, 1.0])).expect("edge");
         assert_eq!(edge.viewport, [-8192.0, -8192.0, 16384.0, 16384.0]);
+        // The device's own limits decide, not the floor:
+        // a wider device carries the far rectangle whole,
+        // a narrower one refuses a rectangle the floor
+        // carried.
+        let wide = ViewportLimits {
+            max_width: 32768,
+            max_height: 32768,
+            bounds_min: -32768,
+            bounds_max: 32767,
+        };
+        assert_eq!(viewport_refusal_detail(0, &far, wide), None);
+        let mut wide_context = context();
+        wide_context.viewport_limits = wide;
+        assert_eq!(
+            judge(wide_context, &guest(far)).expect("wide").viewport,
+            [19996.0, 19998.0, 8.0, 4.0]
+        );
+        let narrow = ViewportLimits {
+            max_width: 8192,
+            max_height: 8192,
+            bounds_min: -8192,
+            bounds_max: 8191,
+        };
+        assert_eq!(
+            viewport_refusal_detail(0, &[0.0, 8192.0, 0.0, -8192.0, 0.0, 1.0], narrow),
+            Some(8192)
+        );
+        // Resolution scale judges the recorded rectangle:
+        // a guest width the floor carries doubles past
+        // it, and the same scene at scale one spells.
+        let scaled_guest = [0.0, 4500.0, 2.0, -2.0, 0.5, 0.5];
+        assert_eq!(
+            viewport_refusal_detail(0, &scaled_guest, ViewportLimits::FLOOR),
+            None
+        );
+        let mut scaled = context();
+        scaled.scale = 2;
+        assert_eq!(
+            judge(scaled, &guest(scaled_guest)),
+            Err(TransformRefusal::ViewportOutOfBounds { detail: 4500 })
+        );
+        assert!(judge(context(), &guest(scaled_guest)).is_ok());
         // No target refuses by name.
         let mut no_target = context();
         no_target.scale = 0;
