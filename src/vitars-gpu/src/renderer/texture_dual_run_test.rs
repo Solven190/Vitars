@@ -257,7 +257,7 @@ fn sampler_spelling_matches_the_proven_key_exactly() {
                         desc.addr_mode_u = 5;
                         desc.addr_mode_v = 3;
                         desc.lod_min = 9;
-                        let mine = judge_sampler(&desc, levels, supported, 8);
+                        let mine = judge_sampler(&desc, levels, supported, 8, true);
                         let theirs = sampler_key(
                             min,
                             mag,
@@ -954,7 +954,7 @@ fn texture_pixel_shapes_match_the_proven_picture_on_a_device() {
             |_| features,
             |_, _| true,
         );
-        let sampler = judge_sampler(&shape.desc, judged.levels, true, 1);
+        let sampler = judge_sampler(&shape.desc, judged.levels, true, 1, true);
         let mut ring = StagingRing::default();
         let plan = plan_upload(
             &mut ring,
@@ -1729,7 +1729,7 @@ fn bench_chain_and_judgement_against_proven() {
             MipKnobs::default(),
         )
         .expect("shape");
-        let state = judge_sampler(&desc, shape.levels, true, 8);
+        let state = judge_sampler(&desc, shape.levels, true, 8, true);
         mine_levels += shape.levels + state.anisotropy;
     }
     eprintln!(

@@ -311,6 +311,38 @@ fn sampler_unit_scenes_record_pixel_exact_against_the_proven() {
 }
 
 #[test]
+fn mirror_clamp_spells_exactly_where_the_device_enabled_it() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    // The exact mode mirrors once in the negative
+    // direction and clamps the absolute coordinate, so
+    // far past either edge it saturates at the far
+    // texel, where the mirrored-repeat fallback wraps
+    // back to the near one: at u=-1.75 and u=1.75 exact
+    // reads green and the fallback red. Either way the
+    // sampler creation is valid whole.
+    let exact = guest.sampler_mirror_clamp_to_edge();
+    for (uv, exact_texel, fallback_texel) in [
+        (-1.75, [0, 255, 0, 255], [255, 0, 0, 255]),
+        (1.75, [0, 255, 0, 255], [255, 0, 0, 255]),
+    ] {
+        let shape = scene(vec![eligible(textured_draw(3, uv, uv))]);
+        let pixels = guest
+            .execute_scene(&shape, [0.0, 0.0, 1.0, 1.0])
+            .expect("mirror clamp scene records");
+        let want = if exact { exact_texel } else { fallback_texel };
+        assert!(
+            pixels.chunks_exact(4).all(|pixel| pixel == want),
+            "u={uv} exact={exact} pixels {pixels:?}"
+        );
+        assert_eq!(guest.frames_held(), 0, "slot released");
+    }
+    assert_eq!(guest.scenes_recorded(), 2);
+    assert_eq!(guest.scenes_refused(), 0);
+}
+
+#[test]
 fn samplers_outside_the_shape_refuse_whole() {
     let _knob = knob_read_lock();
     let Some(_device) = open_device() else { return };

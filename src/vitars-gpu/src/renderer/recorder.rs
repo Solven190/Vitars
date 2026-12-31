@@ -1377,6 +1377,31 @@ impl Recorder {
                     .any(|property| property.extension_name_as_c_str().unwrap_or(c"") == name)
             };
             let float16_extension_offered = offers(vk::KHR_SHADER_FLOAT16_INT8_NAME);
+            let mirror_clamp_extension_offered =
+                offers(vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_NAME);
+            // Mirror clamp, where the device offers it:
+            // the guest address mode spells the exact
+            // Vulkan mode, which is valid only with the
+            // 1.2 feature enabled or its extension below
+            // the promotion. The extension alone carries
+            // the support below 1.2; at 1.2 the feature
+            // struct answers.
+            let sampler_mirror_clamp_to_edge = if effective_version >= vk::API_VERSION_1_2 {
+                let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default();
+                let mut features2 =
+                    vk::PhysicalDeviceFeatures2::default().push_next(&mut vulkan12);
+                // SAFETY: physical came from this
+                // instance's enumeration, the instance
+                // declared 1.2 or newer above, and
+                // features2 with its chain outlives
+                // the call.
+                unsafe {
+                    instance.get_physical_device_features2(*physical, &mut features2)
+                };
+                vulkan12.sampler_mirror_clamp_to_edge == vk::TRUE
+            } else {
+                mirror_clamp_extension_offered
+            };
             // Native shader float16, where the device
             // offers it: guest fragment programs are
             // mostly f16, and without the feature every
@@ -1440,8 +1465,10 @@ impl Recorder {
                     depth_clamp: features.depth_clamp != 0,
                     sample_rate_shading: features.sample_rate_shading != 0,
                     sampler_anisotropy: features.sampler_anisotropy != 0,
+                    sampler_mirror_clamp_to_edge,
                 },
                 float16_extension_offered,
+                mirror_clamp_extension_offered,
                 limits: DeviceLimits {
                     max_sampler_anisotropy: properties.limits.max_sampler_anisotropy,
                     max_image_dimension_2d: properties.limits.max_image_dimension2_d,
@@ -1510,8 +1537,13 @@ impl Recorder {
         if enabled.shader_float16_extension {
             device_extensions.push(vk::KHR_SHADER_FLOAT16_INT8_NAME.as_ptr());
         }
+        if enabled.sampler_mirror_clamp_to_edge_extension {
+            device_extensions.push(vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_NAME.as_ptr());
+        }
         let mut float16_features = vk::PhysicalDeviceShaderFloat16Int8Features::default()
             .shader_float16(enabled.shader_float16);
+        let mut vulkan12_features = vk::PhysicalDeviceVulkan12Features::default()
+            .sampler_mirror_clamp_to_edge(enabled.sampler_mirror_clamp_to_edge);
         let queue_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priorities)];
@@ -1526,6 +1558,14 @@ impl Recorder {
         // or not.
         if enabled.shader_float16 {
             create_info = create_info.push_next(&mut float16_features);
+        }
+        // The 1.2 feature struct chains only at the
+        // promotion; below it the extension enabled
+        // above carries mirror clamp whole.
+        if enabled.sampler_mirror_clamp_to_edge
+            && !enabled.sampler_mirror_clamp_to_edge_extension
+        {
+            create_info = create_info.push_next(&mut vulkan12_features);
         }
         let device = match unsafe { instance.create_device(physical, &create_info, None) } {
             Ok(device) => device,
@@ -2382,6 +2422,13 @@ impl Recorder {
     /// the device judgement enabled it.
     pub(crate) fn sample_rate_shading(&self) -> bool {
         self.decision.features.sample_rate_shading
+    }
+
+    /// Whether creation enabled mirror clamp, as the
+    /// device judgement spelled it: the sampler judge
+    /// degrades the guest mode where this stands false.
+    pub(crate) fn sampler_mirror_clamp_to_edge(&self) -> bool {
+        self.decision.features.sampler_mirror_clamp_to_edge
     }
 
     fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {

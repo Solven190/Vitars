@@ -2502,6 +2502,13 @@ impl GuestRecorder {
         self.scenes_recorded
     }
 
+    /// Whether creation enabled mirror clamp, as the
+    /// sampler judge read it for every bound texture.
+    #[cfg(test)]
+    pub(crate) fn sampler_mirror_clamp_to_edge(&self) -> bool {
+        self.recorder.sampler_mirror_clamp_to_edge()
+    }
+
     pub fn draws_recorded(&self) -> u64 {
         self.draws_recorded
     }
@@ -5337,6 +5344,7 @@ impl GuestRecorder {
                     shape.levels,
                     features.filter_linear,
                     anisotropy,
+                    self.recorder.sampler_mirror_clamp_to_edge(),
                 ),
                 source: None,
                 crops: Vec::new(),
@@ -5424,7 +5432,13 @@ impl GuestRecorder {
             width: tex.width,
             height: tex.height,
             texels,
-            sampler: judge_sampler(descriptor, shape.levels, features.filter_linear, anisotropy),
+            sampler: judge_sampler(
+                descriptor,
+                shape.levels,
+                features.filter_linear,
+                anisotropy,
+                self.recorder.sampler_mirror_clamp_to_edge(),
+            ),
             source: None,
             crops: Vec::new(),
             overlay_bytes: Vec::new(),
@@ -5993,6 +6007,7 @@ impl GuestRecorder {
                         1,
                         if direct { depth_filter } else { linear_supported },
                         anisotropy,
+                        self.recorder.sampler_mirror_clamp_to_edge(),
                     ),
                     source: None,
                     crops: Vec::new(),
@@ -7164,7 +7179,13 @@ impl GuestRecorder {
             width: tex.width,
             height: tex.height,
             texels: Vec::new(),
-            sampler: judge_sampler(&descriptor, levels, features.filter_linear, anisotropy),
+            sampler: judge_sampler(
+                &descriptor,
+                levels,
+                features.filter_linear,
+                anisotropy,
+                self.recorder.sampler_mirror_clamp_to_edge(),
+            ),
             source,
             crops,
             overlay_bytes,
@@ -7406,7 +7427,13 @@ impl GuestRecorder {
             width: tex.width,
             height: tex.height,
             texels: Vec::new(),
-            sampler: judge_sampler(descriptor, 1, features.filter_linear, 1),
+            sampler: judge_sampler(
+                descriptor,
+                1,
+                features.filter_linear,
+                1,
+                self.recorder.sampler_mirror_clamp_to_edge(),
+            ),
             source: None,
             crops,
             overlay_bytes,

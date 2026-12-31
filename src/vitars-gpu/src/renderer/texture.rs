@@ -2685,9 +2685,13 @@ pub struct SamplerState {
 /// the guest asked and the planned format filters
 /// linearly on this device, nearest otherwise, never a
 /// refusal, so a wide-float surface samples on a device
-/// with no linear float filtering. Anisotropy takes the
-/// Settings cap only where minification survived linear
-/// through the mips: it is a minification footprint
+/// with no linear float filtering. Mirror clamp spells
+/// its exact mode only where creation enabled the
+/// feature or its extension; elsewhere it degrades to
+/// mirrored repeat, exact beside the edge and never an
+/// invalid sampler. Anisotropy takes the Settings cap
+/// only where minification survived linear through
+/// the mips: it is a minification footprint
 /// technique, so a nearest magnification leg never
 /// participates and does not withhold it, while nearest
 /// minification or a disabled mip filter is the guest's
@@ -2698,16 +2702,23 @@ pub fn judge_sampler(
     levels: u32,
     linear_supported: bool,
     anisotropy_cap: u32,
+    mirror_clamp_supported: bool,
 ) -> SamplerState {
     let nearest = !linear_supported;
+    let address = |mode: u32| match address_mode(mode).expect("descriptor judged") {
+        AddressMode::MirrorClampToEdge if !mirror_clamp_supported => {
+            AddressMode::MirroredRepeat
+        }
+        mode => mode,
+    };
     let anisotropy_eligible =
         descriptor.min_filter_linear && descriptor.mip_filter != 0 && !nearest;
     SamplerState {
         min_linear: descriptor.min_filter_linear && !nearest,
         mag_linear: descriptor.mag_filter_linear && !nearest,
         mip_linear: descriptor.mip_filter != 0 && !nearest,
-        addr_u: address_mode(descriptor.addr_mode_u).expect("descriptor judged"),
-        addr_v: address_mode(descriptor.addr_mode_v).expect("descriptor judged"),
+        addr_u: address(descriptor.addr_mode_u),
+        addr_v: address(descriptor.addr_mode_v),
         lod_min: effective_lod_min(descriptor.lod_min, levels),
         max_lod_bits: (levels.saturating_sub(1) as f32).to_bits(),
         anisotropy: if anisotropy_eligible {
@@ -3543,7 +3554,7 @@ mod tests {
         let mut desc = descriptor();
         desc.lod_min = 9;
         desc.addr_mode_u = 5;
-        let state = judge_sampler(&desc, 4, true, 8);
+        let state = judge_sampler(&desc, 4, true, 8, true);
         assert!(state.min_linear && state.mag_linear && state.mip_linear);
         assert_eq!(state.addr_u, AddressMode::ClampToBorder);
         assert_eq!(state.lod_min, 3, "clamped inside the chain");
@@ -3551,17 +3562,27 @@ mod tests {
         assert_eq!(state.anisotropy, 8);
         // No linear filtering on the device: every leg
         // nearest, anisotropy withheld, never a refusal.
-        let state = judge_sampler(&desc, 4, false, 8);
+        let state = judge_sampler(&desc, 4, false, 8, true);
         assert!(!state.min_linear && !state.mag_linear && !state.mip_linear);
         assert_eq!(state.anisotropy, 1);
         // Nearest magnification does not withhold
         // anisotropy; a disabled mip filter does.
         desc.mag_filter_linear = false;
-        assert_eq!(judge_sampler(&desc, 4, true, 8).anisotropy, 8);
+        assert_eq!(judge_sampler(&desc, 4, true, 8, true).anisotropy, 8);
         desc.mip_filter = 0;
-        let state = judge_sampler(&desc, 4, true, 8);
+        let state = judge_sampler(&desc, 4, true, 8, true);
         assert!(!state.mip_linear);
         assert_eq!(state.anisotropy, 1);
+        // Mirror clamp without its feature degrades to
+        // mirrored repeat on either axis; with it, exact.
+        desc.addr_mode_u = 3;
+        desc.addr_mode_v = 3;
+        let state = judge_sampler(&desc, 4, true, 8, true);
+        assert_eq!(state.addr_u, AddressMode::MirrorClampToEdge);
+        assert_eq!(state.addr_v, AddressMode::MirrorClampToEdge);
+        let state = judge_sampler(&desc, 4, true, 8, false);
+        assert_eq!(state.addr_u, AddressMode::MirroredRepeat);
+        assert_eq!(state.addr_v, AddressMode::MirroredRepeat);
         assert_eq!(anisotropy_ceiling(false, 16.0), 1.0);
         assert_eq!(anisotropy_ceiling(true, 0.5), 1.0);
         assert_eq!(anisotropy_cap(16, 7.5), 7);

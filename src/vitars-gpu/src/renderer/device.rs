@@ -25,8 +25,8 @@
 //!   when the hardware does not force it;
 //! - feature gates degrade, they do not refuse. Dual-source
 //!   blending, native shader float16, depth clamp, sample-rate
-//!   shading and sampler anisotropy are each enabled when the
-//!   device offers them and named as a fallback path when it
+//!   shading, sampler anisotropy and sampler mirror
+//!   clamp are each enabled when the device offers them and named as a fallback path when it
 //!   does not, so a missing feature changes one spelling, not
 //!   whether the game runs. Anisotropy is clamped to the
 //!   device limit, never requested past it;
@@ -82,6 +82,7 @@ pub struct FeatureBits {
     pub depth_clamp: bool,
     pub sample_rate_shading: bool,
     pub sampler_anisotropy: bool,
+    pub sampler_mirror_clamp_to_edge: bool,
 }
 
 /// Limits the gates read. Plain values from the limit query.
@@ -113,6 +114,10 @@ pub struct Candidate {
     /// beside the feature struct, so creation reads it
     /// from the decision, never re-enumerates.
     pub float16_extension_offered: bool,
+    /// `VK_KHR_sampler_mirror_clamp_to_edge` offered:
+    /// below the 1.2 promotion the mirror-clamp gate
+    /// needs it enabled beside the sampler spelling.
+    pub mirror_clamp_extension_offered: bool,
     pub limits: DeviceLimits,
     /// Device-local memory, for ranking only.
     pub device_memory_bytes: u64,
@@ -154,6 +159,13 @@ pub struct EnabledFeatures {
     /// Anisotropy level to request, clamped to the device
     /// limit; 1.0 when the feature is absent.
     pub sampler_anisotropy: f32,
+    /// The guest mirror-clamp address mode may spell
+    /// its exact Vulkan mode; where this stands false
+    /// the sampler degrades to mirrored repeat.
+    pub sampler_mirror_clamp_to_edge: bool,
+    /// Enabling mirror clamp must also enable its
+    /// extension: only below the 1.2 promotion.
+    pub sampler_mirror_clamp_to_edge_extension: bool,
     /// SPIR-V 1.3 spelling allowed (API 1.1+); otherwise the
     /// 1.0 floor spelling stands.
     pub spirv_1_3: bool,
@@ -187,6 +199,11 @@ pub fn judge_features(candidate: &Candidate) -> EnabledFeatures {
     let shader_float16 = bits.shader_float16
         && candidate.api_version >= (1, 1)
         && (candidate.api_version >= (1, 2) || candidate.float16_extension_offered);
+    // Mirror clamp is core at 1.2 behind its feature
+    // struct and an extension below it; the bit alone
+    // never enables what creation cannot spell.
+    let sampler_mirror_clamp_to_edge = bits.sampler_mirror_clamp_to_edge
+        && (candidate.api_version >= (1, 2) || candidate.mirror_clamp_extension_offered);
     EnabledFeatures {
         dual_source_blend: bits.dual_source_blend,
         shader_float16,
@@ -200,6 +217,9 @@ pub fn judge_features(candidate: &Candidate) -> EnabledFeatures {
         } else {
             1.0
         },
+        sampler_mirror_clamp_to_edge,
+        sampler_mirror_clamp_to_edge_extension: sampler_mirror_clamp_to_edge
+            && candidate.api_version < (1, 2),
         spirv_1_3: candidate.api_version >= (1, 1),
     }
 }
@@ -324,8 +344,10 @@ mod tests {
                 depth_clamp: true,
                 sample_rate_shading: true,
                 sampler_anisotropy: true,
+                sampler_mirror_clamp_to_edge: true,
             },
             float16_extension_offered: true,
+            mirror_clamp_extension_offered: true,
             limits: DeviceLimits {
                 max_sampler_anisotropy: 16.0,
                 max_image_dimension_2d: 8192,
@@ -457,6 +479,7 @@ mod tests {
         assert!(!features.depth_clamp);
         assert!(!features.sample_rate_shading);
         assert_eq!(features.sampler_anisotropy, 1.0);
+        assert!(!features.sampler_mirror_clamp_to_edge);
         assert!(!features.spirv_1_3, "API 1.0 keeps the floor spelling");
         // The bare device is still accepted whole.
         assert!(matches!(
@@ -529,6 +552,33 @@ mod tests {
             start.elapsed()
         );
     }
+
+    #[test]
+    fn mirror_clamp_needs_its_promotion_or_extension() {
+        // 1.2 core: enabled, no extension beside it.
+        let mut core = candidate(DeviceKind::Integrated);
+        core.api_version = (1, 2);
+        core.mirror_clamp_extension_offered = false;
+        let features = judge_features(&core);
+        assert!(features.sampler_mirror_clamp_to_edge);
+        assert!(!features.sampler_mirror_clamp_to_edge_extension);
+        // Below 1.2 with the extension offered: enabled,
+        // and creation must enable the extension with it.
+        let mut ext = candidate(DeviceKind::Integrated);
+        ext.api_version = (1, 1);
+        let features = judge_features(&ext);
+        assert!(features.sampler_mirror_clamp_to_edge);
+        assert!(features.sampler_mirror_clamp_to_edge_extension);
+        ext.api_version = (1, 0);
+        assert!(judge_features(&ext).sampler_mirror_clamp_to_edge_extension);
+        // Without the extension, or without the feature
+        // bit at 1.2, the exact mode never spells.
+        ext.mirror_clamp_extension_offered = false;
+        assert!(!judge_features(&ext).sampler_mirror_clamp_to_edge);
+        core.features.sampler_mirror_clamp_to_edge = false;
+        assert!(!judge_features(&core).sampler_mirror_clamp_to_edge);
+    }
+
     #[test]
     fn float16_needs_its_promotion_or_extension() {
         // 1.2 core: enabled, no extension beside it.
