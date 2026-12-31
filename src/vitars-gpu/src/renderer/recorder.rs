@@ -2335,17 +2335,38 @@ impl Recorder {
     }
 
     fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
-        // Scored as the proven renderer scores it, not
-        // first match: a host-visible allocation prefers
-        // a cached type, then a device-local one, where
-        // the first coherent type a driver lists is
-        // commonly the uncached one and every arena,
-        // staging and readback byte crosses the CPU
-        // through this choice.
+        // Scored whole, not first match: a host-visible
+        // allocation prefers a cached type, then a
+        // device-local one, where the first coherent type
+        // a driver lists is commonly the uncached one and
+        // every arena, staging and readback byte crosses
+        // the CPU through this choice; a GPU-only
+        // allocation prefers the pure device-local type
+        // over the host-visible cached one a
+        // unified-memory driver lists first, and a lazily
+        // allocated or protected type stands only where
+        // the ask named it.
         crate::vulkan::device_resources::choose_memory_type(
             bits,
             wanted,
             &self.memory.memory_types[..self.memory.memory_type_count as usize],
+        )
+    }
+
+    /// The host and device memory types the opened
+    /// device spells whole, for the summary line: the
+    /// type a host-visible ask and a device-local ask
+    /// each stand on where every type stands usable,
+    /// -1 where the device offers none.
+    pub(crate) fn memory_type_summary(&self) -> (i64, i64) {
+        let named =
+            |wanted: vk::MemoryPropertyFlags| self.memory_type(u32::MAX, wanted).map_or(-1, i64::from);
+        (
+            named(
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ),
+            named(vk::MemoryPropertyFlags::DEVICE_LOCAL),
         )
     }
 

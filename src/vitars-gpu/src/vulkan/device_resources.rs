@@ -20,22 +20,43 @@ use super::device::Device;
 /// commonly the uncached one, and every arena, staging and
 /// readback byte crosses the CPU through this choice. Coherence
 /// stays required where the caller asked for it, so no flush or
-/// invalidate appears either way.
+/// invalidate appears either way. An allocation the CPU never
+/// touches prefers the pure device-local type whole: the first
+/// device-local type a unified-memory driver lists is commonly
+/// the host-visible cached one, and a GPU-only surface, texture
+/// or attachment standing there crosses the CPU cache however
+/// GPU-only its use stands. A lazily allocated or protected
+/// type stands only where the caller named it whole, so a
+/// transient fallback to device-local never lands back on the
+/// lazy type whose allocation just failed.
 pub(crate) fn choose_memory_type(
     type_bits: u32,
     wanted: vk::MemoryPropertyFlags,
     offered: &[vk::MemoryType],
 ) -> Option<u32> {
     let score = |flags: vk::MemoryPropertyFlags| {
-        if !wanted.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
-            return 0;
+        let mut scored = if wanted.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            i32::from(flags.contains(vk::MemoryPropertyFlags::HOST_CACHED)) * 2
+                + i32::from(flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+        } else {
+            i32::from(flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)) * 2
+                + i32::from(!flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE))
+        };
+        if flags.contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+            && !wanted.contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+        {
+            scored -= 8;
         }
-        u32::from(flags.contains(vk::MemoryPropertyFlags::HOST_CACHED)) * 2
-            + u32::from(flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+        if flags.contains(vk::MemoryPropertyFlags::PROTECTED)
+            && !wanted.contains(vk::MemoryPropertyFlags::PROTECTED)
+        {
+            scored -= 8;
+        }
+        scored
     };
     // Earliest type wins a tie, as first-match always did:
     // a later equally scored type may sit on a smaller heap.
-    let mut best: Option<(u32, u32)> = None;
+    let mut best: Option<(u32, i32)> = None;
     for (index, kind) in offered.iter().enumerate() {
         if type_bits & (1u32 << index) == 0 || !kind.property_flags.contains(wanted) {
             continue;
@@ -439,7 +460,8 @@ mod tests {
         assert_eq!(choose_memory_type(0b111, host, &offered), Some(2));
         assert_eq!(choose_memory_type(0b011, host, &offered), Some(1));
         // A tie keeps the earliest type, and a device-local
-        // ask scores nothing, so it too keeps first-match.
+        // ask stands on the pure type over a host-visible
+        // one listed beside it.
         let tied = [
             vk::MemoryType {
                 property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,
@@ -455,6 +477,60 @@ mod tests {
             choose_memory_type(0b11, vk::MemoryPropertyFlags::DEVICE_LOCAL, &tied),
             Some(0)
         );
+    }
+
+    #[test]
+    fn a_device_local_ask_stands_device_local_alone() {
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        // The unified-memory spelling a driver commonly
+        // lists first: device-local through the CPU cache,
+        // the pure device-local type after it, a lazily
+        // allocated type and a protected type beside them.
+        let offered = [
+            vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | host
+                    | vk::MemoryPropertyFlags::HOST_CACHED,
+                heap_index: 0,
+            },
+            vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                heap_index: 0,
+            },
+            vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+                heap_index: 0,
+            },
+            vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | vk::MemoryPropertyFlags::PROTECTED,
+                heap_index: 0,
+            },
+        ];
+        // A GPU-only ask takes the pure type whole, never
+        // the cached host type listed before it and never
+        // a lazy or protected type it did not name.
+        assert_eq!(
+            choose_memory_type(0b1111, vk::MemoryPropertyFlags::DEVICE_LOCAL, &offered),
+            Some(1)
+        );
+        // Where the pure type stands unusable for the
+        // resource, the host-visible device-local type
+        // stands instead of the lazy or protected one.
+        assert_eq!(
+            choose_memory_type(0b1101, vk::MemoryPropertyFlags::DEVICE_LOCAL, &offered),
+            Some(0)
+        );
+        // A transient ask names lazily allocated whole and
+        // takes that type, device-local beside it.
+        assert_eq!(
+            choose_memory_type(0b1111, vk::MemoryPropertyFlags::LAZILY_ALLOCATED, &offered),
+            Some(2)
+        );
+        // The host ask keeps its cached device-local type
+        // and never a protected one.
+        assert_eq!(choose_memory_type(0b1111, host, &offered), Some(0));
     }
 
 }
