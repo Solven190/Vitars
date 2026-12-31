@@ -7589,10 +7589,19 @@ fn a_bound_texture_judges_once_a_scene() {
     guest.execute_chain(&chain, [0.0; 4], 64).expect("warmup");
     guest.execute_chain(&chain, [0.0; 4], 64).expect("steady");
     let summary = guest.summary();
+    // The warmup chain judges each shape once and
+    // replays it once; the steady chain replays both
+    // shapes whole from the first draw, the resident
+    // memos standing across chains re-proved.
     assert_eq!(
         count(&summary, "tex_plan_hits="),
-        4,
+        6,
         "each sampler shape replays its own plan: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "tex_plan_misses="),
+        2,
+        "each sampler shape judges once whole: {summary}"
     );
 
     // A texture naming the pass's own target exact
@@ -9376,6 +9385,24 @@ fn fresh_bank_allocations_replay_extraction() {
         count(&summary, "extract_draw_hits=") >= 252,
         "fresh allocations replay extraction: {summary}"
     );
+    // The shape front answers words, state and the
+    // pair key whole beside extraction: one shape
+    // judges once, every later draw replays it, and
+    // the resident texture plan judged on the first
+    // draw stands for the chain whole.
+    assert!(
+        count(&summary, "shape_front_hits=") >= 252,
+        "fresh allocations replay the shape: {summary}"
+    );
+    assert!(
+        count(&summary, "shape_front_misses=") <= 4,
+        "one shape judges once a pass at most: {summary}"
+    );
+    assert_eq!(
+        count(&summary, "tex_plan_misses="),
+        1,
+        "one resident texture plan judges once: {summary}"
+    );
     let mut renderer = GxmSceneRenderer::new(&device);
     let proven = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
     assert_same_targets(&ours, &proven, "fresh bank extraction replay");
@@ -9401,6 +9428,18 @@ fn fresh_bank_allocations_replay_extraction() {
         count(&summary, "body_resident=") <= 4,
         "fresh banks never stand resident: {summary}"
     );
+    // The resident texture memo and the shape stand
+    // across chains whole, re-proved at every
+    // replay: forty chains judge neither again.
+    assert_eq!(
+        count(&summary, "tex_plan_misses="),
+        1,
+        "resident texture plan stands across chains: {summary}"
+    );
+    assert!(
+        count(&summary, "shape_front_misses=") <= 4,
+        "shape stands across chains: {summary}"
+    );
     // A shared bank after the fresh flood still
     // promotes resident at its second naming whole.
     let draws: Vec<_> = (0..64).map(|_| one.clone()).collect();
@@ -9417,6 +9456,36 @@ fn fresh_bank_allocations_replay_extraction() {
         count(&summary, "body_arenas="),
         arenas,
         "shared banks promote resident after fresh flood: {summary}"
+    );
+
+    // A draw differing in one state word judges its
+    // own shape beside the standing one: the depth
+    // bias word separates it whole, its pixels stand
+    // exact against the proven chain, and the shape
+    // beside it replays untouched.
+    let misses = count(&guest.summary(), "shape_front_misses=");
+    let mut biased = one.clone();
+    biased.gxp.as_mut().expect("gxp").depth_bias = (1, 0);
+    let draws: Vec<_> = (0..64)
+        .map(|at| {
+            if at % 2 == 0 {
+                one.clone()
+            } else {
+                biased.clone()
+            }
+        })
+        .collect();
+    let chain: Vec<_> = (0..4)
+        .map(|pass| at_addr(scene(draws.clone()), 0x10000 + pass * 0x1000))
+        .collect();
+    let ours = guest.execute_chain(&chain, [0.0; 4], 64).expect("biased chain");
+    let proven_biased = drawn(proven_chain(&mut renderer, &device, &chain, [0.0; 4], 64));
+    assert_same_targets(&ours, &proven_biased, "differing state word judges its own shape");
+    assert_eq!(
+        count(&guest.summary(), "shape_front_misses="),
+        misses + 1,
+        "one differing state word judges once: {}",
+        guest.summary()
     );
 
     // A draw whose descriptor differs in one word

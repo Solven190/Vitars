@@ -237,11 +237,11 @@ use super::retained::{
     self_window_wins, surface_tight_intersects_descriptor, tight_intervals,
 };
 use super::shader::{
-    BindingShape, DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling, guest_bindings,
+    DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling,
 };
 use super::state::{
     ColourKind, DepthFormat, DepthIntentFacts, DestBlend, DestFactor, DestTerm, DestVerdict,
-    DrawStencil, GuestState, SceneState, StencilNeed, choose_depth_format, depth_clear,
+    DrawStencil, GuestState, JudgedState, SceneState, StencilNeed, choose_depth_format, depth_clear,
     depth_intent, depth_sample_store_stands, draw_needs_depth, dual_source_asked,
     judge_destination, judge_state, primitive_has_faces, stencil_needed, target_write_mask,
 };
@@ -504,21 +504,18 @@ impl TexturePlanKey {
             hash = hash.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         };
         fold(self.mips_decode_id);
-        for word in [
-            self.data_addr,
-            self.width,
-            self.height,
-            self.faces,
-            self.row_bytes,
-            self.base_format,
-            self.swizzle,
-            self.levels,
-            self.mip_filter,
-            self.addr_mode_u,
-            self.addr_mode_v,
-            self.lod_min,
+        // The descriptor words gather in pairs, one
+        // fold a pair: the mix is a bucket alone, the
+        // key proving equality whole at the lookup.
+        for pair in [
+            (self.data_addr, self.width),
+            (self.height, self.faces),
+            (self.row_bytes, self.base_format),
+            (self.swizzle, self.levels),
+            (self.mip_filter, self.addr_mode_u),
+            (self.addr_mode_v, self.lod_min),
         ] {
-            fold(u64::from(word));
+            fold(u64::from(pair.0) | u64::from(pair.1) << 32);
         }
         let flags = u64::from(self.cube_sampler)
             | u64::from(self.gamma) << 1
@@ -558,10 +555,27 @@ impl TexturePlanKey {
 struct TexturePlanMemo {
     mix: u64,
     key: TexturePlanKey,
-    source: vitars_platform::gpu::Texels,
-    mips_source: Option<vitars_platform::gpu::Texels>,
+    /// The decode handles stand weak: a resident memo
+    /// stands across chains, and pinning every decode
+    /// it ever named would hold the CPU copies beside
+    /// the GPU images past their own budget. Where a
+    /// decode carries an identity the key proves it
+    /// whole; where it carries none, the weak handle
+    /// upgrading to the binding's own allocation is
+    /// the proof, as the resident cache spells it.
+    source: vitars_platform::gpu::TexelsWeak,
+    mips_source: Option<vitars_platform::gpu::TexelsWeak>,
+    /// The planning knobs the plan judged against:
+    /// a resident memo standing into a later chain
+    /// replays only under the same mip arms and
+    /// anisotropy cap it spelled its sampler and
+    /// levels under, a changed knob judging fresh.
+    mip_knobs: MipKnobs,
+    anisotropy: u32,
     plan: GuestTexturePlan,
     pending: bool,
+    /// The next memo in this mix's bucket chain.
+    next: Option<usize>,
 }
 
 /// Entries and held bytes each front cache stands
@@ -582,6 +596,7 @@ struct TexturePlanMemo {
 const GEOMETRY_FRONT_CAP: usize = 1024;
 const GEOMETRY_FRONT_BYTES: usize = 32 * 1024 * 1024;
 const LINK_FRONT_CAP: usize = 256;
+const SHAPE_FRONT_CAP: usize = 256;
 
 /// A whole-key mix for a front cache bucket, spelled
 /// as the texture plan key mixes its own: equal keys
@@ -895,6 +910,77 @@ struct LinkFront {
     epoch: u64,
     fragment_elided: bool,
     linked: std::sync::Arc<vitars_shader::LinkedProgram>,
+}
+
+/// One draw shape's judged answers whole: the module
+/// words, the fixed-function state and the clip pair
+/// key, standing at the front of their three
+/// judgements. A title hands every draw fresh bank
+/// and texture-set allocations under one shape, so
+/// planning re-judged the same words spelling, state
+/// equations and pair identity a draw - each a hash
+/// probe, an equation walk or a front compare of its
+/// own. The entry names every input the three judge
+/// from whole: the linked allocation and the program
+/// blobs by shared allocation, held strong so no
+/// address recycles under it, the guest and scene
+/// state words, the module spelling and device, and
+/// the dual-source ask the pair key folds. Anything
+/// differing in one word judges fresh whole and
+/// stands at the front in its turn; a refusal stands
+/// nowhere, so it judges per draw as before. The
+/// module cache's own recency stands untouched on a
+/// hit - the words stand held here whole, and a
+/// shape leaving the front re-asks the cache beside
+/// it - where the pixels spell the same either way.
+struct ShapeFront {
+    linked: std::sync::Arc<vitars_shader::LinkedProgram>,
+    vprog: std::sync::Arc<[u8]>,
+    fprog: std::sync::Arc<[u8]>,
+    patched: std::sync::Arc<[u8]>,
+    guest: GuestState,
+    scene: SceneState,
+    spelling: Spelling,
+    device: ShaderDevice,
+    dual_pair: bool,
+    words: std::sync::Arc<[u32]>,
+    state: JudgedState,
+    pair_key: u64,
+}
+
+impl ShapeFront {
+    fn matches(
+        &self,
+        linked: &std::sync::Arc<vitars_shader::LinkedProgram>,
+        gxp: &vitars_platform::gpu::GxpRecompile,
+        guest: &GuestState,
+        scene: &SceneState,
+        spelling: Spelling,
+        device: ShaderDevice,
+        dual_pair: bool,
+    ) -> bool {
+        std::sync::Arc::ptr_eq(&self.linked, linked)
+            && std::sync::Arc::ptr_eq(&self.vprog, &gxp.vprog)
+            && std::sync::Arc::ptr_eq(&self.fprog, &gxp.fprog)
+            && std::sync::Arc::ptr_eq(&self.patched, &gxp.fprog_patched_vprog)
+            && self.guest == *guest
+            && self.scene == *scene
+            && self.spelling == spelling
+            && self.device == device
+            && self.dual_pair == dual_pair
+    }
+
+    fn same_key(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.linked, &other.linked)
+            && std::sync::Arc::ptr_eq(&self.vprog, &other.vprog)
+            && std::sync::Arc::ptr_eq(&self.fprog, &other.fprog)
+            && std::sync::Arc::ptr_eq(&self.patched, &other.patched)
+            && self.guest == other.guest
+            && self.scene == other.scene
+            && self.spelling == other.spelling
+            && self.device == other.device
+            && self.dual_pair == other.dual_pair
+    }
 }
 
 /// The last chain the recorder refused whole under
@@ -2150,18 +2236,26 @@ pub struct GuestRecorder {
     /// asked about, memoised: the answer is the device's
     /// whole, and planning asks it per attribute.
     fetchable: Vec<(FetchFormat, bool)>,
-    /// Texture plans judged this scene, by whole key:
-    /// a later draw binding the same texture under the
-    /// same descriptor replays the plan whole instead
-    /// of re-judging claims, descriptor, mips and the
-    /// device answers its neighbour just judged. Only
-    /// a plan staging no texels and naming no window
+    /// Texture plans judged under a whole key, in
+    /// mix buckets: a later draw binding the same
+    /// texture under the same descriptor replays the
+    /// plan whole instead of re-judging claims,
+    /// descriptor, mips and the device answers its
+    /// neighbour just judged, however many distinct
+    /// textures the scene binds beside it. Only a
+    /// plan staging no texels and naming no window
     /// of the scene's own target stands here, so a
     /// replay places nothing, reads no written
-    /// rectangle and clones no texel bytes; the memo
-    /// clears at every scene, where the store and
-    /// ranges a plan judges against stand fresh.
+    /// rectangle and clones no texel bytes. At every
+    /// scene the memos a retained store or a pending
+    /// upload answered leave whole; a resident memo
+    /// stands across scenes and chains alike, its
+    /// resident proof re-judged at every replay and
+    /// its knob words compared whole, where clearing
+    /// it a chain re-judged every resident texture's
+    /// descriptor on the chain's first draw.
     texture_plans: Vec<TexturePlanMemo>,
+    texture_plan_index: vitars_platform::fasthash::FxHashMap<u64, usize>,
     tex_plan_hits: u64,
     tex_plan_misses: u64,
     /// Packed geometries, replayed whole where a draw
@@ -2177,6 +2271,12 @@ pub struct GuestRecorder {
     link_front: FrontCache<LinkFront>,
     link_front_hits: u64,
     link_front_misses: u64,
+    /// Draw shapes' words, state and pair key,
+    /// replayed whole where a draw names the shape
+    /// again.
+    shape_front: FrontCache<ShapeFront>,
+    shape_front_hits: u64,
+    shape_front_misses: u64,
     /// Test seam: deny the in-place spelling whole, as
     /// the opt-out knob does, so the copy split records
     /// at one sample beside the multisampled shapes.
@@ -2333,6 +2433,7 @@ impl GuestRecorder {
             bound_overlays: Vec::new(),
             fetchable: Vec::new(),
             texture_plans: Vec::new(),
+            texture_plan_index: vitars_platform::fasthash::FxHashMap::default(),
             tex_plan_hits: 0,
             tex_plan_misses: 0,
             geometry_front: FrontCache::default(),
@@ -2342,6 +2443,9 @@ impl GuestRecorder {
             link_front: FrontCache::default(),
             link_front_hits: 0,
             link_front_misses: 0,
+            shape_front: FrontCache::default(),
+            shape_front_hits: 0,
+            shape_front_misses: 0,
             #[cfg(test)]
             force_dest_copy: false,
             scenes_recorded: 0,
@@ -2629,7 +2733,7 @@ impl GuestRecorder {
              desc_sets_allocated={} desc_write_allocs={} \
              desc_write_bytes={} desc_write_reused={} desc_writes_desired={} \
              desc_writes={} desc_writes_skipped={} object_allocs={} \
-             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} frames_held={} \
+             object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} shape_front_hits={} shape_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
              presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}]",
@@ -2822,6 +2926,8 @@ impl GuestRecorder {
             self.uniform_banks_carried,
             self.link_front_hits,
             self.link_front_misses,
+            self.shape_front_hits,
+            self.shape_front_misses,
             self.frames.held(),
             colour_held,
             depth_held,
@@ -3089,7 +3195,6 @@ impl GuestRecorder {
         writeback_texels: u32,
     ) -> Result<GuestPendingChain, GuestError> {
         self.refuse_while_pending()?;
-        self.texture_plans.clear();
         let submitted = std::time::Instant::now();
         // The previous present may still sample the
         // final image this chain overwrites, samples or
@@ -3890,7 +3995,6 @@ impl GuestRecorder {
         // probes it, so a planned hit stands protected
         // while this scene records, as a chain's does.
         self.recorder.open_guest_texture_epoch();
-        self.texture_plans.clear();
         let plan = match self.plan_scene(
             scene, clear, in_chain, false, false, true, None, false, 1, None,
         ) {
@@ -4105,6 +4209,14 @@ impl GuestRecorder {
                 && memo.plan.injections.is_empty()
                 && !memo.plan.self_live
         });
+        // The retain compacted the memos whole, so
+        // their bucket chains stand rebuilt beside
+        // the positions they now hold.
+        self.texture_plan_index.clear();
+        for at in 0..self.texture_plans.len() {
+            let mix = self.texture_plans[at].mix;
+            self.texture_plans[at].next = self.texture_plan_index.insert(mix, at);
+        }
         // The serving staged dedup stands for this scene's plan
         // alone: an earlier scene recorded before this
         // one plans, so its uploads answer from the
@@ -7361,22 +7473,64 @@ impl GuestRecorder {
                     // one and answers it whole - and an
                     // entry that no longer proves judges
                     // fresh whole.
-                    let replay = self
-                        .texture_plans
-                        .iter()
-                        .find(|memo| {
-                            memo.mix == mix
-                                && memo.key == key
-                                && memo.source.same_decode(&texture.tex.rgba)
-                                && match (&memo.mips_source, &texture.tex.guest_mips) {
-                                    (Some(held), Some(mips)) => {
-                                        held.same_decode(&mips.texels)
-                                    }
-                                    (None, None) => true,
-                                    _ => false,
-                                }
+                    // The bucket chain alone answers,
+                    // however many distinct textures
+                    // stand beside it: the standing Vec
+                    // scanned every memo a sampler a
+                    // draw. A decode identity in the key
+                    // proves its handle whole; an
+                    // identity-less decode proves by the
+                    // weak handle upgrading to this
+                    // binding's own allocation.
+                    let mut at = self.texture_plan_index.get(&mix).copied();
+                    let mut replay = None;
+                    while let Some(place) = at {
+                        let memo = &self.texture_plans[place];
+                        at = memo.next;
+                        let source_proves = key.decode_id != 0
+                            || memo
+                                .source
+                                .upgrade()
+                                .is_some_and(|held| held.same_decode(&texture.tex.rgba));
+                        let mips_proves = match (&memo.mips_source, &texture.tex.guest_mips) {
+                            (Some(held), Some(mips)) => {
+                                key.mips_decode_id != 0
+                                    || held
+                                        .upgrade()
+                                        .is_some_and(|held| held.same_decode(&mips.texels))
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if memo.key == key
+                            && memo.mip_knobs == ranges.mip_knobs
+                            && memo.anisotropy == ranges.anisotropy
+                            && source_proves
+                            && mips_proves
+                        {
+                            replay = Some((memo.plan.clone(), memo.pending));
+                            break;
+                        }
+                    }
+                    let replay = replay
+                        .map(|(mut plan, pending)| {
+                            // The memo stands its identity
+                            // handles stripped, pinning no
+                            // decode across chains; the
+                            // replay names this binding's
+                            // own handles, proven the same
+                            // decode whole above, before the
+                            // resident proof reads them.
+                            if let Some(identity) = &mut plan.resident {
+                                identity.source = texture.tex.rgba.clone();
+                                identity.mips_source = texture
+                                    .tex
+                                    .guest_mips
+                                    .as_ref()
+                                    .map(|mips| mips.texels.clone());
+                            }
+                            (plan, pending)
                         })
-                        .map(|memo| (memo.plan.clone(), memo.pending))
                         .filter(|(plan, pending)| {
                             *pending
                                 || match &plan.resident {
@@ -7424,17 +7578,29 @@ impl GuestRecorder {
                                     memo_plan.texels = Vec::new();
                                     memo_plan.upload_copies = Vec::new();
                                 }
+                                // The memo pins no decode:
+                                // its identity handles stand
+                                // stripped and the replay
+                                // names the binding's own.
+                                if let Some(identity) = &mut memo_plan.resident {
+                                    identity.source =
+                                        vitars_platform::gpu::Texels::ready(Vec::new());
+                                    identity.mips_source = None;
+                                }
                                 let memo = TexturePlanMemo {
                                     mix,
                                     key,
-                                    source: texture.tex.rgba.clone(),
+                                    source: texture.tex.rgba.downgrade(),
                                     mips_source: texture
                                         .tex
                                         .guest_mips
                                         .as_ref()
-                                        .map(|mips| mips.texels.clone()),
+                                        .map(|mips| mips.texels.downgrade()),
+                                    mip_knobs: ranges.mip_knobs,
+                                    anisotropy: ranges.anisotropy,
                                     plan: memo_plan,
                                     pending,
+                                    next: None,
                                 };
                                 // A stale entry under the
                                 // same key - its resident
@@ -7448,13 +7614,27 @@ impl GuestRecorder {
                                 // so the cap holds a scene's
                                 // whole working set of
                                 // distinct textures.
-                                let standing = self
-                                    .texture_plans
-                                    .iter()
-                                    .position(|held| held.mix == mix && held.key == key);
+                                let mut standing = None;
+                                let mut at = self.texture_plan_index.get(&mix).copied();
+                                while let Some(place) = at {
+                                    let held = &self.texture_plans[place];
+                                    at = held.next;
+                                    if held.key == key {
+                                        standing = Some(place);
+                                        break;
+                                    }
+                                }
                                 match standing {
-                                    Some(at) => self.texture_plans[at] = memo,
+                                    Some(at) => {
+                                        let mut memo = memo;
+                                        memo.next = self.texture_plans[at].next;
+                                        self.texture_plans[at] = memo;
+                                    }
                                     None if self.texture_plans.len() < 512 => {
+                                        let mut memo = memo;
+                                        memo.next = self
+                                            .texture_plan_index
+                                            .insert(mix, self.texture_plans.len());
                                         self.texture_plans.push(memo);
                                     }
                                     None => {}
@@ -8207,74 +8387,121 @@ impl GuestRecorder {
         }
         self.recorder.note_window_list_pricing(fill_pricing);
         let [vert_window, frag_window] = windows;
-        let bindings = guest_bindings(&BindingShape {
-            vertex_sa_lanes: linked.vertex_bindings.sa_lane_count,
-            fragment_sa_lanes: linked.fragment_bindings.sa_lane_count,
-            mem_windows: [
-                vert_window.as_ref().map(|block| block.storage),
-                frag_window.as_ref().map(|block| block.storage),
-            ],
-            fragment_samplers: linked.fragment_bindings.samplers.len(),
-            vertex_samplers: linked.vertex_bindings.samplers.len(),
-            needs_dest,
-            dest_input,
-            max_uniform_dynamic: 0,
-            max_storage_dynamic: 0,
-        });
-        debug_assert_eq!(bindings.sets.len(), 4);
+        // Words, state and the clip pair key judge
+        // from the shape alone, so a draw naming the
+        // standing shape whole replays all three
+        // answers beside each other instead of paying
+        // each judgement a draw. The binding layout
+        // beside them stood computed and dropped
+        // whole here - four lists a draw spelling a
+        // shape the recorder judges at its own site -
+        // and stands nowhere now.
         let device = ShaderDevice::from(self.recorder.decision().features);
         let spelling = Spelling::judge(
             device,
             fragment_elided,
             DestInput::judge(needs_dest, dest_input, samples),
         );
-        let words = self
-            .modules
-            .words_linked(
-                ProgramIdentity {
-                    vertex_hash: linked.vertex_hash,
-                    fragment_hash: linked.fragment_hash,
-                },
-                &linked,
-                spelling,
-                device,
-            )
-            .map_err(|why| GuestError::Refused {
-                reason: why.family(),
-                detail: why.detail(),
-            })?;
-
-        // State: judged whole against the scene's
-        // attachments and the destination spelling the
-        // link named; the recorder spells exactly this.
-        let state = judge_state(
-            &GuestState {
-                blend_state: gxp.blend_state,
-                fragment_enabled: gxp.fragment_program_enabled,
-                depth_write: gxp.depth_write,
-                depth_func: gxp.depth_func,
-                depth_bias: gxp.depth_bias,
-                cull_mode: gxp.cull_mode,
-                primitive: gxp.primitive,
-                stencil: gxp.stencil,
-                two_sided: gxp.two_sided,
-            },
-            &SceneState {
-                colour: ranges.colour_kind,
-                alpha_single: ranges.alpha_single,
-                alpha_fix: ranges.alpha_fix,
-                depth_format,
-                depth_only: ranges.depth_only,
-                depthless,
-                dual_source: linked.dual_source,
-                dest_blend: dest_blend_of(linked.dest_blend),
-                device_depth_clamp: self.recorder.decision().features.depth_clamp,
-            },
-        )
-        .map_err(|refusal| GuestError::Refused {
-            reason: refusal.reason,
-            detail: format!("state detail {}", refusal.detail),
-        })?;
+        let guest_state = GuestState {
+            blend_state: gxp.blend_state,
+            fragment_enabled: gxp.fragment_program_enabled,
+            depth_write: gxp.depth_write,
+            depth_func: gxp.depth_func,
+            depth_bias: gxp.depth_bias,
+            cull_mode: gxp.cull_mode,
+            primitive: gxp.primitive,
+            stencil: gxp.stencil,
+            two_sided: gxp.two_sided,
+        };
+        // State judges against the scene's attachments
+        // and the destination spelling the link named;
+        // the recorder spells exactly this.
+        let scene_state = SceneState {
+            colour: ranges.colour_kind,
+            alpha_single: ranges.alpha_single,
+            alpha_fix: ranges.alpha_fix,
+            depth_format,
+            depth_only: ranges.depth_only,
+            depthless,
+            dual_source: linked.dual_source,
+            dest_blend: dest_blend_of(linked.dest_blend),
+            device_depth_clamp: self.recorder.decision().features.depth_clamp,
+        };
+        let dual_pair = device_dual && asked;
+        let bucket = front_hash([
+            std::sync::Arc::as_ptr(&linked) as *const () as usize as u64,
+            std::sync::Arc::as_ptr(&gxp.vprog) as *const () as usize as u64,
+            u64::from(guest_state.depth_func),
+            u64::from(guest_state.stencil[0]),
+            u64::from(guest_state.primitive),
+        ]);
+        let front = self
+            .shape_front
+            .find(bucket, |front| {
+                front.matches(
+                    &linked,
+                    gxp,
+                    &guest_state,
+                    &scene_state,
+                    spelling,
+                    device,
+                    dual_pair,
+                )
+            })
+            .map(|front| (front.words.clone(), front.state, front.pair_key));
+        let (words, state, pair_key) = match front {
+            Some(body) => {
+                self.shape_front_hits += 1;
+                body
+            }
+            None => {
+                self.shape_front_misses += 1;
+                let words = self
+                    .modules
+                    .words_linked(
+                        ProgramIdentity {
+                            vertex_hash: linked.vertex_hash,
+                            fragment_hash: linked.fragment_hash,
+                        },
+                        &linked,
+                        spelling,
+                        device,
+                    )
+                    .map_err(|why| GuestError::Refused {
+                        reason: why.family(),
+                        detail: why.detail(),
+                    })?;
+                let state = judge_state(&guest_state, &scene_state).map_err(|refusal| {
+                    GuestError::Refused {
+                        reason: refusal.reason,
+                        detail: format!("state detail {}", refusal.detail),
+                    }
+                })?;
+                let pair_key = self.clip.pair_key(gxp, dual_pair);
+                self.shape_front.insert(
+                    bucket,
+                    SHAPE_FRONT_CAP,
+                    usize::MAX,
+                    0,
+                    ShapeFront {
+                        linked: linked.clone(),
+                        vprog: gxp.vprog.clone(),
+                        fprog: gxp.fprog.clone(),
+                        patched: gxp.fprog_patched_vprog.clone(),
+                        guest: guest_state,
+                        scene: scene_state,
+                        spelling,
+                        device,
+                        dual_pair,
+                        words: words.clone(),
+                        state,
+                        pair_key,
+                    },
+                    |held, entry| held.same_key(entry),
+                );
+                (words, state, pair_key)
+            }
+        };
         if state.blend.is_none() && !ranges.depth_only {
             return Err(unsupported("state has no blend attachment"));
         }
@@ -8289,7 +8516,6 @@ impl GuestRecorder {
             },
         )
         .map_err(|_| unsupported("viewport does not spell"))?;
-        let pair_key = self.clip.pair_key(gxp, device_dual && asked);
         let (clip, fit) = self.clip.feed(
             &decision,
             pair_key,
