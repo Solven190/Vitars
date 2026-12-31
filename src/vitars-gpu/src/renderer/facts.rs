@@ -80,6 +80,7 @@ use super::retained::{
     overlay_covers_scratch, overlay_shape, resolve_depth, seed_need, self_window_may_convert,
     self_window_rect, surface_tight_intersects_descriptor,
 };
+use super::shader::sampler_counts_stand;
 use super::state::{
     DepthFormat, DepthIntentFacts, colour_write_mask, depth_intent, depth_sample_store_stands,
     judge_blend_spellable, target_write_mask,
@@ -4151,7 +4152,16 @@ fn extract_linked(
         alpha_fix,
     );
     let fragment_elided = judgement.fragment_elided(depth_only, written);
+    // The destination spelling the sampler counts judge
+    // beside: a copy stands one sampled image in the
+    // fragment stage, the in-place spelling an input
+    // attachment instead. Certain where every spelling
+    // left standing copies, possible where one might.
+    let mut dest_sampled_certain = false;
+    let mut dest_sampled_possible = false;
     if depth_only && linked.reads_dest_color && !fragment_elided {
+        dest_sampled_certain = true;
+        dest_sampled_possible = true;
         if dual_unknown {
             draw_undecided(out, events, base, base + 7, IneligibleReason::DestinationBlend);
         } else {
@@ -4163,6 +4173,40 @@ fn extract_linked(
             );
         }
     } else if linked.reads_dest_color && !fragment_elided && !linked.dual_source {
+        // The in-place spelling where the gate allows
+        // it whole - one, two or four samples over a
+        // resolved picture, a blending kind,
+        // the knob on, the format carrying input
+        // attachment beside its other uses, and the
+        // descriptor limits binding one - else the
+        // copy, which asks the colour format to sample
+        // and transfer both ways.
+        let (kind, kind_name) = target.map_or((0, "R8G8B8A8_UNORM"), |target| {
+            colour_kind(target.format, target.gamma)
+        });
+        let colour_facts = device.colour_formats[kind];
+        let limits_carry = device.max_per_stage_input_attachments >= 1
+            && device.max_set_input_attachments >= 1;
+        let in_place_certain = matches!(samples, 1 | 2 | 4)
+            && colour_facts
+                .attachment_counts
+                .is_some_and(|counts| counts & (1 << samples) != 0)
+            && !raw64
+            && !(samples > 1 && target.is_some_and(|target| !target.msaa_downscale))
+            && context.dest_input_enabled == Some(true)
+            && colour_facts.dest_input_offered == Some(true)
+            && limits_carry;
+        let in_place_possible = matches!(samples, 1 | 2 | 4)
+            && colour_facts
+                .attachment_counts
+                .is_none_or(|counts| counts & (1 << samples) != 0)
+            && !raw64
+            && !(samples > 1 && target.is_some_and(|target| !target.msaa_downscale))
+            && context.dest_input_enabled != Some(false)
+            && colour_facts.dest_input_offered != Some(false)
+            && limits_carry;
+        dest_sampled_certain = !in_place_possible && !dual_unknown;
+        dest_sampled_possible = !in_place_certain || dual_unknown;
         if samples > 1 && device.sample_rate_shading == Some(false) {
             draw_fact(out, events, base,
                 base + 7,
@@ -4173,38 +4217,6 @@ fn extract_linked(
         } else if samples > 1 && device.sample_rate_shading.is_none() {
             draw_undecided(out, events, base, base + 7, IneligibleReason::DestinationBlend);
         } else {
-            // The in-place spelling where the gate allows
-            // it whole - one, two or four samples over a
-            // resolved picture, a blending kind,
-            // the knob on, the format carrying input
-            // attachment beside its other uses, and the
-            // descriptor limits binding one - else the
-            // copy, which asks the colour format to sample
-            // and transfer both ways.
-            let (kind, kind_name) = target.map_or((0, "R8G8B8A8_UNORM"), |target| {
-                colour_kind(target.format, target.gamma)
-            });
-            let colour_facts = device.colour_formats[kind];
-            let limits_carry = device.max_per_stage_input_attachments >= 1
-                && device.max_set_input_attachments >= 1;
-            let in_place_certain = matches!(samples, 1 | 2 | 4)
-                && colour_facts
-                    .attachment_counts
-                    .is_some_and(|counts| counts & (1 << samples) != 0)
-                && !raw64
-                && !(samples > 1 && target.is_some_and(|target| !target.msaa_downscale))
-                && context.dest_input_enabled == Some(true)
-                && colour_facts.dest_input_offered == Some(true)
-                && limits_carry;
-            let in_place_possible = matches!(samples, 1 | 2 | 4)
-                && colour_facts
-                    .attachment_counts
-                    .is_none_or(|counts| counts & (1 << samples) != 0)
-                && !raw64
-                && !(samples > 1 && target.is_some_and(|target| !target.msaa_downscale))
-                && context.dest_input_enabled != Some(false)
-                && colour_facts.dest_input_offered != Some(false)
-                && limits_carry;
             let copy_ok = colour_facts
                 .features
                 .map(|features| features.sampled && features.transfer_dst && features.transfer_src);
@@ -4227,6 +4239,12 @@ fn extract_linked(
                 None => draw_undecided(out, events, base, base + 7, IneligibleReason::DestinationBlend),
             }
         }
+    } else if linked.reads_dest_color && !fragment_elided {
+        // A dual-source reader's destination binding
+        // spells as the scene's spelling stands, which
+        // extraction does not state: sampled where no
+        // reader takes the in-place spelling whole.
+        dest_sampled_possible = true;
     }
     if gxp.frag_store_windows.is_empty() && !linked.fragment_bindings.store_windows.is_empty() {
         draw_fact(out, events, base,
@@ -4338,14 +4356,21 @@ fn extract_linked(
     }
     let fragment_samplers = linked.fragment_bindings.samplers.len() as u32;
     let vertex_samplers = linked.vertex_bindings.samplers.len() as u32;
-    if fragment_samplers > device.max_per_stage_samplers
-        || vertex_samplers > device.max_per_stage_samplers
-        || fragment_samplers > device.max_per_stage_sampled_images
-        || vertex_samplers > device.max_per_stage_sampled_images
-        || fragment_samplers + vertex_samplers > device.max_set_samplers
-        || fragment_samplers + vertex_samplers > device.max_set_sampled_images
-        || device.max_per_stage_uniform_buffers < 2
-        || device.max_set_uniform_buffers < 1
+    let sampler_limits = (
+        device.max_per_stage_samplers,
+        device.max_per_stage_sampled_images,
+        device.max_set_samplers,
+        device.max_set_sampled_images,
+    );
+    let uniform_short =
+        device.max_per_stage_uniform_buffers < 2 || device.max_set_uniform_buffers < 1;
+    if uniform_short
+        || !sampler_counts_stand(
+            fragment_samplers,
+            vertex_samplers,
+            dest_sampled_certain,
+            sampler_limits,
+        )
     {
         draw_past_limit(out, events, base,
             context,
@@ -4354,10 +4379,21 @@ fn extract_linked(
             u64::from(fragment_samplers + vertex_samplers),
             format!(
                 "samplers fragment {fragment_samplers} vertex {vertex_samplers} \
-                 per-stage {} set {}",
-                device.max_per_stage_samplers, device.max_set_samplers
+                 per-stage {} set {} dest-sampled {} stage-sampled {}",
+                device.max_per_stage_samplers,
+                device.max_set_samplers,
+                u32::from(dest_sampled_certain),
+                device.max_per_stage_sampled_images
             ),
         );
+    } else if dest_sampled_possible
+        && !sampler_counts_stand(fragment_samplers, vertex_samplers, true, sampler_limits)
+    {
+        // The copy spelling alone stands past the stage
+        // limit and extraction does not state which
+        // spelling the scene takes: undecided whole,
+        // never a guessed refusal.
+        draw_undecided(out, events, base, base + 14, IneligibleReason::ResourceLimit);
     }
     // The clip assignment the linker spells: the proven
     // fixup wraps the first and leaves a repeated one as

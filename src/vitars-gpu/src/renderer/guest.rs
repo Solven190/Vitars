@@ -237,7 +237,7 @@ use super::retained::{
     self_window_wins, surface_tight_intersects_descriptor, tight_intervals,
 };
 use super::shader::{
-    DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling,
+    DestInput, ModuleCache, ProgramIdentity, ShaderDevice, Spelling, sampler_counts_stand,
 };
 use super::state::{
     ColourKind, DepthFormat, DepthIntentFacts, DestBlend, DestFactor, DestTerm, DestVerdict,
@@ -2763,7 +2763,7 @@ impl GuestRecorder {
              object_bytes={} object_reused={} pass_list_allocs={} pass_list_bytes={} pass_list_reused={} patch_entry_allocs={} patch_entry_bytes={} patch_entry_reused={} inner_list_allocs={} inner_list_bytes={} inner_list_reused={} plan_list_allocs={} plan_list_bytes={} plan_list_reused={} sampler_list_allocs={} sampler_list_bytes={} sampler_list_reused={} serving_plan_allocs={} serving_plan_bytes={} serving_plan_reused={} dual_hits={} dual_misses={} extract_draw_hits={} extract_draw_misses={} tex_plan_hits={} tex_plan_misses={} geometry_front_hits={} geometry_front_misses={} uniform_banks_carried={} link_front_hits={} link_front_misses={} shape_front_hits={} shape_front_misses={} frames_held={} \
              retained_colour={} retained_depth={} retained_bytes={} \
              present_quad={} present_uploads={} present_final={} present_pipelines={} \
-             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={} viewport_checked={} whole_viewport_checked={} framebuffer_checked={} framebuffer_max_w={} framebuffer_max_h={} framebuffer_max_layers={} patch_dispatch_checked={} compute_group_max_x={} compute_group_max_y={} patch_storage_checked={} storage_range={} uniform_align={} uniform_range={} mem_host_type={} mem_device_type={} gpu_timestamp_bits={}",
+             presented={} suboptimal={} out_of_date={} convert_shapes=[{}] depth_shapes=[{}] convert_word_plans={} sample_shaded_draws={} resolve_draws={} attachment_passes={} aux_pipelines={} format_use_checked={} viewport_checked={} whole_viewport_checked={} framebuffer_checked={} framebuffer_max_w={} framebuffer_max_h={} framebuffer_max_layers={} dest_sampled_checked={} stage_sampled_max={} patch_dispatch_checked={} compute_group_max_x={} compute_group_max_y={} patch_storage_checked={} storage_range={} uniform_align={} uniform_range={} mem_host_type={} mem_device_type={} gpu_timestamp_bits={}",
             u8::from(self.recorder.decision().features.shader_float16),
             self.scenes_recorded,
             self.draws_recorded,
@@ -2992,6 +2992,8 @@ impl GuestRecorder {
             self.recorder.framebuffer_max()[0],
             self.recorder.framebuffer_max()[1],
             self.recorder.framebuffer_max()[2],
+            self.recorder.dest_sampled_checked(),
+            self.recorder.sampler_limits().1,
             self.recorder.patch_dispatch_checked(),
             self.recorder.compute_group_max()[0],
             self.recorder.compute_group_max()[1],
@@ -8267,30 +8269,39 @@ impl GuestRecorder {
             }
         };
         // Sampler counts against the device's descriptor
-        // limits whole, as the proven planner judges them:
-        // a stage past its per-stage count, or both stages
-        // past the set's, refuses by family rather than
-        // building a layout the device cannot bind. A
-        // fragment unit past the clip block's bias lanes
-        // has no lane to spell its bias in.
-        let (stage_samplers, stage_images, set_samplers, set_images) =
-            self.recorder.sampler_limits();
+        // limits whole: a stage past its per-stage count,
+        // or both stages past the set's, refuses by family
+        // rather than building a layout the device cannot
+        // bind. A destination copy stands one more sampled
+        // image in the fragment stage beside the pairs, in
+        // its own set, and counts against the stage limit
+        // whole. A fragment unit past the clip block's
+        // bias lanes has no lane to spell its bias in.
+        let needs_dest = linked.reads_dest_color && !fragment_elided;
+        let dest_sampled = needs_dest && !dest_input;
+        let limits = self.recorder.sampler_limits();
         let fragment_samplers = linked.fragment_bindings.samplers.len() as u32;
         let vertex_samplers = linked.vertex_bindings.samplers.len() as u32;
-        if fragment_samplers > stage_samplers
-            || vertex_samplers > stage_samplers
-            || fragment_samplers > stage_images
-            || vertex_samplers > stage_images
-            || fragment_samplers + vertex_samplers > set_samplers
-            || fragment_samplers + vertex_samplers > set_images
-        {
+        if !sampler_counts_stand(
+            fragment_samplers,
+            vertex_samplers,
+            dest_sampled,
+            limits,
+        ) {
             return Err(GuestError::Refused {
                 reason: IneligibleReason::ResourceLimit,
                 detail: format!(
                     "samplers fragment {fragment_samplers} vertex {vertex_samplers} \
-                     per-stage {stage_samplers} set {set_samplers}"
+                     per-stage {} set {} dest-sampled {} stage-sampled {}",
+                    limits.0,
+                    limits.2,
+                    u32::from(dest_sampled),
+                    limits.1
                 ),
             });
+        }
+        if dest_sampled {
+            self.recorder.note_dest_sampled_checked();
         }
         // A fragment unit past the clip block's bias
         // lanes samples at no bias, as the proven block
@@ -8302,7 +8313,6 @@ impl GuestRecorder {
         // the copy whole at this sample count; where it
         // cannot, the destination family refuses by name
         // rather than reading a guessed surface.
-        let needs_dest = linked.reads_dest_color && !fragment_elided;
         judge_destination(&DestVerdict {
             depth_only: ranges.depth_only,
             reads_dest: linked.reads_dest_color,

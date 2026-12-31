@@ -514,7 +514,10 @@ fn stated_device_limits_decide_and_unstated_floors_stay_open() {
     let extracted = extract(&scene(vec![textured_draw(2, 0.25, 0.75)]), &stated);
     assert_eq!(
         extracted.detail_word(IneligibleReason::ResourceLimit),
-        Some("samplers fragment 1 vertex 0 per-stage 0 set 32")
+        Some(
+            "samplers fragment 1 vertex 0 per-stage 0 set 32 \
+             dest-sampled 0 stage-sampled 16"
+        )
     );
 
     // A target past the stated extent is the resource
@@ -1020,6 +1023,40 @@ fn format_features_refuse_at_their_proven_sites() {
             .undecided
             .contains(IneligibleReason::DestinationBlend)
     );
+
+    // A destination copy stands one sampled image in
+    // the fragment stage beside the sampler pairs: at
+    // a stated stage limit the pairs alone meet, the
+    // copy past it is the resource fact whole, while
+    // the in-place spelling and a limit carrying the
+    // copy both decide absent.
+    let mut dest = draw([1.0, 0.0, 0.0, 1.0]);
+    dest.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    let mut device = serving_device();
+    device.max_per_stage_sampled_images = 0;
+    let denied = ExtractionContext {
+        dest_input_enabled: Some(false),
+        ..stated_entry(device)
+    };
+    let extracted = extract(&scene(vec![dest.clone()]), &denied);
+    assert_eq!(extracted.reason(), Some(IneligibleReason::ResourceLimit));
+    assert_eq!(
+        extracted.detail_word(IneligibleReason::ResourceLimit),
+        Some(
+            "samplers fragment 0 vertex 0 per-stage 16 set 32 \
+             dest-sampled 1 stage-sampled 0"
+        )
+    );
+    let in_place = stated_entry(device);
+    let extracted = extract(&scene(vec![dest.clone()]), &in_place);
+    assert_eq!(extracted.facts.resource_limit, None);
+    device.max_per_stage_sampled_images = 1;
+    let denied = ExtractionContext {
+        dest_input_enabled: Some(false),
+        ..stated_entry(device)
+    };
+    let extracted = extract(&scene(vec![dest]), &denied);
+    assert_eq!(extracted.facts.resource_limit, None);
 
     // A bound texture whose upload format cannot sample
     // refuses under texture at its first binding, word

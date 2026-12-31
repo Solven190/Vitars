@@ -2300,6 +2300,20 @@ impl Recorder {
         self.sampler_limits
     }
 
+    /// One destination copy judged whole inside the
+    /// stage sampled-image limit beside the sampler
+    /// pairs, counted for the summary line.
+    pub(crate) fn note_dest_sampled_checked(&self) {
+        self.dest_sampled_checked
+            .set(self.dest_sampled_checked.get() + 1);
+    }
+
+    /// Destination copies so judged, for the summary
+    /// line.
+    pub(crate) fn dest_sampled_checked(&self) -> u64 {
+        self.dest_sampled_checked.get()
+    }
+
     /// Whether the colour format carries input-attachment
     /// usage beside every use the retained colour image
     /// already has, asked whole: a format that cannot

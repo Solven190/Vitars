@@ -708,6 +708,11 @@ pub struct Recorder {
     /// per-stage sampled images, set samplers, set
     /// sampled images, read once at opening.
     sampler_limits: (u32, u32, u32, u32),
+    /// Destination copies judged whole as one sampled
+    /// image in the fragment stage beside the sampler
+    /// pairs, named in the summary beside the stage
+    /// sampled-image limit.
+    dest_sampled_checked: std::cell::Cell<u64>,
     /// The compute workgroup count limits the opened
     /// device spells in x and y, read once at opening:
     /// a patch dispatch stands its grid inside these
@@ -1846,6 +1851,7 @@ impl Recorder {
                 limits.max_descriptor_set_samplers,
                 limits.max_descriptor_set_sampled_images,
             ),
+            dest_sampled_checked: std::cell::Cell::new(0),
             compute_group_max: [
                 limits.max_compute_work_group_count[0],
                 limits.max_compute_work_group_count[1],

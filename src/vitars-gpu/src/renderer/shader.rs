@@ -310,6 +310,29 @@ pub fn guest_bindings(shape: &BindingShape) -> GuestBindings {
     }
 }
 
+/// Whether one draw's sampler counts stand inside the
+/// device's descriptor limits whole: per-stage samplers,
+/// per-stage sampled images, set samplers and set sampled
+/// images, in that order. A destination copy stands one
+/// more sampled image in the fragment stage beside the
+/// sampler pairs, in its own set: it counts against the
+/// stage limit whole and against no set count. Pure, so
+/// refusal is testable without a device.
+pub fn sampler_counts_stand(
+    fragment_samplers: u32,
+    vertex_samplers: u32,
+    dest_sampled: bool,
+    limits: (u32, u32, u32, u32),
+) -> bool {
+    let (stage_samplers, stage_images, set_samplers, set_images) = limits;
+    fragment_samplers <= stage_samplers
+        && vertex_samplers <= stage_samplers
+        && fragment_samplers + u32::from(dest_sampled) <= stage_images
+        && vertex_samplers <= stage_images
+        && fragment_samplers + vertex_samplers <= set_samplers
+        && fragment_samplers + vertex_samplers <= set_images
+}
+
 /// How the clip-w sign correction is chosen. A guest
 /// projection may put clip `w` negative in front of the
 /// camera, naming every visible point on the half of the
@@ -1257,6 +1280,26 @@ mod tests {
         assert_eq!(plain.sets[0][0].kind, DescriptorKind::Uniform);
         assert_eq!(plain.sets[0][1].kind, DescriptorKind::Storage);
         assert_eq!(plain.sets[3][1].kind, DescriptorKind::SampledImage);
+    }
+
+    #[test]
+    fn sampler_counts_stand_with_the_destination_copy() {
+        // The floors a device spells: sixteen pairs meet
+        // the stage limit whole, and the destination copy
+        // beside them stands one past it; fifteen pairs
+        // carry the copy inside it.
+        let floor = (16, 16, 32, 32);
+        assert!(sampler_counts_stand(16, 0, false, floor));
+        assert!(!sampler_counts_stand(16, 0, true, floor));
+        assert!(sampler_counts_stand(15, 0, true, floor));
+        // The copy stands in its own set: it spends no
+        // set count, and the pairs past a set limit stand
+        // nothing with or without it.
+        assert!(sampler_counts_stand(15, 17, true, (32, 32, 32, 32)));
+        assert!(!sampler_counts_stand(16, 17, false, floor));
+        // A vertex count past the stage limit stands
+        // nothing however the fragment counts judge.
+        assert!(!sampler_counts_stand(0, 17, false, floor));
     }
 
     #[test]

@@ -497,7 +497,22 @@ fn a_denied_single_sample_reader_copies_and_depth_survives_the_split() {
         recorded.chunks_exact(4).all(|px| px == [255, 255, 0, 255]),
         "composed copy picture stands yellow whole"
     );
-    eprintln!("{}", guest.summary());
+    // Every copy reader above stood judged as one
+    // sampled image in the fragment stage beside its
+    // sampler pairs, and the summary names the stage
+    // limit the opened device spells whole.
+    let summary = guest.summary();
+    let count = |name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("summary {name} count: {summary}"))
+            .parse()
+            .expect("summary count number")
+    };
+    assert!(count("dest_sampled_checked=") >= 9, "{summary}");
+    assert!(count("stage_sampled_max=") >= 16, "{summary}");
+    eprintln!("{summary}");
 }
 
 /// Speed shape, run explicitly: the destination-reader
