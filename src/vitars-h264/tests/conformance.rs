@@ -81,7 +81,7 @@ fn decode_all_with(
 /// apart into two different suites.
 #[test]
 fn the_shared_suite_passes() {
-    let report = pollster_lite(vitars_h264::conformance::run()).expect("the suite must run");
+    let report = block_on_lite(vitars_h264::conformance::run()).expect("the suite must run");
     eprintln!("{}", report.text());
     assert!(report.ok(), "{}", report.failures().join("
 "));
@@ -89,7 +89,7 @@ fn the_shared_suite_passes() {
 
 /// Drive a future to completion on this thread. The shared suite is `async`; every
 /// await in it is already ready, so this never parks.
-fn pollster_lite<F: std::future::Future>(mut future: F) -> F::Output {
+fn block_on_lite<F: std::future::Future>(mut future: F) -> F::Output {
     use std::pin::Pin;
     use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     fn noop(_: *const ()) {}

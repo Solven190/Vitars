@@ -4,7 +4,7 @@
 //! end with no environment (Android) sets knobs through.
 //!
 //! This crate stays dependency-light and pulls in no OS-specific crates, so the
-//! runtime can depend on it for the neutral types without pulling in wgpu or a
+//! runtime can depend on it for the neutral types without pulling in Vulkan or a
 //! decoder. The renderer itself lives in `vitars-gpu`.
 
 pub mod diag;

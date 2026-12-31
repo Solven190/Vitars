@@ -33,13 +33,6 @@ use std::sync::{Mutex, OnceLock};
 /// environment to read (Android today) - and the browser measurements in the
 /// notes are the evidence that put each entry here, not a current host.
 pub const OVERRIDABLE: &[&str] = &[
-    // `0`: pass arenas are never dropped (grow-only for the run, the old behaviour).
-    "VITARS_ARENA_TRIM",
-    "VITARS_ARENA_UPLOAD_PROBE",
-    // `0`: recompiled pipelines are created synchronously in the frame that first draws them
-    // (the old rule), not started with `createRenderPipelineAsync` ahead of it - see
-    // `GxmRenderer::warm_pipelines`.
-    "VITARS_ASYNC_PIPELINES",
     // `0`: sceAudioOutOutput sleeps one grain from the call instead of following the port schedule.
     "VITARS_AUDIO_SCHEDULE",
     // `0`: sceAudioOutOutput paces on the guest's virtual clock instead of the host's wall.
@@ -53,8 +46,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_CALL_TABLE",
     // `1`: the CALL TABLE also prints r0..r12 at each row's first occurrence.
     "VITARS_CALL_TABLE_REGS",
-    // `1` / `all` / `[all:]<from>-<to>`: per-draw sampled-target trace of each pass (gpu.rs).
-    "VITARS_CHAIN_DRAWS",
     // Per-tick clamp (ms) of that floor; held (gated/paused) time is never counted.
     "VITARS_CLOCK_WALL_STEP_MS",
     // Dynarmic code cache per backend, in MB (default 32, clamped 8..=128): the arm
@@ -106,18 +97,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // instructions) nor the expansion factor can see it, and V8 wall-clock is the only
     // instrument that can. VALUE-sensitive: anything but `0` is ON.
     "VITARS_DIALOG_RUNNING_FRAMES",
-    // `0` is the arm back to a display pass reading guest bytes for its own buffer - see
-    // `snapshot_display`. Reachable from the browser, where the instant replay was black.
-    "VITARS_DISPLAY_SNAPSHOT",
-    // The A/B arm for `emit_flags_add`'s carry and overflow forms. It is here because the
-    // BROWSER is the engine that has to answer: `flags-add` was 39% of every operator the
-    // transpiler emitted, the closed forms cut the module 5.3% and executed operators 8.7%,
-    // and three interleaved desktop repeats put the wall-clock difference inside the noise.
-    // Encode only draws `lo..=hi` of every pass. Browser-reachable because the question it
-    // answers - "which draw put this on screen, and which one covered it" - is asked of a
-    // PICTURE, and the pictures that need it are the ones only a device or a browser produces.
-    // `VITARS_CHAIN_LIMIT` bisects by PASS and cannot touch a title whose frame is one pass.
-    "VITARS_DRAW_RANGE",
     // The per-draw dump of one display frame, readable from the browser's knob box.
     "VITARS_DUMP_DRAW_GXP",
     // Dynarmic is the only engine; `0` is warned about and ignored, never a fallback.
@@ -133,7 +112,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // The one frame whose per-SCENE digests are printed, so a cross-engine difference lands on
     // a PASS instead of on a whole frame.
     "VITARS_FRAME_CAPSULE",
-    "VITARS_FRAME_DIGEST",
     "VITARS_FRAME_TOPUP",
     // Start the guest arena later by N bytes (host/state_kobjects.rs `galloc`): address-vs-timing A/B.
     "VITARS_GALLOC_SKEW",
@@ -145,66 +123,17 @@ pub const OVERRIDABLE: &[&str] = &[
     // `drag_slop`): the A/B for a
     // title whose taps stop landing while a drag recognizer is live.
     "VITARS_GESTURE_DRAG_SLOP",
-    // `1` lists every pass in the GPU TIME report, in frame order (default: the costliest five).
-    "VITARS_GPU_TIME_ALL",
     // The clock's core model, so a browser run can be A/B'd against native without an
     // environment to set it in.
     "VITARS_GUEST_CORES",
-    // The per-pass arena's minimum size in KB. Browser-reachable because the only machine
-    // whose `write_buffer` stalls on a growing arena is the user's phone.
-    "VITARS_GXM_ALPHA_SINGLE",
-    "VITARS_GXM_ARENA_FLOOR_KB",
-    // Force every pass to ONE sample, whatever `SceGxmMultisampleMode` the guest asked for.
-    // Reachable from the browser because that is the ONLY place the cost of multisampling can
-    // be priced: the phone is the target hardware and its GPU is a tile-based PowerVR, where
-    // MSAA is cheap for entirely different reasons than on this desktop. A render change that
-    // cannot be turned off on the machine that pays for it cannot be measured at all.
-    //
-    // Missing from this list when the knob was added, which is the third time that has
-    // happened here (the call-site profiler, then the inline-imports switch). It is not a
-    // silent omission: `set_override` PANICS on an unregistered name, so a phone run that
-    // typed it into the knobs box died on boot with a black canvas and no output.
-    // Per-draw occlusion counts: how many samples each draw of the frame actually wrote. See
-    // `gpu::DrawCoverage`. Registered here so a browser run that sets it does not panic on
-    // boot, though the READBACK is native-only and the run says so.
-    // The destination-colour SPLIT stopwatch: alternate the pass cut on and off every <n> frames
-    // within one run and report the GPU time each arm measured. Browser-reachable because the
-    // question it answers - what a tile store/reload costs - only a TILING GPU can answer.
-    // `=1` pools the six per-pass staging arenas across passes, capacity bounded, instead of a
-    // fresh `Vec::new()` each. OFF by default: it buys the desktop 0.2 ms and the BROWSER
-    // nothing, and the unbounded version of it cost the target device real frame rate. Reachable
-    // from the browser because a DEVICE run is the only thing that can settle it, and a desktop
-    // measurement already failed to [[vitars-desktop-cannot-price-a-count-win]].
-    "VITARS_GXM_ARENA_POOL",
-    // What share of arena uploads repeat last frame's bytes - the residency question, asked
-    // of the engine that pays for it.
-    "VITARS_GXM_ARENA_REPEAT",
     "VITARS_GXM_BACKGROUND_DEPTH",
     // `0` is the arm back to the old (wrong) colour-mask bit order - see `gpu::gxm_color_mask`.
     "VITARS_GXM_COLOR_MASK_ORDER",
-    // `0`: a cut and a whole destination copy in front of EVERY destination reader - the arm
-    // back from `gpu::dest_coalesce_enabled`.
-    "VITARS_GXM_DEST_COALESCE",
-    // `0`: destination-copy footprints from the draw's VIEWPORT only - the arm back from
-    // `gpu::dest_geom_bounds_enabled`.
-    "VITARS_GXM_DEST_GEOM",
-    // `0`: vertex footprints in every pass, every frame, with no CPU budget - the arm back from
-    // the per-pass profitability gate (`gpu::dest_geom_gate_enabled`).
-    "VITARS_GXM_DEST_GEOM_GATE",
     // `0`: interpret a draw's whole vertex program for its footprint rather than only the
     // instructions that reach its position (`gpu::dest_geom_slice_enabled`).
     "VITARS_GXM_DEST_GEOM_SLICE",
-    "VITARS_GXM_DEST_SPLIT_AB",
-    "VITARS_GXM_DRAW_COVERAGE",
     "VITARS_GXM_FLOAT_TARGETS",
     "VITARS_GXM_FLOAT_TARGETS_WIDE",
-    // `0`: a FORCE_LOADed stencil plane that a fragment program STORED to starts at the
-    // surface's background value again, and a FORCE_STORE does not write it back into the
-    // store mirror (`store_mirror`). Browser-reachable because the browser is the product path.
-    "VITARS_GXM_GUEST_STENCIL",
-    // `0`: a frame whose last scene is not a flipped (display) buffer shows that LAST SCENE
-    // (an offscreen pass) - the old rule. See `GxmRenderer::display_choice`.
-    "VITARS_GXM_HOLD_FLIP",
     // Destination reads split the pass for an attachment copy again,
     // instead of reading the colour attachment as an input attachment.
     "VITARS_GXM_NO_INPUT_DEST",
@@ -212,36 +141,20 @@ pub const OVERRIDABLE: &[&str] = &[
     // Restores the pre-2026-09-12 behaviour in which the frame's FIRST pass into an offscreen
     // render target CLEARED it, discarding what earlier frames had rendered there. The default
     // is to LOAD, which is what a GXM tiler does at `sceGxmBeginScene`. See
-    // `gpu::rtt_clear_every_frame` and `GxmRenderer::rtt_ever_rendered`.
+    // `gpu::rtt_clear_every_frame` and `the Vulkan renderer::rtt_ever_rendered`.
     "VITARS_GXM_RTT_CLEAR_EVERY_FRAME",
     // The render-target writeback cap in texels; `0` is the arm back. See
     // `vitars_core::rtt_writeback`.
     "VITARS_GXM_RTT_WRITEBACK",
     // The arm back to a fresh vertex program per identical create - see `gxm::create_vertex_program`.
     "VITARS_GXM_SHARE_PROGRAMS",
-    // `0` is the arm back to the pre-staging texture upload path. Its own doc says the browser
-    // is the ONLY place the old path's hundreds of milliseconds are visible - and it was not
-    // listed here, so setting it in the browser PANICKED the run on boot. An arm that cannot be
-    // taken where the effect lives is not an arm.
-    "VITARS_GXM_STAGING",
     "VITARS_GXM_STALE_UNIFORMS",
-    // `=1` runs the packed-geometry budget check and the promotion-map sweep every frame
-    // instead of every eighth - the OFF arm of that cut.
-    // `0` rebinds a draw's whole state even when nothing changed - the off arm for the
-    // per-pass redundant-state elimination in `gpu::BoundState`. Browser-reachable because the
-    // browser frame is where the encode cost lands and the phone is where a state change is
-    // dearest.
-    "VITARS_GXM_STATE_DEDUP",
-    "VITARS_GXM_SWEEP_EVERY",
     // Poisons a freshly reserved default uniform buffer, so a lane the guest never wrote is
     // distinguishable from one it wrote as zero. NOTE it only covers the RESERVE path, never a
     // precomputed state's guest-owned buffer - so its silence is not evidence until the pattern
     // is seen SOMEWHERE. Browser-reachable because the value it has to decide about
     // (`screenTintColour`) only ever appears there.
     "VITARS_GXM_TEX_UNWRITTEN",
-    // `0` is the arm back to rendering a scene whose programs blend at half precision straight
-    // into its 8-bit attachment - see `GxmRenderer::tile_shadow`.
-    "VITARS_GXM_TILE_SHADOW",
     "VITARS_GXM_UNIFORM_POISON",
     // `0` stops the guest's `sceGxmSetViewport` reaching the FIXED-FUNCTION GPU arm and the
     // SOFTWARE rasteriser - the negative control for that change, scoped to the two paths it
@@ -250,11 +163,10 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_GXM_ZLS",
     // The negative control for 4-ALIGNING each stream's column in the interleaved vertex row and
     // the row's own stride. Without it a stream whose column is not a multiple of four puts every
-    // later attribute at an offset WebGPU refuses, and the guest's row has to be copied rather
+    // later attribute at an offset Vulkan refuses, and the guest's row has to be copied rather
     // than bound - 154 of one title's 185 pipelines. See `vitars_core`'s `align_packed_row`.
     "VITARS_GXP_ALIGN_ROW",
     "VITARS_GXP_ALLOW_FIXED_FUNCTION",
-    "VITARS_GXP_ARENA_RING",
     // What an attribute lane the vertex stream does not supply is FILLED with. Browser-reachable
     // because the fill value is a picture question and the phone is where wrong pictures are
     // reported from.
@@ -262,9 +174,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // The negative control for laying the interleaved vertex row out per ATTRIBUTE rather than
     // per stream column - see `vitars_core`'s `attr_packed_row`.
     "VITARS_GXP_ATTR_ROW",
-    // Which sampler descriptors the bind-group builder DECODED out of guest bytes and which
-    // fell back. Browser-reachable because a wrong texture is reported from the phone.
-    "VITARS_GXP_BIND_TRACE",
     // `0`: a bank read dynamically keeps all 512 registers - `link::bound_dynamic_reads`.
     "VITARS_GXP_BOUND_READS",
     // The capsule capture. Reachable from the browser like every other knob here, but the
@@ -293,7 +202,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // Whether a destination-reading fragment program linear in the destination is lowered
     // to a dual-source blend instead of a pass split; `0` is the arm back.
     "VITARS_GXP_DUAL_SOURCE",
-    "VITARS_GXP_DUMP",
     // The negative control for eliding a draw whose colour is provably the destination
     // unchanged (default ON). Browser-reachable because the saving is the PHONE's - it is fill
     // in a GPU-bound world pass - so the arm has to be switchable where it is felt.
@@ -339,27 +247,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_GXP_INDEX16",
     // `0`: an indexed table's window sized as declared - `module::indexed_reach`.
     "VITARS_GXP_INDEXED_REACH",
-    // What a draw was FED - its default uniform bank decoded per parameter, its attribute
-    // ranges and its bound textures. Reachable from the browser because the defect it is
-    // pointed at (a composite that blows out to white from measurably correct inputs)
-    // reproduces THERE, and the values it prints come from the guest, which is the half that
-    // differs between engines.
-    "VITARS_GXP_INPUTS",
-    // The same, one line per SUBMISSION in order - which is how the frame's LAST pair (the
-    // composite) is identified at all.
-    "VITARS_GXP_INPUTS_ORDER",
-    // The per-VERTEX half of `..._INPUTS`, on its own name because it is unbounded in the one
-    // place that cannot afford it: the browser panel keeps 96 distinct lines, and a 288-vertex
-    // composite grid evicts every other finding - including the uniforms the run was taken for.
-    // How many DISTINCT INPUT SETS one pair may print under `VITARS_GXP_INPUTS` (default 8).
-    // The report dedupes per (pair, inputs), which on a pair resubmitted with new uniforms every
-    // draw is no dedupe at all: unaimed, it wrote 914 MB in eight minutes. Browser-reachable
-    // like the report it bounds.
-    "VITARS_GXP_INPUTS_SETS",
-    "VITARS_GXP_INPUTS_VERTS",
-    // `1` keeps every linked shader module for the run, `0` releases each once its pipeline is
-    // built; unset keeps them. See `gpu::gxm::build_pipeline::keep_linked_modules`.
-    "VITARS_GXP_KEEP_MODULES",
     // Shade every pair a flat colour derived from its key, so ONE run says which pair owns
     // which region of the screen. Browser-reachable because that is where the regions that
     // need naming are: this title's black sideline characters, its green scorebar slot and its
@@ -413,10 +300,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // on the desktop and not on the device is exactly the failure this names.
     "VITARS_GXP_PACK_COMP0",
     "VITARS_GXP_PAIRS",
-    "VITARS_GXP_PASS_SPLIT_EVERY",
-    // Compile a title's shader pairs AHEAD of the draw that needs them. Browser-reachable
-    // because an in-frame shader compile costs the most there - it is the hitch itself.
-    "VITARS_GXP_PRECOMPILE",
     // Speculative work paid on a loading screen; how much of it is wasted is a per-title
     // measurement, which is what this exists to take. Reachable from the browser because that
     // is where an in-frame shader compile costs the most.
@@ -431,11 +314,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_GXP_PROBE_SCALE",
     // `0`: an unpacked pair store narrows as two scalar round trips, not one vector one.
     "VITARS_GXP_Q2_VEC",
-    // Every SUBMISSION of one pair that lands in a screen-space box, with its full vertex
-    // record. The per-DRAW half `..._INPUTS_VERTS` cannot be: that dump dedupes by input
-    // set, so a UI pair submitted a thousand times a frame almost never prints the element
-    // under investigation. Browser-reachable for the same reason the other input dumps are.
-    "VITARS_GXP_QUADS",
     // Replace every recompiled fragment's final return with this WGSL expression (gpu.rs).
     "VITARS_GXP_RETURN",
     // With VITARS_GXP_RETURN: only these pair keys (`!keys` = all but these) (gpu.rs).
@@ -477,9 +355,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // probe cannot reach, because a texture coordinate is consumed straight out of the varying
     // and never lands in a register.
     "VITARS_GXP_VPROBE",
-    "VITARS_GXP_VP_TRACE",
-    // Every linked GXP module's WGSL, at WARN, as it is built (gpu.rs).
-    "VITARS_GXP_WGSL_LOG",
     // A directory of hand-edited `<key>.wgsl` modules that replace the generated ones.
     "VITARS_GXP_WGSL_OVERRIDE_DIR",
     // The WGSL override as a knob string, "<hex key>\n<wgsl>" (a browser has no override dir).
@@ -546,7 +421,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_MEM_SCAN",
     // Fill a shader's guest-memory window from the 64-bit target this frame rendered at that
     // memory, on the GPU, instead of from guest bytes the GPU never wrote back
-    // (gpu/gxm/pass.rs `fill_windows_from_raw_targets`). `0` is the arm back.
+    // (the Vulkan renderer). `0` is the arm back.
     // Reachable from the browser because the browser is the product path it changes.
     "VITARS_MEM_WINDOW_FROM_TARGET",
     // `0`: a memory window's bytes that window fill overwrites are still read from guest
@@ -583,42 +458,18 @@ pub const OVERRIDABLE: &[&str] = &[
     // is to line a browser run's frames up against a desktop run's and find the first one
     // that differs, and half of that comparison has no environment to read a knob from.
     "VITARS_NID_DIGEST",
-    "VITARS_NO_BC",
     // The A/B arm that turns the NGS decode-and-mix OFF. Browser-reachable because that is
     // where the audio path had to be priced - it decodes and mixes up to ~100 voices a grain,
     // which is guest-CPU work on the machine that has the least of it.
     "VITARS_NO_NGS_MIX",
-    // The repacked-geometry cache's bound in MEGABYTES, and `0` is the arm back to the entry
-    // cap alone. Browser-reachable because the browser is where the bound is load-bearing: an
-    // entry cap of 4,096 meshes let this heap grow 40-80 MB per rendered frame on one title,
-    // 252 MB to 3,751 MB in a hundred frames, and wasm32's ceiling is 4,096 MB.
-    "VITARS_PACKED_CACHE_MB",
     "VITARS_PAUSE_ON_BLUR",
     "VITARS_PERF",
     // `0`: the driver pipeline cache stays in memory only instead of
     // persisting in the cache directory (driver_cache.rs).
     "VITARS_PIPELINE_CACHE",
-    // One status line per pipeline built, with its baked state - `gpu::log_pipe`.
-    "VITARS_PIPE_LOG",
     // `0`: unresolved variable imports stay unbound instead of bound to a poison address
     // that traps on first access (`vitars-core` link.rs).
     "VITARS_POISON_UNRESOLVED_VARS",
-    // `0`: the renderer's buffer pool charges a buffer its own size against its cap (so tiny
-    // buffers never reach it) and the stencil row copy creates its parameter block fresh every
-    // time instead of taking one from the pool. See `BufferPool::charge`.
-    "VITARS_POOL_SMALL_BUFFERS",
-    // Sample the PRESENTED surface every N presents and describe it in the diagnostics panel.
-    // Reachable from the browser because it exists for a defect only the browser has: a blank
-    // screen over a healthy set of render counters, where the fault is either a blank picture
-    // or a picture the compositor never showed and no counter upstream of the surface can say
-    // which. The device has no screenshot tool and no console, so the answer has to arrive as
-    // text in the panel. Read when the surface is configured; set it before the run.
-    // Break `prepare`'s milliseconds down INSIDE one draw (hash / repack / arena copy /
-    // uniforms / samplers / depth) and count the bytes each phase moved. Reachable from the
-    // browser because that is where a per-draw cost is amplified, and gated because it is the
-    // one instrument here that reads a CLOCK on a path making no WebGPU call - six reads a
-    // draw across several hundred draws a frame would move the number they report.
-    "VITARS_PREPARE_SPLIT",
     // Present filter from Settings: `sharp-bilinear` (the default),
     // `bilinear` or `nearest`, for the final scale to the screen.
     // Read through `present_filter` below.
@@ -627,7 +478,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // the browser because that is where PVRTC decode volume costs the most, so that is where
     // the exactness falsifier has to be runnable.
     "VITARS_PVRTC_DECODE",
-    "VITARS_RAW_WORD_VIEW",
     // Keep geometry that has not changed since the renderer first saw it RESIDENT on the GPU
     // instead of copying it into a per-frame arena and uploading it again. `0` sends every draw
     // back through the arenas, which is the A/B arm. Reachable from the browser because that is
@@ -636,25 +486,8 @@ pub const OVERRIDABLE: &[&str] = &[
     // a rectangle set for one render target stays in the GXM context and scissors the next
     // scene. Browser-reachable because the picture defect it fixes was reported from a phone.
     "VITARS_REGION_CLIP_SCENE",
-    // `0`: a resident heap below its budget always DOUBLES when full instead of compacting a
-    // mostly-dead heap at its current size.
-    "VITARS_RESIDENT_COMPACT_EARLY",
-    "VITARS_RESIDENT_GEOM",
-    // The byte budget for each of the two resident geometry heaps, in MB (default 128). A heap
-    // that fills at its budget COMPACTS (or, if its live set is most of it, RESETS and says so);
-    // a reset every few frames means the working set does not fit and this is the number to change.
-    "VITARS_RESIDENT_GEOM_MB",
-    // Frames a resident geometry slice may go unbound before it (and the guest stream it pins on
-    // the Rust heap) is forgotten (default 600); `0` = never, the old unbounded behaviour.
-    "VITARS_RESIDENT_IDLE_FRAMES",
     // `<draws>` the resolver reads per hold of the snapshot lock (default 64); `0` = the whole job.
     "VITARS_RESOLVE_CHUNK",
-    "VITARS_RTT_BG_CACHE",
-    // The render-target CLEAR probe. Browser-reachable like the rest of the RTT diagnostics.
-    "VITARS_RTT_CLEAR_PROBE",
-    // `0`: the arm back to decoding every sampler over a gamma-correct target, whatever its
-    // texture's own gamma mode - see `gpu::rtt_gamma_by_texture`.
-    "VITARS_RTT_GAMMA_BY_TEXTURE",
     // DIAGNOSTIC, not a shipped behaviour: cap how many runnable threads may hold the baton,
     // by priority, as the console's core count would. Unset (the default) keeps the current
     // discipline, where the spin cooldown eventually admits every runnable thread whatever its
@@ -676,10 +509,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // Hold each browser RTT writeback copy this long after capture - see `RttWriteback`.
     "VITARS_RTT_SELF_WINDOW",
     "VITARS_RTT_SELF_WINDOW_SCENE_START",
-    "VITARS_RTT_STALE_EXTENT",
-    "VITARS_RTT_SUBRECT",
-    "VITARS_RTT_SUBRECT_HELD",
-    "VITARS_RTT_SUBRECT_HELD_INTERIOR",
     "VITARS_RTT_WRITEBACK_FLOAT",
     "VITARS_SAMPLER_NARROW",
     "VITARS_SCHED_CORES",
@@ -693,10 +522,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // every retired scene's vertices, indices and uniforms - about 3 MB a frame on a race,
     // MEASURED at 7.7% of the guest window - so it is off unless asked for.
     "VITARS_SIGNATURE",
-    // How often the RUNNING signature is printed (`sigtrace f<frame> <hash>`), so a
-    // browser-only divergence can be bisected against the desktop's identical line instead of
-    // by re-running the pair per halving.
-    "VITARS_SIGNATURE_EVERY",
     // `=1`: resume up to the guest core count of threads IN PARALLEL on worker threads
     // instead of one at a time on the baton. OFF by default, and off is the DETERMINISTIC
     // engine every scripted A/B, capsule and bisection assumes: a parallel run's
@@ -753,8 +578,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // Byte budget for retained texture snapshots. Reachable from the browser because
     // exceeding it there costs a full re-decode of the working set in one frame.
     "VITARS_SNAPSHOT_BUDGET_MB",
-    // `0`: surplus free staging-belt chunks are never destroyed (the old unbounded free list).
-    "VITARS_STAGING_TRIM",
     // `0`: the stamp prover proves from stamps alone; a stamp miss is
     // compare-proven by the guest ladder at settle instead of on the
     // prover over lent guest memory. On by default with the prover -
@@ -766,8 +589,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_STAMP_PROVER",
     // `1`: re-read every snapshot the dirty stamps call clean and warn when its bytes changed.
     "VITARS_STAMP_VERIFY",
-    // `0`: sub-rectangle copy textures are dropped each frame instead of pooled.
-    "VITARS_SUBRECT_POOL",
     // `1`: every thirtieth Vulkan chain reads every pass back for the
     // per-scene surface-statistics diagnostic. Off by default: the
     // readback tax belongs to a diagnostic run, not ordinary play.
@@ -778,9 +599,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // `VITARS_SMP`: `0` serves a sync point's resolve-only park on the run worker, not the guest's own.
     "VITARS_SYNC_RESOLVE_ON_WORKER",
     "VITARS_SYSTEM_FONT",
-    // The texture-expansion scratch sized to the texture at hand when the kept largest-seen
-    // buffers do not fit (texenc.rs `shrink_scratch_to_fit`); `0` = refuse to the CPU, as before.
-    "VITARS_TEXENC_SHRINK_SCRATCH",
     // How often a retained texture snapshot is re-checked against guest memory: `scene`
     // (the default, exact) or `frame` (faster, one scene of staleness the first time a
     // texture changes). Reachable from the browser because that is where the check costs
@@ -810,10 +628,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // the budget. A texture refused by it takes the ordinary RGBA8 path and is encoded on a
     // later frame. See `software_rasterizer::inline_encode_budget_ms`.
     "VITARS_TEX_ENCODE_BUDGET_MS",
-    // The deferred ETC2 encode (gpu.rs `tex_encode_defer`) and its per-frame budget. Browser-
-    // reachable because only a phone's GPU makes the inline encode a freeze.
-    "VITARS_TEX_ENCODE_DEFER",
-    "VITARS_TEX_ENCODE_DEFER_UNITS",
     // `0` restores the one-shot encode: an encode that starts runs to completion however long
     // it takes, and a texture too large for a frame is refused outright. The A/B arm for the
     // RESUMABLE encode - see `software_rasterizer::PartialEncode`.
@@ -823,15 +637,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // the browser because `screenTintColour` - the white-out - is written there and never on
     // the desktop.
     "VITARS_TEX_PAGE_READ",
-    // `0`: a texture unused THIS frame is a retention-eviction candidate again, however recently
-    // it was used - see `gpu::tex_recent_frames`.
-    "VITARS_TEX_RECENT_FRAMES",
-    // How many MB of GPU texture the recompiler's VIEW cache may retain across frames, as
-    // distinct from the budget above - which also gates the BC -> ETC2 re-encode, so it cannot
-    // be lowered to bound memory without silently trading picture. See
-    // `gpu::tex_retain_budget_bytes`. Browser-reachable because the device measured at 343 MB
-    // retained against a 14 MB working set is a phone.
-    "VITARS_TEX_RETAIN_MB",
     // `<frame>`: each guest thread prints its return-address trail once from that frame on.
     "VITARS_THREAD_TRAILS_AT",
     // `<hex nid>`: ...only at calls of that function.
@@ -857,18 +662,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // (FIFO), `0` prefers mailbox/immediate where the surface offers
     // them. Read through `flag_or` at swapchain creation.
     "VITARS_VSYNC",
-    // The direct Vulkan presentation takes the Android window from wgpu
-    // by default (gfx.rs `Gfx::from_window`; the Settings record carries
-    // the same default), falling back to wgpu on the same window if it
-    // cannot open or a present fails. `=0` is the opt-out arm. An
-    // eligible guest GXM frame draws on Vulkan pipelines there; every
-    // other frame software-renders whole before presenting through Vulkan.
-    "VITARS_VULKAN_PRESENT",
-    // The format-keyed pipeline warm fallback (gpu.rs `warm_by_format`); `=0` is the arm back.
-    "VITARS_WARM_BY_FORMAT",
-    // `0`: a target with no recorded pass shape is left to synchronous pipeline builds in the
-    // encode instead of being guessed and warmed async (gpu/gxm/warm.rs).
-    "VITARS_WARM_NEW_TARGETS",
     // The uniform-rewrite watch (SA buffers rewritten after their draw was recorded) - the
     // instrument that cleared "stale data" for a phone-only skinning defect; it reads through
     // `var`, so it must be listed or setting it in the browser panics the run on boot.
@@ -890,8 +683,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // `1`: a draw's window capture waits for a busy snapshot lock instead of reading uncached.
     "VITARS_WINDOW_WAIT",
     "VITARS_YIELD_ELIDE",
-    // `<hex depth addr>[@<frame>]`: trace the depth hand-off (zls load/store) of passes into it.
-    "VITARS_ZLS_PROBE",
 ];
 
 /// The override map, consulted by every reader in this module BEFORE the environment.
@@ -1114,7 +905,7 @@ impl PresentFilter {
 
 /// The present filter Settings named, sharp bilinear unless it named
 /// bilinear or nearest. Read per present, so both present paths
-/// (direct Vulkan and wgpu) take the same answer; the Settings
+/// (direct Vulkan and Vulkan) take the same answer; the Settings
 /// screen still applies it at game restart, as it does the other
 /// graphics rows, because a run's knobs are set at boot.
 pub fn present_filter() -> PresentFilter {
@@ -1168,7 +959,7 @@ impl MsaaMode {
     /// storing raw samples keeps the guest count, because its
     /// guest memory layout is that count's sample grid and a
     /// different count would write the wrong bytes at the wrong
-    /// size. Every other refusal (gamma surfaces on the wgpu
+    /// size. Every other refusal (gamma surfaces on the Vulkan
     /// path, raw64, a device without the count) stays with the
     /// caller that already owned it.
     pub fn samples(self, guest_mode: u32, msaa_downscale: bool) -> Option<u32> {
@@ -1376,7 +1167,7 @@ mod tests {
         const UNSET: &str = "VITARS_FLAG_OR_UNSET_ARM_TEST";
         assert!(flag_or(UNSET, true), "unset must read as the default");
         assert!(!flag(UNSET), "the plain flag keeps its unset-is-off rule");
-        const NAME: &str = "VITARS_VULKAN_PRESENT";
+        const NAME: &str = "VITARS_VSYNC";
         set_override(NAME, "0");
         assert!(!flag_or(NAME, true), "=0 must opt out of the default");
         set_override(NAME, "1");

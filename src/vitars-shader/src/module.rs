@@ -130,7 +130,7 @@ pub struct BindingPlan {
     ///
     /// A module built with this set declares a destination texture and seeds the O bank from it
     /// at entry; the renderer owes it a copy of the attachment taken immediately before the
-    /// draw. WebGPU has no framebuffer fetch, so that copy is the whole mechanism.
+    /// draw. Vulkan has no framebuffer fetch, so that copy is the whole mechanism.
     pub reads_dest_color: bool,
     /// Whether that read is lowered to a DUAL-SOURCE blend - see [`dual_source_eligible`].
     /// When set, the linked module declares no destination texture and the renderer owes the
@@ -671,13 +671,13 @@ pub struct BlendTerm {
     pub dst: BlendFactor,
 }
 
-/// The coefficients [`lower_dest_blend`] can produce. Every one exists in WebGPU under the same
+/// The coefficients [`lower_dest_blend`] can produce. Every one exists in Vulkan under the same
 /// name, so the renderer maps them one for one and nothing is approximated in the mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlendFactor {
     Zero,
     One,
-    /// The SOURCE colour, per channel - WebGPU's `Src`. What a `dst * K` modulate needs, with
+    /// The SOURCE colour, per channel - Vulkan's `Src`. What a `dst * K` modulate needs, with
     /// the shader emitting `K`.
     Src,
     SrcAlpha,
@@ -2288,7 +2288,7 @@ pub struct VertexAttribute {
     /// `false` -> `vec4<u32>`, `true` -> `vec4<i32>`.
     ///
     /// # WHY A VERTEX INPUT'S TYPE IS A LINK-TIME QUESTION AT ALL
-    /// WebGPU has no `uint8x3`, and it also has no float format that FETCHES a plain `U8`
+    /// Vulkan has no `uint8x3`, and it also has no float format that FETCHES a plain `U8`
     /// integer: `unorm8x4` divides by 255. So an attribute the guest declares as
     /// `SCE_GXM_ATTRIBUTE_FORMAT_U8 x3` had no hardware fetch at all, and the renderer's only
     /// option was to convert it on the CPU into `Float32x3` - which puts that attribute's
@@ -2296,7 +2296,7 @@ pub struct VertexAttribute {
     /// desktop browser on a baseball title's gameplay: **58 pipelines, and `GXM format 0 x3`
     /// is the ONLY reason any of them repacks** - no offset and no stride fails.
     ///
-    /// The fetch exists, it is just integer-typed (`uint8x4`), and WebGPU requires the shader's
+    /// The fetch exists, it is just integer-typed (`uint8x4`), and Vulkan requires the shader's
     /// input to have the format's base type. So the module has to declare `vec4<u32>` and
     /// convert with `f32()`, which reproduces [`read_attr_component`]'s `b as f32` exactly -
     /// and that makes the attribute's WGSL TYPE depend on what the guest bound, not on the
@@ -2330,7 +2330,7 @@ pub struct VertexAttribute {
     /// into. The guest's row can then be bound as it stands.
     ///
     /// It also settles the OTHER passthrough blocker for free. A narrow three-component
-    /// attribute is fetched four wide (WebGPU has no `x3`), and the fourth lane is whatever
+    /// attribute is fetched four wide (Vulkan has no `x3`), and the fourth lane is whatever
     /// follows in the guest's row - admissible only while nothing reads it. A lane the module
     /// does not READ cannot be read, so the question stops being asked.
     ///
@@ -2435,12 +2435,12 @@ pub fn mem_window_vec4_count(windows: &[MemWindow]) -> u32 {
     windows.len() as u32 + windows.iter().map(MemWindow::data_vec4s).sum::<u32>()
 }
 
-/// The largest `gxp_mem` binding a program may ask for: WebGPU's guaranteed
+/// The largest `gxp_mem` binding a program may ask for: Vulkan's guaranteed
 /// `maxUniformBufferBindingSize`, which every engine requests (`gpu::device_limits`).
 pub const MEM_WINDOW_BINDING_MAX: u64 = 65536;
 
 /// The largest `gxp_mem` binding a program may ask for once it has outgrown the uniform one:
-/// WebGPU's guaranteed `maxStorageBufferBindingSize` (128 MiB), which `wgpu`'s downlevel
+/// Vulkan's guaranteed `maxStorageBufferBindingSize` (128 MiB), which `Vulkan`'s downlevel
 /// defaults - what `gpu::device_limits` starts from - grant too.
 pub const MEM_WINDOW_STORAGE_MAX: u64 = 128 << 20;
 
@@ -3232,7 +3232,7 @@ pub fn resolve_mem_windows(
     program: &Program,
     shader: &Shader,
 ) -> Result<Vec<MemWindow>, &'static str> {
-    // The windows bind as ONE uniform buffer (present on every WebGPU tier) whenever they fit
+    // The windows bind as ONE uniform buffer (present on every Vulkan tier) whenever they fit
     // its guaranteed 64 KiB, headers included - and every program that bound before resolves
     // here exactly as it always did, so none of them changes.
     let windows = resolve_windows_reading(program, shader, false)?;
@@ -3298,7 +3298,7 @@ pub fn resolve_mem_windows(
 ///   fragment position, and a range analysis over the whole target overshoots a draw that
 ///   covers part of it), so an address in no window writes nothing. A program storing outside
 ///   its own declared buffers is outside its own contract with the driver.
-/// * Two fragments storing to the same word race, and WebGPU does not order fragment
+/// * Two fragments storing to the same word race, and Vulkan does not order fragment
 ///   invocations: the last writer is unspecified, as it is on hardware for fragments of one
 ///   primitive in different pipes. The one program that stores writes each word from exactly
 ///   one fragment.

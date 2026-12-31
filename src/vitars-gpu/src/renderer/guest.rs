@@ -4,7 +4,7 @@
 //! records end to end,
 //! judged whole by the governed plans before anything
 //! records as the Android default where direct Vulkan
-//! presentation is on, wgpu stays fallback, the software
+//! presentation is on, Vulkan stays fallback, the software
 //! path serves refused chains, and Dynarmic is untouched.
 //!
 //! The shape, stated exactly. A scene with a tight colour
@@ -1526,7 +1526,7 @@ fn chain_pass(scene: &RenderScene, retain_depth: bool, colour_read: bool) -> Cha
         scene,
         Some(retain_depth),
         colour_read,
-        Some(crate::gpu_state::zls_on()),
+        Some(crate::renderer::knobs::zls_on()),
     )
     .expect("a stated retain flag and depth knob decide every disposition")
 }
@@ -3760,7 +3760,7 @@ impl GuestRecorder {
             scenes,
             &drawn,
             writeback_texels,
-            crate::gpu_state::zls_on(),
+            crate::renderer::knobs::zls_on(),
             self.msaa_setting(),
         );
         let record_bytes: u64 = scenes
@@ -4772,8 +4772,8 @@ impl GuestRecorder {
         // asks beside it, under the same emission arms
         // whole, never a first scene spelled under arms
         // the push then moves.
-        let _ = crate::gpu_state::gxp_dest_blend_lowering();
-        let _ = crate::gpu_state::gxp_dest_enabled();
+        let _ = crate::renderer::knobs::gxp_dest_blend_lowering();
+        let _ = crate::renderer::knobs::gxp_dest_enabled();
         let store = self.recorder.extraction_store();
         let resources = self.recorder.extraction_resources();
         let self_window_possible = scene.target.as_ref().is_some_and(|target| {
@@ -4812,7 +4812,7 @@ impl GuestRecorder {
                 colour_loads: None,
                 self_window_possible: Some(self_window_possible),
                 retain_depth_sample: Some(retain_depth_sample),
-                zls_on: Some(crate::gpu_state::zls_on()),
+                zls_on: Some(crate::renderer::knobs::zls_on()),
                 dest_input_enabled: Some(dest_input_enabled()),
                 resources: Some(resources),
                 retain_colour: Some(draws_anything && scene.target.is_some()),
@@ -4822,7 +4822,7 @@ impl GuestRecorder {
                 chain_colour: Some(&store.chain_colour),
                 earlier_depth_ranges: Some(&store.earlier_depth_ranges),
                 earlier_depth_planes: Some(&store.earlier_depth_planes),
-                self_window_on: Some(crate::gpu_state::self_window_sampling()),
+                self_window_on: Some(crate::renderer::knobs::self_window_sampling()),
                 retained_depth: Some(&store.retained_depth),
                 disposition,
                 store_complete: true,
@@ -5048,7 +5048,7 @@ impl GuestRecorder {
         let mut load_colour = retain_colour
             && self.recorder.guest_colour_loads(
                 colour_key,
-                !presented && crate::gpu_state::rtt_clear_every_frame(),
+                !presented && crate::renderer::knobs::rtt_clear_every_frame(),
             );
         // A chain pass composing over a surface an
         // earlier pass in its chain wrote into its tight
@@ -5283,7 +5283,7 @@ impl GuestRecorder {
         // FORCE_LOAD / FORCE_STORE bits with a depth
         // surface named. Where none stands the pass is
         // depthless exactly as before.
-        let zls_on = crate::gpu_state::zls_on();
+        let zls_on = crate::renderer::knobs::zls_on();
         // A single scene's skipping draws still hand
         // its depth off as named; in a chain only a
         // recording pass does, and a clear pass loads
@@ -6082,7 +6082,7 @@ impl GuestRecorder {
             && tex.raw.is_none()
             && tex.planar_yuv.is_none()
             && self_window_may_convert(
-                crate::gpu_state::self_window_sampling(),
+                crate::renderer::knobs::self_window_sampling(),
                 ranges.samples,
                 cube_sampler,
                 ranges.colour_kind,
@@ -6144,7 +6144,7 @@ impl GuestRecorder {
             rect.1,
             tex.width,
             tex.height,
-        ) && crate::gpu_state::self_window_scene_start();
+        ) && crate::renderer::knobs::self_window_scene_start();
         let answer = if under_reader {
             SelfWindowAnswer::UnderReader
         } else if self_read
@@ -6183,7 +6183,7 @@ impl GuestRecorder {
             state.rect.1,
             state.width,
             state.height,
-        ) && crate::gpu_state::self_window_scene_start();
+        ) && crate::renderer::knobs::self_window_scene_start();
         if under_reader {
             return (state.answer == SelfWindowAnswer::UnderReader)
                 .then_some(state.written_len);
@@ -6503,7 +6503,7 @@ impl GuestRecorder {
         let self_under = self_rect.is_some_and(|(x, y)| {
             rect_covers_window(self_read.reader, x, y, tex.width, tex.height)
         });
-        let scene_start = crate::gpu_state::self_window_scene_start();
+        let scene_start = crate::renderer::knobs::self_window_scene_start();
         if let Some(rect) = self_rect
             && self_window_wins(self_written, self_under, scene_start)
         {
@@ -8938,8 +8938,8 @@ impl GuestRecorder {
         // for an unspellable factor. The lowering knobs
         // push into the shader crate before linking, as
         // the proven path pushes them.
-        let _ = crate::gpu_state::gxp_dest_blend_lowering();
-        let _ = crate::gpu_state::gxp_dest_enabled();
+        let _ = crate::renderer::knobs::gxp_dest_blend_lowering();
+        let _ = crate::renderer::knobs::gxp_dest_enabled();
         let device_dual = self.recorder.decision().features.dual_source_blend;
         let written_mask = target_write_mask(
             gxp.blend_state[0],

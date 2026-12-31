@@ -36,4 +36,4 @@ magic, empty USSE payload). Compiling real GXM shaders needs Sony's `libshacccg`
 (a blob we refuse) or hand-authored precompiled `.gxp`. Until we actually
 rasterize, the shader bytes are opaque data the CPU path never interprets; our
 host stubs accept them and record their use. Replace with real precompiled
-`.gxp` when the wgpu/software rasterizer lands.
+`.gxp` when the Vulkan/software rasterizer lands.

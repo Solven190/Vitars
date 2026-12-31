@@ -457,7 +457,7 @@ mod tests {
     #[test]
     fn categories_come_from_targets() {
         assert_eq!(category_for_target("vitars::gxm"), "gxm");
-        assert_eq!(category_for_target("wgpu_core::device"), "wgpu_core.device");
+        assert_eq!(category_for_target("vitars_gpu::device"), "vitars_gpu.device");
         assert_eq!(category_for_target(""), "host");
     }
 

@@ -1,13 +1,14 @@
 # Vitars
 
-A PlayStation Vita emulator for Android and desktop, built around one
+A PlayStation Vita emulator for Android, built around one
 shared native core.
 
 Everything happens on your own device. There is no server, no Sony
-firmware, and nothing is uploaded anywhere. The Android app and the
-desktop app are two shells over the same Rust core in `src/`: the
-same HLE runtime, the same GXM renderer, and the same Dynarmic CPU
-engine on both. There is no browser build.
+firmware, and nothing is uploaded anywhere. The Android app is a
+shell over the Rust core in `src/`: the HLE runtime, the GXM
+renderer, and the Dynarmic CPU engine. There is no desktop or
+browser build; the desktop app was deleted with the old graphics
+backend rather than ported.
 
 **Early days.** Some commercial games boot and play, and some
 homebrew works. Many titles do not run correctly yet, demanding
@@ -39,23 +40,15 @@ removed without changing the game.
 
 The Android interface is available in English and Arabic. Graphics
 settings include scaling, present filter, internal resolution,
-anti-aliasing, texture filtering, VSync, frame-rate limit, and
-Direct Vulkan presentation. Parallel CPU threads (SMP) are an
+anti-aliasing, texture filtering, VSync, and frame-rate limit.
+Parallel CPU threads (SMP) are an
 opt-in System setting and are off by default.
-
-## Desktop
-
-The desktop app (`src/vitars-desktop`, a winit + egui shell) shares
-the same core, with code for Windows, macOS, and Linux. Android is
-the primary target, and the Windows build is not yet proven to link
-and run on a real Windows machine. Desktop is built from source; see
-[Build](#build) below.
 
 ## How it works
 
-One native core, two shells. The guest CPU, the HLE runtime, the
-renderer, and the importer are shared code; Android and desktop each
-supply only their window, input, audio, and storage.
+One native core, one Android shell. The guest CPU, the HLE runtime,
+the renderer, and the importer are shared code; Android supplies
+the window, input, audio, and storage.
 
 - **Dynarmic CPU engine.** The game's ARMv7, Thumb-2, NEON, and VFP
   code runs on Dynarmic, a native ARM recompiler, on every host. It
@@ -66,19 +59,18 @@ supply only their window, input, audio, and storage.
 - **A GXP shader recompiler.** The Vita's shaders are compiled SGX543
   USSE microcode. There is no public compiler for it, so Vitars
   decodes the instruction set and recompiles each shader pair at
-  runtime, through WGSL and, for direct Vulkan, SPIR-V.
-- **Direct Vulkan graphics on Android.** With Direct Vulkan enabled,
-  the current Vulkan renderer is the Android default. It records GXM
-  scenes directly, including render targets, blending, and swizzled
-  and compressed textures. If it cannot open or present, Vitars
-  falls back to the previous Vulkan renderer and then to wgpu.
-  Desktop uses wgpu over the native graphics API.
+  runtime, through WGSL as an intermediate form that naga
+  translates to SPIR-V for Vulkan.
+- **Direct Vulkan graphics.** The Vulkan renderer is the one
+  GPU backend. It records GXM scenes directly, including render
+  targets, blending, and swizzled and compressed textures. A
+  refused chain presents the whole-frame software picture through
+  the same swapchain; a present failure releases the backend and
+  the bridge rebuilds it on the next surface.
 - **Audio.** ATRAC9 decoding and an NGS voice mixer. A movie's AAC
-  sound track goes through the platform decoder (MediaCodec on
-  Android, Media Foundation on Windows).
-- **Video.** H.264 behind one interface, using the platform decoder
-  on each host: MediaCodec on Android, Media Foundation on Windows,
-  Video Toolbox on macOS, VA-API on Linux.
+  sound track goes through MediaCodec on Android.
+- **Video.** H.264 behind one interface, using MediaCodec on
+  Android.
 - **Streaming import.** A retail package can be 3.3 GB, so import
   streams from the file into on-device storage in bounded chunks and
   never holds it in memory.
@@ -101,7 +93,7 @@ supply only their window, input, audio, and storage.
 
 ## Build
 
-Both hosts build the same Dynarmic-only core, so both need a C++
+The build needs a C++
 compiler, CMake, the Dynarmic submodule, and pre-fetched Boost 1.83
 headers from [boost.org](https://www.boost.org/releases/1.83.0/) (see
 [the Dynarmic engine](#dynarmic-engine) below). The Rust toolchain is
@@ -112,10 +104,6 @@ pinned in `rust-toolchain.toml`. Contributors should read
 
 ```
 git submodule update --init third_party/dynarmic
-
-# desktop
-VITARS_BOOST_DIR=/path/to/boost-1.83.0 \
-  cargo build --release --locked -p vitars-desktop --manifest-path Cargo.toml
 ```
 
 Android additionally needs the Android SDK/NDK, a JDK, and cargo-ndk;
@@ -131,10 +119,9 @@ cd android && ./gradlew assembleRelease
 
 ## Dynarmic engine
 
-Dynarmic is the only CPU engine, on every host: the Android app (the
-CI APK compiles it with `--features dynarmic`), the desktop app, the
-playbook tools, the conformance harness, and the engine tests all run
-on it. There is no Wasm engine, no transpiler, and no feature switch
+Dynarmic is the only CPU engine: the Android app (the CI APK
+compiles it with `--features dynarmic`), the playbook tools, the
+conformance harness, and the engine tests all run on it. There is no Wasm engine, no transpiler, and no feature switch
 for one, so no wasmtime/Cranelift (and no transpile or compile cache)
 reaches any build, and Android CI fails if a wasmtime/Cranelift symbol
 appears in the native library. A Dynarmic construction failure is a
@@ -152,7 +139,7 @@ engine-defect fixes. Dynarmic is licensed under 0BSD; see
 and `src/vitars-dynarmic/THIRD_PARTY_NOTICES.md` for dependency
 notices.
 
-Initialize the submodule when building Android, desktop, the playbook
+Initialize the submodule when building Android, the playbook
 tools, or anything else that links the engine:
 
 ```

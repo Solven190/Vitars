@@ -1,12 +1,115 @@
-//! The clip position: interpreting a pair's vertex program over its own mesh to learn its
-//! projection, and the fixup that maps GXM's clip space onto WebGPU's.
+//! The clip oracle the renderer tests judge against:
+//! the proven measurement and clip fixup, kept whole
+//! as test code so a divergence is pinned by shape.
+//! Nothing here records or presents.
 
-use super::*;
+use std::collections::{HashMap, HashSet};
 
-/// The depth encoding to assume for a pass whose own draws could not produce one: `-1/w`,
-/// i.e. `a = 0, c = -1`. It is the encoding with no projection in it, so a frame built on
-/// it is visibly a fallback rather than a plausible-looking guess.
-pub(crate) const DEPTH_FIT_RECIP_W: (f32, f32) = (0.0, -1.0);
+use vitars_platform::gpu::{GxpRecompile, TexelSeam, half_to_f32};
+
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddrMode { Repeat, ClampToEdge, MirrorRepeat, ClampToBorder }
+fn gxm_addr_mode(mode: u32) -> AddrMode {
+    match mode {
+        1 | 3 => AddrMode::MirrorRepeat,
+        5 => AddrMode::ClampToBorder,
+        2 | 6 | 7 => AddrMode::ClampToEdge,
+        _ => AddrMode::Repeat,
+    }
+}
+
+fn dest_geom_slice_enabled() -> bool {
+    use std::sync::OnceLock;
+    static CELL: OnceLock<bool> = OnceLock::new();
+    *CELL.get_or_init(|| vitars_platform::knobs::var("VITARS_GXM_DEST_GEOM_SLICE").map(|v| v.trim() != "0").unwrap_or(true))
+}
+/// Byte size of one component of a `SceGxmAttributeFormat`.
+pub(super) fn attr_component_size(gxm_format: u8) -> usize {
+    match gxm_format {
+        0 | 1 | 4 | 5 => 1,     // U8 / S8 / U8N / S8N
+        2 | 3 | 6 | 7 | 8 => 2, // U16 / S16 / U16N / S16N / F16
+        _ => 4,                 // F32 (9) and any unknown -> treat as 4-byte float
+    }
+}
+
+/// Read one attribute component from the guest stream and convert it to f32, matching the
+/// GXM fixed-function vertex fetch (normalized formats scale to [0,1]/[-1,1], F16 expands).
+/// Out-of-range reads yield 0.0 (a benign over-read on a short buffer, never a panic).
+pub(crate) fn read_attr_component(buf: &[u8], base: usize, gxm_format: u8, c: usize) -> f32 {
+    let o = base + c * attr_component_size(gxm_format);
+    let u16at = |o: usize| -> Option<u16> { buf.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])) };
+    match gxm_format {
+        // F32, and UNTYPED (10): a 32-bit word the fetch hands the shader UNCONVERTED, so the
+        // f32 carrying exactly those bits is that word. MEASURED on a fighting title:
+        // its engine clears a target with a fullscreen triangle whose only
+        // attribute is UNTYPED x2 - float positions. Reading it as 0.0 collapsed the triangle
+        // to a point, the clear drew nothing, and a map the game clears to alpha 1 stayed at
+        // alpha 0 - which its character shader multiplies every surface colour by.
+        9 | 10 => buf.get(o..o + 4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]])).unwrap_or(0.0),
+        8 => u16at(o).map(half_to_f32).unwrap_or(0.0),
+        4 => buf.get(o).map(|&b| b as f32 / 255.0).unwrap_or(0.0),
+        5 => buf.get(o).map(|&b| (b as i8 as f32 / 127.0).max(-1.0)).unwrap_or(0.0),
+        6 => u16at(o).map(|v| v as f32 / 65535.0).unwrap_or(0.0),
+        7 => u16at(o).map(|v| (v as i16 as f32 / 32767.0).max(-1.0)).unwrap_or(0.0),
+        0 => buf.get(o).map(|&b| b as f32).unwrap_or(0.0),
+        1 => buf.get(o).map(|&b| b as i8 as f32).unwrap_or(0.0),
+        2 => u16at(o).map(|v| v as f32).unwrap_or(0.0),
+        3 => u16at(o).map(|v| v as i16 as f32).unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn texcoord_nudge() -> Option<f32> {
+    use std::sync::OnceLock;
+    static V: OnceLock<Option<f32>> = OnceLock::new();
+    *V.get_or_init(|| vitars_platform::knobs::var("VITARS_GXP_TEXCOORD_NUDGE").ok()?.trim().parse().ok())
+}
+
+/// Rewrite every `textureSample(t, s, vec2<f32>(..)..)` so its coordinate is `gxp_nudge2(..)`:
+/// the coordinate plus a tiny positive epsilon. A coordinate computed in f16 (the GXP's half
+/// registers, emulated bit-exactly) lands EXACTLY on texel boundaries, and a point sample
+/// there is a tie each GPU breaks its own way - measured on the PowerVR phone: a baseball title's boot
+/// light-cell blur read the cells' black gutters and came out darker from identical input.
+fn nudge_texcoords(wgsl: &str, eps: f32) -> String {
+    const CALL: &str = "textureSample(";
+    let mut out = String::with_capacity(wgsl.len() + 256);
+    let mut rest = wgsl;
+    while let Some(at) = rest.find(CALL) {
+        out.push_str(&rest[..at + CALL.len()]);
+        rest = &rest[at + CALL.len()..];
+        // Split the call's top-level arguments.
+        let bytes = rest.as_bytes();
+        let (mut depth, mut commas, mut end) = (0i32, Vec::new(), None);
+        for (i, &c) in bytes.iter().enumerate() {
+            match c {
+                b'(' => depth += 1,
+                b')' if depth == 0 => {
+                    end = Some(i);
+                    break;
+                }
+                b')' => depth -= 1,
+                b',' if depth == 0 => commas.push(i),
+                _ => {}
+            }
+        }
+        if let (Some(e), 2) = (end, commas.len()) {
+            let coord = rest[commas[1] + 1..e].trim();
+            if coord.starts_with("vec2<f32>") {
+                out.push_str(&rest[..commas[1] + 1]);
+                out.push_str(" gxp_nudge2(");
+                out.push_str(coord);
+                out.push(')');
+                rest = &rest[e..];
+            }
+        }
+    }
+    out.push_str(rest);
+    // APPENDED, not prepended: an `enable` directive must be the first thing in a module.
+    format!("{out}
+fn gxp_nudge2(c: vec2<f32>) -> vec2<f32> {{ return c + vec2<f32>({eps:e}); }}
+")
+}
 
 /// What interpreting a pair's vertex program over its OWN mesh says about the projection
 /// behind it. See [`count_clip_w_signs`].
@@ -56,7 +159,7 @@ pub(crate) struct ClipStats {
 /// Sampled with an even STRIDE through the mesh rather than as a prefix: vertex 0 of a
 /// world mesh is routinely behind the camera, so a prefix answers a different question
 /// than "does this draw cover anything".
-pub(super) fn count_clip_w_signs(gxp: &GxpRecompile, max_samples: usize) -> Result<ClipStats, String> {
+fn count_clip_w_signs(gxp: &GxpRecompile, max_samples: usize) -> Result<ClipStats, String> {
     let (mut in_front, mut behind, mut sampled) = (0usize, 0usize, 0usize);
     let mut bbox = [f32::MAX, f32::MIN, f32::MAX, f32::MIN];
     // Least-squares accumulators for `z = a*w + c` over the sampled vertices, in f64: the
@@ -225,7 +328,7 @@ fn vertex_interp_plan(vprog: &std::sync::Arc<[u8]>) -> Result<std::sync::Arc<Ver
         .map_err(|e| format!("the vertex program does not recompile: {e}"))
         .map(|vrc| {
             Arc::new(VertexInterpPlan {
-                position: crate::gpu_state::dest_geom_slice_enabled()
+                position: dest_geom_slice_enabled()
                     .then(|| vitars_shader::module::output_slice(&vrc.shader, 0..4))
                     .flatten(),
                 secondary: Some(vitars_shader::usse::decode_secondary_shader(&vrc.program)),
@@ -313,9 +416,9 @@ fn exact_vertex_texels(
             return Err("a vertex texture coordinate is not finite".into());
         }
         let place = |i: f32| -> Result<u32, String> {
-            match super::textures::gxm_addr_mode(mode) {
-                wgpu::AddressMode::Repeat => Ok(i.rem_euclid(n as f32) as u32),
-                wgpu::AddressMode::ClampToEdge => Ok(i.clamp(0.0, (n - 1) as f32) as u32),
+            match gxm_addr_mode(mode) {
+                AddrMode::Repeat => Ok(i.rem_euclid(n as f32) as u32),
+                AddrMode::ClampToEdge => Ok(i.clamp(0.0, (n - 1) as f32) as u32),
                 _ => Err("a vertex texture's addressing is neither repeat nor clamp".into()),
             }
         };
@@ -565,7 +668,7 @@ fn interpret_vertices(
         for a in gxp.attributes.iter() {
             let vbase = v * stride + a.offset as usize;
             // All FOUR lanes of the attribute's register, because that is what the pipeline
-            // feeds the real shader: the linked module reads `in.aN.xyzw`, and WebGPU fills
+            // feeds the real shader: the linked module reads `in.aN.xyzw`, and Vulkan fills
             // the components a `Float32x3` vertex format does not supply with (0,0,0,1). An
             // interpretation that zero-fills instead reads `w = 0` where the GPU reads 1,
             // which on a 3-component POSITION drops the projection's translation term - i.e.
@@ -658,214 +761,6 @@ fn interpret_vertices(
 /// attachment and its depth, 28-36 ms of a phone frame (it surfaced as the `depth-convert`
 /// after it, the first timed pass to wait for those untimed segments).
 ///
-/// The draw's vertex program is run on the reference interpreter over EVERY vertex its index
-/// list names, with exactly the clip fixup the linked module applies (`sign` and `y_sense`, the
-/// two per-draw lanes of `gxp_clipfix`); each triangle is clipped to the clip volume's side
-/// planes as the rasteriser clips it (a ground decal reaches behind the eye, and its corners
-/// there project nowhere useful), and the box of the clipped, projected corners is widened by
-/// a texel each side - the interpreter and the GPU may differ in the last bit of a position,
-/// never by a texel. A rasterised triangle lies inside the hull of its clipped corners, so the
-/// box bounds every pixel the draw can cover. Everything this cannot bound exactly answers
-/// `None` (the viewport stands, as before): a non-finite position, a line or
-/// point topology (a width or a point size reaches past the corners), a vertex texture sample
-/// the interpreter cannot reproduce texel for texel (`exact_vertex_texels`), a memory read that landed in
-/// no window, a disabled viewport, an index past the stream, or more than `max_verts`
-/// distinct vertices (the cost bound).
-pub(super) fn draw_pixel_bounds(
-    gxp: &GxpRecompile,
-    sign: f32,
-    yflip: bool,
-    viewport: (f32, f32, f32, f32),
-    max_verts: usize,
-) -> Option<[f32; 4]> {
-    if !gxm_topology_has_faces(gxp.primitive)
-        || gxm_topology(gxp.primitive) != wgpu::PrimitiveTopology::TriangleList
-        || gxp.viewport_enable == vitars_platform::gpu::SCE_GXM_VIEWPORT_DISABLED
-        || !(sign == 1.0 || sign == -1.0 || sign == 2.0)
-    {
-        return None;
-    }
-    // The viewport's vertical sense, exactly as `prepare` hands it to the module.
-    let y_sense: f32 = if gxp.viewport[3] > 0.0 { -1.0 } else { 1.0 };
-    let pick = |nverts: usize| -> Result<Vec<usize>, String> {
-        let n = gxp.index_count as usize;
-        let mut seen: Vec<usize> = Vec::with_capacity(n.min(max_verts + 1));
-        let mut mark = vec![false; nverts];
-        for k in 0..n {
-            let i = if gxp.index_u32 {
-                let b = gxp.indices.get(4 * k..4 * k + 4).ok_or("short index list")?;
-                u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
-            } else {
-                let b = gxp.indices.get(2 * k..2 * k + 2).ok_or("short index list")?;
-                u16::from_le_bytes([b[0], b[1]]) as usize
-            };
-            let slot = mark.get_mut(i).ok_or("an index past the vertex stream")?;
-            if !*slot {
-                *slot = true;
-                seen.push(i);
-                if seen.len() > max_verts {
-                    return Err("too many vertices".into());
-                }
-            }
-        }
-        Ok(seen)
-    };
-    // Each vertex's clip position after the fixup, `(x, y, w)`, by its index in the stream -
-    // EVERY position it can take: a vertex whose texture fetch lies on a texel edge is run once
-    // per texel the GPU could pick (see `interpret_vertices`).
-    let mut clip: HashMap<usize, Vec<[f64; 3]>> = HashMap::default();
-    let mut finite = true;
-    let mut visit = |v: usize, _in: [f32; 4], regs: &vitars_shader::interp::RegFile, _nan: Option<&vitars_shader::interp::NanSite>| {
-        // `gxp_clipfix`, x/y/w only: `-1` negates all four lanes, `2` negates `w` alone.
-        let (mut x, mut y, mut w) = (regs.o[0], regs.o[1], regs.o[3]);
-        if sign < 0.0 {
-            (x, y, w) = (-x, -y, -w);
-        } else if sign > 1.5 {
-            w = -w;
-        }
-        y *= y_sense;
-        if yflip {
-            y = -y;
-        }
-        if !x.is_finite() || !y.is_finite() || !w.is_finite() {
-            finite = false;
-        }
-        clip.entry(v).or_default().push([x as f64, y as f64, w as f64]);
-    };
-    let mem = interpret_vertices(gxp, &pick, &mut visit, true).ok()?;
-    if !finite || mem.misses > 0 {
-        return None;
-    }
-    let index = |k: usize| -> usize {
-        if gxp.index_u32 {
-            u32::from_le_bytes([gxp.indices[4 * k], gxp.indices[4 * k + 1], gxp.indices[4 * k + 2], gxp.indices[4 * k + 3]]) as usize
-        } else {
-            u16::from_le_bytes([gxp.indices[2 * k], gxp.indices[2 * k + 1]]) as usize
-        }
-    };
-    let n = gxp.index_count as usize;
-    if !n.is_multiple_of(3) {
-        return None;
-    }
-    let mut tris: Vec<[[f64; 3]; 3]> = Vec::with_capacity(n / 3);
-    for t in 0..n / 3 {
-        let corner = |k: usize| clip.get(&index(3 * t + k));
-        let (a, b, c) = (corner(0)?, corner(1)?, corner(2)?);
-        if a.len() * b.len() * c.len() > 64 {
-            return None;
-        }
-        // Every triangle the candidates can form - the rasterised one is one of them.
-        for pa in a {
-            for pb in b {
-                for pc in c {
-                    tris.push([*pa, *pb, *pc]);
-                }
-            }
-        }
-    }
-    Some(clipped_pixel_box(&tris, viewport))
-}
-
-/// The pixel box `[x0, y0, x1, y1]` (fractional, widened by a texel each side) that every
-/// triangle of `tris` - clip positions `(x, y, w)` - can cover through `viewport`, or all
-/// zeroes when none survives the clip. See [`draw_pixel_bounds`].
-///
-/// Every triangle is clipped to the four SIDE planes of the clip volume (`-w <= x, y <= w`),
-/// exactly as the rasteriser clips it, then projected: what is left lies inside the hull of the
-/// clipped corners, all of which have `w >= |x|, |y|`. A corner the clipping leaves AT `w = 0`
-/// (the eye point itself) has no projection; it is taken as reaching the whole viewport. The
-/// depth planes are not applied - they can only remove more.
-pub(super) fn clipped_pixel_box(tris: &[[[f64; 3]; 3]], viewport: (f32, f32, f32, f32)) -> [f32; 4] {
-    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-    let mut poly: Vec<[f64; 3]> = Vec::with_capacity(9);
-    let mut next: Vec<[f64; 3]> = Vec::with_capacity(9);
-    for tri in tris {
-        poly.clear();
-        poly.extend_from_slice(tri);
-        // Plane value >= 0 inside: w - x, w + x, w - y, w + y.
-        for plane in 0..4 {
-            let d = |p: &[f64; 3]| match plane {
-                0 => p[2] - p[0],
-                1 => p[2] + p[0],
-                2 => p[2] - p[1],
-                _ => p[2] + p[1],
-            };
-            next.clear();
-            for i in 0..poly.len() {
-                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-                let (da, db) = (d(&a), d(&b));
-                if da >= 0.0 {
-                    next.push(a);
-                }
-                if (da >= 0.0) != (db >= 0.0) {
-                    let s = da / (da - db);
-                    next.push([a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s, a[2] + (b[2] - a[2]) * s]);
-                }
-            }
-            std::mem::swap(&mut poly, &mut next);
-            if poly.is_empty() {
-                break;
-            }
-        }
-        for p in &poly {
-            let (nx, ny) = if p[2] > 1e-9 { ((p[0] / p[2]).clamp(-1.0, 1.0), (p[1] / p[2]).clamp(-1.0, 1.0)) } else {
-                lo = [-1.0, -1.0];
-                hi = [1.0, 1.0];
-                continue;
-            };
-            lo = [lo[0].min(nx), lo[1].min(ny)];
-            hi = [hi[0].max(nx), hi[1].max(ny)];
-        }
-    }
-    if lo[0] > hi[0] {
-        // Nothing survives the clip: the draw rasterises nothing.
-        return [0.0; 4];
-    }
-    // WebGPU's viewport transform: ndc +1 is the right edge and the TOP of the rectangle.
-    let (vx, vy, vw, vh) = (viewport.0 as f64, viewport.1 as f64, viewport.2 as f64, viewport.3 as f64);
-    let px = |n: f64| vx + (n + 1.0) * 0.5 * vw;
-    let py = |n: f64| vy + (1.0 - n) * 0.5 * vh;
-    [(px(lo[0]) - 1.0) as f32, (py(hi[1]) - 1.0) as f32, (px(hi[0]) + 1.0) as f32, (py(lo[1]) + 1.0) as f32]
-}
-
-#[cfg(test)]
-mod pixel_box_tests {
-    use super::clipped_pixel_box;
-
-    const VP: (f32, f32, f32, f32) = (0.0, 0.0, 100.0, 50.0);
-
-    #[test]
-    fn a_triangle_in_front_bounds_its_projected_corners_widened_by_a_texel() {
-        // ndc x in [-0.5, 0.5], y in [0, 0.5] at w = 2.
-        let b = clipped_pixel_box(&[[[-1.0, 0.0, 2.0], [1.0, 0.0, 2.0], [0.0, 1.0, 2.0]]], VP);
-        assert_eq!(b, [24.0, 11.5, 76.0, 26.0]);
-    }
-
-    #[test]
-    fn a_triangle_reaching_behind_the_eye_is_clipped_not_refused() {
-        // One corner behind the eye (w < 0): clipped at the side planes, the box is the part in
-        // view, and never past the viewport.
-        let b = clipped_pixel_box(&[[[0.0, 0.0, 1.0], [0.2, 0.0, 1.0], [5.0, 0.0, -1.0]]], VP);
-        assert!(b[0] >= 49.0 - 1e-3 && b[2] <= 101.0 + 1e-3, "{b:?}");
-        assert!(b[1] >= 24.0 - 1e-3 && b[3] <= 26.0 + 1e-3, "{b:?}");
-    }
-
-    #[test]
-    fn a_triangle_wholly_outside_covers_nothing() {
-        let b = clipped_pixel_box(&[[[3.0, 0.0, 1.0], [4.0, 0.0, 1.0], [3.5, 0.5, 1.0]]], VP);
-        assert_eq!(b, [0.0; 4]);
-        // Wholly behind the eye too.
-        let b = clipped_pixel_box(&[[[0.0, 0.0, -1.0], [0.1, 0.0, -1.0], [0.0, 0.1, -1.0]]], VP);
-        assert_eq!(b, [0.0; 4]);
-    }
-
-    #[test]
-    fn a_triangle_through_the_eye_point_reaches_the_whole_viewport() {
-        let b = clipped_pixel_box(&[[[0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]]], VP);
-        assert_eq!(b, [-1.0, -1.0, 101.0, 51.0]);
-    }
-}
-
 /// Weigh, ONCE per shader pair, how many of that pair's vertices land in the frustum with
 /// each sign of clip `w`. Reports what it saw unconditionally: a correction this large
 /// that applied itself silently would be indistinguishable from a faithful projection by
@@ -1022,14 +917,148 @@ pub(crate) fn measure_clip(gxp: &GxpRecompile, key: u64) -> Option<ClipStats> {
     }
 }
 
-/// Inject the GXM->WebGPU clip fixup into a linked module: wrap the vertex stage's
+/// Which depth the recompiled vertex stage writes (`VITARS_GXP_ZFIX`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
+pub(crate) enum ZFix {
+    /// The scene's `-1/w` range, normalized onto [0,1] (`=range`): the same quantity and the
+    /// same range the FIXED-FUNCTION path writes, so both kinds of draw share one comparable
+    /// depth buffer. Costs a dependency on the scene depth range, which is measured through
+    /// the software path's own reflected transform - and that is why it is no longer the
+    /// default. It is a quantity the guest never computes, so the guest's own depth FUNCTION
+    /// has no meaning against it, and any draw whose projection differs from the world's
+    /// (a 2D overlay has a constant `w`) falls outside the measured range and CLAMPS, to the
+    /// nearest value. Keep it only for a frame that still mixes in fixed-function draws.
+    Range,
+    /// The GL->Vulkan clip-depth remap `(z + w) / 2` (`=gl`), for a guest whose clip z is
+    /// read in [-w, w].
+    ///
+    /// GXM is NOT such a guest, which is measurable rather than a matter of provenance:
+    /// `count_clip_w_signs` fits `z = a*w + c` per pass, and one title's world pass fits
+    /// `a = 1.00003, c = -2.0`, i.e. `z/w = 1 - 2/w`, which runs from 0 at the near plane
+    /// (`w = 2`) to 1 at infinity. Its clip z is already in [0, w] - the D3D/Vulkan
+    /// convention, not the GL one - so this remap would squash the whole scene into the far
+    /// half of the buffer.
+    Gl,
+    /// Pass the guest's clip z straight through (`=0`/`=off`).
+    ///
+    /// The depth buffer then holds the guest's own window depth `z/w` exactly. It is also
+    /// what makes Vulkan CLIP every fragment whose depth leaves [0, w] - which PowerVR does
+    /// NOT do. MEASURED: one title's whole front end disappears under this mode and renders
+    /// perfectly under [`ZFix::Clamp`], which differs from it only by the clamp.
+    Off,
+    /// The guest's own window depth `z/w`, CLAMPED to [0,1] (`=clamp`).
+    ///
+    /// This is the faithful one, and it is two facts put together:
+    ///
+    /// 1. GXM clip z is already in [0, w] - the D3D/Vulkan convention, not the GL one.
+    ///    `count_clip_w_signs` fits `z = a*w + c` per pass; one title's world pass fits
+    ///    `a = 1.00003, c = -2.0`, so `z/w` runs from 0 at its near plane (`w = 2`) to 1 at
+    ///    infinity. So the depth buffer can hold the guest's own value untouched, and its
+    ///    captured `SceGxmDepthFunc` then means exactly what it means on hardware.
+    /// 2. PowerVR CLAMPS depth where an immediate-mode rasteriser CLIPS. A primitive that
+    ///    runs past the far plane is drawn AT the far plane, not thrown away. Vulkan only
+    ///    offers that through the optional `depth-clip-control` feature, so the clamp is
+    ///    done in the shader instead: scaling by `c.w` re-encodes the clamped window depth
+    ///    as a clip z the rasteriser will divide back out.
+    ///
+    /// The result depends on nothing but the draw's own projection, so a 2D overlay lands
+    /// where the guest put it rather than at the end of the world pass's range.
+    Clamp,
+    /// The guest's OWN viewport depth mapping, applied PROJECTIVELY (the DEFAULT).
+    ///
+    /// IT IS `z * zScale + w * zOffset`, NOT `clamp(z/w * zScale + zOffset, 0, 1) * w`.
+    /// THE SECOND SPELLING ATE A CHARACTER'S FEET.
+    /// The two agree for every vertex with `w > 0` whose depth does not clamp, so the
+    /// difference lives entirely in the vertices where they do not - and a vertex is not
+    /// where a depth remap may be decided. The divide form had to guard on `c.w > 0.0` (a
+    /// vertex behind the eye has no `z/w`) and left those vertices carrying a RAW clip z on
+    /// a different scale from every other vertex of the same triangle. The rasteriser then
+    /// interpolates a depth plane through one correct corner and one nonsense one.
+    ///
+    /// MEASURED, on the fighting title's rooftop stage: its ground is ONE 4800x4800 quad
+    /// grid of 36 vertices, and 15 of them are behind the camera. The centre quad - the one
+    /// the fighters stand on - has two such corners, so the ground's interpolated depth came
+    /// out too NEAR over a band, and the ground won the depth test against the bottom
+    /// ~22 screen pixels of every boot. It reads exactly like "the characters are drawn too
+    /// low", and it is not: skinning the foot mesh offline puts its lowest vertex at world
+    /// `z = -0.9` on a floor plane at `z = 0`, which is correct to within a rounding.
+    /// The same defect is nearly invisible on a finely tessellated stage, because no small
+    /// triangle straddles the camera - which is why it looked like a per-stage art problem.
+    ///
+    /// The projective form needs no guard and no clamp: `z' / w` is the intended window
+    /// depth for every `w`, and the CLAMP that PowerVR does (rather than clipping) is asked
+    /// of the rasteriser through `unclipped_depth` where the device offers
+    /// `depth-clip-control`. See [`unclipped_depth_available`].
+    ///
+    /// `sceGxmSetViewport` takes `zOffset` and `zScale`, and the hardware's window depth is
+    /// `z/w * zScale + zOffset`. That is not a convention to be inferred, it is state the
+    /// guest SET, and [`Clamp`](Self::Clamp) - which is this map with `zScale = 1,
+    /// zOffset = 0` hard-coded - reads it wrong wherever the guest asked for anything else.
+    ///
+    /// AND A TITLE DOES. MEASURED on one title's title screen: that pass reports
+    /// `zOffset=0.5 zScale=0.5`, i.e. clip z in [-w, w], and its whole lattice sits at clip
+    /// `z ~ -0.98`. Under `Clamp` every vertex of it lands at window depth EXACTLY 0, so a
+    /// `LESS_EQUAL` depth test can reject nothing and the mesh's own hidden faces paint over
+    /// the faces in front of them - which is what the over-embossed lattice was. Under the
+    /// guest's own mapping the same geometry spans 0.0098..0.0107, the prism tops sit in
+    /// front of their skirts by 0.0009, and the test does what the hardware does.
+    /// `VITARS_GXP_NODEPTH=1` being BIT-IDENTICAL to the normal render was the fingerprint:
+    /// a depth test that rejects nothing is not a working depth test.
+    ///
+    /// The PowerVR clamp of [`Clamp`](Self::Clamp) is kept - it is a separate fact about the
+    /// hardware and it is still true - so this differs from it only by asking the guest.
+    /// A pass the guest never gave a viewport keeps the identity mapping, which is exactly
+    /// what `Clamp` did, and says so once rather than guessing quietly.
+    Viewport,
+}
+
+/// How the clip-`w` sign correction is chosen (`VITARS_GXP_NEGW`).
+///
+/// A guest projection may put clip `w` NEGATIVE in front of the camera, in which case
+/// Vulkan clips every world draw away and the pass renders black with correct shaders,
+/// textures, depth and blend (memory `vitars-clip-w-can-be-negative`). The correction
+/// is to negate the whole clip vector, which names the same point with `w > 0`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// MEASURED on one retail racer at a race frame, and this is what settles which correction
+/// is right: with `w` flipped the HUD reads the right way round and the player's vehicle
+/// carries readable lettering on its tail; with the WHOLE vector negated the
+/// identical frame comes out turned 180 degrees, every glyph mirrored. So the guest's
+/// `x`,`y`,`z` are right and the `w` reaching Vulkan has the wrong SIGN - full negation
+/// preserves `x/w` exactly, which is precisely why it cannot fix a mirrored picture.
+#[allow(dead_code)]
+pub(crate) enum NegW {
+    /// Never correct (`=0`). The clip position goes to Vulkan as the shader produced it.
+    Off,
+    /// Measure it per PASS (`=auto`, the default) and flip `w` on every pair of a pass
+    /// whose projection is negative. See [`GxpLive::decide_scene_negw`] for why the
+    /// decision cannot be taken per shader pair.
+    Auto,
+    /// Negate the WHOLE clip vector on the pairs `Auto` would correct (`=negate`).
+    ///
+    /// Kept because it is the other reading of the same measurement and the two are one
+    /// experiment apart: negating names the same point with `w > 0` (homogeneous coordinates
+    /// are scale-invariant), so it lifts the clip and changes nothing else. On this title it
+    /// renders the frame upside down - see the note above.
+    Negate,
+    /// Correct EVERY pass, without measuring (`=force`).
+    ///
+    /// A diagnostic, and specifically the one for a pass whose vertex program the CPU
+    /// interpreter cannot run - a program that samples textures, or indexes a uniform
+    /// array. `Auto` then has no evidence and leaves the pass uncorrected, which is
+    /// indistinguishable on screen from a pass that needed no correction: both render
+    /// black. This settles which, in one run.
+    Force,
+}
+
+/// Inject the GXM->Vulkan clip fixup into a linked module: wrap the vertex stage's
 /// `out.position` assignment in a helper that remaps clip Z (and optionally flips Y).
 ///
 /// The linker emits exactly one `  out.position = <expr>;` statement, but the exact shape of
 /// `<expr>` is the emitter's business and has changed. So this matches the STATEMENT and
 /// wraps whatever it assigns. Returns `None` when the statement is not found, which makes
 /// the pair fall back rather than render with no depth remap at all: this transform is not
-/// cosmetic, it is what puts the guest's clip depth inside WebGPU's `0 <= z <= w` clip
+/// cosmetic, it is what puts the guest's clip depth inside Vulkan's `0 <= z <= w` clip
 /// volume, and without it the hardware clips away every triangle whose raw clip z runs past
 /// w (this title's does, by roughly 5x) - which looks like a mesh mysteriously missing its
 /// far half, not like a broken depth buffer.
@@ -1040,10 +1069,10 @@ pub(crate) fn inject_clip_fixup(
     solid: bool,
     keycolor: Option<u64>,
     ret: bool,
-    // The per-vertex shader clamp below: `None` leaves it to the wgpu device's
+    // The per-vertex shader clamp below: `None` leaves it to the the rasteriser device's
     // `depth-clip-control` answer, `Some(true)` forces it (a Vulkan device without
     // depth clamping), `Some(false)` forbids it (a Vulkan device whose rasteriser
-    // clamps per fragment - the wgpu answer must not re-add the vertex clamp there,
+    // clamps per fragment - the the rasteriser answer must not re-add the vertex clamp there,
     // or the depth plane bends exactly as before).
     shader_depth_clamp: Option<bool>,
 ) -> Option<String> {
@@ -1061,13 +1090,13 @@ pub(crate) fn inject_clip_fixup(
         ZFix::Range => {
             "  if (c.w > 0.0) { let q = -1.0 / c.w;\n    r.z = clamp((q - gxp_depth.range.x) * gxp_depth.range.y, 0.0, 1.0) * c.w; }\n"
         }
-        // The ORDINARY GL->WebGPU depth remap: the guest's own clip z, which GXM reads in
-        // [-w, w], mapped into WebGPU's [0, w]. It needs no scene statistics at all, so it
+        // The ORDINARY GL->Vulkan depth remap: the guest's own clip z, which GXM reads in
+        // [-w, w], mapped into Vulkan's [0, w]. It needs no scene statistics at all, so it
         // cannot be thrown off by a depth range measured through a different projection
         // than the one the recompiled shader actually uses.
         ZFix::Gl => "  r.z = (c.z + c.w) * 0.5;\n",
         // The guest's own window depth, CLAMPED rather than clipped (see `ZFix::Clamp`).
-        // `c.w <= 0` is behind the eye and left to wgpu's own clip, exactly as `Range` does -
+        // `c.w <= 0` is behind the eye and left to the rasteriser's own clip, exactly as `Range` does -
         // which is the defect `ZFix::Viewport` records, kept here because this arm exists to
         // reproduce the OLD behaviour. It is a diagnostic; do not adopt it as a default.
         ZFix::Clamp => "  if (c.w > 0.0) { r.z = clamp(c.z / c.w, 0.0, 1.0) * c.w; }\n",
@@ -1092,7 +1121,7 @@ pub(crate) fn inject_clip_fixup(
     // vertex behind the eye is left alone for the reason `ZFix::Viewport` records.
     let z_clamp = if matches!(zfix, ZFix::Viewport)
         && shader_depth_clamp
-            .unwrap_or_else(|| !crate::gpu_state::unclipped_depth_available())
+            .unwrap_or(true)
     {
         "  if (c.w > 0.0) { r.z = clamp(r.z, 0.0, c.w); }\n"
     } else {
@@ -1102,7 +1131,7 @@ pub(crate) fn inject_clip_fixup(
     // The guest viewport's VERTICAL SENSE, applied per DRAW (`gxp_depth.vp.x`, +1 or -1).
     //
     // GXM maps ndc y to the framebuffer as `screen = yOffset + yScale * ndc`, so a pass
-    // that sets `yScale > 0` puts ndc `+1` at the BOTTOM of its rectangle. wgpu's
+    // that sets `yScale > 0` puts ndc `+1` at the BOTTOM of its rectangle. the rasteriser's
     // `set_viewport` requires a positive height and always puts ndc `+1` at the TOP, so
     // there is nowhere else this can be expressed - `gxm_viewport_rect` takes `|yScale|`
     // and used to REPORT the flip as uncorrectable.
@@ -1136,7 +1165,7 @@ pub(crate) fn inject_clip_fixup(
     );
     // The clip-w SIGN correction (`gxp_depth.range.z`, +1 or -1; see `NegW`). A title whose
     // projection puts clip `w` NEGATIVE in front of the camera names every visible point on
-    // the half of the homogeneous line WebGPU clips away. Negating all four components names
+    // the half of the homogeneous line Vulkan clips away. Negating all four components names
     // the SAME point with `w > 0` (homogeneous coordinates are scale-invariant) and moves
     // behind-camera geometry to `w < 0`, where it belongs. It is one multiply by a UNIFORM,
     // which is what keeps the decision PER DRAW rather than per vertex - a per-vertex

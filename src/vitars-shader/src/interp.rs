@@ -989,7 +989,7 @@ pub fn run_watching_for_nan_with_textures(
 /// that depends on interpreting a vertex program goes blind on exactly those draws: the clip-`w`
 /// sign measurement, the depth fit, the NaN hunt. On a golf title that blindness decided a whole
 /// 960x544 world pass's projection from the two 2D overlay quads that DID interpret, left the
-/// negative-projection correction off, and WebGPU clipped every one of the world's 241 draws
+/// negative-projection correction off, and Vulkan clipped every one of the world's 241 draws
 /// away - a black frame with no fallback and nothing in any log.
 pub fn run_watching_for_nan_with_env(
     shader: &Shader,

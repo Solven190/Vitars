@@ -1,6 +1,5 @@
 //! The Vulkan backend in the Android frame loop, the
-//! default where Vulkan presentation is on; wgpu stays
-//! the fallback tier. A fresh guest frame draws whole
+//! one GPU backend. A fresh guest frame draws whole
 //! on the recorder or not at all: an eligible chain's
 //! final image presents in place from its retained GPU
 //! image, its small targets write back to guest memory,
@@ -12,7 +11,6 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
 
 use vitars_core::capture::{DisplayFrame, Scene};
 use vitars_core::software_rasterizer::RenderSceneBuilder;
@@ -24,7 +22,7 @@ use vitars_gpu::renderer::present::{
     PresentOutcome as RefoundedOutcome, Scaling as RefoundedScaling,
 };
 use vitars_gpu::renderer::recorder::RecorderError;
-use vitars_native::{GeneralRenderer, apply_rtt_writebacks};
+use vitars_core::rtt_writeback::apply_rtt_writebacks;
 use vitars_platform::gpu::RenderScene;
 
 use crate::gfx::{
@@ -49,12 +47,6 @@ fn refusal_log_admit(logged: &mut HashSet<String>, shape: &str, what: &str) -> b
     }
     logged.insert(key);
     true
-}
-
-/// Whether the Vulkan backend may attempt the window:
-/// the Vulkan presentation setting on. Off keeps wgpu.
-pub(crate) fn refounded_selected(knob_on: bool) -> bool {
-    knob_on
 }
 
 /// GPU state bound to the Kotlin surface on the
@@ -87,9 +79,6 @@ pub(crate) struct RefoundedGfx {
     width: u32,
     height: u32,
     pub(crate) scaling: Scaling,
-    /// Kept so a fallback can build the wgpu backend
-    /// without the bridge handing the slot over again.
-    pub(crate) renderer: Arc<Mutex<Option<GeneralRenderer>>>,
     adapter_name: String,
     scene_builder: RenderSceneBuilder,
     /// The latest CPU or software picture, retained for
@@ -122,13 +111,13 @@ pub(crate) struct RefoundedGfx {
     /// per frame and a later site still names itself.
     refusal_logged: HashSet<String>,
     pub(crate) pending_error: Option<String>,
-    /// A resize failure waiting for the next present to
-    /// fall back on.
+    /// A resize failure waiting for the next present,
+    /// which reports it and releases the backend.
     pub(crate) broken: Option<String>,
-    /// The presentation surface stands lost: the
-    /// window releases whole and the bridge rebuilds
-    /// on the next surface, never a wgpu surface on
-    /// this window in place.
+    /// The presentation surface stands lost, or a
+    /// present failed fatally: the window releases
+    /// whole and the bridge rebuilds on the next
+    /// surface.
     surface_lost: bool,
     frames: u64,
 }
@@ -140,15 +129,14 @@ pub(crate) struct RefoundedGfx {
 unsafe impl Send for RefoundedGfx {}
 
 impl RefoundedGfx {
-    /// Open the refounded renderer on an already
-    /// acquired native window. Takes ownership of the
-    /// window reference only on success; on failure the
-    /// caller still owns it and builds wgpu on it.
+    /// Open the Vulkan renderer on an already acquired
+    /// native window. Takes ownership of the window
+    /// reference only on success; on failure the caller
+    /// still owns it and releases it.
     pub(crate) fn open(
         window: *mut c_void,
         width: u32,
         height: u32,
-        renderer: Arc<Mutex<Option<GeneralRenderer>>>,
         cache_dir: &std::path::Path,
     ) -> Result<RefoundedGfx, String> {
         #[cfg(target_os = "android")]
@@ -156,16 +144,11 @@ impl RefoundedGfx {
             let recorder =
                 GuestRecorder::open_android(window, width, height, cache_dir)
                     .map_err(|why| format!("{why:?}"))?;
-            // A renderer bound to a previous wgpu device
-            // must not survive into a backend that has
-            // no wgpu device, and the builder uploads
-            // decoded RGBA, never BC blocks.
-            *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            // The builder uploads decoded RGBA, never BC blocks.
             vitars_platform::gpu::set_block_family(vitars_platform::gpu::BlockFamily::None);
             tracing::info!(
                 target: "vitars::gxm",
-                "refounded Vulkan renderer owns the window as the \
-                 Android default; eligible GXM frames draw on it \
+                "Vulkan renderer owns the window; eligible GXM frames draw on it \
                  and present their final image in place, a deferrable \
                  chain holding across the next guest frame, other frames \
                  present through its swapchain quad"
@@ -181,7 +164,6 @@ impl RefoundedGfx {
                 width,
                 height,
                 scaling: Scaling::Fit,
-                renderer,
                 adapter_name: "refounded Vulkan".to_string(),
                 scene_builder: RenderSceneBuilder::new(),
                 last_picture: None,
@@ -199,7 +181,7 @@ impl RefoundedGfx {
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = (window, width, height, renderer, cache_dir);
+            let _ = (window, width, height, cache_dir);
             Err("refounded renderer needs an Android window".to_string())
         }
     }
@@ -210,6 +192,13 @@ impl RefoundedGfx {
 
     pub(crate) fn surface_lost(&self) -> bool {
         self.surface_lost
+    }
+
+    /// Mark the backend lost after a fatal present
+    /// failure, so the bridge drops and rebuilds it
+    /// instead of parking a released backend idle.
+    pub(crate) fn mark_lost(&mut self) {
+        self.surface_lost = true;
     }
 
     fn note_surface_lost(&mut self, why: &GuestError) {
@@ -278,30 +267,11 @@ impl RefoundedGfx {
         release_window(std::mem::replace(&mut self.window, std::ptr::null_mut()));
     }
 
-    /// Hand the window reference back for a wgpu
-    /// fallback: the recorder drops first, so its
-    /// swapchain is gone before any wgpu surface exists
-    /// on the window, and the reference itself is handed
-    /// over, not released.
-    pub(crate) fn hand_over_window(&mut self) -> (*mut c_void, u32, u32, Scaling) {
-        // The caller finished the held chain with guest
-        // access at hand; dropping any remainder here
-        // still idles through the recorder below.
-        drop(self.pending.take());
-        drop(self.recorder.take());
-        (
-            std::mem::replace(&mut self.window, std::ptr::null_mut()),
-            self.width,
-            self.height,
-            self.scaling,
-        )
-    }
-
-    /// One frame through the refounded swapchain, with
-    /// the proven backend's contract. `Err` asks the
-    /// caller to fall back to wgpu and present this
-    /// frame there instead; a refused chain is not an
-    /// error, it software-renders whole here.
+    /// One frame through the Vulkan swapchain. `Err`
+    /// is fatal: the caller finishes the held chain,
+    /// releases the backend and lets the bridge rebuild
+    /// it. A refused chain is not an error, it
+    /// software-renders whole here.
     pub(crate) fn present(
         &mut self,
         scenes: &[Scene],
@@ -640,10 +610,8 @@ impl RefoundedGfx {
     }
 
     /// Finish the held chain and land everything owed
-    /// before the window hands over to wgpu: its frame
-    /// already presented, so the fallback present is
-    /// this frame only, never a double present.
-    pub(crate) fn finish_before_fallback(
+    /// with guest access at hand.
+    pub(crate) fn finish_held_with_guest(
         &mut self,
         read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
         write_guest: &mut impl FnMut(u32, &[u8]),
@@ -811,9 +779,4 @@ mod tests {
         assert!(!refusal_log_admit(&mut logged, "texture", "one site more"));
     }
 
-    #[test]
-    fn vulkan_on_selects_the_vulkan_default() {
-        assert!(refounded_selected(true));
-        assert!(!refounded_selected(false));
     }
-}

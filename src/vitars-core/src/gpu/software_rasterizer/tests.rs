@@ -587,9 +587,9 @@ mod geometry_tests {
 
     /// A line or point list emits no triangles, and used to be dropped for it. It is now
     /// carried to the recompiled path with the guest's OWN index order and the matching
-    /// wgpu topology - see `direct_topology_stride` and `gpu::gxm_topology`.
+    /// Vulkan topology - see `direct_topology_stride` and `gpu::gxm_topology`.
     ///
-    /// The truncation half is the one that would fail silently: wgpu draws exactly the
+    /// The truncation half is the one that would fail silently: Vulkan draws exactly the
     /// index count it is given, so a trailing half-line would make it read a vertex the
     /// guest never named.
     #[test]
@@ -2551,7 +2551,7 @@ mod texture_tests {
     /// The compressed passthrough must hand the GPU blocks that decode to the SAME image the
     /// decoder produces from the guest's own bytes.
     ///
-    /// A swizzled texture stores its blocks in Morton order and WebGPU wants linear block rows,
+    /// A swizzled texture stores its blocks in Morton order and Vulkan wants linear block rows,
     /// so the passthrough permutes them - and a permutation is exactly the kind of change that
     /// produces a plausible picture with its 4x4 tiles shuffled. The check is therefore end to
     /// end: decode the guest texture, then decode a LINEAR texture built from the passthrough
@@ -2626,10 +2626,10 @@ mod texture_tests {
             passthrough_source(&build(0x87, 3, 16, 8)).is_some(),
             "the accepted case"
         );
-        // A format WebGPU does not have.
+        // A format Vulkan does not have.
         assert!(
             passthrough_source(&build(0x83, 3, 16, 8)).is_none(),
-            "PVRTC has no WebGPU format"
+            "PVRTC has no Vulkan format"
         );
         assert!(
             passthrough_source(&build(0x88, 3, 16, 8)).is_none(),
@@ -2642,7 +2642,7 @@ mod texture_tests {
             passthrough_source(&s).is_none(),
             "a permuted texture must not pass through raw"
         );
-        // A size that is not a multiple of the 4x4 block: WebGPU refuses to create it.
+        // A size that is not a multiple of the 4x4 block: Vulkan refuses to create it.
         assert!(
             passthrough_source(&build(0x87, 3, 14, 8)).is_none(),
             "14 is not a multiple of 4"
@@ -2675,7 +2675,7 @@ mod texture_tests {
     }
 
     /// A cube passes through as six chains, face after face, each read from `face_bytes` apart -
-    /// the order the uploader gives WebGPU its layers in.
+    /// the order the uploader gives Vulkan its layers in.
     #[test]
     fn a_cube_passes_through_every_face_in_layer_order() {
         let (w, h) = (64u32, 64u32);
@@ -2910,7 +2910,7 @@ mod texture_tests {
         }
     }
 
-    /// A format that is neither a WebGPU block format nor PVRTC is left alone entirely.
+    /// A format that is neither a Vulkan block format nor PVRTC is left alone entirely.
     #[test]
     fn an_ordinary_uncompressed_texture_is_not_transcoded() {
         let t = tex(0x0c, 0, 16, 16, 64, vec![9u8; 16 * 16 * 4]);

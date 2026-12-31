@@ -50,7 +50,7 @@ description = "GXM pipeline-state conformance: one offscreen scene per feature, 
 # vita-headers API calls and nothing else.
 #
 # Executable form: vitars-conformance-harness/tests/vita_gxmconf.rs - one test per
-# scene, plus one that requires the wgpu renderer and the software oracle to agree on
+# scene, plus one that requires the Vulkan renderer and the software oracle to agree on
 # every scene within a mean-abs-diff of 6.
 #
 # WHAT THIS APP HAS ACTUALLY CAUGHT, so the next reader knows what it is for. Two REAL

@@ -4,7 +4,7 @@
 //! MVP uniform, interpolate the per-vertex color, depth-test - which is exactly
 //! what the real vertex/fragment programs would do. No Sony shader blob needed.
 //!
-//! This is the CPU reference. A wgpu backend over the same capture comes later;
+//! This is the CPU reference. A Vulkan backend over the same capture comes later;
 //! keeping this pure and engine-agnostic makes it the oracle for that.
 
 use crate::capture::Draw;

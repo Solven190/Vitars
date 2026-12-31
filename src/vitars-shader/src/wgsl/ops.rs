@@ -1143,7 +1143,7 @@ pub(super) fn emit_mem_load(
     // numbered from zero, and concatenated into one function (see `block`). A program that
     // loads from BOTH - which is what a title doing skinning on top of a pointer-chased
     // uniform buffer does - then declares `gxp_a8` twice in one body, the module fails to
-    // parse with "redefinition of gxp_a8", wgpu refuses the pipeline, and every draw using
+    // parse with "redefinition of gxp_a8", Vulkan refuses the pipeline, and every draw using
     // it is dropped. So the defect surfaces as missing geometry and says nothing about
     // names. The `let` is read only by the stores right below it, so a block scopes it
     // with nothing else to change.

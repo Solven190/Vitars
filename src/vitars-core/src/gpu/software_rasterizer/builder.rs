@@ -731,8 +731,8 @@ pub fn take_build_work() -> BuildWork {
 ///
 /// # Why the format, and not just the total
 /// The decode volume is the browser's largest single cost, and the obvious next move -
-/// hand WebGPU the guest's COMPRESSED bytes instead of expanding them - is only available
-/// for some formats. WebGPU has `texture-compression-bc`; it has no PVRTC format at all,
+/// hand Vulkan the guest's COMPRESSED bytes instead of expanding them - is only available
+/// for some formats. Vulkan has `texture-compression-bc`; it has no PVRTC format at all,
 /// and PVRTC is the PowerVR-native family this console's titles are most likely to use.
 /// So "replace the decoder with a compressed upload" is worth a session or worth nothing
 /// depending entirely on this split, and it is not something to guess from the platform.
@@ -774,11 +774,11 @@ pub fn decode_by_format_line() -> String {
 }
 
 /// Which upload family a base format belongs to, which is the question the split exists to
-/// answer: `bc` can be handed to WebGPU compressed, `pvrtc` cannot (no WebGPU format), and
+/// answer: `bc` can be handed to Vulkan compressed, `pvrtc` cannot (no Vulkan format), and
 /// `raw` is already uncompressed so there is nothing to hand over.
 pub(super) fn format_family(base_format: u32) -> &'static str {
     if crate::pvrtc::Variant::from_base_format(base_format).is_some() {
-        return "PVRTC(no WebGPU format)";
+        return "PVRTC(no Vulkan format)";
     }
     match base_format {
         // CPU-decoded, no passthrough or transcode claims these: ETC1 and the
@@ -979,7 +979,7 @@ pub(super) fn report_drop(kind: DropKind, di: usize, d: &Draw, tri_count: usize)
 /// Measuring the range costs a position decode and a 4x4 transform for every vertex of
 /// every opaque draw. On a race frame where every draw is recompiled, that is the largest
 /// single item in `build` (measured in the browser: `build` 21.6 ms against 6.6 ms for
-/// every WebGPU call of the frame put together) and NOTHING reads the answer.
+/// every Vulkan call of the frame put together) and NOTHING reads the answer.
 ///
 /// Read once, not per scene.
 pub(super) fn zfix_consumes_scene_depth_range() -> bool {
@@ -2049,7 +2049,7 @@ impl RenderSceneBuilder {
             // the opaque depth RANGE, which the recompiled path maps its clip depth
             // through. When that is not wanted either, the whole walk - and the index scan
             // that sizes it - is dead. MEASURED in the browser, where this shows up as
-            // `build`: 22.6 ms of a 29.7 ms render, against 6.8 ms for every WebGPU call
+            // `build`: 22.6 ms of a 29.7 ms render, against 6.8 ms for every Vulkan call
             // of the frame put together.
             // Only `ZFix::Range` makes a RECOMPILED draw read the range, and that is known
             // before the scene starts. Everything else is deferred - see the two-pass note
@@ -2324,7 +2324,7 @@ impl RenderSceneBuilder {
                             // own index order IS the primitive order, and the pipeline is
                             // built with the matching topology. Widened to u32 like every
                             // other stream so one index format serves the whole frame, and
-                            // TRUNCATED to whole primitives: wgpu draws what the count says,
+                            // TRUNCATED to whole primitives: Vulkan draws what the count says,
                             // and a trailing half-line would read a vertex the guest did not
                             // name.
                             Some(n) => {

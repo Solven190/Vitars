@@ -299,7 +299,7 @@ pub fn lane_fill(
     varyings: &[(u32, FragLand)],
 ) -> Fill {
     // THE FOURTH COMPONENT IS 1.0 AND THE ANALYSIS DOES NOT GET A VOTE. `w = 1` is what the
-    // hardware, WebGPU, GL and D3D all supply for an unbound fourth lane, so a three-component
+    // hardware, Vulkan, GL and D3D all supply for an unbound fourth lane, so a three-component
     // bind into a declared `vec4` is a convention rather than a choice - and the convention is
     // the one thing the two readings this module arbitrates between AGREE on.
     //

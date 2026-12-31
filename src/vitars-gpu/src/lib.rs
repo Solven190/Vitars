@@ -1,6 +1,9 @@
-//! The GPU backend: the GXM renderer, the shared cube pipeline, the GPU
-//! texture transcoder and the present scaler. Split out of `vitars-platform`,
-//! which keeps only the neutral seam types every engine uses.
+//! The GPU backend: the direct Vulkan renderer. Guest
+//! shading is recompiled to WGSL as an intermediate form
+//! and translated by naga to SPIR-V; WGSL names that
+//! intermediate form, not a graphics backend. Split out
+//! of `vitars-platform`, which keeps only the neutral
+//! seam types every engine uses.
 //!
 //! The renderer diagnostics (`report!`, `report_warn!`, `report_status!`,
 //! `report_knob!`) are defined here, at the crate root, so every module in
@@ -11,7 +14,7 @@
 /// A renderer diagnostic, at `debug` on the `vitars::gxm` target.
 ///
 /// # Why these are not `eprintln!`
-/// Renderer diagnostics go through `tracing` so the Android shell and desktop can
+/// Renderer diagnostics go through `tracing` so the Android shell can
 /// route them by level and target - including the recompiler's own per-scene verdict,
 /// the one line that says whether a frame's draws were really recompiled or quietly
 /// fell back.
@@ -20,6 +23,7 @@
 /// renderer DEGRADED - a fallback, a dropped draw, an approximated state - goes through
 /// [`report_warn`] instead, so it survives the default `warn` filter
 /// without anyone having to know to ask for it.
+#[allow(unused_macros)]
 macro_rules! report {
     ($($arg:tt)*) => { tracing::debug!(target: "vitars::gxm", $($arg)*) };
 }
@@ -27,6 +31,7 @@ macro_rules! report {
 
 /// A renderer diagnostic that means the output is WRONG or approximated. Always visible
 /// at the default filter - see [`report`].
+#[allow(unused_macros)]
 macro_rules! report_warn {
     ($($arg:tt)*) => { tracing::warn!(target: "vitars::gxm", $($arg)*) };
 }
@@ -63,36 +68,9 @@ macro_rules! report_status {
 ///
 /// Use this ONLY where a knob has already decided the line should exist. A diagnostic that
 /// fires on every draw regardless still belongs at `debug`.
+#[allow(unused_macros)]
 macro_rules! report_knob {
     ($($arg:tt)*) => { tracing::warn!(target: "vitars::gxm", $($arg)*) };
 }
 
-pub use gpu_state::*;
-
-pub mod cube_pipeline;
-pub mod gpu_state;
-pub mod gxm;
-pub mod present_scale;
 pub mod renderer;
-pub mod texenc;
-
-
-pub use cube_pipeline::CubeRenderer;
-
-
-pub use gxm::{
-    buffer_write_largest_bytes, buffer_write_worst_run_us_kb, device_budget_rows, upload_volume,
-    upload_transport,
-    BudgetRow, WRITE_BUFFER_BUDGET_BYTES,
-    take_worst_write_us,
-    write_stall_census,
-    GPU_SUBMITS_IN_FLIGHT,
-    take_encode_work, peek_encode_work, run_encode_work, take_prepare_split, take_sampler_bg_counts, take_sampler_bg_pass,
-    take_sampler_bg_prev,
-    EncodePhases, EncodeWork, PrepareSplit,
-    GxmRenderer, PipeFuture, PipelineWarm, PipelinesReady, pipe_rebuilds,
-    vertex_plan_census_line,
-};
-
-// Re-exported at the crate root like the other `gxm` items above, so downstream crates call it as `vitars_gpu::take_arena_repeat`.
-pub use gxm::take_arena_repeat;

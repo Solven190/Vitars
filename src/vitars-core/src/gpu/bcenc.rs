@@ -1,8 +1,8 @@
-//! A BC1/BC3 encoder, for the formats WebGPU cannot be handed directly.
+//! A BC1/BC3 encoder, for the formats Vulkan cannot be handed directly.
 //!
 //! # Why an encoder exists at all
 //! The guest's `UBC1/2/3` surfaces ARE BC1/2/3 and go to the GPU untouched
-//! ([`crate::software_rasterizer::compressed_source`]). PVRTC does not: WebGPU has no PVRTC format on any
+//! ([`crate::software_rasterizer::compressed_source`]). PVRTC does not: Vulkan has no PVRTC format on any
 //! adapter, so a PVRTC surface is CPU-decoded to RGBA8 and lands on the GPU at eight times its
 //! size. MEASURED on one retail race frame, that family alone is **159.9 MB of a 259 MB working
 //! set** - the largest single item by a wide margin, and the reason a phone's allocation fails

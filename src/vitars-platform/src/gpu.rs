@@ -2,8 +2,8 @@
 //! encoding live here once so every native front end draws identically.
 //!
 //! [`DrawBatch`] is the neutral, GPU-free seam: the runtime turns its captured
-//! GXM scene into a list of these, and [`CubeRenderer`] (behind the `gpu`
-//! feature) draws them. Keeping `DrawBatch` free of any wgpu types lets the
+//! GXM scene into a list of these, and [`the Vulkan renderer`] (behind the `gpu`
+//! feature) draws them. Keeping `DrawBatch` free of any Vulkan types lets the
 //! engine-agnostic runtime produce it without pulling in a GPU stack.
 
 /// A renderer diagnostic, at `debug` on the `vitars::gxm` target.
@@ -69,12 +69,12 @@ pub struct DrawBatch {
 
 // General GXM renderer seam
 //
-// [`CubeRenderer`] above is the fixed-function 3D-cube path (one shader, one
+// [`the Vulkan renderer`] above is the fixed-function 3D-cube path (one shader, one
 // vertex layout, opaque depth-tested). A real 2D title needs more: per-draw
 // coordinate spaces, textured sprites, and alpha blending in submission order.
 // [`RenderScene`] is the neutral, GPU-free seam for that - the runtime decodes a
 // captured GXM scene into it (reusing the exact interpretation its software
-// rasterizer uses, so the two agree), and [`GxmRenderer`] (behind `gpu`) draws
+// rasterizer uses, so the two agree), and [`the Vulkan renderer`] (behind `gpu`) draws
 // it. Keeping the decode in the runtime and only the draw here means the GPU
 // renderer never touches guest memory or a GXM enum - it sees canonical vertices
 // and a linear RGBA8 texture, and stays the faithful GPU twin of the software
@@ -117,7 +117,7 @@ pub enum TexelSeam {
     /// for the wider seam.
     Rgba16Float,
     /// Two IEEE binary32 lanes per texel, little-endian: the guest's F32F32, exactly. NOT
-    /// filterable in core WebGPU, so a unit bound to one is laid out unfilterable with a nearest
+    /// filterable in core Vulkan, so a unit bound to one is laid out unfilterable with a nearest
     /// sampler ([`gxm::SamplerDim::TwoF32`]).
     Rg32Float,
 }
@@ -974,7 +974,7 @@ pub fn set_block_family(f: BlockFamily) {
 /// Whether this device took `depth-clip-control`, so a pipeline may ask for `unclipped_depth`.
 ///
 /// PowerVR CLAMPS depth where an immediate-mode rasteriser CLIPS: a primitive that runs past the
-/// near or far plane is drawn AT that plane rather than thrown away. WebGPU offers that only
+/// near or far plane is drawn AT that plane rather than thrown away. Vulkan offers that only
 /// through this optional feature, and the clip fixup used to imitate it in the vertex stage
 /// instead - which is what [`ZFix::Viewport`] documents and what a per-vertex clamp cannot do
 /// (see there).
@@ -1440,12 +1440,12 @@ pub struct GxmTexture {
     /// texture whose data pointer IS that pass's colour surface, and the guest bytes
     /// behind it are stale (the GPU wrote the real pixels, not the guest). The renderer
     /// matches this against the render targets it has drawn this frame and binds the
-    /// rendered texture instead - see `GxmRenderer::encode_chain`.
+    /// rendered texture instead - see `the Vulkan renderer`.
     pub data_addr: u32,
     pub width: u32,
     pub height: u32,
     /// Number of `width x height` images `rgba` holds back to back: 1 normally, 6 for a
-    /// cube map (in +X, -X, +Y, -Y, +Z, -Z order, which is WebGPU's array-layer order).
+    /// cube map (in +X, -X, +Y, -Y, +Z, -Z order, which is Vulkan's array-layer order).
     pub faces: u32,
     /// The decoded texels, in the layout [`Self::texel`] names - produced on first READ, so a
     /// texture the GPU takes compressed is never expanded at all. See [`Texels`].
@@ -1591,7 +1591,7 @@ pub struct PlanarYuvSource {
 }
 
 
-/// A block-compressed format WebGPU can be handed directly, and which of the guest's base
+/// A block-compressed format Vulkan can be handed directly, and which of the guest's base
 /// formats it IS.
 ///
 /// The guest's `UBC1`/`UBC2`/`UBC3` (base formats `0x85`/`0x86`/`0x87`) are BC1/BC2/BC3 - the
@@ -1643,7 +1643,7 @@ pub enum BlockFamily {
 }
 
 
-/// The guest's compressed bytes, relaid into the order a WebGPU upload wants.
+/// The guest's compressed bytes, relaid into the order a Vulkan upload wants.
 ///
 /// # Why this exists rather than a flag on the decode
 /// A race frame of one retail title needs 260 MB of texture against a 256 MB budget, and the
@@ -1682,7 +1682,7 @@ pub struct CompressedUpload {
     ///
     /// # Carried, not inferred from the format
     /// The first version of the working-set report worked this out from the guest base format:
-    /// PVRTC has no WebGPU format, so PVRTC + compressed must mean transcoded. That held until
+    /// PVRTC has no Vulkan format, so PVRTC + compressed must mean transcoded. That held until
     /// a refused UBC2 texture started going through the transcode too, at which point the one
     /// report anyone reads to find out where the megabytes went described 45 MB of re-encoded
     /// blocks as "guest blocks, guest mips". A provenance that can be inferred today is a
@@ -1730,7 +1730,7 @@ impl CompressedUpload {
 ///
 /// # THE ENCODER IS THE MOST EXPENSIVE THING THIS EMULATOR DOES, AND IT RAN ON THE IDLE SIDE
 /// A screen transition on the target device binds a hundred textures at once, every one of them
-/// PVRTC, which no WebGPU adapter can be handed compressed. Each has to be decoded and re-encoded,
+/// PVRTC, which no Vulkan adapter can be handed compressed. Each has to be decoded and re-encoded,
 /// and the device's CPU encoder runs at about 1 Mtexel/s - so a single 1024x1024 atlas with its
 /// chain is well over a second of frozen guest, and a transition frame MEASURED at
 /// **BUILD 21,182 ms**. Over the same frame the GPU was doing essentially nothing: `pass 3.3 ms`
@@ -2040,7 +2040,7 @@ impl RegionClip {
     /// `(x, y, width, height)`, or `None` for "the whole attachment".
     ///
     /// The GXM rectangle is INCLUSIVE at both ends, so the width is `xMax - xMin + 1`.
-    /// Clamped into the attachment: wgpu rejects a scissor that leaves it, and a rejected
+    /// Clamped into the attachment: Vulkan rejects a scissor that leaves it, and a rejected
     /// pass loses every draw in it, which is a far worse failure than a clamped rectangle.
     pub fn rect_in(&self, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
         match self.mode & 0xC000_0000 {
@@ -2128,7 +2128,7 @@ pub const SCE_GXM_VIEWPORT_DISABLED: u32 = 0x0001_0000;
 /// turned the transform off and the registers are stale state, not a request.
 ///
 /// The Y flip is NOT in the rectangle: GXM's `yScale` is normally NEGATIVE (ndc +1 is the TOP
-/// of the screen) and a wgpu viewport cannot express a vertical flip, so the rectangle carries
+/// of the screen) and a Vulkan viewport cannot express a vertical flip, so the rectangle carries
 /// `|yScale|` and each backend applies the sense itself - the recompiled arm through
 /// `inject_clip_fixup`, the software rasteriser directly in its own projection, which is why
 /// only the software path is exact for a POSITIVE `yScale`.
@@ -2153,15 +2153,15 @@ pub fn viewport_rect(
         return None;
     }
     if ys > 0.0 {
-        // ndc +1 lands at the BOTTOM of the rect. wgpu's viewport cannot express a vertical
+        // ndc +1 lands at the BOTTOM of the rect. Vulkan's viewport cannot express a vertical
         // flip (it requires a positive height), so on the recompiled arm the CLIP FIXUP does
         // it instead - see `inject_clip_fixup`, which negates clip y for exactly these draws.
         // The rect below takes `|yScale|`, which is then the right extent.
         //
-        // Still reported, because "this pass is mirrored relative to a wgpu viewport" is a
+        // Still reported, because "this pass is mirrored relative to a Vulkan viewport" is a
         // fact about the guest worth seeing once, and because if the correction is ever
         // disabled this line is the only thing that names the passes it was carrying.
-        report_viewport_problem(vp, "yScale is POSITIVE - ndc +1 is the BOTTOM of this rect, which a wgpu viewport cannot express; the clip fixup negates y for these draws instead");
+        report_viewport_problem(vp, "yScale is POSITIVE - ndc +1 is the BOTTOM of this rect, which a Vulkan viewport cannot express; the clip fixup negates y for these draws instead");
     }
     let (x, y) = (xo - xs.abs(), yo - ys.abs());
     let (vw, vh) = (2.0 * xs.abs(), 2.0 * ys.abs());
@@ -2174,7 +2174,7 @@ pub fn viewport_rect(
     if x == 0.0 && y == 0.0 && vw == w as f32 && vh == h as f32 {
         return None;
     }
-    // wgpu rejects a viewport that leaves the attachment. Clamp INTO the target and say
+    // Vulkan rejects a viewport that leaves the attachment. Clamp INTO the target and say
     // so: rendering the pass at the wrong rect is wrong, but dropping the viewport
     // entirely is wrong in a way that looks like nothing happened.
     let (cx, cy) = (x.max(0.0), y.max(0.0));
@@ -2286,7 +2286,7 @@ pub struct GxpRecompile {
     /// The buffers the FRAGMENT program's guest-memory STORES write through, in the order its
     /// store binding lays them out (`vitars_shader::module::resolve_store_windows`):
     /// `(guest base address, the guest bytes there at draw time)` each - the bytes SEED the
-    /// renderer's writable mirror of that memory (see `GxmRenderer` `store_mirrors`). Empty for
+    /// renderer's writable mirror of that memory (see `the Vulkan renderer` `store_mirrors`). Empty for
     /// every program that does not store.
     pub frag_store_windows: Vec<(u32, std::sync::Arc<[u8]>)>,
     /// Raw guest vertex stream bytes (stream 0) exactly as bound.
@@ -2385,7 +2385,7 @@ pub struct GxpRecompile {
 
 
 /// One guest vertex attribute for the recompiler path: where it sits in the stream and its
-/// raw GXM format, so the pipeline builds a matching `wgpu` vertex layout.
+/// raw GXM format, so the pipeline builds a matching `Vulkan` vertex layout.
 #[derive(Clone, Copy, Debug)]
 pub struct GxpAttr {
     /// The vertex program's attribute resource index = the recompiler's `@location` base lane.
@@ -2476,7 +2476,7 @@ pub struct RttTarget {
 /// per pixel instead of four.
 ///
 /// # 2X is an approximation and says so at the call site
-/// WebGPU guarantees sample counts 1 and 4 only, so `SCE_GXM_MULTISAMPLE_2X` is served with 4
+/// Vulkan guarantees sample counts 1 and 4 only, so `SCE_GXM_MULTISAMPLE_2X` is served with 4
 /// samples: more antialiasing than the title asked for rather than less, and never a
 /// different image where the shader is what MSAA promises it is (one invocation per pixel).
 /// Whether a guest `SceGxmColorFormat` is a 64-bit surface, which this renderer stores as the
@@ -2609,7 +2609,7 @@ pub fn color_format_to_texture_format(color_format: u32) -> (u32, bool) {
 
 /// `VITARS_MEM_WINDOW_FROM_TARGET=0`: the arm back to a shader memory window that reads the
 /// guest's bytes even where this frame rendered a 64-bit target - see
-/// `GxmRenderer::fill_windows_from_raw_targets`. Read by the capture too, which skips reading
+/// `the Vulkan renderer::fill_windows_from_raw_targets`. Read by the capture too, which skips reading
 /// the bytes that fill overwrites (see [`raw_window_fill_cover`]).
 pub fn mem_window_from_target() -> bool {
     use std::sync::OnceLock;
@@ -2633,7 +2633,7 @@ pub fn mem_window_skip_covered() -> bool {
 
 
 /// The row-pitch alignment a multi-row texture-to-buffer copy needs -
-/// `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`, spelled out so [`raw_window_fill_plan`] builds without
+/// `Vulkan::COPY_BYTES_PER_ROW_ALIGNMENT`, spelled out so [`raw_window_fill_plan`] builds without
 /// the `gpu` feature: the capture asks it too.
 pub const WINDOW_COPY_ROW_ALIGN: u64 = 256;
 
@@ -2653,7 +2653,7 @@ pub struct WindowCopy {
 
 
 /// The copies that put a raw 64-bit surface's texels into a memory window over the same guest
-/// bytes - see `GxmRenderer::fill_windows_from_raw_targets`. `None` when the window
+/// bytes - see `the Vulkan renderer::fill_windows_from_raw_targets`. `None` when the window
 /// `[addr, addr + len)` does not touch the surface (`width x height` texels from `base`, `pitch`
 /// texels of eight bytes a row); `Err` names why one that does cannot be filled.
 ///
@@ -2776,10 +2776,10 @@ pub fn per_draw_window_spans(addrs: &[u32], extents: &[u32]) -> (Vec<(u64, u64)>
 
 
 /// A whole scene reduced to general draws, in submission order. The runtime builds
-/// it from a captured [`Scene`](vitars_core-side); [`GxmRenderer`] draws it.
+/// it from a captured [`Scene`](vitars_core-side); [`the Vulkan renderer`] draws it.
 #[derive(Clone, Debug, Default)]
 pub struct RenderScene {
-    /// Shader pairs the guest's patcher has named, for [`GxmRenderer::encode_chain`] to prepare
+    /// Shader pairs the guest's patcher has named, for [`the Vulkan renderer`] to prepare
     /// before it encodes anything. `(vertex container bytes, fragment container bytes)`.
     ///
     /// See `capture::Scene::precompile`: the device patches pre-compiled USSE code at
@@ -2815,11 +2815,11 @@ pub struct RenderScene {
     /// Where the guest's `SceGxmDepthStencilSurface` puts its STENCIL plane, when that is a
     /// separate plane (not the depth address); 0 otherwise. A later pass can sample it as a U8
     /// texture - a post pass masking by what the scene marked - and this address is the only
-    /// thing that names it. See `GxmRenderer::convert_gxm_stencil`.
+    /// thing that names it. See `the Vulkan renderer::convert_gxm_stencil`.
     pub stencil_addr: u32,
     /// Where a FORCE_LOAD scene loads its depth from: [`Self::depth_addr`] unless
     /// `sceGxmBeginSceneEx` named a separate load surface. The scene still STORES to
-    /// `depth_addr`. See `GxmRenderer::load_saved_depth`.
+    /// `depth_addr`. See `the Vulkan renderer::load_saved_depth`.
     pub depth_load_addr: u32,
     /// The stencil value this scene's depth-stencil surface clears to - the low byte of its
     /// `backgroundControl`. Every pass starts its stencil there, as its depth starts at
@@ -2860,7 +2860,7 @@ pub struct RenderScene {
     /// FORCE_LOAD bit (0x2) makes the tiler LOAD the surface's depth and stencil from memory at
     /// the start of the scene, and FORCE_STORE (0x4) STORE them at the end - which is how a
     /// deferred renderer carries the depth its geometry pass wrote into a later pass that
-    /// draws into a DIFFERENT colour target. See `GxmRenderer::depth_saved`.
+    /// draws into a DIFFERENT colour target. See `the Vulkan renderer::depth_saved`.
     pub zls_control: u32,
 }
 

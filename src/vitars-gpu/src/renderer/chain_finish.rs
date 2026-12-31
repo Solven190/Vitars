@@ -48,7 +48,7 @@
 //! depth planes whole before the chain records), so
 //! the bytes harvest at the deferred finish with no
 //! extra submission or fence. This serves the
-//! refounded Android default; wgpu stays fallback
+//! refounded Android default; Vulkan stays fallback
 //! and Dynarmic is untouched.
 
 use super::frame_ring::SlotId;

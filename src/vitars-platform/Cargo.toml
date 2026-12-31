@@ -28,7 +28,7 @@ vitars-aac = { path = "../vitars-aac", optional = true }
 # Every renderer diagnostic goes through `tracing`, not `eprintln!`, so the front ends
 # can mirror it into their panels - a shipped app has no terminal to read stderr from.
 tracing = { workspace = true }
-# The clean-room GXP->WGSL recompiler, used only by the GPU `GxmRenderer` to link a
+# The clean-room GXP->WGSL recompiler, used only by the GPU `the Vulkan renderer` to link a
 # guest vertex+fragment shader pair into a live pipeline (falls back to fixed-function
 # on any LinkError).
 vitars-shader = { path = "../vitars-shader" }

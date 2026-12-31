@@ -178,7 +178,7 @@ pub const GLOBAL_FACING: u8 = 16;
 /// car-body liveries correctly; the opposite sense paints those bodies pure black (the flipped
 /// normal drives `saturate(N.L)` to zero on every visible surface), which is how it was
 /// decided. Note WGSL's `front_facing` is defined against the pipeline's `front_face` winding,
-/// which here is wgpu's default (CCW is front) with no culling, because the guest's own
+/// which here is Vulkan's default (CCW is front) with no culling, because the guest's own
 /// winding/cull state is not yet wired into this path. **If that is ever wired, re-measure this
 /// polarity at the same time** - the two are one setting, not two.
 ///

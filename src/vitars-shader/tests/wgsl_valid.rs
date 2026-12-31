@@ -1,7 +1,7 @@
 //! Prove the emitter produces REAL, compilable WGSL - not merely plausible strings.
 //!
 //! Each emittable op is emitted, wrapped into a complete module, and run through naga's WGSL
-//! front-end + validator (the same shader compiler wgpu uses on the shipped path). A syntax
+//! front-end + validator (the same shader compiler Vulkan uses on the shipped path). A syntax
 //! or type error in the emit surfaces here as a hard failure, so the emittable op set is
 //! guaranteed to be valid shader code, not just structurally shaped text. (The oracle
 //! harness additionally validates the COMPLETE bindable modules of every real recompilable

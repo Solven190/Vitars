@@ -530,7 +530,7 @@ pub fn wrap_compute_module_facing(
 //
 // A sampler's result is NOT a pure function of the coordinate at the precision this
 // differential compares at. Hardware quantises the texture coordinate to a few subtexel bits
-// before it selects a texel, and WebGPU's own specification permits an implementation to
+// before it selects a texel, and Vulkan's own specification permits an implementation to
 // APPROXIMATE the level-of-detail computation. So a rig that fed arbitrary coordinates to a
 // filtered, mipped sampler and held the GPU to a CPU model of it would report the device's
 // permitted freedom as a translation defect - on a corpus whose coordinates come from a seeded
@@ -640,7 +640,7 @@ pub fn case_tex_index_frac(c: f32) -> (u32, f32) {
 
 /// The texel at `(x, y)` of `unit` as the sampler delivers it: each stored byte divided by 255.
 ///
-/// The unorm decode is `byte / 255`, correctly rounded, which is what a WebGPU `rgba8unorm`
+/// The unorm decode is `byte / 255`, correctly rounded, which is what a Vulkan `rgba8unorm`
 /// fetch produces and what an f32 division of two exact values produces - the same number, not
 /// two numbers within a tolerance.
 pub fn case_texel_value(unit: u8, layer: u32, x: u32, y: u32) -> [f32; 4] {

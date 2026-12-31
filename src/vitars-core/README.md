@@ -181,7 +181,7 @@ and the engine host performs the call:
 - **Software raster** is the CPU reference renderer over that capture: transform
   each vertex by the captured MVP, perspective-divide, depth-test, interpolate
   per-vertex color. A fixed-function equivalent of the placeholder shaders, so no
-  Sony shader blob is needed. The wgpu backend in `vitars-gpu` renders the
+  Sony shader blob is needed. The Vulkan backend in `vitars-gpu` renders the
   same capture on the GPU.
 - Status: implemented. The cube runs end to end and rasterizes to a spinning 3D
   cube (see the conformance harness cube_run and cube_render tests).

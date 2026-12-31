@@ -75,7 +75,7 @@ pub(crate) fn arm_test_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// The maximum number of `@location` varying outputs a recompiled vertex module may declare.
-/// WebGPU guarantees at least 16 inter-stage variables; a vertex program that needs more than
+/// Vulkan guarantees at least 16 inter-stage variables; a vertex program that needs more than
 /// this is rejected (hard-fail) rather than emitting a module that would fail pipeline creation.
 pub const MAX_VERTEX_VARYINGS: u32 = 15;
 

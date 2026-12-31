@@ -174,7 +174,7 @@ mod tests {
     /// A GATHER whose destination ALIASES its coordinate operand is emitted through the
     /// staging path, and that path names its temporary after the CHANNEL - which gave the four
     /// texel stores and the four coefficient stores the same four names in one block. WGSL
-    /// rejects the redefinition, wgpu then refuses the pipeline, and the renderer DROPS every
+    /// rejects the redefinition, Vulkan then refuses the pipeline, and the renderer DROPS every
     /// draw that pair ever makes: a whole shadow-filtered material family vanishes from the
     /// frame over a name collision. Two of a retail title's pairs did exactly that.
     ///

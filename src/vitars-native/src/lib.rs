@@ -1,4 +1,4 @@
-//! Native host mechanisms shared by the desktop and Android hosts:
+//! Native host mechanisms shared by the Android host and the native tools:
 //! the retail boot path, the threaded scheduler over the Dynarmic CPU
 //! engine, the single-thread run-to-completion [`Vm`], and the
 //! render/save seams around them.
@@ -56,9 +56,6 @@ pub use threaded::{RunReport, ThreadSpawn, ThreadedScheduler};
 pub mod compile_cache {
     pub const DIR: &str = "vitars-transpiled";
 }
-
-pub mod wgpu_render;
-pub use wgpu_render::{GeneralRenderer, RenderSplit, WgpuRenderer, apply_rtt_writebacks};
 
 pub mod observe;
 

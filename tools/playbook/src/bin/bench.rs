@@ -16,7 +16,7 @@
 //! Without it, only the frame total is reported and nothing is charged for measuring.
 //!
 //! Nothing here renders. Rendering has its own split (`VITARS_HEADLESS_TIMING` on
-//! `vitars-desktop --headless`), and mixing them is how a CPU problem gets
+//! a headless host run), and mixing them is how a CPU problem gets
 //! mistaken for a GPU one.
 //!
 //! Usage:

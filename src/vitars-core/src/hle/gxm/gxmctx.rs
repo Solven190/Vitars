@@ -1267,7 +1267,7 @@ mod tests {
     ///
     /// Same argument as `both_sampler_block_readers_return_the_same_bindings`, and it is
     /// MORE load-bearing here: `load` produces the `RenderState` recorded into every draw,
-    /// and the renderer turns cull / depth / stencil / blend straight into a WebGPU pipeline
+    /// and the renderer turns cull / depth / stencil / blend straight into a Vulkan pipeline
     /// descriptor. A copy path that disagreed with the borrow path would not merely look
     /// wrong - it could produce a pipeline the DEVICE rejects, on the engine no desktop run
     /// ever exercises.

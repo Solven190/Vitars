@@ -1227,39 +1227,6 @@ fn retail_boot_probe() {
                         );
                     }
                 }
-            // VITARS_GPU also renders each scene through the general GXM->WebGPU
-            // renderer (the browser's real path) to frame_gpu_XXXX.png, so the GPU
-            // output can be compared to the software oracle on the real title's frames.
-            if std::env::var("VITARS_GPU").is_ok() {
-                match vitars_native::GeneralRenderer::new() {
-                    Some(mut gpu) => {
-                        eprintln!("GPU render via {}", gpu.adapter_name);
-                        // Honor VITARS_SHOT_LAST here too (keeping real frame indices), so
-                        // a tuning run renders a few GPU frames, not thousands.
-                        let mut gpu_written = 0;
-                        for (i, scene) in st.capture.scenes.iter().enumerate().skip(start) {
-                            let fb = gpu.render_scene(scene, WIDTH, HEIGHT, CLEAR);
-                            // Mean per-channel abs diff vs the software oracle for this scene,
-                            // so GPU/oracle agreement on the real title's frames is a number,
-                            // not just an eyeball of the two PNGs.
-                            let sw = software_rasterizer::render_scene(scene, WIDTH, HEIGHT, CLEAR);
-                            let sum: u64 = sw
-                                .rgba
-                                .iter()
-                                .zip(&fb.rgba)
-                                .map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs() as u64)
-                                .sum();
-                            let mean = sum as f64 / sw.rgba.len() as f64;
-                            eprintln!("frame {i}: mean_abs_diff sw-vs-gpu = {mean:.3}");
-                            std::fs::write(format!("{dir}/frame_gpu_{i:04}.png"), fb.to_png())
-                                .expect("write gpu png");
-                            gpu_written += 1;
-                        }
-                        eprintln!("wrote {gpu_written} GPU frame PNG(s) (of {total}) to {dir}/");
-                    }
-                    None => eprintln!("VITARS_GPU set but no GPU adapter available"),
-                }
-            }
         }
         None => eprintln!(
             "VITARS_SHOT_DIR unset: not writing frames/trace ({} scene(s) captured)",

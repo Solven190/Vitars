@@ -14,7 +14,7 @@ diagnostics, heap accounting, and the knob override table.
   implementations sit behind the `video` / `aac` features, and the engine holds
   only the trait objects.
 - The renderer is not here: `vitars-gpu` draws the neutral scene types this
-  crate defines, so the runtime never pulls in wgpu.
+  crate defines, so the runtime never pulls in Vulkan.
 
 ## Dependency posture
 
@@ -25,7 +25,7 @@ diagnostics, heap accounting, and the knob override table.
 
 - A neutral draw-batch type is the currency from capture to renderer, so the
   renderer never sees guest structures.
-- `vitars-gpu`'s `GxmRenderer` is the real path: it links a guest
+- `vitars-gpu`'s `the Vulkan renderer` is the real path: it links a guest
   vertex+fragment shader pair through the clean-room GXP recompiler and draws
   with the title's own shading.
 - Fixed-function is the **fallback only**, and a pair that falls back **reports
@@ -49,5 +49,5 @@ Understood, measured, deliberately NOT patched around. Read before chasing "shad
   run must not depend on the one before).
 - **Real fixes (heavy).** An interpreter ("ubershader") pipeline per depth/stencil/blend/format
   variant that draws any pair from data while the real one compiles (Dolphin's approach); or
-  WebGPU dynamic depth/stencil/blend state (gpuweb/gpuweb#4014 - open, milestone "4+", no
+  Vulkan dynamic depth/stencil/blend state (gpuweb/gpuweb#4014 - open, milestone "4+", no
   implementer as of 2026-10), which would make building at the patcher call exact. Revisit then.

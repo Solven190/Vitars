@@ -65,7 +65,7 @@ pub enum IneligibleReason {
     StencilState,
     /// The viewport rectangle passes every device's bounds.
     Viewport,
-    /// A diagnostic knob would change the wgpu picture this path is
+    /// A diagnostic knob would change the Vulkan picture this path is
     /// measured against, so the scene stays on that path.
     DiagnosticKnob,
     /// The scene exceeds a device limit or a cache bound.
@@ -201,7 +201,7 @@ pub(crate) fn refusal_site_detail(file: &str, line: u32) -> String {
 
 
 
-/// Diagnostic knobs that would change the picture the wgpu path draws
+/// Diagnostic knobs that would change the picture the Vulkan path draws
 /// for this scene. The direct path is measured against that picture,
 /// so while one is set the scene stays there instead of silently
 /// ignoring the knob.

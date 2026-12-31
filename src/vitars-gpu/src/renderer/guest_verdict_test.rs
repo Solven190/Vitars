@@ -17,7 +17,7 @@
 
 use super::*;
 use super::tests::{at_addr, eligible};
-use crate::gxm::{ZFix, inject_clip_fixup};
+use crate::renderer::clip_oracle::{ZFix, inject_clip_fixup};
 use crate::renderer::fixtures::{draw, knob_read_lock, open_device, scene, textured_draw};
 use crate::renderer::golden::{ExpectedChain, GoldenRenderer};
 use vitars_platform::gpu::{GxmDraw, RegionClip, Texels};

@@ -588,7 +588,7 @@ impl Program {
     ///
     /// A program in the second shape whose buffer is not fed reads ZEROES for every uniform it
     /// declares - including its transform - which is a black frame with no fallback, no
-    /// WebGPU error and nothing in any log. One retail title puts its WHOLE vertex uniform
+    /// Vulkan error and nothing in any log. One retail title puts its WHOLE vertex uniform
     /// block (a 320-byte container 0 holding `WorldViewProjection` first) there and declares
     /// `default_uniform_regs = 0`.
     ///

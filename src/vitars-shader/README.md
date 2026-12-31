@@ -1,7 +1,7 @@
 # vitars-shader
 
 A clean-room recompiler that translates a Vita GXP shader (`SceGxmProgram`) into
-WGSL, so the guest title's own shading runs on WebGPU instead of a fixed-function
+WGSL, so the guest title's own shading runs on Vulkan instead of a fixed-function
 approximation of it.
 
 A Vita fragment or vertex shader is a `SceGxmProgram` container wrapping PowerVR
@@ -67,7 +67,7 @@ cargo test -p vitars-shader
 ```
 
 runs the unit tests plus `tests/wgsl_valid.rs`, which compiles every emittable op
-through naga (the same WGSL front-end wgpu uses) to prove the output is real,
+through naga (the same WGSL front-end Vulkan uses) to prove the output is real,
 validated shader code rather than plausible strings.
 
 `tests/oracle.rs` is an ignored, opt-in harness that validates the parser and decoder

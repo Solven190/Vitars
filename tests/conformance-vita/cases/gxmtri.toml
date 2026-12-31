@@ -6,7 +6,7 @@ description = "minimal GXM offscreen triangle: real libgxm -> capture -> render 
 # scene -> one indexed triangle draw -> finish -> exit cleanly. It is the render north
 # star's runnable milestone (M5): the emulator loads it, resolves its SceGxm/SceSysmem/
 # SceLibKernel/SceProcessmgr NID imports, transpiles + executes its ARM, captures the
-# GXM command stream, and then BOTH renderers (the software rasterizer and the wgpu GPU
+# GXM command stream, and then BOTH renderers (the software rasterizer and the Vulkan GPU
 # path) turn the capture into pixels - the end-to-end proof that our GXM->pixels
 # translation is faithful on a real artifact, not only synthetic Rust scenes.
 #
@@ -19,4 +19,4 @@ description = "minimal GXM offscreen triangle: real libgxm -> capture -> render 
 # Executable form: tests/vita_gxm.rs. It asserts one scene / one 3-index untextured draw
 # is captured, the software raster covers the expected area with a red/green/blue corner
 # blend at the centroid, a background corner stays clear, and (when a GPU adapter is
-# present) the wgpu render agrees with the software oracle within a mean-abs-diff of 6.
+# present) the Vulkan render agrees with the software oracle within a mean-abs-diff of 6.

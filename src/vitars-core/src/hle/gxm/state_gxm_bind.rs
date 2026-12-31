@@ -603,7 +603,7 @@ impl VitaState {
     /// an approximation, so it says so, once.
     ///
     /// # Why this is NOT fixed with a real GPU occlusion query, deliberately
-    /// WebGPU has occlusion queries and wiring one up is a morning's work. It is the wrong
+    /// Vulkan has occlusion queries and wiring one up is a morning's work. It is the wrong
     /// move, and the reason is worth stating so nobody spends that morning:
     ///
     /// - The result would enter GUEST MEMORY. The visibility buffer is read by guest code,

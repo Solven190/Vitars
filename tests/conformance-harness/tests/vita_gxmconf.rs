@@ -33,7 +33,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use vitars_loader as loader;
-use vitars_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 use vitars_core::software_rasterizer::{render_scene, Framebuffer};
 
 const GXMCONF: &[u8] =
@@ -133,8 +133,9 @@ fn show_renderer_diagnostics() {
         .try_init();
 }
 
-/// Run the app once and render every captured scene, software and (when an adapter is present)
-/// on the GPU. Returns one framebuffer per scene from the software oracle, plus the GPU's.
+/// Run the app once and render every captured scene with the software
+/// oracle. Returns one framebuffer per scene. The Vulkan renderer's
+/// guest tests carry the GPU-side proof for these pipeline states.
 /// [`render_all`], ONCE per test binary, shared by every test in it.
 ///
 /// Each test used to render the whole app itself, and the harness runs them in parallel: nine
@@ -142,15 +143,15 @@ fn show_renderer_diagnostics() {
 /// the Windows CI runner - no GPU, a software adapter - that crashed the test binary with
 /// `STATUS_ACCESS_VIOLATION` (PR #4's first run). The pictures are deterministic, so one render
 /// answers every test, and the devices are created one after another.
-fn run_and_render() -> &'static (Vec<Framebuffer>, Option<Vec<Framebuffer>>) {
-    static RENDERED: std::sync::OnceLock<(Vec<Framebuffer>, Option<Vec<Framebuffer>>)> =
+fn run_and_render() -> &'static Vec<Framebuffer> {
+    static RENDERED: std::sync::OnceLock<Vec<Framebuffer>> =
         std::sync::OnceLock::new();
     RENDERED.get_or_init(render_all)
 }
 
-fn render_all() -> (Vec<Framebuffer>, Option<Vec<Framebuffer>>) {
+fn render_all() -> Vec<Framebuffer> {
     show_renderer_diagnostics();
-    // Scenes 9 and 10 draw through REAL programs and are asserted by `vita_gxmconf_real.rs`,
+    // Scenes 9 and 10 draw through REAL programs and are asserted by `the Vulkan guest tests`,
     // which turns the recompiled path on. It stays OFF here: under it a placeholder pair cannot
     // be recompiled and its draws are dropped, which is right for a title and useless for these
     // fixed-function scenes.
@@ -197,37 +198,7 @@ fn render_all() -> (Vec<Framebuffer>, Option<Vec<Framebuffer>>) {
         SCENES.len()
     );
 
-    let sw: Vec<Framebuffer> =
-        cap.scenes.iter().map(|s| render_scene(s, W, H, CLEAR)).collect();
-    // ONE RENDERER PER SCENE, AND THAT IS NOT AN OPTIMISATION QUESTION - IT IS WHAT MAKES
-    // EACH SCENE'S PICTURE ITS OWN.
-    //
-    // All six scenes render into the SAME guest colour surface, so the address is the same
-    // every time, and `GxmRenderer` keeps one image per display address on purpose: a render
-    // target LOADS across frames rather than clearing, because the tiler does and a title's
-    // accumulating atlas depends on it. Rendering the six scenes through one renderer
-    // therefore composites them: scene 1's clipped-away right half came back holding SCENE
-    // 0's green, and scene 2 - which correctly drew nothing - came back holding all of scene
-    // 1's. Read as a picture that is two clipping defects, and the notes carried both as
-    // MEASURED renderer gaps for a session. Neither exists; the renderer's own
-    // `VITARS_GXP_VP_TRACE` was issuing exactly the right scissor while the test called it
-    // ignored.
-    //
-    // A fresh renderer per scene gives each scene the FRESH image the software oracle gives
-    // it, which is what makes the two comparable at all. It costs an adapter per scene, which
-    // at six scenes is the difference between 1.1 s and ~2 s and buys the whole comparison.
-    let hw = GeneralRenderer::new().map(|gpu| {
-        eprintln!("adapter: {}", gpu.adapter_name);
-        drop(gpu);
-        cap.scenes
-            .iter()
-            .map(|s| {
-                let mut gpu = GeneralRenderer::new().expect("an adapter was present a moment ago");
-                gpu.render_scene(s, W, H, CLEAR)
-            })
-            .collect()
-    });
-    (sw, hw)
+    cap.scenes.iter().map(|s| render_scene(s, W, H, CLEAR)).collect()
 }
 
 /// **WHAT THE CAPTURE ACTUALLY HOLDS, PER SCENE.** Run this before believing any failure above.
@@ -320,7 +291,7 @@ fn what_the_capture_holds_per_scene() {
 /// full-screen quad that does not cover the target makes "the left half is painted" meaningless.
 #[test]
 fn a_full_viewport_quad_paints_every_pixel() {
-    let (sw, _) = run_and_render();
+    let sw = run_and_render();
     let fb = &sw[0];
     let covered = painted_in_columns(fb, 0, W);
     assert_eq!(
@@ -339,7 +310,7 @@ fn a_full_viewport_quad_paints_every_pixel() {
 /// paints neither - and only checking both tells those apart.
 #[test]
 fn a_region_clip_confines_a_draw_to_its_rectangle() {
-    let (sw, _) = run_and_render();
+    let sw = run_and_render();
     let fb = &sw[1];
     let left = painted_in_columns(fb, 0, HALF_W);
     let right = painted_in_columns(fb, HALF_W, W);
@@ -360,7 +331,7 @@ fn a_region_clip_confines_a_draw_to_its_rectangle() {
 /// a band along the top edge and look, from a distance, like scenery.
 #[test]
 fn geometry_above_the_viewport_paints_nothing() {
-    let (sw, _) = run_and_render();
+    let sw = run_and_render();
     let fb = &sw[2];
     let covered = painted_in_columns(fb, 0, W);
     assert_eq!(
@@ -378,7 +349,7 @@ fn geometry_above_the_viewport_paints_nothing() {
 /// that accepted everything are distinguishable, and neither can pass by painting nothing.
 #[test]
 fn the_depth_test_lets_the_nearer_draw_win() {
-    let (sw, _) = run_and_render();
+    let sw = run_and_render();
     let fb = &sw[3];
     let left = fb.pixel(HALF_W / 2, H / 2);
     let right = fb.pixel(HALF_W + HALF_W / 2, H / 2);
@@ -405,7 +376,7 @@ fn the_depth_test_lets_the_nearer_draw_win() {
 /// with. Right blue: executing it did not leave its stream bound on the immediate context.
 #[test]
 fn a_deferred_command_list_draws_into_the_executing_scene() {
-    let (sw, _) = run_and_render();
+    let sw = run_and_render();
     let fb = &sw[19];
     let left = fb.pixel(HALF_W / 2, H / 2);
     let right = fb.pixel(HALF_W + HALF_W / 2, H / 2);
@@ -419,7 +390,7 @@ fn a_deferred_command_list_draws_into_the_executing_scene() {
 /// Inheriting the old viewport paints only the left half.
 #[test]
 fn begin_scene_resets_the_viewport_to_the_whole_target() {
-    let (sw, _) = run_and_render();
+    let sw = run_and_render();
     let fb = &sw[20];
     let covered = painted_in_columns(fb, 0, W);
     assert_eq!(covered, (W * H) as usize, "{}: {} pixels unpainted - {}", SCENES[20], (W * H) as usize - covered, shape(fb));
@@ -437,7 +408,7 @@ fn begin_scene_resets_the_viewport_to_the_whole_target() {
 /// would find none and draw every transparent thing opaque.
 #[test]
 fn a_blend_combines_the_source_with_the_destination() {
-    let (sw, _) = run_and_render();
+    let sw = run_and_render();
     let fb = &sw[4];
     let plain = fb.pixel(HALF_W / 2, H / 2);
     let blended = fb.pixel(HALF_W + HALF_W / 2, H / 2);
@@ -477,14 +448,14 @@ fn a_blend_combines_the_source_with_the_destination() {
 /// viewport".
 ///
 /// Fixed by giving GXM's offset/half-scale convention ONE statement -
-/// `vitars_platform::gpu::viewport_rect` - that the software rasteriser and both GPU arms
+/// `vitars_platform::gpu::viewport_rect` - that the software rasteriser and the GPU arm
 /// read. The rectangle also BOUNDS the draw (on the GPU the clip volume maps onto the viewport,
 /// so ndc past +-1 falls outside it), which the software path applies by intersecting it into
 /// the draw's scissor. Scene 5 now matches scene 1's picture by the other mechanism, which is
 /// what the pair was built to check.
 #[test]
 fn a_viewport_maps_the_draw_into_its_own_rectangle() {
-    let (sw, _) = run_and_render();
+    let sw = run_and_render();
     let fb = &sw[5];
     let left = painted_in_columns(fb, 0, HALF_W);
     let right = painted_in_columns(fb, HALF_W, W);
@@ -519,7 +490,7 @@ fn a_viewport_maps_the_draw_into_its_own_rectangle() {
 /// viewport the first alone looks identical to both. Here it does not.
 #[test]
 fn a_viewport_and_a_region_clip_intersect() {
-    let (sw, _) = run_and_render();
+    let sw = run_and_render();
     let fb = &sw[6];
     let mut quadrant = [0usize; 4]; // top-left, top-right, bottom-left, bottom-right
     for y in 0..H {
@@ -612,19 +583,14 @@ fn stencil_mask_failure(fb: &Framebuffer, backend: &str) -> Option<String> {
 /// covers the whole viewport through the EQUAL test. Only the bottom-right quarter may be blue,
 /// and the rest must be the clear colour, exactly.
 ///
-/// Asserted on BOTH backends, unlike scenes 0-6: the stencil is modelled in the GPU renderer, so
-/// a software-only assertion would not be testing the renderer that ships. Run with
-/// `VITARS_GXP_NO_STENCIL=1` the GPU side must fail here - that is the check that this test can
-/// see the stencil at all.
+/// Asserted on the software oracle; the Vulkan renderer's guest tests
+/// carry the GPU-side stencil proof.
 #[test]
 fn a_stencil_mask_confines_a_later_draw_to_the_marked_rectangle() {
-    let (sw, hw) = run_and_render();
-    let mut failures: Vec<String> = stencil_mask_failure(&sw[7], "software").into_iter().collect();
-    match &hw {
-        Some(hw) => failures.extend(stencil_mask_failure(&hw[7], "gpu")),
-        None => eprintln!("no GPU adapter; scene 7 checked on the software oracle only"),
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let sw = run_and_render();
+    let failures: Vec<String> = stencil_mask_failure(&sw[7], "software").into_iter().collect();
+    assert!(failures.is_empty(), "{}", failures.join("
+"));
 }
 
 /// What scene 8 must look like on one backend, or why it does not.
@@ -661,79 +627,8 @@ fn reversed_depth_failure(fb: &Framebuffer, backend: &str) -> Option<String> {
 #[test]
 #[ignore = "gxmconf's placeholder-shader draws take the fixed-function path, which depth-tests only MVP-space draws - so this scene (and scene 3) cannot see a depth rule until the app draws through real shader programs"]
 fn a_reversed_depth_range_starts_from_the_surfaces_background_depth() {
-    let (sw, hw) = run_and_render();
-    let mut failures: Vec<String> = reversed_depth_failure(&sw[8], "software").into_iter().collect();
-    match &hw {
-        Some(hw) => failures.extend(reversed_depth_failure(&hw[8], "gpu")),
-        None => eprintln!("no GPU adapter; scene 8 checked on the software oracle only"),
-    }
+    let sw = run_and_render();
+    let failures: Vec<String> = reversed_depth_failure(&sw[8], "software").into_iter().collect();
     assert!(failures.is_empty(), "{}", failures.join("
 "));
-}
-
-/// The GPU renderer must agree with the software oracle on every scene.
-///
-/// Separate from the per-scene tests on purpose: those state what the PICTURE must be, and this
-/// states that the two backends produce the same one. A divergence here is a backend defect even
-/// when both pictures pass their own assertions, and lumping the two together would let a scene
-/// that passes on software hide a GPU path that renders it differently.
-///
-/// **IT ONCE REPORTED TWO CLIPPING GAPS HERE. BOTH WERE THIS TEST'S OWN, AND THE LESSON IS
-/// WORTH MORE THAN THE FINDINGS WERE.**
-///
-/// It read: scene 1 (region clip) diverging by 33.875 because "the fixed-function GPU path
-/// paints the whole quad", and scene 2 (above the viewport) by 67.750 because "the GPU path
-/// paints it" - the football crowd from the other side, a large wrong rectangle across a frame.
-/// Every other scene was at 0.000, which is what made the pair look like a real pair.
-///
-/// **Neither exists.** All six scenes agree at a mean-abs-diff of 0.000. `run_and_render` used
-/// to drive all six through ONE `GeneralRenderer`, and every scene renders into the same guest
-/// colour surface - so all six shared the one kept display image that renderer holds per
-/// address, deliberately, because a render target LOADS across frames rather than clearing.
-/// The six single-scene frames therefore COMPOSITED: scene 1's correctly clipped-away right
-/// half came back holding scene 0's green, and scene 2 - which correctly drew nothing at all -
-/// came back holding every pixel scene 1 had left. See `run_and_render`.
-///
-/// **What should have caught it, and did once it was asked:** the renderer's own
-/// `VITARS_GXP_VP_TRACE` prints the rect and scissor each draw actually got, and it was
-/// printing `clip mode 0x80000000 [0,0,63,127] -> scissor (0, 0, 64, 128)` - the exact right
-/// scissor - through the whole session that called the clip ignored. It printed nowhere because
-/// a test binary installs no `tracing` subscriber and every `report!` is a `debug`. That is now
-/// fixed for good in `show_renderer_diagnostics`, and the shape of each side is printed on
-/// every scene by `shape` rather than a mean that can only say "they differ".
-///
-/// A mean-abs-diff between two backends says nothing about WHICH is wrong, and a picture cannot
-/// tell "the renderer ignored the state" from "the harness never gave it a fresh target".
-#[test]
-fn the_gpu_renderer_agrees_with_the_software_oracle_on_every_scene() {
-    let (sw, hw) = run_and_render();
-    let Some(hw) = hw else {
-        eprintln!("no GPU adapter; software-only run");
-        return;
-    };
-    let mut worst = (0usize, 0.0f64);
-    for (i, (s, h)) in sw.iter().zip(hw.iter()).enumerate() {
-        let sum: u64 = s
-            .rgba
-            .iter()
-            .zip(&h.rgba)
-            .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64)
-            .sum();
-        let mean = sum as f64 / s.rgba.len() as f64;
-        eprintln!("scene {i} mean_abs_diff sw vs gpu: {mean:.3}  ({})", SCENES[i]);
-        // The SHAPE of each side, always, not only on the failing scene: a mean cannot say
-        // which backend is wrong or how, and that is how this pair got mis-attributed once.
-        eprintln!("    sw  {}", shape(s));
-        eprintln!("    gpu {}", shape(h));
-        if mean > worst.1 {
-            worst = (i, mean);
-        }
-    }
-    assert!(
-        worst.1 < 6.0,
-        "scene {} diverges between the backends by {:.3}: {}",
-        worst.0,
-        worst.1,
-        SCENES[worst.0]
-    );
 }

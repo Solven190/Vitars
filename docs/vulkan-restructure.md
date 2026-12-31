@@ -5878,3 +5878,16 @@ ignored on lavapipe; Clippy clean. No new file,
 none deleted; deletion stays gated on phone proof,
 Dynarmic untouched. Swap gate 0 pass, 8 partial, 2
 blocked.
+
+## Closing note (2026-12-31)
+
+The old graphics backend and the desktop app were deleted whole in
+one commit on the owner's order, rather than ported: the direct
+Vulkan renderer is the one GPU backend, a refused chain presents
+the software picture through its swapchain, and a present failure
+releases the backend for the bridge to rebuild. Mentions of the
+deleted backend above are the historical record of this
+restructure, not current state. Guest shading still passes
+through WGSL as an intermediate form that naga translates to
+SPIR-V. Phone proof of performance and graphics remains
+outstanding.

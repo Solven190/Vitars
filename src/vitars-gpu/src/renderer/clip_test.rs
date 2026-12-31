@@ -4,7 +4,7 @@
 use vitars_platform::gpu::{GxpRecompile, RenderScene};
 
 use super::*;
-use crate::gxm::{ClipStats, measure_clip};
+use crate::renderer::clip_oracle::{ClipStats, measure_clip};
 use crate::renderer::fixtures::{draw, mem_vertex_program, scene};
 
 #[test]

@@ -63,7 +63,7 @@ use crate::{recompile_fragment, recompile_vertex, RecompileError};
 #[derive(Debug, Clone)]
 pub struct LinkedProgram {
     /// The complete WGSL module source: `@vertex fn vs_main(...)` + `@fragment fn fs_main(...)`
-    /// sharing the varying `@location` interface. wgpu builds a render pipeline from this one
+    /// sharing the varying `@location` interface. Vulkan builds a render pipeline from this one
     /// module referencing both entry points.
     pub wgsl: String,
     /// What the renderer must bind for the vertex stage (attributes + `@group(0)` uniform).
@@ -72,7 +72,7 @@ pub struct LinkedProgram {
     /// samplers). Its `pa_lane_count` is fed by the varyings, not a direct binding.
     pub fragment_bindings: BindingPlan,
     /// Number of `@location` vec4 varyings the vertex stage declares (it may write more than
-    /// the fragment reads; the surplus is interpolated and ignored, which WebGPU permits).
+    /// the fragment reads; the surplus is interpolated and ignored, which Vulkan permits).
     pub vertex_varyings: u32,
     /// Number of `@location` vec4 varyings the fragment stage reads (`<= vertex_varyings`).
     pub fragment_varyings: u32,
@@ -151,7 +151,7 @@ pub enum LinkError {
     /// "successfully" can paint black. The interpolant layout decode is incomplete for this
     /// program. Fall back.
     PaReadUnfed { register: u32, varyings_error: Option<&'static str> },
-    /// The linked varying count exceeds what WebGPU guarantees (16 inter-stage vec4s). Fall back.
+    /// The linked varying count exceeds what Vulkan guarantees (16 inter-stage vec4s). Fall back.
     TooManyVaryings { needed: u32, limit: u32 },
     /// A stage reads an SA register that is neither in its default uniform buffer nor a
     /// container literal - it lives in the texture-control-word region, whose contents are GPU
@@ -302,7 +302,7 @@ pub(super) const PREFETCH_REGS: u32 = 2;
 
 impl std::error::Error for LinkError {}
 
-/// The maximum number of `@location` inter-stage varyings a linked pipeline may use. WebGPU
+/// The maximum number of `@location` inter-stage varyings a linked pipeline may use. Vulkan
 /// guarantees at least 16; a pair needing more is rejected (fall back) rather than fail
 /// pipeline creation.
 pub const MAX_VARYINGS: u32 = 16;

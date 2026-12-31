@@ -1,14 +1,11 @@
 [workspace]
 resolver = "2"
-# Vendored crates are patched in below, not workspace members.
-exclude = ["third_party/wgpu"]
 members = [
     "src/vitars-aac",
     "src/vitars-android",
     "src/vitars-atrac9",
     "tests/conformance-harness",
     "tests/conformance-arm",
-    "src/vitars-desktop",
     "src/vitars-dynarmic",
     "src/vitars-frontend",
     "src/vitars-gpu",
@@ -73,28 +70,15 @@ publish = false
 
 [workspace.dependencies]
 tracing = "0.1"
-# GPU backend. wgpu spans the native graphics APIs (Vulkan/Metal/DX) from one
-# API, so the cube pipeline is authored once and used by every native host.
-wgpu = "30"
-# Direct Vulkan bindings for the stage-3 renderer built beside wgpu. The
-# loader is dlopened at runtime, so no Vulkan SDK is needed to build.
+# Direct Vulkan bindings for the renderer. The loader is
+# dlopened at runtime, so no Vulkan SDK is needed to build.
 ash = "0.38"
-pollster = "1"
 
 # Full debuginfo on MSVC writes a separate .pdb per binary, and this workspace's
-# binaries statically link wgpu plus the generated ARM decoder tables - each one
+# binaries statically link the generated ARM decoder tables - each one
 # lands at 400-500 MB. Cargo never reclaims the stale hash-suffixed copies, so the
 # debug tree grew past 200 GB. Line tables keep file:line in panics and backtraces,
 # which is all the diagnostics here ever use, at roughly a tenth of the size.
 [profile.dev]
 debug = "line-tables-only"
-
-# VENDORED wgpu 30.0.0 with two additions: `Device::create_render_pipeline_async`,
-# which wgpu's public API does not expose, so pipeline compilation can be started
-# ahead of the frame that needs it instead of blocking that frame. And
-# `StagingBelt::trim_free`: the belt's free list never shrinks, so a load burst's
-# chunks (~147 MB measured) stayed mapped for the whole run.
-# Every change is marked `VITARS PATCH`.
-[patch.crates-io]
-wgpu = { path = "third_party/wgpu" }
 

@@ -445,7 +445,7 @@ pub(super) fn comp(c: u32) -> char {
 ///
 /// `vp.x` is the guest viewport's VERTICAL SENSE, +1 or -1. GXM maps ndc y to the framebuffer
 /// as `screen = yOffset + yScale * ndc`, and a pass that sets `yScale > 0` therefore puts ndc
-/// `+1` at the BOTTOM of its rectangle. A wgpu viewport requires a positive height and cannot
+/// `+1` at the BOTTOM of its rectangle. A Vulkan viewport requires a positive height and cannot
 /// express that, so the flip is done here instead - which is the only place it can be done at
 /// all, and it has to be per DRAW because the guest sets a viewport per draw.
 pub(crate) const GXP_DEPTH_DECL: &str = r#"struct GxpDepth { range: vec4<f32>, fit: vec4<f32>, vp: vec4<f32>, tex_bias: array<vec4<f32>, 4> };
@@ -462,7 +462,7 @@ fn gxp_guest_depth(w: f32) -> f32 {
 }
 
 fn gxp_window_position(fc: vec4<f32>) -> vec4<f32> {
-  // `fc` is WebGPU's fragment builtin: pixels in xy, OUR remapped depth in z, and 1/w of the
+  // `fc` is Vulkan's fragment builtin: pixels in xy, OUR remapped depth in z, and 1/w of the
   // position this pipeline actually rasterised - which is the guest's clip position after
   // `gxp_clipfix`. Recover the guest's own clip w by undoing that fixup's sign correction
   // (both correcting modes negate w; only the value of w matters here, not x/y/z).
@@ -609,7 +609,7 @@ pub(super) fn build_linked_module(
         let _ = writeln!(m, "\nstruct VsIn {{");
         for a in &vplan.attributes {
             // The TYPE follows the fetch: an integer-fetched attribute is `vec4<u32>` or
-            // `vec4<i32>`, because WebGPU requires a vertex input's base type to match the
+            // `vec4<i32>`, because Vulkan requires a vertex input's base type to match the
             // format bound to it. See `VertexAttribute::int_fetch`.
             let ty = crate::module::attribute_wgsl_type(a);
             let _ = writeln!(m, "  @location({}) a{}: {ty},", a.location, a.location);
@@ -1227,7 +1227,7 @@ fn fs_main(in: FsIn) -> GxpDual {
 /// program runs them per fragment: a baseball title's world-family blend emits 466 of them, and that pair
 /// paints 78% of the samples in the pass that is the phone's most expensive
 /// [[vitars-f16-emulation-is-the-phones-world-pass]]. A desktop GPU's compiler folds most of
-/// them away and prices this at zero [[vitars-desktop-cannot-price-a-count-win]]; a tiler
+/// them away and prices this at zero (measured on a host run); a tiler
 /// does not.
 ///
 /// # What it does

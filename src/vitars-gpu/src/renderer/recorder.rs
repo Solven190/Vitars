@@ -55,7 +55,7 @@
 //! recording wires; until then this
 //! recorder is the Android default where direct Vulkan
 //! presentation is on ([`Recorder::open_android`]);
-//! wgpu stays fallback.
+//! Vulkan stays fallback.
 
 use std::collections::HashMap;
 

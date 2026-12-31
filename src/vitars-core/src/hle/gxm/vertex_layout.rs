@@ -95,7 +95,7 @@ pub(super) struct VertexStreamInfo {
 /// The interleaved row is OURS - the gather tiles the guest's bound streams into it - and
 /// `VITARS_GXP_ALIGN_ROW` already 4-aligns each stream's COLUMN so the row can be bound
 /// rather than copied. That is not enough: an attribute at an odd offset INSIDE its stream
-/// stays at that offset whatever the column's base is, and WebGPU refuses a vertex attribute
+/// stays at that offset whatever the column's base is, and Vulkan refuses a vertex attribute
 /// whose offset is not a multiple of `min(4, the format's size)`. A stream laid out `U8x3` at 0
 /// then anything at 3 therefore makes its pipeline unbindable on its own.
 ///

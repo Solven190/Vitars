@@ -406,7 +406,7 @@ pub(super) fn guest_mips(t: &BoundTexture, key: u64) -> Option<GuestMips> {
     })
 }
 
-/// The guest base formats that ARE a WebGPU block format, bit for bit.
+/// The guest base formats that ARE a Vulkan block format, bit for bit.
 ///
 /// `UBC1`/`UBC2`/`UBC3` are BC1/BC2/BC3 (DXT1/3/5) - the same 4x4 blocks with the same
 /// endpoint and index encoding, which is why [`decode_bc_texel`] decodes all three with the
@@ -424,16 +424,16 @@ pub(super) fn block_format_for(base_format: u32) -> Option<BlockFormat> {
     })
 }
 
-/// Lay the guest's own compressed blocks out the way a WebGPU upload reads them, or return
+/// Lay the guest's own compressed blocks out the way a Vulkan upload reads them, or return
 /// `None` with a REPORT naming which condition stopped it.
 ///
 /// # The four conditions, and why each one is a hard gate rather than a best effort
-/// 1. **The format must be one WebGPU has** ([`block_format_for`]).
+/// 1. **The format must be one Vulkan has** ([`block_format_for`]).
 /// 2. **The channel swizzle must be the identity.** The swizzle is applied DURING the decode
 ///    (`swizzle4` at the end of `decode_face_fast`) and there is no shader path for it, so a
 ///    permuted texture handed over raw renders with its channels wrong - the failure that looks
 ///    like a lighting or alpha bug and is neither.
-/// 3. **Both dimensions must be a multiple of the 4x4 block.** WebGPU refuses to CREATE a
+/// 3. **Both dimensions must be a multiple of the 4x4 block.** Vulkan refuses to CREATE a
 ///    compressed texture whose size is not, so this one fails loudly either way; gating here
 ///    turns a device-lost into a decode.
 /// 4. **The guest must actually have a mip chain**, unless the texture is small enough to have
@@ -671,7 +671,7 @@ pub(super) fn passthrough_source(t: &BoundTexture) -> Option<CompressedUpload> {
         report_passthrough_refused(t.base_format, reason);
         None
     };
-    // PVRTC has no WebGPU format on any adapter, so it can never pass through. Not reported as a
+    // PVRTC has no Vulkan format on any adapter, so it can never pass through. Not reported as a
     // refusal - there is nothing to fix about it, and a line that fires for every PVRTC texture
     // in the title would bury the refusals that ARE actionable.
     let format = block_format_for(t.base_format)?;
@@ -701,7 +701,7 @@ pub(super) fn passthrough_source(t: &BoundTexture) -> Option<CompressedUpload> {
         return why("the channel swizzle is not the identity, and it is applied during the decode");
     }
     if !t.width.is_multiple_of(4) || !t.height.is_multiple_of(4) {
-        return why("its size is not a multiple of the 4x4 block, which WebGPU requires");
+        return why("its size is not a multiple of the 4x4 block, which Vulkan requires");
     }
     // "NO CHAIN" AND "NO MIP FILTER" ARE DIFFERENT FACTS, AND ONLY ONE OF THEM BLOCKS THIS.
     //
@@ -731,7 +731,7 @@ pub(super) fn passthrough_source(t: &BoundTexture) -> Option<CompressedUpload> {
     let bb = format.block_bytes();
     let swizzled = swizzled_type(t.tex_type);
     // A CUBE is six faces, each its own chain `face_bytes` apart (see `cube_face_stride`), which
-    // is the order the uploader hands WebGPU its layers in: every level of face 0, then face 1.
+    // is the order the uploader hands Vulkan its layers in: every level of face 0, then face 1.
     let faces = t.faces.max(1);
     let mut data: Vec<u8> = Vec::with_capacity((t.face_bytes * faces) as usize);
     for (face, level) in (0..faces).flat_map(|f| (0..t.levels).map(move |l| (f, l))) {
@@ -746,7 +746,7 @@ pub(super) fn passthrough_source(t: &BoundTexture) -> Option<CompressedUpload> {
         for by in 0..l.blocks_y {
             for bx in 0..l.blocks_x {
                 // The ONLY transformation between guest memory and the GPU: a swizzled texture
-                // stores its blocks in Morton order over a power-of-two-padded grid, and WebGPU
+                // stores its blocks in Morton order over a power-of-two-padded grid, and Vulkan
                 // wants them in linear block rows. It permutes whole blocks and touches no bit
                 // inside one, so it is still a passthrough - the picture the GPU decodes is the
                 // picture the hardware decodes.
@@ -1027,13 +1027,13 @@ pub(super) fn compression_enabled() -> bool {
     *ON.get_or_init(|| crate::knobs::var("VITARS_TEX_COMPRESS").ok().as_deref() != Some("0"))
 }
 
-/// Re-encode a texture WebGPU has no format for (PVRTC), or one the passthrough refused, so it
+/// Re-encode a texture Vulkan has no format for (PVRTC), or one the passthrough refused, so it
 /// can live on the GPU compressed instead of landing there as RGBA8 at eight times its size.
 ///
 /// # The trade, stated plainly, and why it is the DEFAULT
 /// PVRTC is 172.4 MB of a measured 274 MB race frame - the largest item by far, and the reason a
 /// phone's allocation fails and the draw comes out WHITE. It is also the one family that CANNOT
-/// pass through: no WebGPU adapter exposes a PVRTC format, so the choice is RGBA8 or a
+/// pass through: no Vulkan adapter exposes a PVRTC format, so the choice is RGBA8 or a
 /// re-encode, and a re-encode means PVRTC -> RGBA8 -> BC, two lossy block codecs in series.
 ///
 /// MEASURED against the plain decode on that frame: the working set goes **232 MB -> 57 MB**,
@@ -1071,7 +1071,7 @@ pub(super) fn transcoded_source(
         return why("it is a cube map, and the block transcode encodes one face");
     }
     if !t.width.is_multiple_of(4) || !t.height.is_multiple_of(4) {
-        return why("its size is not a multiple of the 4x4 block, which WebGPU requires");
+        return why("its size is not a multiple of the 4x4 block, which Vulkan requires");
     }
     // THE GPU BUILDS THE BLOCKS WHEN IT CAN, AND THEN NOTHING BELOW THIS RUNS.
     //
@@ -1553,15 +1553,15 @@ pub(super) fn report_transcoded(base_format: u32, to: BlockFormat) {
     if !g.get_or_insert_with(HashSet::new).insert(key) {
         return;
     }
-    // "HAS NO WebGPU FORMAT" WAS WRONG FOR HALF THE FORMATS THAT REACH HERE.
+    // "HAS NO Vulkan FORMAT" WAS WRONG FOR HALF THE FORMATS THAT REACH HERE.
     //
     // It is true of PVRTC, which no adapter can take. It is FALSE of `UBC1/2/3`, which are BC1/2/3
     // and pass through untouched on any desktop - they reach this path only because THIS adapter
-    // has no BC. The old wording told a reader that a BC texture was unrepresentable in WebGPU,
+    // has no BC. The old wording told a reader that a BC texture was unrepresentable in Vulkan,
     // which sends the next investigation looking for a missing format rather than at the adapter.
     // THE TWO BRANCHES ARE NOT THE SAME KIND OF FACT, and only one is owed a fix.
     //
-    // PVRTC: no WebGPU adapter has the format, on any platform, and none is going to. There is
+    // PVRTC: no Vulkan adapter has the format, on any platform, and none is going to. There is
     // no version of this engine that stops transcoding a PVRTC texture, so reporting it as a
     // warning is telling a player, every run, what the emulator IS. That is STATUS - still
     // recorded, still in every diagnostics report, still the answer to "why did the texture
@@ -1574,7 +1574,7 @@ pub(super) fn report_transcoded(base_format: u32, to: BlockFormat) {
         tracing::info!(
             target: "vitars::status",
             "gxm textures: base format {base_format:#04x} is RE-ENCODED to {to:?} because no \
-             WebGPU adapter has a PVRTC format at all. The blocks the GPU gets are ours, not \
+             Vulkan adapter has a PVRTC format at all. The blocks the GPU gets are ours, not \
              the guest's - a second lossy step, roughly 8x the GPU memory, and the only way to \
              show a PVRTC asset through this API"
         );
@@ -1589,7 +1589,7 @@ pub(super) fn report_transcoded(base_format: u32, to: BlockFormat) {
     }
 }
 
-/// Report - once per (format, reason) - that a texture WebGPU has a block format for was
+/// Report - once per (format, reason) - that a texture Vulkan has a block format for was
 /// decoded to RGBA8 anyway.
 ///
 /// Every one of these is megabytes on a device that has none to spare, and each reason has a
@@ -2224,7 +2224,7 @@ pub(super) fn sample_texture_bilinear(t: &BoundTexture, u: f32, v: f32) -> [u8; 
 
 /// Decode a whole captured texture to a tightly-packed linear RGBA8 image at its
 /// native `width x height`, using the exact per-texel decode the software sampler
-/// uses. This is the seam the wgpu backend samples through: the format/swizzle/BC/
+/// uses. This is the seam the Vulkan backend samples through: the format/swizzle/BC/
 /// Morton complexity stays here (one tested place), and the GPU sees a plain
 /// `Rgba8Unorm` image it can point-sample with a REPEAT sampler for the identical
 /// result. Returns `(width, height, rgba)`; a zero-sized texture yields a 1x1 opaque
@@ -2592,7 +2592,7 @@ pub(super) struct YuvTables {
 /// - 2 `BT601_FULL_RANGE`: Y, Cr x 1.402, Cb x -0.344136, Cr x -0.714136, Cb x 1.772
 /// - 3 `BT709_FULL_RANGE`: Y, Cr x 1.5748, Cb x -0.187324, Cr x -0.468124, Cb x 1.8556
 ///
-/// The GPU path (`texenc.wgsl`, `yuv_to_rgb`) carries the same numbers; a test holds them equal.
+/// The GPU path (`the GPU transcoder`, `yuv_to_rgb`) carries the same numbers; a test holds them equal.
 pub const YUV_PROFILES: [(i32, i32, i32, i32, i32, i32); 4] = [
     (16, 76309, 104597, -25675, -53279, 132201),
     (16, 76309, 117489, -13975, -34925, 138438),
@@ -2876,7 +2876,7 @@ pub(super) fn decode_face_fast(t: &BoundTexture, face: u32, out: &mut [u8]) -> b
     // PVRTC is not block-LOCAL (a texel reads the four blocks whose centres surround it), so
     // it cannot go through the block walker below - it has a whole-IMAGE decode of its own,
     // which is the same arithmetic with the block decodes and their addressing hoisted out of
-    // the texel loop. It is the largest decoded family measured (47%) and the one WebGPU
+    // the texel loop. It is the largest decoded family measured (47%) and the one Vulkan
     // cannot be handed compressed, so this path is not optional. The channel swizzle is not
     // applied here, exactly as `texel_rgba_face` does not apply it to PVRTC.
     if let Some(variant) = crate::pvrtc::Variant::from_base_format(t.base_format) {

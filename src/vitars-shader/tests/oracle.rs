@@ -23,7 +23,7 @@ use vitars_shader::{
     recompile_vertex_module, RecompileError,
 };
 
-/// naga-validate a complete bindable module (the same WGSL front-end + validator wgpu uses):
+/// naga-validate a complete bindable module (the same WGSL front-end + validator Vulkan uses):
 /// proves a recompiled shader is not just plausible text but a real, compilable GPU module
 /// with a valid binding interface. Panics naming the shader + the WGSL on any failure.
 fn validate_module_wgsl(name: &str, wgsl: &str) {
@@ -731,7 +731,7 @@ fn link_pair_correlation() {
 
 /// Link each captured vertex<->fragment PAIR into a single WGSL module and prove the linked
 /// module validates as real WGSL with a matched varying interface (the same front-end +
-/// validator wgpu uses). This is the end-to-end confirmation that the linkage produces a
+/// validator Vulkan uses). This is the end-to-end confirmation that the linkage produces a
 /// bindable pipeline, not just plausible text: naga checks that every fragment `@location`
 /// input has a matching vertex `@location` output of the right type, that the group/binding
 /// namespace does not collide across stages, and that both entry points are well formed.

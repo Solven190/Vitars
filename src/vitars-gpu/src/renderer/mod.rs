@@ -6,18 +6,10 @@
 //! Vita3K is the organisation and performance reference
 //! only; no code or assets come from it.
 //!
-//! This is the Android default where direct Vulkan
-//! presentation is on, and the only direct-Vulkan
-//! renderer: the proven tree it was refounded beside
-//! was deleted once the phone proved this path, its
-//! shared refusal contract, driver cache and
-//! memory-type choice moving here whole and its
-//! recorded pictures standing in `golden` for the
-//! tests that compared against it. wgpu remains the
-//! fallback where a Vulkan backend cannot open or
-//! present, and a refused guest chain keeps the
-//! whole-frame software picture through this
-//! swapchain; wgpu's deletion stays separate.
+//! This is the one GPU backend: a refused guest
+//! chain keeps the whole-frame software picture
+//! through this swapchain, and a present failure
+//! releases the backend for the bridge to rebuild.
 //!
 //! The module list below is grouped the same way, so the
 //! entry points are visible before the judgement and
@@ -26,6 +18,7 @@
 // Entry points Android drives.
 pub mod chain_finish;
 pub mod guest;
+pub(crate) mod knobs;
 pub mod present;
 pub mod recorder;
 
@@ -63,7 +56,9 @@ pub mod surface_cache;
 pub mod surface_index;
 pub mod texture_cache;
 
-// Test fixtures and the frozen golden pictures.
+// Test fixtures, the clip oracle and the frozen golden pictures.
+#[cfg(test)]
+pub(crate) mod clip_oracle;
 #[cfg(test)]
 pub(crate) mod fixtures;
 #[cfg(test)]

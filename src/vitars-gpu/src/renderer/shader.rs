@@ -62,7 +62,7 @@ use crate::renderer::refusal::IneligibleReason;
 
 /// No coordinate adjustment. The linked module is authored
 /// in Vulkan clip space and the clip fixup owns the
-/// vertical sense; Naga's WebGPU adjustment negates clip y
+/// vertical sense; Naga's Vulkan adjustment negates clip y
 /// again, which double-flips every guest scene against the
 /// positive-height viewport `transform` judges.
 pub const ADJUST_COORDINATE_SPACE: bool = false;

@@ -36,7 +36,7 @@ workspace = true
 # Windows: Media Foundation
 # The H.264 decoder is an MFT (Media Foundation Transform) reached through COM.
 # Pinned to the same `windows` release the rest of the workspace already resolves
-# through wgpu, so this crate adds no second copy of the metadata crates.
+# through Vulkan, so this crate adds no second copy of the metadata crates.
 [target.'cfg(target_os = "windows")'.dependencies.windows]
 version = "0.62"
 features = [

@@ -12,7 +12,7 @@ description = "minimal GXM spinning cube, blob-free - the graphics north star"
 #   M3 execute-to-first-GXM-call: grow the transpiler (CFG, branches, VFP) until
 #      cube CPU code runs _start -> init -> first sceGxm* call into a host stub.
 #   M4 capture: record the GXM command stream as the blob-free "it works" golden.
-#   M5 render: software/wgpu rasterize; only here do the shader-blob / precompiled
+#   M5 render: software/Vulkan rasterize; only here do the shader-blob / precompiled
 #      .gxp questions bite. The shaders in cube.c are placeholders until then.
 #
 # The runner skips `vita` cases until the loader + execute path exist.

@@ -1,7 +1,7 @@
 //! The GXM command-stream capture: the blob-free "it works" signal. The host
 //! records what the guest asked the GPU to do (surfaces, programs, per-draw
 //! vertex/index/uniform snapshots) without emulating a GPU or drawing a pixel.
-//! A software rasterizer or wgpu backend later consumes this to produce frames.
+//! A software rasterizer or Vulkan backend later consumes this to produce frames.
 //! Browser mentions below are the retired browser build's measurements.
 
 use std::sync::Arc;
@@ -261,7 +261,7 @@ pub struct BoundTexture {
     pub stride: u32,
     /// How many `width x height` faces `pixels` holds: 1 for an ordinary texture, 6 for a
     /// CUBE map (`SCE_GXM_TEXTURE_CUBE`/`CUBE_ARBITRARY`), whose faces are stored back to
-    /// back in +X, -X, +Y, -Y, +Z, -Z order - the same order WebGPU expects its array layers
+    /// back in +X, -X, +Y, -Y, +Z, -Z order - the same order Vulkan expects its array layers
     /// in. Face `f` starts at byte `f * face_bytes`.
     pub faces: u32,
     /// Byte distance from one face to the next in `pixels` (the whole buffer when `faces`

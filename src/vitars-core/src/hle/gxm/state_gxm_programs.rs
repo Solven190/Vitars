@@ -119,7 +119,7 @@ impl VitaState {
         // EVERY STREAM'S COLUMN STARTS ON A FOUR-BYTE BOUNDARY, AND THE ROW ENDS ON ONE.
         //
         // The bases were the running sum of the columns, which is the tightest row possible and
-        // the wrong one. WebGPU will not accept a vertex attribute whose offset is not a
+        // the wrong one. Vulkan will not accept a vertex attribute whose offset is not a
         // multiple of `min(4, the format's size)` - four for every format wider than two bytes -
         // so a stream whose column is, say, THREE bytes puts every attribute of every later
         // stream at an offset three modulo four, and the whole row becomes unbindable. The
@@ -207,7 +207,7 @@ impl VitaState {
                     let a = attributes[k];
                     let len = attr_bytes(&a);
                     // The SLOT is the length rounded up to four, not the length: a 3-byte
-                    // `U8x3` is fetched by WebGPU as `uint8x4`, which reads one byte PAST the
+                    // `U8x3` is fetched by Vulkan as `uint8x4`, which reads one byte PAST the
                     // three the guest has, and that read has to land inside the row.
                     let slot = len.next_multiple_of(4).max(4);
                     moved[k] = packed_stride;

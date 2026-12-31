@@ -5,7 +5,7 @@
  * libgxm through init -> one offscreen scene -> one indexed draw -> finish, then
  * exits cleanly (so the plain single-thread Vm runs it to completion, unlike the
  * spinning display-loop cube). The emulator captures the GXM command stream and
- * both the software rasterizer and the wgpu renderer turn it into pixels - this is
+ * both the software rasterizer and the Vulkan renderer turn it into pixels - this is
  * the end-to-end proof that our GXM->render translation is faithful on a real
  * clean-room artifact, not just synthetic Rust scenes.
  *

@@ -32,7 +32,6 @@ body:
       label: Where
       options:
         - Android app
-        - Desktop app
     validations:
       required: true
   - type: input
@@ -48,7 +47,7 @@ body:
       label: Diagnostics report
       description: >
         Both front ends can produce one. On Android, use the Diagnostics screen in
-        the library. On the desktop, use the Diagnostics screen or the in-game menu.
+        the library. Use the Diagnostics screen.
         Paste it here.
       render: text
     validations:

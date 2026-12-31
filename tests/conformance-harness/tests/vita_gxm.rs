@@ -2,9 +2,9 @@
 //! (clean-room, MIT vita-headers, placeholder shaders) drives libgxm through init
 //! -> one offscreen scene -> one indexed triangle draw -> finish -> exit. We run it
 //! through the loader + Dynarmic + host NID layer under the plain single-thread
-//! Vm, then render the CAPTURED GXM scene both ways (software rasterizer, and the
-//! wgpu GPU path when an adapter is present) and assert the triangle appears with
-//! the expected interpolated vertex colors.
+//! Vm, then render the CAPTURED GXM scene with the software rasterizer and
+//! assert the triangle appears with the expected interpolated vertex colors.
+//! The Vulkan renderer's guest tests carry the GPU-side proof.
 //!
 //! This is the render north star's runnable milestone: proof that our GXM->pixels
 //! translation is faithful on a real artifact, not only on synthetic Rust scenes.
@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use vitars_loader as loader;
-use vitars_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 use vitars_core::software_rasterizer::{render_scene, Framebuffer};
 
 const GXMTRI: &[u8] = include_bytes!("../../conformance-vita/gxmtri-src/gxmtri.velf");
@@ -92,26 +92,4 @@ fn gxm_triangle_renders() {
     // A top corner (outside the upward triangle) stays clear.
     assert_eq!(sw.pixel(2, 2), CLEAR, "corner (2,2) should be background");
 
-    // GPU path: the wgpu renderer must agree with the software oracle on the same
-    // real-GXM capture (skipped cleanly when no adapter is present, like the other
-    // GPU probes).
-    if let Some(mut gpu) = GeneralRenderer::new() {
-        eprintln!("adapter: {}", gpu.adapter_name);
-        let hw = gpu.render_scene(scene, W, H, CLEAR);
-        let dh = drawn(&hw);
-        eprintln!("gpu drawn pixels: {dh}");
-        let sum: u64 = sw
-            .rgba
-            .iter()
-            .zip(&hw.rgba)
-            .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64)
-            .sum();
-        let mean = sum as f64 / sw.rgba.len() as f64;
-        eprintln!("mean_abs_diff sw vs gpu: {mean:.3}");
-        assert!(mean < 6.0, "GPU diverges from software oracle on real GXM capture: {mean:.3}");
-        let ratio = ds.min(dh) as f64 / ds.max(dh) as f64;
-        assert!(ratio > 0.9, "drawn-pixel counts disagree: sw={ds} hw={dh}");
-    } else {
-        eprintln!("no GPU adapter; software-only GXM render check");
-    }
 }

@@ -354,7 +354,7 @@ pub fn texel(
 /// Morton addresses while it does. So a 4bpp image decodes every block eighty times.
 ///
 /// MEASURED on a mid-race browser frame, PVRTC is 47% of everything this run decodes - the
-/// largest single family, and the one WebGPU cannot be handed compressed, since it has no
+/// largest single family, and the one Vulkan cannot be handed compressed, since it has no
 /// PVRTC format at all. So it is the decode that has to get cheaper rather than go away.
 ///
 /// This decodes each block ONCE into an array, then walks the upscale grid REGION by region:

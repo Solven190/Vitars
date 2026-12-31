@@ -1406,7 +1406,7 @@ fn link_every_pair_and_rank_the_failures() {
 /// WGSL without the `f16` extension has no half type, so every 16-bit register in the USSE file
 /// is a packed `u32` and every read and write of one is a CONVERSION. A desktop GPU's compiler
 /// folds most of them away and a desktop measurement therefore prices this at zero
-/// [[vitars-desktop-cannot-price-a-count-win]]; a tiler does not, and a baseball title's world pass is
+/// (measured on a host run); a tiler does not, and a baseball title's world pass is
 /// where that bill lands [[vitars-f16-emulation-is-the-phones-world-pass]].
 ///
 /// This is the STATIC instrument for that bill: per pair, the conversions in the linked module
@@ -1449,7 +1449,7 @@ fn rank_pairs_by_emitted_f16_conversions() {
         // VALIDATED, not merely emitted: a text pass over the emitted WGSL (the half-register
         // unpacking, the bank sizing) can produce a module that links and does not COMPILE, and
         // in a real run that surfaces a whole pass away from here as dropped draws. naga is the
-        // same front end wgpu hands the device.
+        // same front end Vulkan hands the device.
         match naga::front::wgsl::parse_str(w) {
             Ok(module) => {
                 let mut v = naga::valid::Validator::new(

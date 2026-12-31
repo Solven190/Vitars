@@ -1580,7 +1580,7 @@ pub fn render_scene_supersampled(
 
 /// Rasterize a whole FRAME - every scene the guest submitted between two display flips,
 /// in submission order - into one image. This is the software twin of
-/// `GxmRenderer::encode_chain`, and without it a 3D title's shot is a lie.
+/// `the Vulkan renderer`, and without it a 3D title's shot is a lie.
 ///
 /// A frame is not a scene. A 3D title renders its world (plus shadow maps, reflections
 /// and a post-process chain) into OFFSCREEN colour surfaces and then composites those
