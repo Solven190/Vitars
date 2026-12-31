@@ -381,6 +381,7 @@ struct GuestPipelineState {
     stencil_test: bool,
     stencil_faces: [[u32; 6]; 2],
     needs_dest: bool,
+    dual_source: bool,
     dest_input: bool,
     topology: u32,
     colour_format: u32,
@@ -499,6 +500,7 @@ impl GuestPipelineState {
                 [[0; 6]; 2]
             },
             needs_dest: draw.needs_dest,
+            dual_source: draw.dual_source,
             dest_input: plan.dest_input,
             topology: draw.topology.word(),
             colour_format: plan.colour_kind.format_word(),
@@ -506,6 +508,20 @@ impl GuestPipelineState {
             fragment_elided: draw.fragment_elided,
         }
     }
+}
+
+/// Whether one draw shades per sample: a multisampled
+/// destination reader the dual-source lowering did not
+/// take, in a fragment that stands. Without it the
+/// fragment shades once a pixel and every covered
+/// sample reads the one sample that invocation names,
+/// however exact a uniform picture stood; planning
+/// already refused the reader where the device cannot
+/// shade per sample. The dual-source and recovered
+/// blends serve each sample in the blend unit, so
+/// they shade once a pixel whole.
+fn sample_shaded(plan: &GuestScenePlan, draw: &GuestDrawPlan) -> bool {
+    plan.samples > 1 && draw.needs_dest && !draw.dual_source && !draw.fragment_elided
 }
 
 /// How one resident entry names the decode it
@@ -2879,7 +2895,9 @@ impl Recorder {
     /// held, hits, misses, evicted, shared layout
     /// shapes held, and the record attribute-list
     /// allocations, bytes and shared answers whole.
-    pub(crate) fn guest_pipeline_summary(&self) -> (usize, u64, u64, u64, usize, u64, u64, u64) {
+    pub(crate) fn guest_pipeline_summary(
+        &self,
+    ) -> (usize, u64, u64, u64, usize, u64, u64, u64, u64) {
         (
             self.guest_pipelines.len(),
             self.guest_pipeline_hits,
@@ -2889,6 +2907,7 @@ impl Recorder {
             self.guest_pipeline_attr_allocs,
             self.guest_pipeline_attr_bytes,
             self.guest_pipeline_attr_shared,
+            self.guest_sample_shaded_draws,
         )
     }
 
@@ -2913,6 +2932,9 @@ impl Recorder {
         // names its site exactly as it stood and a
         // refused draw spells nothing beside it.
         let state = GuestPipelineState::of(plan, draw);
+        if sample_shaded(plan, draw) {
+            self.guest_sample_shaded_draws += 1;
+        }
         self.guest_pipeline_clock += 1;
         let clock = self.guest_pipeline_clock;
         if let Some(at) = self
@@ -3150,9 +3172,12 @@ impl Recorder {
             .depth_bias_clamp(draw.state.depth.bias_clamp)
             .depth_bias_slope_factor(draw.state.depth.bias_slope)
             .line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(
-            vk::SampleCountFlags::from_raw(sample_flag_word(plan.samples)),
-        );
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::from_raw(sample_flag_word(
+                plan.samples,
+            )))
+            .sample_shading_enable(sample_shaded(plan, draw))
+            .min_sample_shading(if sample_shaded(plan, draw) { 1.0 } else { 0.0 });
         let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = blend
             .map(|blend| {
                 vk::PipelineColorBlendAttachmentState::default()

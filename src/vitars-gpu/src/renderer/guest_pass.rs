@@ -851,6 +851,12 @@ pub struct GuestDrawPlan {
     /// recovered-blend lowering reads nothing here: the
     /// blend unit serves it and this stands false.
     pub needs_dest: bool,
+    /// The link lowered the destination read to the
+    /// dual-source blend: the blend unit serves each
+    /// sample and the fragment shades once a pixel,
+    /// where a reader the lowering did not take shades
+    /// per sample at a multisampled target.
+    pub dual_source: bool,
     /// The fragment body is elided whole: no colour
     /// reaches an attachment and no discard, depth
     /// write or store window stands in it, so the

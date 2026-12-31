@@ -16,7 +16,7 @@ use super::*;
 use super::tests::{at_addr, eligible};
 use crate::vulkan::oracle_fixtures::{
     dest_fragment, draw, dual_dest_fragment, knob_read_lock, modulate_dest_fragment, open_device,
-    scene, textured_draw,
+    scene, textured_draw, vertices_at,
 };
 use crate::vulkan::{Device, GxmSceneOutcome, GxmSceneRenderer};
 use vitars_platform::gpu::GxmDraw;
@@ -313,6 +313,57 @@ fn a_multisampled_destination_reader_reads_in_place_pixel_exact() {
         .parse()
         .expect("summary split number");
     assert_eq!(splits, 1, "{summary}");
+}
+
+#[test]
+fn a_multisampled_reader_shades_each_sample_at_an_edge() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // A red triangle whose slanted edge crosses pixels,
+    // so the samples inside one pixel disagree, then a
+    // full-target destination reader. The reader must
+    // shade per sample and read each sample's own
+    // destination: shading once a pixel reads one
+    // sample for every covered sample and the resolved
+    // edge stands wrong against the proven picture,
+    // however exact a uniform picture stood. The
+    // summary count proves the spelling stands where
+    // a software rasteriser shades per sample anyway.
+    let mut edge = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    edge.gxp.as_mut().expect("gxp").vertices = vertices_at(
+        [
+            [-1.0, -1.0, 0.0, 1.0],
+            [0.13, -1.0, 0.0, 1.0],
+            [-1.0, 3.0, 0.0, 1.0],
+        ],
+        [1.0, 0.0, 0.0, 1.0],
+    )
+    .into();
+    let shape = at_addr(
+        multisampled(scene(vec![edge, reader_draw()]), true),
+        0x1000,
+    );
+    match guest.execute_scene(&shape, clear) {
+        Ok(recorded) => {
+            assert_eq!(
+                recorded,
+                proven_pixels(&device, &shape, clear),
+                "edge reader pixels"
+            );
+            let summary = guest.summary();
+            assert!(
+                summary.contains("sample_shaded_draws=1"),
+                "{summary}"
+            );
+        }
+        Err(GuestError::Refused { reason, .. }) => {
+            assert_eq!(reason, IneligibleReason::DestinationBlend);
+        }
+        Err(why) => panic!("edge reader records: {why:?}"),
+    }
 }
 
 #[test]

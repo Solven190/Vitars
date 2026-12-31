@@ -676,6 +676,11 @@ pub struct Recorder {
     guest_pipeline_attr_allocs: u64,
     guest_pipeline_attr_bytes: u64,
     guest_pipeline_attr_shared: u64,
+    /// Draws recorded shading per sample: a
+    /// multisampled destination reader the dual-source
+    /// lowering did not take, named in the summary so
+    /// a phone log proves the spelling stands.
+    guest_sample_shaded_draws: u64,
     /// Plain uploaded textures kept resident across
     /// scenes, and the evicted or invalidated ones
     /// awaiting the finish fence in the graveyard.
@@ -1659,6 +1664,7 @@ impl Recorder {
             guest_pipeline_attr_allocs: 0,
             guest_pipeline_attr_bytes: 0,
             guest_pipeline_attr_shared: 0,
+            guest_sample_shaded_draws: 0,
             guest_textures: Vec::new(),
             guest_texture_graveyard: Vec::new(),
             guest_texture_bytes: 0,
