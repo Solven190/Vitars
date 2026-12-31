@@ -31,7 +31,7 @@ use super::super::msaa::{
 use super::super::state::{ColourKind, DepthFormat};
 use super::super::texture::{
     DepthSpelling, colour_patch_wgsl, depth_convert_wgsl, direct_convert_wgsl, plane_patch_wgsl,
-    retained_convert_wgsl, seed_direct_wgsl,
+    retained_convert_wgsl, scratch_convert_wgsl, seed_direct_wgsl,
 };
 use super::{Recorder, RecorderError, colour_format};
 
@@ -91,6 +91,11 @@ pub(super) enum AuxKind {
         /// for linear filtering stands its own pass
         /// and pipeline beside the exact wide spelling.
         dest_format: u32,
+        /// The reconstructed rows stand in the patch
+        /// scratch and the decode reads them there
+        /// whole, no raw image or copy back between
+        /// the patch and the decode.
+        from_scratch: bool,
     },
     /// A conversion reading the retained surfaces
     /// direct: the descriptor spelling and texel
@@ -835,8 +840,15 @@ impl Recorder {
                 base_format,
                 selector,
                 float_output,
+                from_scratch,
                 ..
-            } => retained_convert_wgsl(base_format, selector, float_output),
+            } => {
+                if from_scratch {
+                    scratch_convert_wgsl(base_format, selector, float_output)
+                } else {
+                    retained_convert_wgsl(base_format, selector, float_output)
+                }
+            }
             AuxKind::DirectConvert {
                 base_format,
                 selector,
@@ -889,10 +901,18 @@ impl Recorder {
             AuxKind::DirectConvert { count, .. } => (1 + 4 * u32::from(count)) * 4,
             AuxKind::SeedCrop { .. } => 24,
             AuxKind::SeedDirect { .. } => 4,
+            AuxKind::Convert {
+                from_scratch: true,
+                ..
+            } => 4,
             _ => 0,
         };
         let binding_type = match kind {
-            AuxKind::SeedDirect { .. } => vk::DescriptorType::STORAGE_BUFFER,
+            AuxKind::SeedDirect { .. }
+            | AuxKind::Convert {
+                from_scratch: true,
+                ..
+            } => vk::DescriptorType::STORAGE_BUFFER,
             _ => vk::DescriptorType::SAMPLED_IMAGE,
         };
         let (set_layout, layout, pipeline) =
@@ -1177,6 +1197,79 @@ impl Recorder {
             height,
             area: None,
             push: None,
+        })
+    }
+
+    /// Prepare one conversion decoding the patch
+    /// scratch's reconstructed rows whole: the
+    /// cached pass and pipeline for its kind, a
+    /// framebuffer over the destination view, and a
+    /// descriptor set naming the scratch buffer, its
+    /// row's word width pushed whole. The patch
+    /// preparation already judged the scratch inside
+    /// the device's storage buffer range whole.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_convert_scratch(
+        &mut self,
+        pool: vk::DescriptorPool,
+        kind: AuxKind,
+        scratch: vk::Buffer,
+        scratch_bytes: u64,
+        dest_view: vk::ImageView,
+        width: u32,
+        height: u32,
+        word_width: u32,
+    ) -> Result<AuxDraw, RecorderError> {
+        self.judge_whole_viewport("aux.convert_scratch", width, height)?;
+        self.judge_framebuffer("aux.convert_scratch", width, height, 1)?;
+        let pass = self.aux_pass(kind, 1, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        let spelling = AuxPassSpelling::single(aux_pass_format(kind), 1);
+        let at = self.aux_pipeline(kind, 1, false, pass, spelling)?;
+        let (set_layout, layout, pipeline) = {
+            let held = &self.guest_surfaces.aux_pipelines[at];
+            (held.set_layout, held.layout, held.pipeline)
+        };
+        let set = unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&[set_layout]),
+            )
+        }?[0];
+        let buffer_info = [vk::DescriptorBufferInfo::default()
+            .buffer(scratch)
+            .offset(0)
+            .range(scratch_bytes)];
+        unsafe {
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buffer_info)],
+                &[],
+            );
+        }
+        let framebuffer = self.aux_framebuffer(pass, dest_view, width, height)?;
+        Ok(AuxDraw {
+            count: AuxCount::of(kind),
+            count_also: match kind {
+                AuxKind::Convert { dest_format, .. }
+                    if dest_format == vk::Format::R16G16_SFLOAT.as_raw() as u32 =>
+                {
+                    Some(AuxCount::ConvertRg16)
+                }
+                _ => None,
+            },
+            pass,
+            framebuffer,
+            pipeline,
+            layout,
+            set,
+            width,
+            height,
+            area: None,
+            push: Some(([word_width, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1)),
         })
     }
 
@@ -1990,6 +2083,7 @@ mod tests {
                 selector: 0,
                 float_output: false,
                 dest_format: dest.as_raw() as u32,
+                from_scratch: false,
             };
             assert_eq!(aux_pass_format(plain), dest, "{dest:?} plain");
             let direct = AuxKind::DirectConvert {
@@ -2013,12 +2107,14 @@ mod tests {
             selector: 0,
             float_output: false,
             dest_format: vk::Format::R32G32_SFLOAT.as_raw() as u32,
+            from_scratch: false,
         };
         let half = AuxKind::Convert {
             base_format: 0x1e,
             selector: 0,
             float_output: false,
             dest_format: vk::Format::R16G16_SFLOAT.as_raw() as u32,
+            from_scratch: false,
         };
         assert_ne!(wide, half);
     }

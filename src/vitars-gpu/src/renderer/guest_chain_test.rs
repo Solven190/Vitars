@@ -8811,7 +8811,7 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
     // The mixed descriptor at `base`: the colour rows
     // whole and the stored depth row injected byte
     // for byte in its last row.
-    let mixed = |base: u32| {
+    let mixed = |base: u32, format: u32| {
         let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
         strip.region_clip = vitars_platform::gpu::RegionClip {
             mode: vitars_platform::gpu::RegionClip::INSIDE,
@@ -8850,7 +8850,7 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
         tex.width = 8;
         tex.height = 5;
         tex.row_bytes = 32;
-        tex.base_format = 0x0c;
+        tex.base_format = format;
         tex.swizzle = 0;
         tex.guest_bytes_unwritten = true;
         tex.rgba = Texels::ready([255, 255, 0, 255].repeat(8 * 5));
@@ -8875,7 +8875,7 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
     };
 
     run(&mut guest, &diagonal(0x4000), 4096, "diagonal byte group");
-    run(&mut guest, &mixed(0x10_0000), 64, "mixed plane group");
+    run(&mut guest, &mixed(0x10_0000, 0x0c), 64, "mixed plane group");
     let summary = guest.summary();
     // Every patch dispatch stands judged at the
     // opened device's compute workgroup count limits
@@ -8929,7 +8929,7 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
     // scratch with no second allocation beside it.
     run(&mut guest, &diagonal(0x20_0000), 4096, "diagonal byte group again");
     let barriers_before = count(&guest.summary(), "barriers=");
-    run(&mut guest, &mixed(0x30_0000), 64, "mixed plane group again");
+    run(&mut guest, &mixed(0x30_0000, 0x0c), 64, "mixed plane group again");
     // The plane patch's first group transitions its
     // depth plane in the barrier ordering the scratch
     // copy before the compute patch, where a second
@@ -8939,6 +8939,35 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
         count(&guest.summary(), "barriers=") - barriers_before,
         9,
         "mixed plane chain barriers: {}",
+        guest.summary()
+    );
+    // The packed spelling over the same mixed
+    // reconstruction decodes the patch scratch's rows
+    // whole where they stand: the copy back into the
+    // raw image and the barrier restoring it for the
+    // decode drop beside the roundtrip, one barrier
+    // ordering the patch's writes before the decode's
+    // fragment read instead, and the pixels stand
+    // exact against the expected chain either way.
+    let barriers_before = count(&guest.summary(), "barriers=");
+    let ours = guest
+        .execute_chain(&mixed(0x40_0000, 0x15), clear, 64)
+        .expect("packed mixed plane group");
+    for (x, texel) in ours[2].rgba.chunks_exact(4).take(8).enumerate() {
+        assert_eq!(
+            texel,
+            if x < 4 {
+                [63, 0, 0, 255]
+            } else {
+                [63, 128, 0, 255]
+            },
+            "packed mixed texel {x}"
+        );
+    }
+    assert_eq!(
+        count(&guest.summary(), "barriers=") - barriers_before,
+        8,
+        "packed mixed chain barriers: {}",
         guest.summary()
     );
     let summary = guest.summary();
@@ -8954,8 +8983,8 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
     );
     assert_eq!(
         count(&summary, "patch_entry_reused="),
-        3,
-        "both later groups reuse the scratch whole: {summary}"
+        4,
+        "every later group reuses the scratch whole: {summary}"
     );
 }
 

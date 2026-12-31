@@ -1157,6 +1157,11 @@ struct GuestTextureConvert {
     /// or serving beside its image and the
     /// framebuffer over it pools beside it.
     dest_view_separate: bool,
+    /// The decode reads the patch scratch's rows
+    /// whole instead of a raw image: the last patch
+    /// standing leaves its rows there and no copy
+    /// back crosses between it and the decode.
+    from_scratch: bool,
     draw: AuxDraw,
 }
 
@@ -5689,6 +5694,49 @@ impl Recorder {
                     Self::routed_components(selector)
                 },
             )?;
+            let patch = match self.build_guest_patch(pool, plan) {
+                Ok(patch) => patch,
+                Err(why) => {
+                    self.destroy_texture_image(image, image_memory, view);
+                    return Err(why);
+                }
+            };
+            let overlay_patch = match self.build_byte_patch(
+                pool,
+                &plan.overlay_bytes,
+                plan.raw_width(),
+                plan.height,
+                None,
+            ) {
+                Ok(overlay_patch) => overlay_patch,
+                Err(why) => {
+                    if let Some(patch) = patch {
+                        self.destroy_guest_patch(patch);
+                    }
+                    self.destroy_texture_image(image, image_memory, view);
+                    return Err(why);
+                }
+            };
+            // The patches stand before the decode:
+            // where one stands beside a conversion, its
+            // scratch holds the reconstructed rows whole
+            // and the decode reads them there, the plane
+            // patch's scratch last where both stand, as
+            // record order leaves them.
+            let scratch = patch
+                .as_ref()
+                .map(|patch| patch.scratch.buffer)
+                .or_else(|| {
+                    overlay_patch
+                        .as_ref()
+                        .map(|patch| patch.scratch.buffer)
+                })
+                .map(|buffer| {
+                    (
+                        buffer,
+                        u64::from(plan.raw_width()) * u64::from(plan.height) * 4,
+                    )
+                });
             let convert = match convert_spelling {
                 None => None,
                 Some((base_format, selector)) => {
@@ -5802,38 +5850,50 @@ impl Recorder {
                                     Some((words, 1 + 4 * u32::from(direct.count))),
                                 )
                             } else {
-                                let raw_usage = vk::ImageUsageFlags::SAMPLED
-                                    | vk::ImageUsageFlags::TRANSFER_DST
-                                    | if plan.injections.is_empty()
-                                        && plan.overlay_bytes.is_empty()
-                                    {
-                                        vk::ImageUsageFlags::empty()
-                                    } else {
-                                        vk::ImageUsageFlags::TRANSFER_SRC
-                                    };
-                                let raw = match self.guest_texture_image(
-                                    plan.raw_width(),
-                                    plan.height,
-                                    1,
-                                    1,
-                                    false,
-                                    super::FORMAT,
-                                    raw_usage,
-                                    None,
-                                ) {
-                                    Ok(raw) => raw,
-                                    Err(why) => {
-                                        if dest_view_separate {
-                                            unsafe {
-                                                self.device
-                                                    .destroy_image_view(dest_view, None)
-                                            };
+                                // A patch's scratch holds the
+                                // reconstructed rows whole and
+                                // the decode reads them there:
+                                // the raw image stands only as
+                                // the crop base a plane patch
+                                // copies out of, never as the
+                                // decode's source beside it.
+                                let from_scratch = scratch.is_some();
+                                let raw = if from_scratch && plan.injections.is_empty() {
+                                    None
+                                } else {
+                                    let raw_usage = vk::ImageUsageFlags::SAMPLED
+                                        | vk::ImageUsageFlags::TRANSFER_DST
+                                        | if plan.injections.is_empty()
+                                            && plan.overlay_bytes.is_empty()
+                                        {
+                                            vk::ImageUsageFlags::empty()
+                                        } else {
+                                            vk::ImageUsageFlags::TRANSFER_SRC
+                                        };
+                                    match self.guest_texture_image(
+                                        plan.raw_width(),
+                                        plan.height,
+                                        1,
+                                        1,
+                                        false,
+                                        super::FORMAT,
+                                        raw_usage,
+                                        None,
+                                    ) {
+                                        Ok(raw) => Some(raw),
+                                        Err(why) => {
+                                            if dest_view_separate {
+                                                unsafe {
+                                                    self.device
+                                                        .destroy_image_view(dest_view, None)
+                                                };
+                                            }
+                                            return Err(why);
                                         }
-                                        return Err(why);
                                     }
                                 };
                                 (
-                                    Some(raw),
+                                    raw,
                                     [None; 4],
                                     0,
                                     AuxKind::Convert {
@@ -5841,28 +5901,45 @@ impl Recorder {
                                         selector,
                                         float_output: convert_is_wide(base_format),
                                         dest_format: dest_format.as_raw() as u32,
+                                        from_scratch,
                                     },
                                     [
-                                        raw.2,
+                                        raw.map_or(vk::ImageView::null(), |raw| raw.2),
                                         vk::ImageView::null(),
                                         vk::ImageView::null(),
                                         vk::ImageView::null(),
                                     ],
-                                    1,
+                                    usize::from(!from_scratch),
                                     None,
                                 )
                             };
-                        let mut draw = match self.prepare_aux_views(
-                            pool,
-                            kind,
-                            1,
-                            false,
-                            &source_views[..view_count],
-                            dest_view,
-                            plan.width,
-                            plan.height,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        ) {
+                        let mut draw = match match scratch {
+                            Some((buffer, bytes))
+                                if plan.direct_convert.is_none() =>
+                            {
+                                self.prepare_convert_scratch(
+                                    pool,
+                                    kind,
+                                    buffer,
+                                    bytes,
+                                    dest_view,
+                                    plan.width,
+                                    plan.height,
+                                    plan.raw_width(),
+                                )
+                            }
+                            _ => self.prepare_aux_views(
+                                pool,
+                                kind,
+                                1,
+                                false,
+                                &source_views[..view_count],
+                                dest_view,
+                                plan.width,
+                                plan.height,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            ),
+                        } {
                             Ok(draw) => draw,
                             Err(why) => {
                                 if dest_view_separate {
@@ -5878,52 +5955,37 @@ impl Recorder {
                                 return Err(why);
                             }
                         };
-                        draw.push = push;
+                        // A direct conversion's push words
+                        // stand over the draw whole; a
+                        // scratch decode's row width stands
+                        // where its preparation pushed it.
+                        if push.is_some() {
+                            draw.push = push;
+                        }
                         Ok(GuestTextureConvert {
                             raw,
                             sources,
                             source_count,
                             dest_view,
                             dest_view_separate,
+                            from_scratch: scratch.is_some()
+                                && plan.direct_convert.is_none(),
                             draw,
                         })
                     })();
                     match built {
                         Ok(convert) => Some(convert),
                         Err(why) => {
+                            if let Some(patch) = patch {
+                                self.destroy_guest_patch(patch);
+                            }
+                            if let Some(patch) = overlay_patch {
+                                self.destroy_byte_patch(patch);
+                            }
                             self.destroy_texture_image(image, image_memory, view);
                             return Err(why);
                         }
                     }
-                }
-            };
-            let patch = match self.build_guest_patch(pool, plan) {
-                Ok(patch) => patch,
-                Err(why) => {
-                    if let Some(convert) = convert {
-                        self.destroy_guest_convert(convert);
-                    }
-                    self.destroy_texture_image(image, image_memory, view);
-                    return Err(why);
-                }
-            };
-            let overlay_patch = match self.build_byte_patch(
-                pool,
-                &plan.overlay_bytes,
-                plan.raw_width(),
-                plan.height,
-                None,
-            ) {
-                Ok(overlay_patch) => overlay_patch,
-                Err(why) => {
-                    if let Some(patch) = patch {
-                        self.destroy_guest_patch(patch);
-                    }
-                    if let Some(convert) = convert {
-                        self.destroy_guest_convert(convert);
-                    }
-                    self.destroy_texture_image(image, image_memory, view);
-                    return Err(why);
                 }
             };
             Ok(GuestTextureObjects {
@@ -6340,22 +6402,18 @@ impl Recorder {
                 picture_width,
             )) => {
                 let built = (|| -> Result<GuestTextureConvert, RecorderError> {
-                    let (raw_image, raw_memory, raw_view) = self.guest_texture_image(
-                        width,
-                        height,
-                        1,
-                        1,
-                        false,
-                        super::FORMAT,
-                        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                        None,
-                    )?;
+                    // The groups painted the guest rows
+                    // into the scratch whole and the
+                    // decode reads them there: no raw
+                    // image stands between the patch and
+                    // the picture for the rows to copy
+                    // through.
                     let dest_format = if kind == super::super::state::ColourKind::Float16 {
                         vk::Format::R16G16B16A16_SFLOAT
                     } else {
                         super::FORMAT
                     };
-                    let dest_view = match unsafe {
+                    let dest_view = unsafe {
                         self.device.create_image_view(
                             &vk::ImageViewCreateInfo::default()
                                 .image(picture)
@@ -6364,43 +6422,37 @@ impl Recorder {
                                 .subresource_range(colour_range()),
                             None,
                         )
-                    } {
-                        Ok(dest_view) => dest_view,
-                        Err(why) => {
-                            self.destroy_texture_image(raw_image, raw_memory, raw_view);
-                            return Err(why.into());
-                        }
-                    };
-                    let mut draw = match self.prepare_aux(
+                    }?;
+                    let mut draw = match self.prepare_convert_scratch(
                         pool,
                         AuxKind::Convert {
                             base_format,
                             selector,
                             float_output: kind == super::super::state::ColourKind::Float16,
                             dest_format: dest_format.as_raw() as u32,
+                            from_scratch: true,
                         },
-                        1,
-                        false,
-                        raw_view,
+                        scratch.buffer,
+                        scratch_bytes,
                         dest_view,
                         picture_width,
                         height,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        width,
                     ) {
                         Ok(draw) => draw,
                         Err(why) => {
                             unsafe { self.device.destroy_image_view(dest_view, None) };
-                            self.destroy_texture_image(raw_image, raw_memory, raw_view);
                             return Err(why);
                         }
                     };
                     draw.count = super::guest_surface_aux::AuxCount::SeedDecode;
                     Ok(GuestTextureConvert {
-                        raw: Some((raw_image, raw_memory, raw_view)),
+                        raw: None,
                         sources: [None; 4],
                         source_count: 0,
                         dest_view,
                         dest_view_separate: true,
+                        from_scratch: true,
                         draw,
                     })
                 })();
@@ -6608,55 +6660,27 @@ impl Recorder {
                     );
                 }
                 Some(decode) => {
+                    // The decode reads the scratch rows
+                    // whole where the groups painted
+                    // them: one barrier orders the last
+                    // patch's writes before that fragment
+                    // read, and the decode pass writes
+                    // the picture whole from undefined,
+                    // leaving it shader-read for the
+                    // seed, its external dependencies
+                    // ordering both edges.
                     self.guest_barriers.set(self.guest_barriers.get() + 1);
                     self.device.cmd_pipeline_barrier(
                         self.prerender,
                         vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[patch_done],
-                        &[],
-                        &[barrier(
-                            decode.raw_image().expect("seed decode raw rows stand"),
-                            vk::ImageLayout::UNDEFINED,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        )
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
-                    );
-                    self.device.cmd_copy_buffer_to_image(
-                        self.prerender,
-                        patch.scratch.buffer,
-                        decode.raw_image().expect("seed decode raw rows stand"),
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[vk::BufferImageCopy::default()
-                            .image_subresource(layers)
-                            .image_extent(vk::Extent3D {
-                                width: word_width,
-                                height,
-                                depth: 1,
-                            })],
-                    );
-                    self.guest_barriers.set(self.guest_barriers.get() + 1);
-                    self.device.cmd_pipeline_barrier(
-                        self.prerender,
-                        vk::PipelineStageFlags::TRANSFER,
                         vk::PipelineStageFlags::FRAGMENT_SHADER,
                         vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                         &[],
                         &[],
-                        &[barrier(
-                            decode.raw_image().expect("seed decode raw rows stand"),
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        )
-                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
                     );
-                    // The decode pass writes the picture
-                    // whole from undefined and leaves it
-                    // shader-read for the seed, its
-                    // external dependencies ordering both
-                    // edges; no barrier stands either side.
                     self.record_aux(self.prerender, &decode.draw);
                 }
                 None => {
@@ -6741,6 +6765,7 @@ impl Recorder {
         shader_read: &[vk::Image],
         direct: bool,
         raw: bool,
+        scratch_decode: bool,
     ) -> Result<Vec<vk::Image>, RecorderError> {
         let mut sources: Vec<(vk::Image, vk::ImageLayout)> = Vec::new();
         for group in &patch.groups {
@@ -6897,6 +6922,27 @@ impl Recorder {
                 }
                 self.record_patch(self.prerender, &group.draw);
             }
+            if scratch_decode {
+                // The decode reads the scratch rows
+                // whole where the groups painted them:
+                // one barrier orders the last patch's
+                // writes before that fragment read, and
+                // no copy back into the picture stands
+                // between the patch and the decode.
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
+                self.device.cmd_pipeline_barrier(
+                    self.prerender,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    &[],
+                    &[],
+                );
+                return Ok(sources.iter().map(|&(image, _)| image).collect());
+            }
             if direct {
                 // The scratch rows paint the pass's own
                 // samples direct in its first draw: one
@@ -7023,6 +7069,7 @@ impl Recorder {
         height: u32,
         converted_depth: &mut Vec<vk::Image>,
         patch_synced: &mut Vec<vk::Image>,
+        scratch_decode: bool,
     ) -> Result<(), RecorderError> {
         let layers = vk::ImageSubresourceLayers {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -7199,6 +7246,27 @@ impl Recorder {
                     );
                 }
                 self.record_patch(self.prerender, &group.draw);
+            }
+            if scratch_decode {
+                // The decode reads the scratch rows
+                // whole where the groups patched them:
+                // one barrier orders the last patch's
+                // writes before that fragment read, and
+                // the rows never copy back into the
+                // image the crops landed in.
+                self.guest_barriers.set(self.guest_barriers.get() + 1);
+                self.device.cmd_pipeline_barrier(
+                    self.prerender,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    &[],
+                    &[],
+                );
+                return Ok(());
             }
             // One folded barrier orders the last patch's
             // writes before the copy back and transitions
@@ -7970,7 +8038,15 @@ impl Recorder {
                                 .count,
                         )
                     }
-                    None if matches!(texture.retained, Some(RetainedSpelling::Convert { .. })) => 1,
+                    None if matches!(texture.retained, Some(RetainedSpelling::Convert { .. })) => {
+                        // A conversion beside a patch
+                        // decodes the scratch rows whole
+                        // and binds no sampled image.
+                        u32::from(
+                            texture.injections.is_empty()
+                                && texture.overlay_bytes.is_empty(),
+                        )
+                    }
                     None => 0,
                 };
                 // A patch group binds its plane's aspects:
@@ -7986,8 +8062,7 @@ impl Recorder {
                 converted + patched + texture.overlay_bytes.len() as u32
             })
             .sum::<u32>()
-            + plan.seed_bytes.len() as u32
-            + u32::from(seed_convert && !attachments.seed_direct);
+            + plan.seed_bytes.len() as u32;
         // A patch group binds its scratch and entry
         // buffers beside the draws' own storage; a byte
         // seed group binds the same pair.
@@ -7995,10 +8070,20 @@ impl Recorder {
             .draws
             .iter()
             .flat_map(|draw| draw.fragment_textures.iter().chain(&draw.vertex_textures))
-            .map(|texture| (texture.injections.len() + texture.overlay_bytes.len()) as u32 * 2)
+            .map(|texture| {
+                (texture.injections.len() + texture.overlay_bytes.len()) as u32 * 2
+                    + u32::from(
+                        matches!(
+                            texture.retained,
+                            Some(RetainedSpelling::Convert { .. })
+                        ) && texture.direct_convert.is_none()
+                            && (!texture.injections.is_empty()
+                                || !texture.overlay_bytes.is_empty()),
+                    )
+            })
             .sum::<u32>()
             + plan.seed_bytes.len() as u32 * 2
-            + u32::from(attachments.seed_direct);
+            + u32::from(attachments.seed_direct || seed_convert);
         // A patch whose entries pass the device's
         // storage buffer range stands further sets
         // beside its first, each binding its scratch
@@ -10007,65 +10092,32 @@ impl Recorder {
                             &[],
                         );
                     }
-                    self.guest_barriers.set(self.guest_barriers.get() + 1);
-                    self.device.cmd_pipeline_barrier(
-                        self.render,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[vk::MemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
-                        &[],
-                        &[],
-                    );
-                    self.guest_barriers.set(self.guest_barriers.get() + 1);
-                    self.device.cmd_pipeline_barrier(
-                        self.render,
-                        layout_sync(vk::ImageLayout::UNDEFINED).0,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[barrier(
-                            copy_image,
-                            vk::ImageLayout::UNDEFINED,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        )
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
-                    );
-                    self.device.cmd_copy_buffer_to_image(
-                        self.render,
-                        patch.scratch.buffer,
-                        copy_image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[vk::BufferImageCopy::default()
-                            .image_subresource(layers)
-                            .image_extent(vk::Extent3D {
-                                width: raw_width,
-                                height: texture_plan.height,
-                                depth: 1,
-                            })],
-                    );
-                    self.guest_barriers.set(self.guest_barriers.get() + 1);
-                    self.device.cmd_pipeline_barrier(
-                        self.render,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::VERTEX_SHADER
-                            | vk::PipelineStageFlags::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[
-                            barrier(
-                                copy_image,
-                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            )
-                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                            .dst_access_mask(vk::AccessFlags::SHADER_READ),
-                            barrier(
+                    if texture
+                        .convert
+                        .as_ref()
+                        .is_some_and(|convert| convert.from_scratch)
+                    {
+                        // The decode reads the scratch
+                        // rows whole where the groups
+                        // painted them: one barrier orders
+                        // the last patch's writes before
+                        // that fragment read and returns
+                        // the attachment to its optimal
+                        // layout whole, no copy through
+                        // the raw image between them.
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
+                        self.device.cmd_pipeline_barrier(
+                            self.render,
+                            vk::PipelineStageFlags::COMPUTE_SHADER
+                                | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER
+                                | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                            vk::DependencyFlags::empty(),
+                            &[vk::MemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                            &[],
+                            &[barrier(
                                 colour_image,
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
@@ -10074,10 +10126,81 @@ impl Recorder {
                             .dst_access_mask(
                                 vk::AccessFlags::COLOR_ATTACHMENT_READ
                                     | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                            ),
-                        ],
-                    );
-                }
+                            )],
+                        );
+                    } else {
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
+                        self.device.cmd_pipeline_barrier(
+                            self.render,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[vk::MemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
+                            &[],
+                            &[],
+                        );
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
+                        self.device.cmd_pipeline_barrier(
+                            self.render,
+                            layout_sync(vk::ImageLayout::UNDEFINED).0,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[barrier(
+                                copy_image,
+                                vk::ImageLayout::UNDEFINED,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            )
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
+                        );
+                        self.device.cmd_copy_buffer_to_image(
+                            self.render,
+                            patch.scratch.buffer,
+                            copy_image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[vk::BufferImageCopy::default()
+                                .image_subresource(layers)
+                                .image_extent(vk::Extent3D {
+                                    width: raw_width,
+                                    height: texture_plan.height,
+                                    depth: 1,
+                                })],
+                        );
+                        self.guest_barriers.set(self.guest_barriers.get() + 1);
+                        self.device.cmd_pipeline_barrier(
+                            self.render,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::VERTEX_SHADER
+                                | vk::PipelineStageFlags::FRAGMENT_SHADER
+                                | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[
+                                barrier(
+                                    copy_image,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                )
+                                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                                barrier(
+                                    colour_image,
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                                )
+                                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                                .dst_access_mask(
+                                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                                ),
+                            ],
+                        );
+                    }
+                    }
                 if let Some(convert) = &texture.convert {
                     self.record_guest_convert(self.render, convert);
                 }
@@ -10530,6 +10653,7 @@ impl Recorder {
                         &shader_read,
                         attachments.seed_direct,
                         plan.raw,
+                        false,
                     )?
                 };
                 shader_read.extend(sources);
@@ -11056,6 +11180,19 @@ impl Recorder {
                             // keep plan order at a barrier
                             // between them, so the latest
                             // surface wins only where it covers.
+                            // A byte overlay standing alone
+                            // paints its rows in the scratch
+                            // whole and lands them from
+                            // there - copied back routed, or
+                            // decoded direct where a
+                            // conversion stands - so the
+                            // picture image transitions and
+                            // clears nowhere beside it. Crops
+                            // and a plane patch still land
+                            // in it first, as before.
+                            let picture_stands = texture.overlay_patch.is_none()
+                                || texture.patch.is_some()
+                                || !texture.crops.is_empty();
                             let mut sources: Vec<vk::Image> = Vec::new();
                             for &(source, _) in &texture.crops {
                                 if !sources.contains(&source) {
@@ -11084,24 +11221,28 @@ impl Recorder {
                                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
                                 );
                             }
-                            transitions.push(
-                                colour_barrier(
-                                    copy_image,
-                                    vk::ImageLayout::UNDEFINED,
-                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                )
-                                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
-                            );
-                            self.guest_barriers.set(self.guest_barriers.get() + 1);
-                            self.device.cmd_pipeline_barrier(
-                                self.prerender,
-                                layout_sync(vk::ImageLayout::UNDEFINED).0,
-                                vk::PipelineStageFlags::TRANSFER,
-                                vk::DependencyFlags::empty(),
-                                &[],
-                                &[],
-                                &transitions,
-                            );
+                            if picture_stands {
+                                transitions.push(
+                                    colour_barrier(
+                                        copy_image,
+                                        vk::ImageLayout::UNDEFINED,
+                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    )
+                                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+                                );
+                            }
+                            if !transitions.is_empty() {
+                                self.guest_barriers.set(self.guest_barriers.get() + 1);
+                                self.device.cmd_pipeline_barrier(
+                                    self.prerender,
+                                    layout_sync(vk::ImageLayout::UNDEFINED).0,
+                                    vk::PipelineStageFlags::TRANSFER,
+                                    vk::DependencyFlags::empty(),
+                                    &[],
+                                    &[],
+                                    &transitions,
+                                );
+                            }
                             let layers = vk::ImageSubresourceLayers {
                                 aspect_mask: vk::ImageAspectFlags::COLOR,
                                 mip_level: 0,
@@ -11114,22 +11255,7 @@ impl Recorder {
                             // overlapping-destination barrier
                             // that orders them among
                             // themselves.
-                            if texture.overlay_patch.is_some() && !texture_plan.zero_base {
-                                // The byte overlay covers the
-                                // rows whole; the base under
-                                // its segments stands zero
-                                // either way, cleared here
-                                // where no staged zero base
-                                // stands.
-                                self.device.cmd_clear_color_image(
-                                    self.prerender,
-                                    copy_image,
-                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                    &vk::ClearColorValue { float32: [0.0; 4] },
-                                    &[colour_range()],
-                                );
-                            }
-                            if texture_plan.zero_base {
+                            if texture_plan.zero_base && picture_stands {
                                 self.device.cmd_clear_color_image(
                                     self.prerender,
                                     copy_image,
@@ -11198,15 +11324,18 @@ impl Recorder {
                                         })],
                                 );
                             }
-                            let mut restores: Vec<vk::ImageMemoryBarrier> = vec![
-                                colour_barrier(
-                                    copy_image,
-                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                )
-                                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                                .dst_access_mask(vk::AccessFlags::SHADER_READ),
-                            ];
+                            let mut restores: Vec<vk::ImageMemoryBarrier> = Vec::new();
+                            if picture_stands {
+                                restores.push(
+                                    colour_barrier(
+                                        copy_image,
+                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    )
+                                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                                );
+                            }
                             for &source in &sources {
                                 restores.push(
                                     colour_barrier(
@@ -11221,29 +11350,49 @@ impl Recorder {
                                     shader_read.push(source);
                                 }
                             }
-                            self.guest_barriers.set(self.guest_barriers.get() + 1);
-                            self.device.cmd_pipeline_barrier(
-                                self.prerender,
-                                vk::PipelineStageFlags::TRANSFER,
-                                vk::PipelineStageFlags::VERTEX_SHADER
-                                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                                vk::DependencyFlags::empty(),
-                                &[],
-                                &[],
-                                &restores,
-                            );
+                            if !restores.is_empty() {
+                                self.guest_barriers.set(self.guest_barriers.get() + 1);
+                                self.device.cmd_pipeline_barrier(
+                                    self.prerender,
+                                    vk::PipelineStageFlags::TRANSFER,
+                                    vk::PipelineStageFlags::VERTEX_SHADER
+                                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                    vk::DependencyFlags::empty(),
+                                    &[],
+                                    &[],
+                                    &restores,
+                                );
+                            }
                             self.scene.note_prerender_op()?;
                             if let Some(patch) = &texture.overlay_patch {
                                 let sources = self.record_byte_patch(
                                     copy_image,
-                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    if picture_stands {
+                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                                    } else {
+                                        vk::ImageLayout::UNDEFINED
+                                    },
                                     texture_plan.raw_width(),
                                     texture_plan.height,
-                                    false,
+                                    // The base under the
+                                    // segments stands zero
+                                    // whole: the overlay and
+                                    // its neighbours cover the
+                                    // tight rows, and the
+                                    // grace answers the rest,
+                                    // so the scratch fills
+                                    // zero direct instead of
+                                    // the picture clearing and
+                                    // copying out for bytes
+                                    // nobody reads.
+                                    true,
                                     patch,
                                     &shader_read,
                                     false,
                                     false,
+                                    texture.convert.as_ref().is_some_and(|convert| {
+                                        convert.from_scratch && texture.patch.is_none()
+                                    }),
                                 )?;
                                 for source in sources {
                                     if !shader_read.contains(&source) {
@@ -11260,6 +11409,10 @@ impl Recorder {
                                     texture_plan.height,
                                     &mut converted_depth,
                                     &mut patch_synced,
+                                    texture
+                                        .convert
+                                        .as_ref()
+                                        .is_some_and(|convert| convert.from_scratch),
                                 )?;
                                 self.scene.note_prerender_op()?;
                             }

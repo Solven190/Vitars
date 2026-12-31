@@ -307,6 +307,19 @@ pub fn retained_convert_wgsl(base_format: u32, selector: u32, float_output: bool
     convert_wgsl(base_format, selector, float_output, ConvertSource::Raw)
 }
 
+/// The conversion shader reading the reconstructed
+/// guest rows from the patch scratch whole: the
+/// plane and byte patches already landed every
+/// guest byte in those rows, so the decode reads
+/// them where they stand instead of the rows
+/// copying back into a raw image for the decode to
+/// load. The scratch row's word width rides push
+/// constants, as the direct seed's does, so one
+/// pipeline decodes every extent.
+pub fn scratch_convert_wgsl(base_format: u32, selector: u32, float_output: bool) -> String {
+    convert_wgsl(base_format, selector, float_output, ConvertSource::Scratch)
+}
+
 /// The direct conversion shader for one spelling over
 /// the retained surfaces standing in record order: a
 /// fullscreen triangle addressing every descriptor
@@ -400,6 +413,7 @@ pub fn seed_direct_wgsl(
 /// samples from.
 enum ConvertSource {
     Raw,
+    Scratch,
     Direct {
         sources: Vec<(u32, ColourKind, u32)>,
         desc_bpp: u32,
@@ -894,6 +908,34 @@ fn convert_wgsl(
                     "let c = textureLoad(raw_src, {first}, 0);\n\
                      \x20   let g = vec4<u32>(floor(c * 255.0 + 0.5));\n\
                      \x20   let w = g.x | (g.y << 8u) | (g.z << 16u) | (g.w << 24u);\n\
+                     \x20   {second}"
+                ),
+            )
+        }
+        ConvertSource::Scratch => {
+            let word_x = match base_format {
+                0x00 | 0x01 => "u32(pos.x) / 4u",
+                0x02..=0x0b => "u32(pos.x) / 2u",
+                0x1b..=0x1f => "u32(pos.x) * 2u",
+                _ => "u32(pos.x)",
+            };
+            let second = if matches!(base_format, 0x1b..=0x1f) {
+                "let w2 = scratch_rows[word_at + 1u];\n"
+            } else {
+                "let w2 = 0u;\n"
+            };
+            (
+                "struct Push { word_width: u32 }\n\
+                 @group(0) @binding(0) var<storage, read> scratch_rows: array<u32>;\n\
+                 var<immediate> push: Push;\n\
+                 fn guest_byte(at: u32, y: i32) -> u32 {\n\
+                 \x20   let w = scratch_rows[u32(y) * push.word_width + at / 4u];\n\
+                 \x20   return (w >> ((at % 4u) * 8u)) & 0xffu;\n\
+                 }\n"
+                    .to_string(),
+                format!(
+                    "let word_at = u32(pos.y) * push.word_width + {word_x};\n\
+                     \x20   let w = scratch_rows[word_at];\n\
                      \x20   {second}"
                 ),
             )
