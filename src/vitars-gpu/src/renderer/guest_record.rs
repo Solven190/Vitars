@@ -6662,6 +6662,29 @@ impl Recorder {
         let colour_barrier = |image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout| {
             barrier(image, from, to, vk::ImageAspectFlags::COLOR)
         };
+        // The first group's plane transition rides the
+        // barrier ordering the scratch copy before the
+        // compute patch whole, where its own barrier
+        // stood consecutive behind that barrier with
+        // no work between; later groups fold theirs
+        // into the barrier between groups below.
+        let first_transition = match patch.groups.first() {
+            Some(group) if !patch_synced.contains(&group.source) => {
+                let from = if converted_depth.contains(&group.source) {
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                } else {
+                    self.guest_depth_image(group.key, group.sample_only)
+                        .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.byte_patch_depth_gone;key={:?};sample_only={}", group.key, group.sample_only))))?
+                        .1
+                };
+                if !converted_depth.contains(&group.source) {
+                    converted_depth.push(group.source);
+                }
+                patch_synced.push(group.source);
+                Some((group.source, from, group.aspect))
+            }
+            _ => None,
+        };
         unsafe {
             self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
@@ -6691,14 +6714,28 @@ impl Recorder {
             self.guest_barriers.set(self.guest_barriers.get() + 1);
             self.device.cmd_pipeline_barrier(
                 self.prerender,
-                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER
+                    | first_transition.map_or(vk::PipelineStageFlags::empty(), |(_, from, _)| {
+                        layout_sync(from).0
+                    }),
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
                 &[vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)],
                 &[],
-                &[],
+                &first_transition.map_or_else(Vec::new, |(source, from, aspect)| {
+                    vec![
+                        barrier(
+                            source,
+                            from,
+                            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                            aspect,
+                        )
+                        .src_access_mask(layout_sync(from).1)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                    ]
+                }),
             );
             for (at, group) in patch.groups.iter().enumerate() {
                 // A plane an earlier patch this pass

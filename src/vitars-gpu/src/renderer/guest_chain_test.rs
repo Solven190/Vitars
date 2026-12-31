@@ -9012,7 +9012,19 @@ fn patch_entry_bytes_stand_in_one_scratch_across_groups() {
     // groups whole again and answer from the standing
     // scratch with no second allocation beside it.
     run(&mut guest, &diagonal(0x20_0000), 4096, "diagonal byte group again");
+    let barriers_before = count(&guest.summary(), "barriers=");
     run(&mut guest, &mixed(0x30_0000), 64, "mixed plane group again");
+    // The plane patch's first group transitions its
+    // depth plane in the barrier ordering the scratch
+    // copy before the compute patch, where a second
+    // barrier stood consecutive behind it with no
+    // work between.
+    assert_eq!(
+        count(&guest.summary(), "barriers=") - barriers_before,
+        9,
+        "mixed plane chain barriers: {}",
+        guest.summary()
+    );
     let summary = guest.summary();
     assert_eq!(
         count(&summary, "patch_entry_allocs="),
