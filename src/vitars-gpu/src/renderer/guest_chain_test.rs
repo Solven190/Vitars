@@ -3752,16 +3752,50 @@ fn a_pitch_or_width_mismatched_conversion_gathers_direct() {
             "direct gather {format:#x}/{base:#x} pixels"
         );
     }
+    // A reader-only chain over a surface resting
+    // shader-read from an earlier chain converts
+    // direct with no same-layout source barrier:
+    // the writer pass exit dependency already
+    // orders the picture before fragment reads.
+    let barriers_before = count(&guest.summary(), "barriers=");
+    let chain = vec![reader(
+        0x1_0000,
+        0,
+        2,
+        4,
+        72,
+        0x0e,
+        2,
+        TexelSeam::Rgba8,
+        true,
+    )];
+    let targets = guest
+        .execute_chain(&chain, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("resting direct gather chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &chain,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets[0].rgba, &*proven[0].rgba, "resting direct pixels");
+    assert_eq!(
+        count(&guest.summary(), "barriers=") - barriers_before,
+        0,
+        "{}",
+        guest.summary()
+    );
     let before = guest.summary();
     assert_eq!(count(&before, "aux_patch="), 0, "{before}");
     assert_eq!(
         count(&before, "aux_convert_direct="),
-        cases.len() as u64,
+        cases.len() as u64 + 1,
         "{before}"
     );
     assert_eq!(
         count(&before, "aux_convert="),
-        cases.len() as u64,
+        cases.len() as u64 + 1,
         "{before}"
     );
     // Composite: a packed surface written over the

@@ -10441,17 +10441,17 @@ impl Recorder {
                                     .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.depth_convert_source_gone;key={:?};sample_only={}", sample.key, sample.sample_only))))?
                                     .1
                             };
-                            // A plane an earlier conversion
-                            // this pass already read in the
-                            // fragment stage reads again with
-                            // no barrier whole; a plane
-                            // resting read-only behind an
-                            // earlier pass still transitions,
-                            // ordering that pass's access
-                            // before this read. The
-                            // conversion pass leaves its
+                            // A plane already resting
+                            // read-only reads with no
+                            // barrier whole: the writer
+                            // pass exit dependency already
+                            // orders its attachment access
+                            // before fragment shader reads.
+                            // The conversion pass leaves its
                             // image shader-read for the draw.
-                            if !converted_depth.contains(&convert.source) {
+                            if !converted_depth.contains(&convert.source)
+                                && from != vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                            {
                                 self.guest_barriers.set(self.guest_barriers.get() + 1);
                                 self.device.cmd_pipeline_barrier(
                                     self.prerender,
@@ -10506,10 +10506,22 @@ impl Recorder {
                                 if shader_read.contains(&image) {
                                     continue;
                                 }
-                                let from = self
-                                    .guest_plain_source(source.key)
+                                let plain = self.guest_plain_source(source.key);
+                                let from = plain
                                     .map(|(_, _, layout)| layout)
                                     .unwrap_or(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                                // A source already resting
+                                // shader-read needs no
+                                // same-layout barrier: the
+                                // writer exit dependency
+                                // orders it before fragment
+                                // reads whole.
+                                if plain.is_some()
+                                    && from == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                                {
+                                    shader_read.push(image);
+                                    continue;
+                                }
                                 src_stages |= layout_sync(from).0;
                                 transitions[transition_count] = colour_barrier(
                                     image,
