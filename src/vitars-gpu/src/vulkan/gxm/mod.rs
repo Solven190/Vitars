@@ -153,7 +153,7 @@ use super::scene_draw_loop::rect_covers_window;
 #[cfg(test)]
 use super::scene_draw_shape::plane_writer;
 #[cfg(test)]
-use super::scene_draw_shape::{clamp_indices_into, fragment_elided};
+use super::scene_draw_shape::{clamp_indices_into, fragment_elided, indexed_index_past_limit};
 #[cfg(test)]
 use super::scene_draw_shape::{depth_store_range, depth_store_ranges};
 #[cfg(test)]

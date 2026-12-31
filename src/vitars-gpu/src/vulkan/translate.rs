@@ -426,6 +426,18 @@ pub(crate) fn address_mode(mode: u32) -> Option<vk::SamplerAddressMode> {
     })
 }
 
+/// One guest address mode as the sampler spells it on
+/// this device: mirror clamp exact only where creation
+/// enabled it, mirrored repeat where the device never
+/// granted the exact mode.
+pub(crate) fn sampler_address_mode(mode: u32, mirror_clamp: bool) -> Option<vk::SamplerAddressMode> {
+    if mode == 3 && !mirror_clamp {
+        Some(vk::SamplerAddressMode::MIRRORED_REPEAT)
+    } else {
+        address_mode(mode)
+    }
+}
+
 /// One guest filter ask as a Vulkan filter. The caller has
 /// already judged whether the planned format filters linearly
 /// on this device; nearest is the exact fallback, never a

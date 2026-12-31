@@ -90,6 +90,10 @@ pub(crate) trait DrawPlanHost {
     /// A draw-state cache miss, counted.
     fn note_draw_state_miss(&mut self);
 
+    /// One geometry judged at the indexed-index
+    /// limit, counted whole beside whether it refused.
+    fn note_indexed_index_checked(&mut self, refused: bool);
+
     /// The clip verdict's pair key for one program
     /// pair, measured where the verdict stands.
     fn clip_pair_key(&mut self, gxp: &GxpRecompile, dual_source: bool) -> u64;

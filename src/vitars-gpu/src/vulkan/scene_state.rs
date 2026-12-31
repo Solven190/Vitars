@@ -67,6 +67,16 @@ pub(crate) struct GxmState {
     pub(crate) passes_created: u64,
     pub(crate) resources_created: u64,
     pub(crate) depth_images_created: u64,
+    /// Geometries whose submitted 32-bit indices stood
+    /// wide enough to judge at the device limit, and
+    /// how many of those refused whole past it.
+    pub(crate) indexed_index_checked: u64,
+    pub(crate) indexed_index_refused: u64,
+    /// Mirror-clamp samplers created exact where the
+    /// device enabled the mode, and as the mirrored
+    /// repeat fallback where it did not.
+    pub(crate) mirror_clamp_exact: u64,
+    pub(crate) mirror_clamp_fallback: u64,
     /// Ordinary-texture plan verdicts, cumulative and
     /// differenced per chain: dedup and retained-cache
     /// hits, misses that upload, and their upload bytes.

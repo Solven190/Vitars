@@ -214,6 +214,13 @@ impl DrawPlanHost for GxmSceneRenderer {
         self.state.draw_state_misses += 1;
     }
 
+    fn note_indexed_index_checked(&mut self, refused: bool) {
+        self.state.indexed_index_checked += 1;
+        if refused {
+            self.state.indexed_index_refused += 1;
+        }
+    }
+
     fn clip_pair_key(&mut self, gxp: &GxpRecompile, dual_source: bool) -> u64 {
         self.state.clip.pair_key(gxp, dual_source)
     }

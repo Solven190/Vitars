@@ -22,8 +22,8 @@ use super::scene_renderer::GxmSceneRenderer;
 use super::shader::create_shader_module;
 use super::shader::wgsl_to_spirv;
 use super::translate::ColourKind;
-use super::translate::address_mode;
 use super::translate::sample_flags;
+use super::translate::sampler_address_mode;
 use super::translate::sampler_filter;
 use super::translate::sampler_mipmap_mode;
 use ash::vk;
@@ -71,20 +71,26 @@ impl GxmSceneRenderer {
             .mag_filter(sampler_filter(key.mag_linear))
             .min_filter(sampler_filter(key.min_linear))
             .mipmap_mode(sampler_mipmap_mode(key.mip_linear))
-            .address_mode_u(address_mode(key.addr_u).ok_or_else(|| {
-                note_refusal(
-                    IneligibleReason::SamplerState,
-                    format!("addr modes {} {}", key.addr_u, key.addr_v),
-                );
-                IneligibleReason::SamplerState
-            })?)
-            .address_mode_v(address_mode(key.addr_v).ok_or_else(|| {
-                note_refusal(
-                    IneligibleReason::SamplerState,
-                    format!("addr modes {} {}", key.addr_u, key.addr_v),
-                );
-                IneligibleReason::SamplerState
-            })?)
+            .address_mode_u(
+                sampler_address_mode(key.addr_u, device.sampler_mirror_clamp_to_edge())
+                    .ok_or_else(|| {
+                        note_refusal(
+                            IneligibleReason::SamplerState,
+                            format!("addr modes {} {}", key.addr_u, key.addr_v),
+                        );
+                        IneligibleReason::SamplerState
+                    })?,
+            )
+            .address_mode_v(
+                sampler_address_mode(key.addr_v, device.sampler_mirror_clamp_to_edge())
+                    .ok_or_else(|| {
+                        note_refusal(
+                            IneligibleReason::SamplerState,
+                            format!("addr modes {} {}", key.addr_u, key.addr_v),
+                        );
+                        IneligibleReason::SamplerState
+                    })?,
+            )
             .address_mode_w(vk::SamplerAddressMode::REPEAT)
             .mip_lod_bias(0.0)
             .min_lod(key.lod_min as f32)
@@ -97,6 +103,13 @@ impl GxmSceneRenderer {
             unsafe { device.handle().create_sampler(&info, None) }.map_err(VulkanError::from)?;
         self.state.cache_tick += 1;
         self.state.samplers_created += 1;
+        if key.addr_u == 3 || key.addr_v == 3 {
+            if device.sampler_mirror_clamp_to_edge() {
+                self.state.mirror_clamp_exact += 1;
+            } else {
+                self.state.mirror_clamp_fallback += 1;
+            }
+        }
         let index = self.state.samplers.len();
         self.state
             .samplers

@@ -11,8 +11,8 @@ use super::{
     choose_gxm_depth_format, colour_format, colour_write_mask, compare_op, cull_flags,
     depth_aspect, depth_test_needed, dest_blend_factor, guest_blend_equations_used,
     guest_blend_state_spellable, has_stencil, primitive_has_faces, primitive_index_multiple,
-    primitive_topology, sample_flags, sampler_filter, sampler_mipmap_mode, stencil_face,
-    stencil_is_default, stencil_op, target_sample_count,
+    primitive_topology, sample_flags, sampler_address_mode, sampler_filter, sampler_mipmap_mode,
+    stencil_face, stencil_is_default, stencil_op, target_sample_count,
 };
 
 #[test]
@@ -434,6 +434,22 @@ fn sampler_address_modes_and_filters() {
     }
     assert_eq!(address_mode(8), None);
     assert_eq!(address_mode(u32::MAX), None);
+    // Mirror clamp spells exact only where creation
+    // enabled it; elsewhere the sampler falls back to
+    // mirrored repeat instead of naming a mode the
+    // device never granted.
+    assert_eq!(
+        sampler_address_mode(3, true),
+        Some(vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE)
+    );
+    assert_eq!(
+        sampler_address_mode(3, false),
+        Some(vk::SamplerAddressMode::MIRRORED_REPEAT)
+    );
+    assert_eq!(
+        sampler_address_mode(2, false),
+        Some(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+    );
     assert_eq!(sampler_filter(true), vk::Filter::LINEAR);
     assert_eq!(sampler_filter(false), vk::Filter::NEAREST);
     assert_eq!(sampler_mipmap_mode(true), vk::SamplerMipmapMode::LINEAR);

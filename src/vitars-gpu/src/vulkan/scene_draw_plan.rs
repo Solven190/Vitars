@@ -23,7 +23,9 @@ use super::scene_draw_gate::{
 };
 use super::scene_draw_host::{ClampedProbe, DrawPlanHost, VERTEX_CACHE_CAP};
 use super::scene_draw_loop::{DrawnRects, draw_state_for};
-use super::scene_draw_shape::{clamp_indices_into, depth_plane_ranges_or_sample};
+use super::scene_draw_shape::{
+    clamp_indices_into, depth_plane_ranges_or_sample, indexed_index_past_limit,
+};
 use super::scene_draw_state::{DrawStateCache, PlannedDrawState};
 use super::scene_draw_state_plan::effective_lod_min;
 use super::scene_draw_vertices::plan_draw_vertices;
@@ -129,6 +131,33 @@ pub(crate) fn plan_draw<H: DrawPlanHost>(
     let index_bytes = if gxp.index_u32 { 4 } else { 2 };
     if gxp.indices.len() != gxp.index_count as usize * index_bytes {
         return refuse(IneligibleReason::Index);
+    }
+    // A submitted 32-bit value never passes the zero
+    // vertex, so only a stream wider than the device
+    // limit walks its whole primitives here. Creation
+    // enabled the full range where the device offers
+    // it, and the reported limit then stands whole.
+    if gxp.index_u32 && vertex_count > limits.max_draw_indexed_index_value as usize {
+        let past = indexed_index_past_limit(
+            &gxp.indices,
+            index_count,
+            vertex_count,
+            limits.max_draw_indexed_index_value,
+        );
+        host.note_indexed_index_checked(past.is_some());
+        if let Some(submitted) = past {
+            return refuse_detail(
+                IneligibleReason::Index,
+                format!(
+                    "index value {submitted} past device limit {} \
+                     vertex_count {vertex_count} index_count {} \
+                     full_draw_index_uint32 {}",
+                    limits.max_draw_indexed_index_value,
+                    gxp.index_count,
+                    u8::from(device.full_draw_index_uint32())
+                ),
+            );
+        }
     }
     // An index past the captured stream fetches zero
     // attributes under robust access on the wgpu chain;

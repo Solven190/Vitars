@@ -130,6 +130,23 @@ fn float16_needs_extension(enabled: bool, effective_version: u32) -> bool {
     enabled && effective_version < vk::API_VERSION_1_2
 }
 
+/// Mirror clamp on this device, and whether enabling
+/// it must also enable its extension: at the 1.2
+/// promotion the feature bit answers, below it the
+/// extension alone carries support. The exact guest
+/// mode is valid only under one of those spellings.
+fn mirror_clamp_gate(
+    effective_version: u32,
+    feature: bool,
+    extension_offered: bool,
+) -> (bool, bool) {
+    if effective_version >= vk::API_VERSION_1_2 {
+        (feature, false)
+    } else {
+        (extension_offered, extension_offered)
+    }
+}
+
 /// The direct renderer's Vulkan device: the chosen physical device opened
 /// with one graphics queue. The headless open enables no extensions; the
 /// presentation path enables the swapchain extension by name, so what the
@@ -195,6 +212,16 @@ pub struct Device {
     /// which bends the depth plane. Absent, the shader clamp
     /// stays as the fallback.
     depth_clamp: bool,
+    /// Mirror clamp enabled on this device, through the
+    /// 1.2 feature or its extension below the promotion:
+    /// the guest mode spells exact only where this
+    /// stands, and mirrored repeat where it does not.
+    sampler_mirror_clamp_to_edge: bool,
+    /// The full 32-bit indexed-draw range enabled on
+    /// this device where it offers it; where this
+    /// stands false planning judges every submitted
+    /// 32-bit value against the device limit whole.
+    full_draw_index_uint32: bool,
 }
 
 impl Device {
@@ -299,14 +326,47 @@ impl Device {
             float16_offered,
             vitars_platform::knobs::var("VITARS_GXP_NATIVE_F16").ok().as_deref(),
         );
+        // Mirror clamp, where the device offers it: the
+        // guest address mode spells the exact Vulkan
+        // mode, which creation must grant through the
+        // 1.2 feature or its extension below the
+        // promotion. The extension alone carries support
+        // below 1.2; at 1.2 the feature struct answers.
+        let mirror_clamp_feature = effective_version >= vk::API_VERSION_1_2 && {
+            let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut features2 =
+                vk::PhysicalDeviceFeatures2::default().push_next(&mut vulkan12);
+            // SAFETY: physical came from this
+            // instance's enumeration, the instance
+            // declared 1.2 or newer above, and
+            // features2 with its chain outlives
+            // the call.
+            unsafe {
+                instance
+                    .instance
+                    .get_physical_device_features2(physical, &mut features2)
+            };
+            vulkan12.sampler_mirror_clamp_to_edge == vk::TRUE
+        };
+        let (sampler_mirror_clamp_to_edge, mirror_clamp_extension) = mirror_clamp_gate(
+            effective_version,
+            mirror_clamp_feature,
+            offers(vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_NAME),
+        );
+        let full_draw_index_uint32 = features.full_draw_index_uint32 == vk::TRUE;
         let mut extension_names: Vec<*const std::ffi::c_char> =
             extensions.iter().map(|name| name.as_ptr()).collect();
         if float16_needs_extension(shader_float16, effective_version) {
             extension_names.push(vk::KHR_SHADER_FLOAT16_INT8_NAME.as_ptr());
         }
+        if mirror_clamp_extension {
+            extension_names.push(vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_NAME.as_ptr());
+        }
         let mut float16_features =
             vk::PhysicalDeviceShaderFloat16Int8Features::default()
                 .shader_float16(shader_float16);
+        let mut vulkan12_features = vk::PhysicalDeviceVulkan12Features::default()
+            .sampler_mirror_clamp_to_edge(sampler_mirror_clamp_to_edge);
         let depth_clamp = features.depth_clamp == vk::TRUE;
         let sample_rate_shading = features.sample_rate_shading == vk::TRUE;
         let sampler_anisotropy = features.sampler_anisotropy == vk::TRUE;
@@ -316,7 +376,8 @@ impl Device {
             .dual_src_blend(dual_src_blend)
             .depth_clamp(depth_clamp)
             .sample_rate_shading(sample_rate_shading)
-            .sampler_anisotropy(sampler_anisotropy);
+            .sampler_anisotropy(sampler_anisotropy)
+            .full_draw_index_uint32(full_draw_index_uint32);
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(graphics_family)
@@ -332,6 +393,12 @@ impl Device {
         // the chain is invalid, feature off or not.
         if shader_float16 {
             create_info = create_info.push_next(&mut float16_features);
+        }
+        // The 1.2 feature struct chains only at the
+        // promotion; below it the extension enabled
+        // above carries mirror clamp whole.
+        if sampler_mirror_clamp_to_edge && !mirror_clamp_extension {
+            create_info = create_info.push_next(&mut vulkan12_features);
         }
         // SAFETY: physical came from this instance's enumeration, and
         // create_info with everything it borrows outlives the call. On
@@ -372,6 +439,14 @@ impl Device {
                 "OFF (no feature)"
             }
         );
+        tracing::info!(
+            target: "vitars::gxm",
+            "gxm vulkan: mirror_clamp={} full_draw_index_uint32={} \
+             indexed_index_max={}",
+            u8::from(sampler_mirror_clamp_to_edge),
+            u8::from(full_draw_index_uint32),
+            limits.max_draw_indexed_index_value
+        );
         Ok(Self {
             device,
             instance,
@@ -392,6 +467,8 @@ impl Device {
             sample_rate_shading,
             max_sampler_anisotropy,
             depth_clamp,
+            sampler_mirror_clamp_to_edge,
+            full_draw_index_uint32,
         })
     }
 
@@ -417,6 +494,18 @@ impl Device {
     /// in the rasteriser.
     pub(crate) fn depth_clamp(&self) -> bool {
         self.depth_clamp
+    }
+
+    /// Whether creation enabled mirror clamp on this
+    /// device, so a sampler may spell it exact.
+    pub(crate) fn sampler_mirror_clamp_to_edge(&self) -> bool {
+        self.sampler_mirror_clamp_to_edge
+    }
+
+    /// Whether creation enabled the full 32-bit
+    /// indexed-draw range on this device.
+    pub(crate) fn full_draw_index_uint32(&self) -> bool {
+        self.full_draw_index_uint32
     }
 
     /// Whether this device shades per sample on request.

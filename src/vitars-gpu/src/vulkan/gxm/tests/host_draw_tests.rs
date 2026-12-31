@@ -2710,6 +2710,14 @@ fn repeated_sampler_state_probes_index_once_a_scene() {
     assert_eq!(bound[1], bound[3]);
     assert_ne!(bound[0], bound[1]);
     assert_eq!(renderer.state.samplers_created, 2);
+    assert_eq!(
+        renderer.state.mirror_clamp_exact,
+        u64::from(device.sampler_mirror_clamp_to_edge())
+    );
+    assert_eq!(
+        renderer.state.mirror_clamp_fallback,
+        u64::from(!device.sampler_mirror_clamp_to_edge())
+    );
     drop(planned);
     // A refusal after repeats: the unknown address
     // mode refuses whole, and the repeated state's
@@ -2743,6 +2751,41 @@ fn repeated_sampler_state_probes_index_once_a_scene() {
         tick_of(3)
     );
     assert_eq!(renderer.state.samplers_created, 2);
+}
+
+/// Mirror clamp far past either edge saturates at
+/// the far texel where creation enabled it, and wraps
+/// to the near texel under the mirrored-repeat
+/// fallback where it did not. Either spelling is
+/// valid whole on the device that granted it.
+#[test]
+fn mirror_clamp_pixels_follow_the_enabled_device_mode() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let exact = device.sampler_mirror_clamp_to_edge();
+    for uv in [-1.75, 1.75] {
+        let pixels = drawn(
+            renderer
+                .draw_scene(
+                    &device,
+                    &scene(vec![textured_draw(3, uv, uv)]),
+                    [0.0, 0.0, 1.0, 1.0],
+                )
+                .expect("mirror clamp scene draws"),
+        );
+        let want = if exact {
+            [0, 255, 0, 255]
+        } else {
+            [255, 0, 0, 255]
+        };
+        assert!(
+            pixels.chunks_exact(4).all(|pixel| pixel == want),
+            "u={uv} exact={exact} pixels {pixels:?}"
+        );
+    }
+    assert_eq!(renderer.state.mirror_clamp_exact, u64::from(exact));
+    assert_eq!(renderer.state.mirror_clamp_fallback, u64::from(!exact));
 }
 
 /// Pipeline variants of one linked program - blend state,

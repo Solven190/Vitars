@@ -9,8 +9,8 @@ use ash::vk;
 use super::{
     Device, DeviceCandidate, SkipVerdict, choose_device, dual_src_blend_gate,
     effective_api_version, float16_gate, float16_needs_extension, float16_query_allowed,
-    gate_knob_allows, probe, require_extensions, require_vulkan_value, skip_verdict,
-    skip_without_device,
+    gate_knob_allows, mirror_clamp_gate, probe, require_extensions, require_vulkan_value,
+    skip_verdict, skip_without_device,
 };
 use crate::vulkan::VulkanError;
 
@@ -177,6 +177,30 @@ fn float16_query_and_extension_follow_the_version() {
     assert!(float16_needs_extension(true, vk::API_VERSION_1_1));
     assert!(!float16_needs_extension(true, vk::API_VERSION_1_2));
     assert!(!float16_needs_extension(false, vk::API_VERSION_1_1));
+}
+
+#[test]
+fn mirror_clamp_needs_its_promotion_or_extension() {
+    // At 1.2 the feature bit alone enables the exact
+    // mode, with no extension beside it.
+    assert_eq!(
+        mirror_clamp_gate(vk::API_VERSION_1_2, true, false),
+        (true, false)
+    );
+    assert_eq!(
+        mirror_clamp_gate(vk::API_VERSION_1_3, false, true),
+        (false, false)
+    );
+    // Below 1.2 the extension alone carries support,
+    // and creation must enable it beside the mode.
+    assert_eq!(
+        mirror_clamp_gate(vk::API_VERSION_1_1, false, true),
+        (true, true)
+    );
+    assert_eq!(
+        mirror_clamp_gate(vk::API_VERSION_1_0, true, false),
+        (false, false)
+    );
 }
 
 #[test]

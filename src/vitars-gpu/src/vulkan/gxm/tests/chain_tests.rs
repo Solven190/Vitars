@@ -4565,6 +4565,23 @@ fn geometry_writers_spell_exact_bytes() {
     let mut dst = vec![0xffu8; indices.len()];
     assert!(!clamp_indices_into(&mut dst, &indices, false, 8));
     assert_eq!(dst, indices);
+
+    // The indexed-index limit judges the values whole
+    // primitives submit, the clamped zero vertex
+    // included; a trailing partial index submits
+    // nothing and refuses nothing.
+    let wide: Vec<u8> = [0u32, 7, 99, 8]
+        .iter()
+        .flat_map(|index| index.to_le_bytes())
+        .collect();
+    assert_eq!(indexed_index_past_limit(&wide, 3, 8, 7), Some(8));
+    assert_eq!(indexed_index_past_limit(&wide, 3, 8, 8), None);
+    let partial: Vec<u8> = [0u32, 1, 2, 99]
+        .iter()
+        .flat_map(|index| index.to_le_bytes())
+        .collect();
+    assert_eq!(indexed_index_past_limit(&partial, 3, 8, 7), None);
+    assert_eq!(indexed_index_past_limit(&wide, 3, 7, 7), None);
 }
 
 /// The real loader, where the host has one: a triangle

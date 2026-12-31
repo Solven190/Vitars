@@ -150,6 +150,10 @@ impl DrawPlanHost for RecordingHost {
         panic!("draw host step reached: note_draw_state_miss");
     }
 
+    fn note_indexed_index_checked(&mut self, _refused: bool) {
+        panic!("draw host step reached: note_indexed_index_checked");
+    }
+
     fn clip_pair_key(&mut self, _gxp: &GxpRecompile, _dual_source: bool) -> u64 {
         panic!("draw host step reached: clip_pair_key");
     }

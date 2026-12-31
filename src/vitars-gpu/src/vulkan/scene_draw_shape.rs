@@ -267,6 +267,34 @@ pub(crate) fn clamp_indices_into(
     clamped
 }
 
+/// The widest 32-bit index value whole primitives
+/// submit past the device limit, or `None` where every
+/// submitted value stands inside it. An index past the
+/// captured stream submits at the appended zero vertex
+/// it clamps to, so a stream no wider than the limit
+/// needs no walk; a trailing partial index submits
+/// nothing and refuses nothing.
+pub(crate) fn indexed_index_past_limit(
+    indices: &[u8],
+    whole_count: u32,
+    vertex_count: usize,
+    limit: u32,
+) -> Option<u64> {
+    if vertex_count <= limit as usize {
+        return None;
+    }
+    let submitted = indices
+        .chunks_exact(4)
+        .take(whole_count as usize)
+        .map(|chunk| {
+            u64::from(u32::from_le_bytes(chunk.try_into().expect("four bytes")))
+                .min(vertex_count as u64)
+        })
+        .max()
+        .unwrap_or(0);
+    (submitted > u64::from(limit)).then_some(submitted)
+}
+
 /// The Vulkan format fetching a guest attribute of this
 /// format and component count exactly as the repack's
 /// component read would, or `None` for an unknown guest
