@@ -774,26 +774,60 @@ fn cube_claim_variants_price_and_refuse_whole() {
         assert_eq!(ours, expected, "single writer then cube pixels");
     }
     // A colour surface a depth store superseded still
-    // claims a descriptor no standing surface
-    // answers, outside the plane's own range, cube
-    // and plain alike.
-    for (what, reader) in [
-        ("superseded cube", cube(4, 32, 6, 1, 0x0c, 0x30000)),
-        ("superseded plain", plain(true)),
-    ] {
+    // claims a cube descriptor no standing surface
+    // answers, outside the plane's own range. A plain
+    // descriptor draws its captured guest bytes whole
+    // instead: the superseded picture no longer stands
+    // and refusing every such chain whole collapsed a
+    // transition to software frames.
+    {
         let mut store = writer_at(0x20000, 8, 4);
         store.depth_addr = 0x10380;
         store.zls_control = 0x0004_4000 | 0x4;
-        refuse_chain(&[writer_at(0x10000, 32, 8), store, reader], what);
+        refuse_chain(
+            &[
+                writer_at(0x10000, 32, 8),
+                store,
+                cube(4, 32, 6, 1, 0x0c, 0x30000),
+            ],
+            "superseded cube",
+        );
+    }
+    let drawn_guest_bytes = |chain: &[RenderScene], what: &str| {
+        let mut guest = GuestRecorder::open().expect("guest opens");
+        let targets = guest
+            .execute_chain(chain, CLEAR, 64)
+            .unwrap_or_else(|why| panic!("{what}: refused {why:?}"));
+        let reader = targets
+            .iter()
+            .find(|target| target.data_addr == 0x30000)
+            .expect("reader target");
+        assert!(
+            reader
+                .rgba
+                .chunks_exact(4)
+                .all(|texel| texel == [255, 0, 255, 255]),
+            "{what}: the captured guest bytes paint whole: {:?}",
+            reader.rgba
+        );
+    };
+    {
+        let mut store = writer_at(0x20000, 8, 4);
+        store.depth_addr = 0x10380;
+        store.zls_control = 0x0004_4000 | 0x4;
+        drawn_guest_bytes(
+            &[writer_at(0x10000, 32, 8), store, plain(true)],
+            "superseded plain",
+        );
     }
     // A pass's own depth store supersedes its colour
     // where it is not the chain's final pass: a later
-    // reader of that colour refuses whole, where the
-    // final composite stands over its own store.
+    // plain reader of that colour draws its guest
+    // bytes whole the same way.
     let mut first = writer_at(0x10000, 32, 8);
     first.depth_addr = 0x10380;
     first.zls_control = 0x0004_4000 | 0x4;
-    refuse_chain(
+    drawn_guest_bytes(
         &[first, plain(true), writer_at(0x40000, 8, 4)],
         "own store superseded",
     );

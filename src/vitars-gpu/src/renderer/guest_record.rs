@@ -10754,7 +10754,10 @@ impl Recorder {
                             .as_ref()
                             .and_then(|convert| convert.raw_image())
                             .unwrap_or(image);
-                        if !texture.crops.is_empty() || texture.overlay_patch.is_some() {
+                        if !texture.crops.is_empty()
+                            || texture.overlay_patch.is_some()
+                            || texture.patch.is_some()
+                        {
                             // The window copies its overlay
                             // rectangles out of their retained
                             // sources whole, in record order,

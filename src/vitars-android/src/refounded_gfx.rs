@@ -491,6 +491,19 @@ impl RefoundedGfx {
                 self.last_picture = Some(render_gxm_frame(scenes, display));
                 Ok(())
             }
+            Err(why) if why.is_final_image_gone() => {
+                // The final image no longer stands
+                // retained: this frame software-renders
+                // whole on the same backend, whose
+                // retained surfaces stand, instead of
+                // releasing it for a rebuild that
+                // discards them all and leaves the next
+                // chains refusing on their loss.
+                self.note_refusal("final-image-gone", "final image no longer retained");
+                self.last_image = None;
+                self.last_picture = Some(render_gxm_frame(scenes, display));
+                Ok(())
+            }
             Err(why) => {
                 self.note_surface_lost(&why);
                 Err(format!("refounded GXM chain draw failed: {why:?}"))
@@ -694,15 +707,36 @@ impl RefoundedGfx {
             return Err("refounded renderer was released".to_string());
         };
         if let Some(image) = self.last_image {
-            return match recorder.present_final(clear_colour(), image, scaling) {
-                Ok(outcome) => Ok((outcome, true)),
+            match recorder.present_final(clear_colour(), image, scaling) {
+                Ok(outcome) => return Ok((outcome, true)),
+                Err(why) if why.is_final_image_gone() => {
+                    // The retained picture retired under
+                    // its identity: drop it and present
+                    // what stands below on the same
+                    // backend, never releasing it for a
+                    // rebuild discarding every retained
+                    // surface beside it.
+                    if refusal_log_admit(
+                        &mut self.refusal_logged,
+                        "final-image-gone",
+                        "final image no longer retained at present",
+                    ) {
+                        tracing::info!(
+                            target: "vitars::gxm",
+                            "refounded Vulkan renderer: final image no longer \
+                             retained at present (final-image-gone); presenting \
+                             what stands on the same backend"
+                        );
+                    }
+                    self.last_image = None;
+                }
                 Err(why) => {
                     if why.is_surface_lost() {
                         self.surface_lost = true;
                     }
-                    Err(format!("refounded final image present failed: {why:?}"))
+                    return Err(format!("refounded final image present failed: {why:?}"));
                 }
-            };
+            }
         }
         if let Some(cpu) = self.last_picture.as_ref() {
             let (width, height) = (cpu.width.max(1), cpu.height.max(1));

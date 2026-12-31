@@ -284,6 +284,22 @@ impl GuestError {
     pub fn is_surface_lost(&self) -> bool {
         matches!(self, GuestError::Recorder(RecorderError::SurfaceLost))
     }
+
+    /// Whether the final image a present named no
+    /// longer stands retained. That is a lost picture,
+    /// never a lost device: the caller drops the
+    /// identity and draws or presents the next frame
+    /// on the same backend, whose retained surfaces
+    /// stand whole, instead of releasing it for a
+    /// rebuild that discards them all.
+    pub fn is_final_image_gone(&self) -> bool {
+        matches!(
+            self,
+            GuestError::Recorder(RecorderError::PresentRefused(
+                super::present::PresentRefusal::FinalImageGone
+            ))
+        )
+    }
 }
 
 impl From<RecorderError> for GuestError {
@@ -1155,8 +1171,8 @@ impl ShapeFront {
     }
 }
 
-/// The last chain the recorder refused whole under
-/// `GuestShape`, standing for an early refusal of the
+/// The last chain refused whole in planning or
+/// recording, standing for an early refusal of the
 /// same chain shape: a gameplay scene the plan judge
 /// refuses refused again every frame after planning
 /// and staging every draw, then the software picture
@@ -1180,8 +1196,54 @@ struct RefusalMemo {
     _held_bytes: Vec<std::sync::Arc<[u8]>>,
     _held_attrs: Vec<std::sync::Arc<[vitars_platform::gpu::GxpAttr]>>,
     _held_textures: Vec<std::sync::Arc<[vitars_platform::gpu::GxpTex]>>,
-    detail: String,
+    refusal: MemoRefusal,
     repeats: u64,
+}
+
+/// One memoised refusal whole, in the family the full
+/// refusal carried: a plan refusal, an unsupported
+/// shape and a recorder guest-shape refusal all refuse
+/// the same exact chain again before any pass plans,
+/// where only the last stood memoised and a plan
+/// refusal re-staged every draw a frame to refuse at
+/// the same site. Device and present failures stand
+/// outside: they name the device, not the shape.
+enum MemoRefusal {
+    Refused {
+        reason: IneligibleReason,
+        detail: String,
+    },
+    Unsupported(&'static str),
+    GuestShape(String),
+}
+
+impl MemoRefusal {
+    fn of(why: &GuestError) -> Option<MemoRefusal> {
+        match why {
+            GuestError::Refused { reason, detail } => Some(MemoRefusal::Refused {
+                reason: *reason,
+                detail: detail.clone(),
+            }),
+            GuestError::Unsupported(what) => Some(MemoRefusal::Unsupported(what)),
+            GuestError::Recorder(RecorderError::Refused(PlanRefusal::GuestShape(detail))) => {
+                Some(MemoRefusal::GuestShape(detail.clone()))
+            }
+            GuestError::Recorder(_) => None,
+        }
+    }
+
+    fn error(&self) -> GuestError {
+        match self {
+            MemoRefusal::Refused { reason, detail } => GuestError::Refused {
+                reason: *reason,
+                detail: format!("{detail};memo=1"),
+            },
+            MemoRefusal::Unsupported(what) => GuestError::Unsupported(what),
+            MemoRefusal::GuestShape(detail) => GuestError::Recorder(RecorderError::Refused(
+                PlanRefusal::GuestShape(format!("{detail};memo=1")),
+            )),
+        }
+    }
 }
 
 /// Matching chains between full retries of a memoised
@@ -2657,10 +2719,14 @@ pub struct GuestRecorder {
     /// must identify, not one recorder total.
     refusals_recorder_by: Vec<(String, u64)>,
     refusals_last_detail: String,
-    /// The last `GuestShape`-refused chain shape, for
-    /// its early refusal; see [`RefusalMemo`].
+    /// The last refused chain shape, for its early
+    /// refusal; see [`RefusalMemo`].
     refusal_memo: Option<RefusalMemo>,
     refusal_memo_hits: u64,
+    /// Final images that no longer stood retained at
+    /// their handback or finish, dropped whole beside
+    /// the retained state they left standing.
+    final_image_gone: u64,
     /// Chains submitted whole, the surface diagnostic's
     /// sampling count: every thirtieth under its knob
     /// forces its passes to read back.
@@ -2816,6 +2882,7 @@ impl GuestRecorder {
             refusals_last_detail: String::new(),
             refusal_memo: None,
             refusal_memo_hits: 0,
+            final_image_gone: 0,
             chains_submitted: 0,
             dummy_binds: 0,
             pending_chain: false,
@@ -2946,6 +3013,37 @@ impl GuestRecorder {
         }
     }
 
+    /// Stand one refused chain's exact shape in the
+    /// memo whole, signature and held allocations
+    /// together, so the same shape next frame refuses
+    /// before any pass plans or stages. A refusal the
+    /// memo does not spell - a device or present
+    /// failure - leaves the standing memo whole.
+    fn memoise_refusal(
+        &mut self,
+        scenes: &[RenderScene],
+        clear: [f32; 4],
+        writeback_texels: u32,
+        settings: (u64, u64),
+        why: &GuestError,
+    ) {
+        let Some(refusal) = MemoRefusal::of(why) else {
+            return;
+        };
+        if let Some((signature, held_bytes, held_attrs, held_textures)) =
+            chain_signature(scenes, clear, writeback_texels, settings, true)
+        {
+            self.refusal_memo = Some(RefusalMemo {
+                signature,
+                _held_bytes: held_bytes,
+                _held_attrs: held_attrs,
+                _held_textures: held_textures,
+                refusal,
+                repeats: 0,
+            });
+        }
+    }
+
     /// Whether one submitted chain stands held across
     /// a guest frame, its finish still owed.
     pub fn chain_pending(&self) -> bool {
@@ -3063,7 +3161,7 @@ impl GuestRecorder {
             self.recorder.guest_window_list_summary();
         format!(
             "refounded guest: shader_f16={} scenes={} draws={} refused={} chains={} chains_refused={} \
-             refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} refused_recorder_by=[{}] refused_detail=[{}] refused_memo_hits={} \
+             refused_by=[{}] refused_unsupported={} unsupported_by=[{}] refused_recorder={} refused_recorder_by=[{}] refused_detail=[{}] refused_memo_hits={} final_gone={} \
              pending={} deferred={} finished_deferred={} deferred_readback={} \
              defer_refused={}/{} depth_writeback={} depth_held={} submissions={} \
              graveyard={} pool={} pool_created={} pool_reused={} pool_transient={} \
@@ -3124,6 +3222,7 @@ impl GuestRecorder {
                 .join(","),
             self.refusals_last_detail,
             self.refusal_memo_hits,
+            self.final_image_gone,
             u8::from(self.pending_chain),
             self.chains_deferred,
             self.chains_finished_deferred,
@@ -3638,12 +3737,12 @@ impl GuestRecorder {
         self.wait_present_total += wait_at.elapsed();
         waited?;
         // The refused-shape memo whole before any pass
-        // plans: the same exact chain shape the recorder
-        // refused under `GuestShape` refuses here, under
-        // its named detail, instead of planning and
-        // staging every draw to refuse at the same site
-        // again. Every sixteenth match plans whole as
-        // the retry a changed retained state earns.
+        // plans: the same exact chain shape planning or
+        // recording refused refuses here, under its
+        // named detail, instead of planning and staging
+        // every draw to refuse at the same site again.
+        // Every sixteenth match plans whole as the retry
+        // a changed retained state earns.
         let memo_settings = || {
             (
                 match vitars_platform::knobs::msaa_mode() {
@@ -3656,7 +3755,7 @@ impl GuestRecorder {
             )
         };
         let mut memo_matched = false;
-        let mut memo_early: Option<String> = None;
+        let mut memo_early: Option<GuestError> = None;
         if self.refusal_memo.is_some()
             && let Some((signature, _, _, _)) =
                 chain_signature(scenes, clear, writeback_texels, memo_settings(), false)
@@ -3666,18 +3765,15 @@ impl GuestRecorder {
             memo_matched = true;
             memo.repeats += 1;
             if !memo.repeats.is_multiple_of(REFUSAL_MEMO_RETRY) {
-                memo_early = Some(format!("{};memo=1", memo.detail));
+                memo_early = Some(memo.refusal.error());
             }
         }
-        if let Some(detail) = memo_early {
+        if let Some(why) = memo_early {
             self.refusal_memo_hits += 1;
             for scene in scenes {
                 self.invalidate_scene(scene);
             }
             self.scenes_refused += 1;
-            let why = GuestError::Recorder(RecorderError::Refused(PlanRefusal::GuestShape(
-                detail,
-            )));
             self.note_chain_refused(&why);
             return Err(why);
         }
@@ -3743,6 +3839,7 @@ impl GuestRecorder {
             }
         }
         if let Some(why) = refusal {
+            self.memoise_refusal(scenes, clear, writeback_texels, memo_settings(), &why);
             for scene in scenes {
                 self.invalidate_scene(scene);
             }
@@ -4050,25 +4147,11 @@ impl GuestRecorder {
                     .map_err(GuestError::from)
             });
             if let Err(why) = planned {
-                // A recorder `GuestShape` refusal stands
-                // in the memo whole, signature and held
-                // allocations together, so the same shape
-                // next frame refuses before planning.
-                if let GuestError::Recorder(RecorderError::Refused(
-                    PlanRefusal::GuestShape(detail),
-                )) = &why
-                    && let Some((signature, held_bytes, held_attrs, held_textures)) =
-                        chain_signature(scenes, clear, writeback_texels, memo_settings(), true)
-                {
-                    self.refusal_memo = Some(RefusalMemo {
-                        signature,
-                        _held_bytes: held_bytes,
-                        _held_attrs: held_attrs,
-                        _held_textures: held_textures,
-                        detail: detail.clone(),
-                        repeats: 0,
-                    });
-                }
+                // The refusal stands in the memo whole,
+                // so the same shape next frame refuses
+                // before planning and staging every draw
+                // to refuse at the same site again.
+                self.memoise_refusal(scenes, clear, writeback_texels, memo_settings(), &why);
                 // The chain is strict: recorded passes
                 // abort unsubmitted and leave nothing
                 // standing, because the fallback writer
@@ -4115,22 +4198,17 @@ impl GuestRecorder {
                     }),
                     None => {
                         // The predicted image does not
-                        // stand: abort the recorded chain
-                        // unsubmitted, then refuse whole
-                        // as a refused chain.
-                        self.recorder.abort_guest_chain(recording);
-                        self.frames.abandon(slot);
-                        self.geometry.rewind();
-                        self.staging.rewind();
-                        self.uniforms.rewind();
-                        for scene in scenes {
-                            self.invalidate_scene(scene);
-                        }
-                        let why = GuestError::Recorder(RecorderError::PresentRefused(
-                            super::present::PresentRefusal::FinalImageGone,
-                        ));
-                        self.note_chain_refused(&why);
-                        return Err(why);
+                        // stand retained. The chain still
+                        // submits whole and hands back no
+                        // final image, so the caller draws
+                        // this frame another way beside
+                        // the retained surfaces the chain
+                        // left standing, instead of the
+                        // abort invalidating them all and
+                        // the next chain refusing on the
+                        // claim their loss left behind.
+                        self.final_image_gone += 1;
+                        None
                     }
                 }
             } else {
@@ -4347,19 +4425,16 @@ impl GuestRecorder {
                 if let Some(image) = pending.targets.last().and_then(|target| target.final_image)
                     && self.recorder.guest_final_generation(image.key()) != Some(image.generation)
                 {
-                    // The surface moved under the hold,
-                    // which the exclusion forbids: refuse
-                    // whole rather than hand back another
-                    // picture's identity.
-                    let _ = self.wait_presented();
-                    for meta in &pending.metas {
-                        self.invalidate_meta(*meta);
+                    // The surface moved under the hold:
+                    // its identity drops whole rather
+                    // than naming another picture, and
+                    // the targets and every other
+                    // retained surface stand beside it
+                    // instead of invalidating whole.
+                    self.final_image_gone += 1;
+                    if let Some(last) = pending.targets.last_mut() {
+                        last.final_image = None;
                     }
-                    let why = GuestError::Recorder(RecorderError::PresentRefused(
-                        super::present::PresentRefusal::FinalImageGone,
-                    ));
-                    self.note_chain_refused(&why);
-                    return Err(why);
                 }
                 Ok(std::mem::take(&mut pending.targets))
             }
@@ -6719,7 +6794,7 @@ impl GuestRecorder {
             // standing - a plane only an earlier chain
             // committed included - the captured float
             // texels upload whole.
-            if chain_plane_claim || tight_touch || (superseded_claim && !priced_touch) {
+            if chain_plane_claim || tight_touch {
                 return Err(plane_refusal(
                     IneligibleReason::Texture,
                     "texture samples a retained depth plane away from a colour base",
@@ -7380,15 +7455,18 @@ impl GuestRecorder {
         // surface refuses inexact rather than painting
         // stale.
         if !injections.is_empty()
+            && !meeting.is_empty()
             && crops.as_ref().is_none_or(|crops| crops.is_empty())
             && byte_groups.as_ref().is_none_or(|groups| groups.is_empty())
         {
             // The plane bytes stand, but neither a crop
             // nor a byte overlay spells the colour part
             // they cross from: the crossing refuses whole
-            // under Texture, as the proven chain refuses
-            // it, rather than patching over a base its
-            // mixed plan never spelled.
+            // under Texture rather than patching over a
+            // base its mixed plan never spelled. Where
+            // no colour surface meets the descriptor at
+            // all there is no colour part to spell: the
+            // injections patch over the zero base whole.
             return Err(plane_refusal(
                 IneligibleReason::Texture,
                 "texture samples a retained depth plane over an overlay no crop spells",
@@ -7481,7 +7559,7 @@ impl GuestRecorder {
                 // the segments.
                 (None, Vec::new(), groups, true)
             }
-            _ if meeting.is_empty() => (None, Vec::new(), Vec::new(), grace),
+            _ if meeting.is_empty() => (None, Vec::new(), Vec::new(), grace || !injections.is_empty()),
             _ => {
                 // No earlier answer spells the window
                 // whole: the attachment as the pass found
@@ -7615,6 +7693,7 @@ impl GuestRecorder {
             || direct_convert.is_some()
             || !crops.is_empty()
             || !overlay_bytes.is_empty()
+            || !injections.is_empty()
             || zero_base;
         // A zero base never paints over a retained depth
         // plane's bytes: where a plane wrote last and no
@@ -7698,12 +7777,12 @@ impl GuestRecorder {
                     "texture samples a retained depth plane inexactly",
                 ));
             }
-            if superseded_claim && !priced_touch {
-                return Err(plane_refusal(
-                    IneligibleReason::Texture,
-                    "texture samples a superseded retained surface",
-                ));
-            }
+            // A superseded surface claims nothing: its
+            // picture no longer stands, the plane bytes
+            // a store wrote over it injected above where
+            // they meet the descriptor, and the uniform
+            // guest bytes seed the rest whole instead of
+            // refusing every such chain.
             // No claim answers the descriptor: the
             // captured texels upload whole at whatever
             // pitch it spells, the pitch naming guest

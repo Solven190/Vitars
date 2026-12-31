@@ -65,7 +65,7 @@
 use super::msaa::grid_scale_for_mode;
 use super::state::ColourKind;
 use super::surface_index::GuestRange;
-use super::texture::RetainedSpelling;
+use super::texture::{RetainedSpelling, depth_spelling};
 
 /// The most row intervals one reconstruction will walk,
 /// descriptor and surfaces together: past it the scene
@@ -82,15 +82,19 @@ pub const ANCHOR_SLACK: u32 = 4096;
 pub const MAX_RECON_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The most plane bytes one descriptor's mixed
-/// reconstruction injects. A descriptor reading more of
-/// a plane than that is a plane sample in disguise,
-/// which the exact depth spelling serves or the chain
-/// refuses.
-pub const MIXED_PLANE_MAX_BYTES: usize = 64 * 1024;
+/// reconstruction injects. A gameplay descriptor
+/// crossing from colour rows into a retained depth
+/// plane reads most of a screen of plane bytes, so
+/// the bound stands at several screens: the patch
+/// converts them on the GPU in one dispatch, where
+/// refusing the chain costs a whole software frame.
+/// Past it the descriptor is no crossing a patch
+/// spells and the chain refuses whole named.
+pub const MIXED_PLANE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// The most injection segments one mixed reconstruction
 /// walks, on the same bound.
-pub const MIXED_PLANE_MAX_SEGMENTS: usize = 16 * 1024;
+pub const MIXED_PLANE_MAX_SEGMENTS: usize = 256 * 1024;
 
 /// Guest bytes a pixel of a colour format, or `None`
 /// for a base with no established layout.
@@ -2109,9 +2113,6 @@ fn mixed_judgement(
             }
         }
     }
-    if !colour_touches {
-        return None;
-    }
     if !work.ordered.is_empty() {
         pricing.stood(&work.ordered, ordered_stood);
     }
@@ -2237,6 +2238,18 @@ fn mixed_judgement(
         for (injection, &stood) in work.injections.iter().zip(&work.injection_caps) {
             pricing.stood(&injection.segments, stood);
         }
+    }
+    // A colour-spelled descriptor touching no colour
+    // byte still crosses where its plane bytes inject
+    // over the zero base and cover the scratch whole;
+    // one injecting nothing and touching no colour is
+    // no mixed crossing at all, and a plane spelling
+    // stands with the exact depth conversion instead.
+    if !colour_touches
+        && (work.injections.is_empty()
+            || depth_spelling(descriptor.base_format, descriptor.selector).is_some())
+    {
+        return None;
     }
     if !overlay_covers_scratch(
         &shape,

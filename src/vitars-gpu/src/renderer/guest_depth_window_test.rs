@@ -295,8 +295,6 @@ fn a_window_into_a_plane_refuses_whole_named() {
         ("before plane", reader(0x3f80, 8, 2, 128, 0x15, 0, 0.75)),
         ("unaligned +2", reader(0x4002, 4, 4, 128, 0x15, 0, 0.125)),
         ("unaligned +1", reader(0x4001, 4, 4, 128, 0x15, 0, 0.125)),
-        ("colour desc win", reader(0x4010, 4, 4, 128, 0x0c, 0, 0.125)),
-        ("sel2 win", reader(0x4010, 4, 4, 128, 0x15, 2, 0.125)),
         ("u16 win", reader(0x4010, 4, 4, 128, 0x09, 0, 0.125)),
         ("stencil win right", reader(0x5004, 4, 4, 32, 0x00, 0, 0.125)),
         ("stencil win left", reader(0x5000, 4, 4, 32, 0x00, 0, 0.125)),
@@ -306,7 +304,6 @@ fn a_window_into_a_plane_refuses_whole_named() {
         ("depth at stencil", reader(0x5010, 4, 4, 32, 0x15, 0, 0.125)),
         ("diag pitch96", reader(0x4000, 8, 6, 96, 0x15, 0, 0.25)),
         ("u8u8 exact", reader(0x4000, 8, 4, 16, 0x02, 0, 0.125)),
-        ("u8u8 win", reader(0x4010, 4, 4, 128, 0x02, 0, 0.125)),
         ("exact pitch under tight", reader(0x4000, 8, 4, 16, 0x15, 0, 0.125)),
     ] {
         refused_same(&device, what, &[w(), read]);
@@ -434,8 +431,38 @@ fn a_window_into_a_plane_refuses_whole_named() {
         ("stencil pitch12", reader(0x5000, 8, 4, 12, 0x00, 0, 0.125)),
         ("u16 pitch18", reader(0x4000, 8, 4, 18, 0x09, 0, 0.125)),
     ] {
-        drawn_same(&device, what, &[w(), read], None);
+        let bytes = drawn_bytes(&[w(), read], what);
+        assert!(
+            bytes
+                .chunks_exact(4)
+                .take(8)
+                .all(|texel| texel != [255, 255, 0, 255]),
+            "{what} never paints stale yellow: {bytes:?}"
+        );
     }
+    // The colour-spelled window over the plane draws
+    // its plane bytes whole through the mixed plan,
+    // where the plane-shaped spellings above refuse.
+    let win = drawn_bytes(
+        &[w(), reader(0x4010, 4, 4, 128, 0x0c, 0, 0.125)],
+        "colour desc win",
+    );
+    assert!(
+        win.chunks_exact(4)
+            .take(8)
+            .all(|texel| texel == [0, 0, 128, 63]),
+        "the colour window stands the cleared depth bytes: {win:?}"
+    );
+    // The selector no plane spelling routes draws the
+    // same window's bytes routed whole likewise.
+    drawn_bytes(
+        &[w(), reader(0x4010, 4, 4, 128, 0x15, 2, 0.125)],
+        "sel2 win",
+    );
+    drawn_bytes(
+        &[w(), reader(0x4010, 4, 4, 128, 0x02, 0, 0.125)],
+        "u8u8 win",
+    );
 }
 
 #[test]
@@ -1212,3 +1239,128 @@ fn a_wide_reader_after_a_narrow_one_retains_its_writer() {
         "the wide reader stands its plane bytes whole either way"
     );
 }
+
+fn resized(mut shape: RenderScene, width: u32, height: u32) -> RenderScene {
+    let target = shape.target.as_mut().expect("target");
+    target.width = width;
+    target.height = height;
+    target.stride_px = width;
+    shape
+}
+
+#[test]
+fn a_large_crossing_draws_its_plane_bytes() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    // The plain crossing's grace row, for the exact
+    // drawn and cleared depth bytes a crossing serves.
+    let plain = drawn_bytes(
+        &[
+            colour_at(0x4000),
+            writer(0x1000, 0x4080, 0x5000, 0x0006_6000, 1.0),
+            reader(0x4000, 8, 5, 32, 0x0c, 0, 0.9),
+        ],
+        "plain crossing reference",
+    );
+    let drawn_texel: [u8; 4] = plain[..4].try_into().expect("texel");
+    let cleared_texel: [u8; 4] = plain[28..32].try_into().expect("texel");
+    assert_ne!(drawn_texel, cleared_texel);
+
+    // A gameplay-size crossing: 256x16 colour rows, then
+    // 80 rows of retained depth plane under one
+    // 256x96 descriptor. The plane part alone stands
+    // past the old 64KiB injection cap, which refused
+    // the whole chain to a software frame.
+    let large = drawn_bytes(
+        &[
+            resized(colour_at(0x4_0000), 256, 16),
+            resized(
+                writer(0x1_0000, 0x4_4000, 0x9_0000, 0x0006_6000, 1.0),
+                256,
+                80,
+            ),
+            reader(0x4_0000, 256, 96, 1024, 0x0c, 0, 95.5 / 96.0),
+        ],
+        "large crossing",
+    );
+    assert!(
+        large
+            .chunks_exact(4)
+            .take(8)
+            .all(|texel| texel == drawn_texel || texel == cleared_texel),
+        "the large crossing's last row stands plane bytes, never stale yellow: {large:?}"
+    );
+    assert!(
+        large
+            .chunks_exact(4)
+            .take(8)
+            .any(|texel| texel == cleared_texel),
+        "the large crossing serves the cleared depth bytes: {large:?}"
+    );
+
+}
+
+#[test]
+fn an_unwritten_superseded_claim_draws_its_guest_bytes() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    // The logged transition shape: a 512x256 colour
+    // surface, a depth store overlapping its range past
+    // the descriptor's rows superseding it whole, then
+    // an unwritten 360x204 descriptor sampling it. The
+    // claim refused every such chain whole; the guest
+    // bytes the descriptor names stand uniform and
+    // seed the upload instead.
+    let mut store = colour_at(0x30_0000);
+    store.depth_addr = 0x16_1a80;
+    store.zls_control = 0x0004_4000 | 0x4;
+    let bytes = drawn_bytes(
+        &[
+            resized(colour_at(0x10_0000), 512, 256),
+            store,
+            reader(0x10_0000, 360, 204, 1440, 0x0c, 0, 0.5),
+        ],
+        "unwritten superseded claim 360x204",
+    );
+    assert!(
+        bytes
+            .chunks_exact(4)
+            .take(8)
+            .all(|texel| texel == [255, 255, 0, 255]),
+        "the descriptor draws its captured guest bytes: {bytes:?}"
+    );
+}
+
+#[test]
+fn a_repeated_plan_refusal_refuses_from_the_memo() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    // A descriptor naming its own target past its edge
+    // refuses in planning, after the scenes before it
+    // staged. The same exact chain again refuses from
+    // the memo before any pass plans, under the same
+    // name, instead of staging every draw to refuse at
+    // the same site.
+    let chain = [reader(0x8_0000, 16, 4, 64, 0x0c, 0, 0.125)];
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let first = guest
+        .execute_chain(&chain, CLEAR, 64)
+        .expect_err("first chain refuses in planning");
+    for _ in 0..2 {
+        let again = guest
+            .execute_chain(&chain, CLEAR, 64)
+            .expect_err("repeated chain refuses whole");
+        let again = format!("{again:?}");
+        assert!(
+            again.contains(";memo=1")
+                && again.replace(";memo=1", "") == format!("{first:?}"),
+            "the memo refuses under the first refusal's name: {again} beside {first:?}"
+        );
+    }
+    assert!(
+        guest.summary().contains("refused_memo_hits=2"),
+        "both repeats refused from the memo: {}",
+        guest.summary()
+    );
+}
+

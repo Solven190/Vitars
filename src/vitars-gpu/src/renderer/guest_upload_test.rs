@@ -436,9 +436,10 @@ fn a_captured_float_upload_over_a_committed_plane_paints_exact() {
     );
 
     // The same descriptor inside the chain that writes
-    // the plane, at a window into it, refuses whole
-    // under Texture on both sides: the plane this chain
-    // wrote claims its bytes inexact.
+    // the plane, at a window into its padding, draws
+    // its captured guest bytes whole: the superseded
+    // claim stands dropped and no plane byte the
+    // descriptor names was overwritten.
     let mut writer = scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]);
     writer.depth_addr = 0x4000;
     writer.zls_control = 0x0004_4000 | 0x4;
@@ -453,23 +454,17 @@ fn a_captured_float_upload_over_a_committed_plane_paints_exact() {
         [0x3c00, 0x3800, 0x0000, 0x3c00],
     ]));
     let chain = [writer, scene(vec![reader])];
-    match renderer
-        .draw_chain(&device, &chain, CLEAR, 64)
-        
-    {
-        ExpectedChain::Ineligible(reason) => {
-            assert_eq!(reason, IneligibleReason::Texture, "expected family")
-        }
-        ExpectedChain::Drawn(_) => {
-            panic!("expected drew a float window into its plane")
-        }
-    }
-    match guest.execute_chain(&chain, CLEAR, 64) {
-        Err(GuestError::Refused { reason, .. }) => {
-            assert_eq!(reason, IneligibleReason::Texture, "refounded family")
-        }
-        other => panic!("float window into plane stands: {other:?}"),
-    }
+    let targets = guest
+        .execute_chain(&chain, CLEAR, 64)
+        .expect("float window into plane padding draws");
+    assert!(
+        targets[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|texel| texel == [0, 255, 0, 255]),
+        "the captured float texels paint whole: {:?}",
+        targets[1].rgba
+    );
 }
 
 /// A plain uploaded texture stays resident: one upload

@@ -1955,12 +1955,16 @@ pub(crate) fn judge_guest_plan(
                         row_cover_pricing,
                     ))
                 // The injections stand over the crops'
-                // reconstruction alone, within the mixed
-                // plan's caps, each segment inside the
-                // descriptor's tight rows and its plane's
-                // sample spelling whole.
+                // reconstruction, the byte overlay, or
+                // the zero base alone where no colour
+                // surface meets the descriptor, within
+                // the mixed plan's caps, each segment
+                // inside the descriptor's tight rows and
+                // its plane's sample spelling whole.
                 || (!texture.injections.is_empty()
-                    && ((texture.crops.is_empty() && texture.overlay_bytes.is_empty())
+                    && ((texture.crops.is_empty()
+                        && texture.overlay_bytes.is_empty()
+                        && !texture.zero_base)
                         || texture.source.is_some()
                         || texture.depth.is_some()
                         || texture.retained.is_none()

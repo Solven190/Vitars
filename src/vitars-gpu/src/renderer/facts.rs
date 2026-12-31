@@ -5572,7 +5572,7 @@ fn judge_bound_texture(
         return BoundJudgement::Undecided;
     }
     if float_plane && !at_colour_base {
-        if chain_plane_claim || tight_touch || (superseded_claim && !priced_touch) {
+        if chain_plane_claim || tight_touch {
             return BoundJudgement::Refuses(
                 "texture samples a retained depth plane away from a colour base".to_string(),
             );
@@ -5591,17 +5591,11 @@ fn judge_bound_texture(
         }) {
             return BoundJudgement::Decided;
         }
-        if superseded_claim && !priced_touch {
-            if !plane_stated {
-                return BoundJudgement::Undecided;
-            }
-            if chain_plane_claim {
-                return BoundJudgement::Undecided;
-            }
-            return BoundJudgement::Refuses(
-                "texture samples a superseded retained surface".to_string(),
-            );
-        }
+        // A superseded surface claims nothing here:
+        // the guest bytes seed the descriptor where
+        // no standing surface or plane injection
+        // answers it, as planning serves it.
+        let _ = superseded_claim;
         return BoundJudgement::Decided;
     }
     let seam_supported = match tex.base_format {
@@ -5973,7 +5967,15 @@ fn extract_bound_texture(
                         surface.claims && overlaps(surface.addr, surface.bytes())
                     })
                 }));
-        if claimed {
+        // In a chain the claim stands dropped: no
+        // standing surface answers the descriptor and
+        // the plane bytes a store wrote over it inject
+        // through the mixed plan, so the uniform guest
+        // bytes seed whatever neither answers instead
+        // of refusing every such chain whole. A single
+        // scene serves no substitution, so its claim
+        // still refuses whole named.
+        if claimed && context.single_scene {
             draw_fact(out, events, base,
                 base + 22,
                 IneligibleReason::Texture,
