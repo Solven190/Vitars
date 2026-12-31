@@ -512,6 +512,99 @@ impl GuestTexturePlan {
         self.serving_stage != 0 && self.texels.is_empty() && !self.serving_builds
     }
 
+    /// The cheap identity a serving scan answers by:
+    /// every scalar, key and list length
+    /// [`Self::same_serving`] requires equal, folded
+    /// whole, so two plans spelling one serving stand
+    /// at one mix and a scan compares whole only the
+    /// servings standing there. The texels, copies,
+    /// proof, stage, sampler and unit stand aside:
+    /// the held key drops or adopts them beside the
+    /// candidate, so they separate nothing here.
+    pub fn serving_mix(&self) -> u64 {
+        let mut hash = 0x9e37_79b9_7f4a_7c15u64;
+        let mut fold = |word: u64| {
+            hash ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            hash = hash.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        };
+        fold(u64::from(self.width));
+        fold(u64::from(self.height));
+        match self.source {
+            Some(key) => {
+                fold(1);
+                fold(u64::from(key.addr));
+                fold(u64::from(key.width));
+                fold(u64::from(key.height));
+                fold(u64::from(key.stride_px));
+                fold(u64::from(key.format));
+                fold(u64::from(key.gamma));
+            }
+            None => fold(0),
+        }
+        fold(self.crops.len() as u64);
+        fold(self.overlay_bytes.len() as u64);
+        match self.retained {
+            Some(RetainedSpelling::Routed(selector)) => {
+                fold(1);
+                fold(u64::from(selector));
+            }
+            Some(RetainedSpelling::Convert {
+                base_format,
+                selector,
+            }) => {
+                fold(2);
+                fold(u64::from(base_format));
+                fold(u64::from(selector));
+            }
+            None => fold(0),
+        }
+        match self.depth {
+            Some(sample) => {
+                fold(1);
+                fold(u64::from(sample.key.addr));
+                fold(u64::from(sample.key.width));
+                fold(u64::from(sample.key.height));
+                fold(sample.key.format_word as i64 as u64);
+                fold(u64::from(sample.key.samples));
+                fold(u64::from(sample.sample_only));
+                fold(u64::from(sample.spelling.stencil_plane));
+                fold(u64::from(sample.spelling.base_format));
+                fold(u64::from(sample.spelling.selector));
+                fold(u64::from(sample.expand));
+                fold(u64::from(sample.format_word));
+                fold(u64::from(sample.direct));
+            }
+            None => fold(0),
+        }
+        fold(self.injections.len() as u64);
+        fold(u64::from(self.self_live));
+        fold(match self.format {
+            UploadFormat::Rgba8Unorm => 0,
+            UploadFormat::Rgba8Srgb => 1,
+            UploadFormat::Rgba16Float => 2,
+            UploadFormat::Rg32Float => 3,
+            UploadFormat::Rg16Float => 4,
+        });
+        fold(u64::from(self.levels));
+        fold(u64::from(self.generate_mips));
+        fold(u64::from(self.zero_base));
+        fold(u64::from(self.layers));
+        fold(u64::from(self.cube));
+        fold(u64::from(self.dummy));
+        fold(u64::from(self.resident.is_some()));
+        match &self.direct_convert {
+            Some(direct) => {
+                fold(1);
+                fold(u64::from(direct.count));
+                fold(u64::from(direct.base_format));
+                fold(u64::from(direct.row_bytes));
+                fold(u64::from(direct.aligned));
+            }
+            None => fold(0),
+        }
+        hash
+    }
+
     /// Whether two texture plans spell one retained
     /// serving: every field whole, the unit and sampler
     /// aside - the sampler caches by state and binds

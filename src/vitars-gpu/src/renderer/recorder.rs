@@ -991,6 +991,9 @@ pub struct Recorder {
     guest_serving_graveyard: Vec<guest_record::GuestServing>,
     guest_serving_hits: u64,
     guest_serving_evicted: u64,
+    /// Whole-plan serving compares a binding priced,
+    /// past the mix answer whole.
+    guest_serving_scanned: u64,
     /// Pipeline barriers recorded on the guest path,
     /// counted at each site whole.
     guest_barriers: std::cell::Cell<u64>,
@@ -2089,6 +2092,7 @@ impl Recorder {
             guest_serving_graveyard: Vec::new(),
             guest_serving_hits: 0,
             guest_serving_evicted: 0,
+            guest_serving_scanned: 0,
             guest_barriers: std::cell::Cell::new(0),
             guest_attachment_passes: 0,
             guest_bind_skips: std::cell::Cell::new(0),

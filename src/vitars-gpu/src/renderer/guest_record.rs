@@ -218,6 +218,10 @@ pub(super) struct GuestServing {
     /// a descriptor naming its view proves the same
     /// serving and not a recycled view handle.
     id: u64,
+    /// The plan's serving mix whole, standing beside
+    /// it so a scan answers by the mix alone and
+    /// compares whole only where it stands.
+    mix: u64,
     plan: GuestTexturePlan,
     view: vk::ImageView,
     colour: Vec<(ColourKey, Option<vk::Image>)>,
@@ -3768,7 +3772,9 @@ impl Recorder {
                 if let Some(at) = self
                     .guest_serving_pool
                     .iter()
-                    .position(|held| held.plan.same_serving(&serving.plan))
+                    .position(|held| {
+                        held.mix == serving.mix && held.plan.same_serving(&serving.plan)
+                    })
                 {
                     let old = self.guest_serving_pool.remove(at);
                     self.reclaim_serving(old);
@@ -3808,11 +3814,12 @@ impl Recorder {
 
     /// Cross-chain serving counts whole, for the
     /// summary line: pool held, hits, evicted.
-    pub(crate) fn guest_serving_summary(&self) -> (usize, u64, u64) {
+    pub(crate) fn guest_serving_summary(&self) -> (usize, u64, u64, u64) {
         (
             self.guest_serving_pool.len(),
             self.guest_serving_hits,
             self.guest_serving_evicted,
+            self.guest_serving_scanned,
         )
     }
 
@@ -4255,6 +4262,7 @@ impl Recorder {
         };
         GuestServing {
             id,
+            mix: plan.serving_mix(),
             plan,
             view,
             colour,
@@ -9070,9 +9078,20 @@ impl Recorder {
             let serving = plan.resident.is_none() && !plan.self_live;
             let mut normalized = None;
             let objects = if serving {
-                let held = servings
-                    .iter()
-                    .position(|held| held.plan.same_serving(plan));
+                // The mix answers first whole: a pool
+                // standing many servings priced every
+                // binding a whole-plan compare against
+                // each, crops, overlay groups and texels
+                // included, however few could spell it.
+                let mix = plan.serving_mix();
+                let mut compared = 0u64;
+                let held = servings.iter().position(|held| {
+                    held.mix == mix && {
+                        compared += 1;
+                        held.plan.same_serving(plan)
+                    }
+                });
+                self.guest_serving_scanned += compared;
                 let hit = match held {
                     Some(at) if self.serving_stands(&servings[at], plan) => {
                         if servings[at].owned.is_some() {

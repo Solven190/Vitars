@@ -2153,6 +2153,7 @@ fn surface_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
 /// again per draw. Cleared at every scene's plan, where
 /// the standing serving itself answers at record.
 struct StagedServing {
+    mix: u64,
     plan: GuestTexturePlan,
 }
 
@@ -2782,7 +2783,7 @@ impl GuestRecorder {
              expand_deferred={} expand_materialised={} expand_partial={} expand_adopted={} \
              tex_hits={} tex_misses={} tex_uploads={} tex_cached={} tex_bytes={} \
              tex_evicted={} tex_invalidated={} samplers={} tex_servings={} tex_serving_dedup={} \
-             tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} \
+             tex_serving_pool={} tex_serving_hits={} tex_serving_evicted={} tex_serving_scanned={} \
              tex_staged={} tex_scanned={} tex_serving_staged={} tex_serving_staged_dedup={} knob_reads={} \
              texel_allocs={} texel_bytes={} texel_reused={} \
              geometry_allocs={} geometry_bytes={} \
@@ -2904,6 +2905,7 @@ impl GuestRecorder {
             self.recorder.guest_serving_summary().0,
             self.recorder.guest_serving_summary().1,
             self.recorder.guest_serving_summary().2,
+            self.recorder.guest_serving_summary().3,
             tex_staged,
             tex_scanned,
             self.serving_staged,
@@ -5556,10 +5558,11 @@ impl GuestRecorder {
     ) -> Result<GuestTexturePlan, GuestError> {
         debug_assert!(plan.texels.is_empty() && plan.serving_stage == 0);
         plan.proof = Some(proof);
+        let mix = plan.serving_mix();
         if let Some(staged) = self
             .staged_servings
             .iter()
-            .find(|staged| staged.plan.same_serving(&plan))
+            .find(|staged| staged.mix == mix && staged.plan.same_serving(&plan))
         {
             plan.serving_stage = staged.plan.serving_stage;
             self.recorder
@@ -5584,7 +5587,7 @@ impl GuestRecorder {
         // texels dropped, where the clone allocated
         // every list afresh a scene.
         let skeleton = self.recorder.clone_serving_plan(&plan);
-        self.staged_servings.push(StagedServing { plan: skeleton });
+        self.staged_servings.push(StagedServing { mix, plan: skeleton });
         plan.texels = texels;
         Ok(plan)
     }

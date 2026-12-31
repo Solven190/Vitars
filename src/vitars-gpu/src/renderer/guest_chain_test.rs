@@ -4204,6 +4204,9 @@ fn a_retained_serving_stages_once_per_scene_not_per_draw() {
     assert_eq!(count(&summary, "tex_plan_hits="), 63, "{summary}");
     assert_eq!(count(&summary, "tex_servings="), 1, "{summary}");
     assert_eq!(count(&summary, "tex_serving_dedup="), 63, "{summary}");
+    // Each later binding compares whole only the one
+    // serving standing at its mix, never the pool.
+    assert_eq!(count(&summary, "tex_serving_scanned="), 63, "{summary}");
     let proven = drawn(proven_chain(&mut renderer, &device, &shape, clear, 64));
     assert_same_targets(&targets, &proven, "grace serving staged once");
 
