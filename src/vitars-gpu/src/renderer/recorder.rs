@@ -210,6 +210,32 @@ pub(super) fn framebuffer_stands(width: u32, height: u32, layers: u32, max: [u32
         && layers <= max[2]
 }
 
+/// Whether one more device-memory allocation stands
+/// inside the count the opened device spells whole:
+/// every image and buffer this recorder creates stands
+/// on its own allocation, so the live set - resident
+/// textures, servings, retained surfaces and pooled
+/// buffers alike, each capped by bytes or shape alone
+/// before - answers to the count together or the
+/// driver refuses a chain whole at whichever
+/// allocation crosses it. A count spelling zero
+/// carries no allocation whole. Pure, so refusal is
+/// testable without a device.
+pub(super) fn allocation_stands(live: u32, max: u32) -> bool {
+    live < max
+}
+
+/// The live count a chain or scene opens at or below:
+/// the device count less a reserve for the transient
+/// allocations recording stands - attachments, staged
+/// textures, arenas - an eighth of a narrow count and
+/// at most 512 of a wide one, so idle holders trim
+/// before recording instead of the chain refusing at
+/// its first allocation past the count whole.
+pub(super) fn allocation_pressure_target(max: u32) -> u32 {
+    max.saturating_sub((max / 8).clamp(1, 512))
+}
+
 /// Judge a plan whole against the device limit the opening
 /// decision carries. Pure, so refusal is testable without a
 /// device and recording never discovers a fault half-way.
@@ -708,6 +734,24 @@ pub struct Recorder {
     /// per-stage sampled images, set samplers, set
     /// sampled images, read once at opening.
     sampler_limits: (u32, u32, u32, u32),
+    /// The device-memory allocation count the opened
+    /// device spells, read once at opening, with the
+    /// live allocations this recorder stands and their
+    /// peak whole: every allocation crosses the one
+    /// allocate site and every free its pair, so the
+    /// count answers for resident, retained, pooled
+    /// and transient holders together, where each
+    /// cache's own byte cap answered for itself alone
+    /// and their sum could cross the count whole.
+    /// Idle holders trimmed at a chain or scene open
+    /// under pressure and allocations refused at the
+    /// count before the driver stand counted beside
+    /// them, named in the summary whole.
+    alloc_max: u32,
+    alloc_live: std::cell::Cell<u32>,
+    alloc_peak: std::cell::Cell<u32>,
+    alloc_trimmed: std::cell::Cell<u64>,
+    alloc_refused: std::cell::Cell<u64>,
     /// Destination copies judged whole as one sampled
     /// image in the fragment stage beside the sampler
     /// pairs, named in the summary beside the stage
@@ -1851,6 +1895,11 @@ impl Recorder {
                 limits.max_descriptor_set_samplers,
                 limits.max_descriptor_set_sampled_images,
             ),
+            alloc_max: limits.max_memory_allocation_count,
+            alloc_live: std::cell::Cell::new(0),
+            alloc_peak: std::cell::Cell::new(0),
+            alloc_trimmed: std::cell::Cell::new(0),
+            alloc_refused: std::cell::Cell::new(0),
             dest_sampled_checked: std::cell::Cell::new(0),
             compute_group_max: [
                 limits.max_compute_work_group_count[0],
@@ -2606,22 +2655,69 @@ impl Recorder {
         )
     }
 
+    /// The one allocation site every image and buffer
+    /// this recorder creates crosses whole, judged
+    /// against the opened device's allocation count
+    /// before the driver: at the count the allocation
+    /// refuses by its own result and no driver call
+    /// stands past the limit, where the caches' byte
+    /// caps together could cross it unnamed. A landed
+    /// allocation stands live and raises the peak
+    /// whole; `free_allocation` is its pair at every
+    /// free site.
     fn allocate(
         &self,
         requirements: vk::MemoryRequirements,
         wanted: vk::MemoryPropertyFlags,
     ) -> Result<vk::DeviceMemory, RecorderError> {
+        if !allocation_stands(self.alloc_live.get(), self.alloc_max) {
+            self.alloc_refused.set(self.alloc_refused.get() + 1);
+            return Err(vk::Result::ERROR_TOO_MANY_OBJECTS.into());
+        }
         let index = self
             .memory_type(requirements.memory_type_bits, wanted)
             .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
-        Ok(unsafe {
+        let memory = unsafe {
             self.device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(requirements.size)
                     .memory_type_index(index),
                 None,
             )
-        }?)
+        }?;
+        let live = self.alloc_live.get() + 1;
+        self.alloc_live.set(live);
+        self.alloc_peak.set(self.alloc_peak.get().max(live));
+        Ok(memory)
+    }
+
+    /// Free one allocation `allocate` landed, the pair
+    /// every free site crosses whole so the live count
+    /// answers for the set standing now. A null handle
+    /// stands no allocation and frees nothing, as the
+    /// driver spells it.
+    pub(super) fn free_allocation(&self, memory: vk::DeviceMemory) {
+        if memory == vk::DeviceMemory::null() {
+            return;
+        }
+        debug_assert!(self.alloc_live.get() > 0, "free past the live set");
+        self.alloc_live
+            .set(self.alloc_live.get().saturating_sub(1));
+        unsafe { self.device.free_memory(memory, None) };
+    }
+
+    /// Live and peak allocations, the opened device's
+    /// count whole, and the idle holders trimmed and
+    /// allocations refused at that count, for the
+    /// summary line.
+    pub(crate) fn allocation_summary(&self) -> (u32, u32, u32, u64, u64) {
+        (
+            self.alloc_live.get(),
+            self.alloc_peak.get(),
+            self.alloc_max,
+            self.alloc_trimmed.get(),
+            self.alloc_refused.get(),
+        )
     }
 
     /// Allocate preferring one memory kind whole and
@@ -2682,7 +2778,7 @@ impl Recorder {
         if let Err(why) = unsafe { self.device.bind_buffer_memory(buffer, memory, 0) } {
             unsafe {
                 self.device.destroy_buffer(buffer, None);
-                self.device.free_memory(memory, None);
+                self.free_allocation(memory);
             }
             return Err(why.into());
         }
@@ -2724,7 +2820,7 @@ impl Recorder {
         self.unmap_host(held.memory, held.mapped);
         unsafe {
             self.device.destroy_buffer(held.buffer, None);
-            self.device.free_memory(held.memory, None);
+            self.free_allocation(held.memory);
         }
     }
 
@@ -3029,9 +3125,9 @@ impl Recorder {
             self.device.destroy_framebuffer(target.framebuffer, None);
             self.device.destroy_image_view(target.view, None);
             self.device.destroy_image(target.image, None);
-            self.device.free_memory(target.image_memory, None);
+            self.free_allocation(target.image_memory);
             self.device.destroy_buffer(target.readback, None);
-            self.device.free_memory(target.readback_memory, None);
+            self.free_allocation(target.readback_memory);
         }
     }
 
@@ -3041,7 +3137,7 @@ impl Recorder {
                 self.unmap_host(self.vertex_memory, self.vertex_mapped);
                 unsafe {
                     self.device.destroy_buffer(self.vertex_buffer, None);
-                    self.device.free_memory(self.vertex_memory, None);
+                    self.free_allocation(self.vertex_memory);
                 }
                 self.vertex_buffer = vk::Buffer::null();
                 self.vertex_memory = vk::DeviceMemory::null();
@@ -3149,9 +3245,9 @@ impl Recorder {
         unsafe {
             self.device.destroy_image_view(texture.view, None);
             self.device.destroy_image(texture.image, None);
-            self.device.free_memory(texture.image_memory, None);
+            self.free_allocation(texture.image_memory);
             self.device.destroy_buffer(texture.staging, None);
-            self.device.free_memory(texture.staging_memory, None);
+            self.free_allocation(texture.staging_memory);
         }
     }
 
@@ -3569,23 +3665,25 @@ impl Drop for Recorder {
             if self.vertex_buffer != vk::Buffer::null() {
                 self.unmap_host(self.vertex_memory, self.vertex_mapped);
                 self.device.destroy_buffer(self.vertex_buffer, None);
-                self.device.free_memory(self.vertex_memory, None);
+                self.free_allocation(self.vertex_memory);
             }
-            for entry in self
+            let textures: Vec<_> = self
                 .guest_textures
                 .drain(..)
                 .chain(self.guest_texture_graveyard.drain(..))
-            {
+                .collect();
+            for entry in textures {
                 self.device.destroy_image_view(entry.view, None);
                 self.device.destroy_image(entry.image, None);
-                self.device.free_memory(entry.memory, None);
+                self.free_allocation(entry.memory);
             }
-            for entry in self
+            let servings: Vec<_> = self
                 .guest_serving_pool
                 .drain(..)
                 .chain(self.guest_serving_graveyard.drain(..))
-            {
-                entry.destroy_owned(&self.device);
+                .collect();
+            for entry in servings {
+                entry.destroy_owned(self);
             }
             if self.guest_timestamp_pool != vk::QueryPool::null() {
                 self.device

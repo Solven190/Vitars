@@ -254,7 +254,7 @@ impl Recorder {
             {
                 unsafe {
                     self.device.destroy_image(image, None);
-                    self.device.free_memory(image_memory, None);
+                    self.free_allocation(image_memory);
                 }
                 return Err(why.into());
             }
@@ -272,7 +272,7 @@ impl Recorder {
                 Err(why) => {
                     unsafe {
                         self.device.destroy_image(image, None);
-                        self.device.free_memory(image_memory, None);
+                        self.free_allocation(image_memory);
                     }
                     return Err(why.into());
                 }
@@ -284,7 +284,7 @@ impl Recorder {
                     unsafe {
                         self.device.destroy_image_view(view, None);
                         self.device.destroy_image(image, None);
-                        self.device.free_memory(image_memory, None);
+                        self.free_allocation(image_memory);
                     }
                     return Err(why);
                 }
@@ -306,7 +306,7 @@ impl Recorder {
                         self.device.destroy_render_pass(pass, None);
                         self.device.destroy_image_view(view, None);
                         self.device.destroy_image(image, None);
-                        self.device.free_memory(image_memory, None);
+                        self.free_allocation(image_memory);
                     }
                     return Err(why.into());
                 }
@@ -322,7 +322,7 @@ impl Recorder {
                         self.device.destroy_render_pass(pass, None);
                         self.device.destroy_image_view(view, None);
                         self.device.destroy_image(image, None);
-                        self.device.free_memory(image_memory, None);
+                        self.free_allocation(image_memory);
                     }
                     return Err(why);
                 }
@@ -480,9 +480,9 @@ impl Recorder {
             self.device.destroy_render_pass(target.pass, None);
             self.device.destroy_image_view(target.view, None);
             self.device.destroy_image(target.image, None);
-            self.device.free_memory(target.image_memory, None);
+            self.free_allocation(target.image_memory);
             self.device.destroy_buffer(target.readback, None);
-            self.device.free_memory(target.readback_memory, None);
+            self.free_allocation(target.readback_memory);
         }
     }
 

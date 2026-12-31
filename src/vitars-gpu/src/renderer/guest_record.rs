@@ -120,8 +120,8 @@ use super::guest_pass::{
 use super::guest_surface::GuestAttachments;
 use super::guest_surface_aux::{AuxDraw, AuxKind, PatchDraw, PatchKind, patch_chunk_count};
 use super::{
-    PlanRefusal, Recorder, RecorderError, colour_format, colour_range, vk_image_use,
-    vk_upload_format,
+    PlanRefusal, Recorder, RecorderError, allocation_pressure_target, colour_format,
+    colour_range, vk_image_use, vk_upload_format,
 };
 
 /// The stages and accesses that use an image standing
@@ -238,13 +238,13 @@ impl GuestServing {
     /// Destroy the pooled owned image whole, where one
     /// stands; the caller proved nothing submitted
     /// names it.
-    pub(super) fn destroy_owned(self, device: &ash::Device) {
+    pub(super) fn destroy_owned(self, recorder: &Recorder) {
         if let Some((image, memory, view)) = self.owned {
             unsafe {
-                device.destroy_image_view(view, None);
-                device.destroy_image(image, None);
-                device.free_memory(memory, None);
+                recorder.device.destroy_image_view(view, None);
+                recorder.device.destroy_image(image, None);
             }
+            recorder.free_allocation(memory);
         }
     }
 
@@ -2582,7 +2582,7 @@ impl Recorder {
             GUEST_PLAN_SHELL_CAP,
             GUEST_SERVING_SOURCE_SHELL_CAPACITY,
         );
-        serving.destroy_owned(&self.device);
+        serving.destroy_owned(self);
     }
 
     /// The owned servings of one aborted recording
@@ -3786,6 +3786,98 @@ impl Recorder {
         Self::resident_bytes(plan) <= RESIDENT_TEXTURE_CAP_BYTES
     }
 
+    /// Trim idle holders to the allocation pressure
+    /// target at a chain or scene open, where no flight
+    /// or recording stands and nothing submitted names
+    /// what evicts: graveyards first, then pooled
+    /// surface images, least recently used resident
+    /// textures sparing this epoch's planned set and
+    /// every pending entry whole, least recently used
+    /// pooled servings, and pooled host buffers last,
+    /// as a chain retakes those shapes whole where the
+    /// resident and serving evictions lower the live
+    /// set recording stands on. Retained surfaces
+    /// stand untouched: a planned load or sample names
+    /// them whole. Past the target the chain records
+    /// inside the device count with its reserve whole,
+    /// where the holders' byte caps together could
+    /// cross the count and refuse it at an allocation
+    /// no cache named.
+    fn trim_allocation_pressure(&mut self) {
+        let target = allocation_pressure_target(self.alloc_max);
+        if self.alloc_live.get() <= target {
+            return;
+        }
+        let before = self.alloc_live.get();
+        self.flush_serving_graveyard();
+        self.flush_guest_graveyard();
+        while self.alloc_live.get() > target {
+            let Some(image) = self.guest_surfaces.pool.pop() else {
+                break;
+            };
+            self.destroy_guest_image(image);
+        }
+        while self.alloc_live.get() > target {
+            let Some(at) = self
+                .guest_textures
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    !entry.pending && entry.epoch != self.guest_texture_epoch
+                })
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(at, _)| at)
+            else {
+                break;
+            };
+            let entry = self.guest_textures.remove(at);
+            self.guest_texture_bytes -= entry.bytes;
+            self.guest_texture_evicted += 1;
+            self.destroy_texture_image(entry.image, entry.memory, entry.view);
+        }
+        while self.alloc_live.get() > target {
+            let Some(at) = self
+                .guest_serving_pool
+                .iter()
+                .enumerate()
+                .filter(|(_, serving)| serving.owned.is_some())
+                .min_by_key(|(_, serving)| serving.last_used)
+                .map(|(at, _)| at)
+            else {
+                break;
+            };
+            let serving = self.guest_serving_pool.remove(at);
+            self.guest_serving_evicted += 1;
+            self.reclaim_serving(serving);
+        }
+        while self.alloc_live.get() > target {
+            let Some(shape) = self
+                .host_pool
+                .iter()
+                .find(|(_, held)| !held.is_empty())
+                .map(|(shape, _)| *shape)
+            else {
+                break;
+            };
+            let held = self
+                .host_pool
+                .get_mut(&shape)
+                .expect("pooled shape stands")
+                .pop_back()
+                .expect("pooled buffer stands");
+            self.host_pool_held -= 1;
+            if held.size > super::HOST_POOL_SMALL_MAX_BYTES {
+                self.host_pool_large_held -= 1;
+                self.host_pool_large_bytes -= held.size;
+            } else {
+                self.host_pool_small_bytes -= held.size;
+            }
+            self.destroy_host_buffer(held);
+        }
+        let trimmed = u64::from(before - self.alloc_live.get());
+        self.alloc_trimmed.set(self.alloc_trimmed.get() + trimmed);
+    }
+
     /// Evict least recently used resident textures to
     /// the cap after one insert, sparing this chain's
     /// own set under the ceiling and every pending
@@ -4276,7 +4368,7 @@ impl Recorder {
             match bound {
                 Ok(view) => Ok((memory, view)),
                 Err(why) => {
-                    unsafe { self.device.free_memory(memory, None) };
+                    self.free_allocation(memory);
                     Err(why)
                 }
             }
@@ -4299,7 +4391,7 @@ impl Recorder {
         unsafe {
             self.device.destroy_image_view(view, None);
             self.device.destroy_image(image, None);
-            self.device.free_memory(memory, None);
+            self.free_allocation(memory);
         }
     }
 
@@ -6818,6 +6910,7 @@ impl Recorder {
         self.evict_guest_pipelines_over_cap();
         self.trim_guest_samplers();
         self.trim_resident_bodies();
+        self.trim_allocation_pressure();
         self.guest_texture_epoch += 1;
         self.begin_guest_chain_surfaces();
         self.guest_chain_open = true;
@@ -7000,6 +7093,7 @@ impl Recorder {
         self.evict_guest_pipelines_over_cap();
         self.trim_guest_samplers();
         self.trim_resident_bodies();
+        self.trim_allocation_pressure();
         // The resident epoch opened before planning
         // probed it, at `open_guest_texture_epoch` or
         // the chain's open; opening it again here would

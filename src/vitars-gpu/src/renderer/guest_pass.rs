@@ -2791,7 +2791,7 @@ impl Recorder {
             Err(why) => {
                 unsafe {
                     self.device.destroy_image(image, None);
-                    self.device.free_memory(memory, None);
+                    self.free_allocation(memory);
                 }
                 Err(why.into())
             }
@@ -2805,7 +2805,7 @@ impl Recorder {
             }
             self.device.destroy_image_view(image.view, None);
             self.device.destroy_image(image.image, None);
-            self.device.free_memory(image.memory, None);
+            self.free_allocation(image.memory);
         }
     }
 }

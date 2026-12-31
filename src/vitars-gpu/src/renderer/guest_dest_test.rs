@@ -512,6 +512,9 @@ fn a_denied_single_sample_reader_copies_and_depth_survives_the_split() {
     };
     assert!(count("dest_sampled_checked=") >= 9, "{summary}");
     assert!(count("stage_sampled_max=") >= 16, "{summary}");
+    assert!(count("alloc_max=") >= 4096, "{summary}");
+    assert!(count("alloc_live=") <= count("alloc_max="), "{summary}");
+    assert!(count("alloc_peak=") <= count("alloc_max="), "{summary}");
     eprintln!("{summary}");
 }
 

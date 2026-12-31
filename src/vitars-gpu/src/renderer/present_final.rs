@@ -257,7 +257,7 @@ impl Recorder {
             if let Err(why) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
                 unsafe {
                     self.device.destroy_image(image, None);
-                    self.device.free_memory(memory, None);
+                    self.free_allocation(memory);
                 }
                 return Err(why.into());
             }
@@ -366,7 +366,7 @@ impl Recorder {
             if built.is_err() {
                 unsafe {
                     self.device.destroy_image(image, None);
-                    self.device.free_memory(memory, None);
+                    self.free_allocation(memory);
                 }
             }
             built
@@ -388,7 +388,7 @@ impl Recorder {
                     self.device.destroy_image_view(attach_view, None);
                 }
                 self.device.destroy_image(resolved.image, None);
-                self.device.free_memory(resolved.memory, None);
+                self.free_allocation(resolved.memory);
             }
         }
     }

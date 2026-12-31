@@ -448,7 +448,7 @@ impl Recorder {
         if let Err(why) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
             unsafe {
                 self.device.destroy_image(image, None);
-                self.device.free_memory(memory, None);
+                self.free_allocation(memory);
             }
             return Err(why.into());
         }
@@ -466,7 +466,7 @@ impl Recorder {
             Err(why) => {
                 unsafe {
                     self.device.destroy_image(image, None);
-                    self.device.free_memory(memory, None);
+                    self.free_allocation(memory);
                 }
                 return Err(why.into());
             }
@@ -476,19 +476,23 @@ impl Recorder {
 
     fn recreate_present_texture(&mut self, source: (u32, u32)) -> Result<(), RecorderError> {
         let (texture, memory, view) = self.present_texture(source)?;
-        let quad = self.present_quad.as_mut().expect("quad");
+        let (old_view, old_texture, old_memory) = {
+            let quad = self.present_quad.as_mut().expect("quad");
+            let old = (quad.texture_view, quad.texture, quad.texture_memory);
+            quad.texture = texture;
+            quad.texture_memory = memory;
+            quad.texture_view = view;
+            quad.texture_extent = source;
+            quad.held = None;
+            old
+        };
         // The caller waited the present fence, so the
         // old texture names nothing submitted.
         unsafe {
-            self.device.destroy_image_view(quad.texture_view, None);
-            self.device.destroy_image(quad.texture, None);
-            self.device.free_memory(quad.texture_memory, None);
+            self.device.destroy_image_view(old_view, None);
+            self.device.destroy_image(old_texture, None);
         }
-        quad.texture = texture;
-        quad.texture_memory = memory;
-        quad.texture_view = view;
-        quad.texture_extent = source;
-        quad.held = None;
+        self.free_allocation(old_memory);
         Ok(())
     }
 
@@ -501,20 +505,22 @@ impl Recorder {
             let capacity = (bytes.len() as u64).next_power_of_two().max(4096);
             let (buffer, memory, mapped) =
                 self.host_buffer(capacity, vk::BufferUsageFlags::VERTEX_BUFFER)?;
-            let quad = self.present_quad.as_mut().expect("quad");
-            if quad.vertex_buffer != vk::Buffer::null() {
-                if quad.vertex_mapped != 0 {
-                    unsafe { self.device.unmap_memory(quad.vertex_memory) };
+            let old = {
+                let quad = self.present_quad.as_mut().expect("quad");
+                let old = (quad.vertex_buffer, quad.vertex_memory, quad.vertex_mapped);
+                quad.vertex_buffer = buffer;
+                quad.vertex_memory = memory;
+                quad.vertex_capacity = capacity;
+                quad.vertex_mapped = mapped;
+                old
+            };
+            if old.0 != vk::Buffer::null() {
+                if old.2 != 0 {
+                    unsafe { self.device.unmap_memory(old.1) };
                 }
-                unsafe {
-                    self.device.destroy_buffer(quad.vertex_buffer, None);
-                    self.device.free_memory(quad.vertex_memory, None);
-                }
+                unsafe { self.device.destroy_buffer(old.0, None) };
+                self.free_allocation(old.1);
             }
-            quad.vertex_buffer = buffer;
-            quad.vertex_memory = memory;
-            quad.vertex_capacity = capacity;
-            quad.vertex_mapped = mapped;
         }
         let quad = self.present_quad.as_ref().expect("quad");
         let (mapped, memory) = (quad.vertex_mapped, quad.vertex_memory);
@@ -531,20 +537,22 @@ impl Recorder {
             let capacity = (bytes.len() as u64).next_power_of_two().max(4096);
             let (buffer, memory, mapped) =
                 self.host_buffer(capacity, vk::BufferUsageFlags::TRANSFER_SRC)?;
-            let quad = self.present_quad.as_mut().expect("quad");
-            if quad.staging != vk::Buffer::null() {
-                if quad.staging_mapped != 0 {
-                    unsafe { self.device.unmap_memory(quad.staging_memory) };
+            let old = {
+                let quad = self.present_quad.as_mut().expect("quad");
+                let old = (quad.staging, quad.staging_memory, quad.staging_mapped);
+                quad.staging = buffer;
+                quad.staging_memory = memory;
+                quad.staging_capacity = capacity;
+                quad.staging_mapped = mapped;
+                old
+            };
+            if old.0 != vk::Buffer::null() {
+                if old.2 != 0 {
+                    unsafe { self.device.unmap_memory(old.1) };
                 }
-                unsafe {
-                    self.device.destroy_buffer(quad.staging, None);
-                    self.device.free_memory(quad.staging_memory, None);
-                }
+                unsafe { self.device.destroy_buffer(old.0, None) };
+                self.free_allocation(old.1);
             }
-            quad.staging = buffer;
-            quad.staging_memory = memory;
-            quad.staging_capacity = capacity;
-            quad.staging_mapped = mapped;
         }
         let quad = self.present_quad.as_ref().expect("quad");
         let (mapped, memory) = (quad.staging_mapped, quad.staging_memory);
@@ -966,16 +974,16 @@ impl Recorder {
                 if quad.vertex_buffer != vk::Buffer::null() {
                     self.unmap_host(quad.vertex_memory, quad.vertex_mapped);
                     self.device.destroy_buffer(quad.vertex_buffer, None);
-                    self.device.free_memory(quad.vertex_memory, None);
+                    self.free_allocation(quad.vertex_memory);
                 }
                 if quad.staging != vk::Buffer::null() {
                     self.unmap_host(quad.staging_memory, quad.staging_mapped);
                     self.device.destroy_buffer(quad.staging, None);
-                    self.device.free_memory(quad.staging_memory, None);
+                    self.free_allocation(quad.staging_memory);
                 }
                 self.device.destroy_image_view(quad.texture_view, None);
                 self.device.destroy_image(quad.texture, None);
-                self.device.free_memory(quad.texture_memory, None);
+                self.free_allocation(quad.texture_memory);
                 self.device.destroy_descriptor_pool(quad.pool, None);
                 self.device.destroy_sampler(quad.sampler, None);
                 self.device
