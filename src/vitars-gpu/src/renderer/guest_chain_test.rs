@@ -3237,6 +3237,68 @@ fn a_repeated_chain_rewrites_no_descriptor() {
     );
 }
 
+/// Fresh SA banks every chain - the moving matrices
+/// a gameplay frame carries - stand in the body
+/// arena each scene took last chain, in return
+/// order: taking the newest pooled arena hands the
+/// first scene the last scene's buffer whole, so
+/// every descriptor naming the arena rewrites on
+/// identity alone however steady the offsets stand.
+/// In return order the arena identity stands and a
+/// steady chain writes nothing, pixel-exact against
+/// the proven chain.
+#[test]
+fn fresh_banks_rewrite_no_descriptor() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let count = |summary: &str, name: &str| -> u64 {
+        summary
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .expect("summary count")
+            .parse()
+            .expect("summary count number")
+    };
+    let chain = |shade: f32| {
+        vec![
+            at_addr(
+                scene(vec![eligible(draw([shade, 0.0, 0.0, 1.0]))]),
+                0x4000,
+            ),
+            at_addr(
+                scene(vec![eligible(draw([0.0, 0.0, shade, 1.0]))]),
+                0x8000,
+            ),
+        ]
+    };
+    for shade in [0.25, 0.5, 0.75] {
+        guest
+            .execute_chain(&chain(shade), [0.0, 0.0, 0.0, 1.0], 16)
+            .expect("fresh banks chain");
+    }
+    let before = guest.summary();
+    let steady = chain(1.0);
+    let targets = guest
+        .execute_chain(&steady, [0.0, 0.0, 0.0, 1.0], 16)
+        .expect("steady fresh chain");
+    let proven = drawn(proven_chain(
+        &mut renderer,
+        &device,
+        &steady,
+        [0.0, 0.0, 0.0, 1.0],
+        16,
+    ));
+    assert_eq!(targets[1].rgba, &*proven[1].rgba, "fresh banks pixels");
+    let after = guest.summary();
+    assert_eq!(
+        count(&after, "desc_writes=") - count(&before, "desc_writes="),
+        0,
+        "{after}"
+    );
+}
+
 /// A conversion one retained surface tight-covers at
 /// the descriptor's own texel width and pitch decodes
 /// straight from that surface - encode then decode in

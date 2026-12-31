@@ -1103,8 +1103,11 @@ pub struct Recorder {
     guest_window_list_reused: u64,
     /// Retired guest host buffers awaiting a scene of
     /// the same exact shape, bucketed by that shape and
-    /// capped by count and bytes per size class.
-    host_pool: HashMap<(u64, u32), Vec<HostBuffer>>,
+    /// capped by count and bytes per size class, each
+    /// bucket a queue in return order so a repeated
+    /// chain's scenes and draws meet their own buffers
+    /// again whole.
+    host_pool: HashMap<(u64, u32), std::collections::VecDeque<HostBuffer>>,
     host_pool_held: usize,
     host_pool_small_bytes: u64,
     host_pool_large_held: usize,
@@ -2505,9 +2508,13 @@ impl Recorder {
             let held = self
                 .host_pool
                 .get_mut(&shape)
-                .and_then(Vec::pop)
+                .and_then(std::collections::VecDeque::pop_front)
                 .expect("pooled shape stands");
-            if self.host_pool.get(&shape).is_some_and(Vec::is_empty) {
+            if self
+                .host_pool
+                .get(&shape)
+                .is_some_and(std::collections::VecDeque::is_empty)
+            {
                 self.host_pool.remove(&shape);
             }
             self.host_pool_held -= 1;
@@ -2566,7 +2573,7 @@ impl Recorder {
         let shape_held = self
             .host_pool
             .get(&(held.size, held.usage.as_raw()))
-            .map_or(0, Vec::len);
+            .map_or(0, |held| held.len());
         if shape_held < HOST_POOL_PER_SHAPE
             && class_held < max_buffers
             && class_bytes.saturating_add(held.size) <= max_bytes
@@ -2581,7 +2588,7 @@ impl Recorder {
             self.host_pool
                 .entry((held.size, held.usage.as_raw()))
                 .or_default()
-                .push(held);
+                .push_back(held);
         } else {
             self.destroy_host_buffer(held);
         }
