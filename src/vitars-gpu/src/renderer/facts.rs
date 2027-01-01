@@ -1507,6 +1507,7 @@ fn seed_verdict(
         mips: false,
         float_chain: false,
         guest_unwritten: false,
+        colour_anchored: false,
     };
     let mut pricing = PlanListPricing::default();
     let covered = overlay_shape(&descriptor, &earlier).is_some_and(|shape| {
@@ -5461,6 +5462,7 @@ fn judge_bound_texture(
         mips: tex.levels != 1,
         float_chain: false,
         guest_unwritten: tex.guest_bytes_unwritten,
+        colour_anchored: false,
     };
     let tight_touch = tex.height as usize <= MAX_INTERVALS
         && meeting

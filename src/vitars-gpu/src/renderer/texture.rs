@@ -1464,32 +1464,63 @@ const ADDRESS_TABLE: [AddressMode; 8] = [
     AddressMode::ClampToEdge,
 ];
 
-/// The word entries one plane injection spells: a
-/// thread a destination word of the tight rows, not a
-/// thread a byte. Each entry names the destination
-/// word, the source byte its first covered lane reads,
-/// the writer's row width in samples, and packed
-/// beside them the covered lanes, the first lane and
-/// the sample size, so the shader walks the word's
-/// lanes and recovers each byte from its own sample
-/// exactly as the per-byte entries spelled it. The
-/// count the entry bytes reserve exact.
+/// Bytes one plane-patch thread walks: a segment
+/// split into bounded entries at word boundaries, as
+/// the colour patch spells its segments, so the entry
+/// list a gameplay plane stands a chunk at a
+/// time instead of a word at a time - the host spelling
+/// and the entry buffer shrink by the chunk whole,
+/// and the dispatch stands thousands of threads wide
+/// instead of one thread walking a plane serially.
+pub const PLANE_PATCH_CHUNK: usize = 64;
+
+/// The bounded patch entries `segments` spell whole:
+/// one entry a [`PLANE_PATCH_CHUNK`] of a segment,
+/// cut at a destination word boundary where the
+/// segment runs on, so no two entries of one segment
+/// share a word. The count the entry bytes reserve
+/// exact beside it.
 pub fn plane_patch_entry_count(segments: &[(usize, usize, usize)]) -> usize {
     segments
         .iter()
-        .filter(|&&(_, _, len)| len > 0)
-        .map(|&(dst, _, len)| (dst + len - 1) / 4 - dst / 4 + 1)
+        .map(|&(dst, _, len)| {
+            let mut count = 0;
+            let mut at = 0;
+            while at < len {
+                count += 1;
+                at += plane_patch_take(dst + at, len - at);
+            }
+            count
+        })
         .sum()
 }
 
-/// Spell one injection's segments into word entries
-/// whole in `bytes`, reserved exact at
-/// `plane_patch_entry_count` entries, and answer
-/// whether every destination word stands once, in
-/// rising order: only then may the shader write the
-/// scratch plain, no two threads racing one word.
-/// Where a word could stand twice the masked atomic
-/// pair stands as before, a word at a time.
+/// The bytes one entry starting at destination byte
+/// `dst` takes of the `left` segment bytes standing:
+/// the chunk whole, cut back to a word boundary
+/// where the segment runs past it.
+fn plane_patch_take(dst: usize, left: usize) -> usize {
+    let take = PLANE_PATCH_CHUNK.min(left);
+    if take == left {
+        return take;
+    }
+    take - (dst + take) % 4
+}
+
+/// Spell one injection's segments into bounded chunk
+/// entries whole in `bytes`, reserved exact at
+/// `plane_patch_entry_count` entries: destination
+/// byte, source byte, the writer's row width in
+/// samples, and packed beside them the chunk length
+/// and the sample size, so the shader walks the
+/// chunk word for word and recovers each byte from
+/// its own sample exactly as the per-word entries
+/// spelled it. Answers whether every destination
+/// word stands once, in rising order: only then may
+/// the shader write the scratch plain, no two
+/// threads racing one word. Where a word could stand
+/// twice the masked atomic pair stands as before, a
+/// word at a time.
 pub fn spell_plane_patch_entries(
     segments: &[(usize, usize, usize)],
     sample_bytes: usize,
@@ -1501,20 +1532,18 @@ pub fn spell_plane_patch_entries(
     for &(dst, src, len) in segments {
         let mut at = 0;
         while at < len {
-            let byte = dst + at;
-            let lane = byte % 4;
-            let take = (4 - lane).min(len - at);
-            let lanes = ((1u32 << take) - 1) << lane;
-            let word = byte / 4;
-            if last_word.is_some_and(|last| word <= last) {
+            let take = plane_patch_take(dst + at, len - at);
+            let first_word = (dst + at) / 4;
+            let word = (dst + at + take - 1) / 4;
+            if last_word.is_some_and(|last| first_word <= last) {
                 unique = false;
             }
             last_word = Some(word);
             for value in [
-                word as u32,
+                (dst + at) as u32,
                 (src + at) as u32,
                 writer_width,
-                lanes | ((lane as u32) << 4) | ((sample_bytes as u32) << 6),
+                take as u32 | ((sample_bytes as u32) << 8),
             ] {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
@@ -1526,9 +1555,9 @@ pub fn spell_plane_patch_entries(
 
 /// The patch shader injecting one plane's guest bytes
 /// over a mixed descriptor's reconstructed rows: one
-/// thread a destination word, walking its covered
-/// lanes and encoding each lane's sample word as the
-/// guest form spells it - D16 and S8D24 quantised
+/// thread a bounded chunk of a segment, walking its
+/// destination words and encoding each lane's sample
+/// word as the guest form spells it - D16 and S8D24 quantised
 /// with `floor(x + 0.5)`, the round-half-away the
 /// guest decode spells where WGSL `round` takes ties
 /// to even, DF32 the window depth's own bits, a stored
@@ -1540,7 +1569,7 @@ pub fn spell_plane_patch_entries(
 /// grid's own width, so a grid stood inside the
 /// device's workgroup count limits names every entry
 /// once however many rows it carries. The scratch
-/// stands at binding 0, the word entries at 1, the
+/// stands at binding 0, the chunk entries at 1, the
 /// depth plane at 2 where the word reads it and the
 /// stencil plane at 3 where it reads that.
 pub fn plane_patch_wgsl(
@@ -1581,13 +1610,13 @@ pub fn plane_patch_wgsl(
         });
     }
     let word = if stencil {
-        "textureLoad(stencil_tex, at, sample_index).r".to_string()
+        "textureLoad(stencil_tex, texel_at, sample_index).r".to_string()
     } else {
         match guest_format {
             // D16: a 16-bit integer depth.
             0x0244_4000 => "u32(floor(clamp(d, 0.0, 1.0) * 65535.0 + 0.5))".to_string(),
             // S8D24: the stencil byte over a 24-bit depth.
-            0x0126_6000 => "(textureLoad(stencil_tex, at, sample_index).r << 24u) \
+            0x0126_6000 => "(textureLoad(stencil_tex, texel_at, sample_index).r << 24u) \
                  | u32(floor(clamp(d, 0.0, 1.0) * 16777215.0 + 0.5))"
                 .to_string(),
             // DF32 and DF32M, with or without a separate
@@ -1596,16 +1625,16 @@ pub fn plane_patch_wgsl(
         }
     };
     let depth_load = if needs_depth {
-        "let d = textureLoad(depth_tex, at, sample_index);\n"
+        "let d = textureLoad(depth_tex, texel_at, sample_index);\n"
     } else {
         ""
     };
     let land = if unique_words {
-        "if (mask == 0xffffffffu) { scratch[entry.x] = value; } \
-         else { scratch[entry.x] = (scratch[entry.x] & ~mask) | value; }"
+        "if (mask == 0xffffffffu) { scratch[word_at] = value; } \
+         else { scratch[word_at] = (scratch[word_at] & ~mask) | value; }"
     } else {
-        "atomicAnd(&scratch[entry.x], ~mask);\
-         atomicOr(&scratch[entry.x], value);"
+        "atomicAnd(&scratch[word_at], ~mask);\
+         atomicOr(&scratch[word_at], value);"
     };
     wgsl.push_str(&format!(
         "@compute @workgroup_size(64) fn cs(\
@@ -1614,30 +1643,37 @@ pub fn plane_patch_wgsl(
              let entry_at = id.y * (groups.x << 6u) + id.x;\
              if (entry_at >= arrayLength(&entries)) {{ return; }}\
              let entry = entries[entry_at];\
-             let lanes = entry.w & 0xfu;\
-             let first = (entry.w >> 4u) & 3u;\
-             let sample_bytes = (entry.w >> 6u) & 7u;\
-             var value = 0u;\
-             var mask = 0u;\
+             let len = entry.w & 0xffu;\
+             let sample_bytes = (entry.w >> 8u) & 7u;\
              var last_sample = 0xffffffffu;\
              var guest = 0u;\
-             for (var lane = 0u; lane < 4u; lane++) {{\
-                 if (((lanes >> lane) & 1u) == 0u) {{ continue; }}\
-                 let src = entry.y + (lane - first);\
-                 let sample = src / sample_bytes;\
-                 if (sample != last_sample) {{\
-                     last_sample = sample;\
-                     let grid = vec2<u32>(sample % entry.z, sample / entry.z);\
-                     let at = vec2<i32>(grid / vec2<u32>({scale_x}u, {scale_y}u));\
-                     let sample_index = (grid.y % {scale_y}u) * {scale_x}u + (grid.x % {scale_x}u);\
-                     {depth_load}\
-                     guest = {word};\
+             var at = 0u;\
+             loop {{\
+                 if (at >= len) {{ break; }}\
+                 let byte = entry.x + at;\
+                 let first = byte & 3u;\
+                 let take = min(4u - first, len - at);\
+                 var value = 0u;\
+                 var mask = 0u;\
+                 for (var lane = 0u; lane < take; lane++) {{\
+                     let src = entry.y + at + lane;\
+                     let sample = src / sample_bytes;\
+                     if (sample != last_sample) {{\
+                         last_sample = sample;\
+                         let grid = vec2<u32>(sample % entry.z, sample / entry.z);\
+                         let texel_at = vec2<i32>(grid / vec2<u32>({scale_x}u, {scale_y}u));\
+                         let sample_index = (grid.y % {scale_y}u) * {scale_x}u + (grid.x % {scale_x}u);\
+                         {depth_load}\
+                         guest = {word};\
+                     }}\
+                     let byte_value = (guest >> ((src % sample_bytes) * 8u)) & 0xffu;\
+                     value |= byte_value << ((first + lane) * 8u);\
+                     mask |= 0xffu << ((first + lane) * 8u);\
                  }}\
-                 let byte = (guest >> ((src % sample_bytes) * 8u)) & 0xffu;\
-                 value |= byte << (lane * 8u);\
-                 mask |= 0xffu << (lane * 8u);\
+                 let word_at = byte >> 2u;\
+                 {land}\
+                 at += take;\
              }}\
-             {land}\
          }}\n"
     ));
     wgsl
@@ -3815,15 +3851,15 @@ mod tests {
         assert!(!plain.contains("TEN_BIT_NEAREST"), "table only where read");
     }
     #[test]
-    fn plane_patch_entries_stand_a_word_at_a_time() {
-        // A whole tight row of 960 DF32 samples: 960
-        // word entries where 3840 byte entries stood,
+    fn plane_patch_entries_stand_a_chunk_at_a_time() {
+        // A whole tight row of 960 DF32 samples: sixty
+        // chunk entries where 960 word entries stood,
         // every word once in rising order.
         let segments = [(0usize, 0usize, 3840usize)];
-        assert_eq!(plane_patch_entry_count(&segments), 960);
+        assert_eq!(plane_patch_entry_count(&segments), 60);
         let mut bytes = Vec::new();
         assert!(spell_plane_patch_entries(&segments, 4, 960, &mut bytes));
-        assert_eq!(bytes.len(), 960 * 16);
+        assert_eq!(bytes.len(), 60 * 16);
         let entry = |at: usize| -> [u32; 4] {
             std::array::from_fn(|word| {
                 u32::from_le_bytes(
@@ -3833,15 +3869,15 @@ mod tests {
                 )
             })
         };
-        assert_eq!(entry(0), [0, 0, 960, 0xf | (4 << 6)]);
-        assert_eq!(entry(959), [959, 3836, 960, 0xf | (4 << 6)]);
+        assert_eq!(entry(0), [0, 0, 960, 64 | (4 << 8)]);
+        assert_eq!(entry(59), [3776, 3776, 960, 64 | (4 << 8)]);
         // An unaligned segment covers partial words at
-        // both ends, lanes and first lane spelled.
+        // both ends inside one chunk entry whole.
         let segments = [(2usize, 6usize, 5usize)];
-        assert_eq!(plane_patch_entry_count(&segments), 2);
+        assert_eq!(plane_patch_entry_count(&segments), 1);
         let mut bytes = Vec::new();
         assert!(spell_plane_patch_entries(&segments, 2, 16, &mut bytes));
-        assert_eq!(bytes.len(), 32);
+        assert_eq!(bytes.len(), 16);
         // A word standing twice refuses the plain
         // spelling: the atomic pair stands instead.
         let segments = [(0usize, 0usize, 4usize), (0, 8, 2)];

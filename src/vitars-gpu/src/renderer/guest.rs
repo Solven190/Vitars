@@ -1826,6 +1826,7 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
                     mips: tex.levels != 1,
                     float_chain: false,
                     guest_unwritten: tex.guest_bytes_unwritten,
+                    colour_anchored: false,
                 });
             }
         }
@@ -5236,6 +5237,7 @@ impl GuestRecorder {
                     mips: false,
                     float_chain: false,
                     guest_unwritten: false,
+                    colour_anchored: false,
                 };
                 let mut row_cover_pricing = PlanListPricing::default();
                 let mut row_cover_scratch = self.recorder.take_row_cover_scratch();
@@ -6426,6 +6428,7 @@ impl GuestRecorder {
             mips: tex.levels != 1,
             float_chain: false,
             guest_unwritten: tex.guest_bytes_unwritten,
+            colour_anchored: false,
         };
         let standing = if in_chain && tex.width > 0 && tex.height > 0 {
             self.recorder.guest_colour_meeting(
@@ -6747,21 +6750,20 @@ impl GuestRecorder {
                     // 8, anisotropy 16, linear filtering
                     // the plane cannot spell 32, and this
                     // scene attaching the plane 64.
-                    let direct_mask =
-                        if matches!(spelling.base_format, 0x09 | 0x12 | 0x13) {
-                            0
+                    let direct_mask = if matches!(spelling.base_format, 0x09 | 0x12 | 0x13) {
+                        0
+                    } else {
+                        1
+                    } | if shape.levels != 1 { 2 } else { 0 }
+                        | if key.samples != 1 { 4 } else { 0 }
+                        | if expand { 8 } else { 0 }
+                        | if anisotropy > 1 { 16 } else { 0 }
+                        | if linear && !depth_filter { 32 } else { 0 }
+                        | if ranges.depth.iter().any(|&(addr, _)| addr == tex.data_addr) {
+                            64
                         } else {
-                            1
-                        } | if shape.levels != 1 { 2 } else { 0 }
-                            | if key.samples != 1 { 4 } else { 0 }
-                            | if expand { 8 } else { 0 }
-                            | if anisotropy > 1 { 16 } else { 0 }
-                            | if linear && !depth_filter { 32 } else { 0 }
-                            | if ranges.depth.iter().any(|&(addr, _)| addr == tex.data_addr) {
-                                64
-                            } else {
-                                0
-                            };
+                            0
+                        };
                     record_shape(
                         &mut self.depth_shapes,
                         format!(
@@ -7055,6 +7057,7 @@ impl GuestRecorder {
             mips: tex.levels != 1,
             float_chain: false,
             guest_unwritten: tex.guest_bytes_unwritten,
+            colour_anchored: superseded_claim || at_colour_base,
         };
         let mut injections: Vec<GuestPlaneInjection> = Vec::new();
         // The mixed judgement proved every tight byte's
@@ -7063,6 +7066,15 @@ impl GuestRecorder {
         // in its own stride padding, injects nothing
         // and refuses nothing below.
         let mut mixed_proved = false;
+        // The mixed plan stands short of exact cover
+        // over uniform guest bytes: the short bytes
+        // answer zero over the base below, and no exact
+        // bind or direct gather may paint over them.
+        let mut mixed_zero_completion = false;
+        // The latest-writer colour segments a blocked
+        // writer spelled, standing as the byte overlay
+        // whole where they stand.
+        let mut mixed_colour_groups: Option<Vec<GuestSeedBytes>> = None;
         let mut pricing = PlanListPricing::default();
         if in_chain
             && spelling.is_some()
@@ -7242,7 +7254,54 @@ impl GuestRecorder {
                     );
                 }
                 pricing.stood(&injections, injections_stood);
+                mixed_zero_completion = plan.zero_completion;
+                if !plan.colour.is_empty() {
+                    // The colour segments stand in
+                    // pooled shells whole beside the
+                    // injections, their destinations
+                    // moved to word rows as the
+                    // injections' stand.
+                    let desc_tight = usize::try_from(tight_row).unwrap_or(usize::MAX);
+                    let raw_row = raw_width as usize * 4;
+                    let mut groups = self.recorder.take_plan_group_shell();
+                    let groups_stood = groups.capacity();
+                    pricing.reserve(&mut groups, plan.colour.len());
+                    for entry in &plan.colour {
+                        let mut segments = self.recorder.take_plan_segment_shell();
+                        let segments_stood = segments.capacity();
+                        pricing.reserve(&mut segments, entry.segments.len());
+                        for &(dst, src, len) in &entry.segments {
+                            let moved = (dst / desc_tight.max(1))
+                                .checked_mul(raw_row)
+                                .and_then(|row| row.checked_add(dst % desc_tight.max(1)));
+                            let Some(moved) = moved else {
+                                self.recorder.note_plan_list_pricing(
+                                    pricing.allocs,
+                                    pricing.bytes,
+                                    pricing.reused,
+                                );
+                                self.mixed_scratch = mixed_scratch;
+                                return Err(plane_refusal(
+                                    IneligibleReason::Texture,
+                                    "texture samples a retained depth plane in a crossing no mixed plan spells",
+                                ));
+                            };
+                            pricing.push(&mut segments, (moved, src, len));
+                        }
+                        pricing.stood(&segments, segments_stood);
+                        pricing.push(
+                            &mut groups,
+                            GuestSeedBytes {
+                                key: entry.key,
+                                segments,
+                            },
+                        );
+                    }
+                    pricing.stood(&groups, groups_stood);
+                    mixed_colour_groups = Some(groups);
+                }
                 mixed_scratch.return_injections(std::mem::take(&mut plan.injections));
+                mixed_scratch.return_colour(std::mem::take(&mut plan.colour));
                 self.mixed_scratch = mixed_scratch;
             }
         }
@@ -7284,8 +7343,13 @@ impl GuestRecorder {
         // beside it.
         let mut pricing = PlanListPricing::default();
         let exact_alone = exact.is_some_and(|key| key != own && meeting.last() == Some(&key))
-            && injections.is_empty();
-        let shared = if meeting.is_empty() || spelling.is_none() || exact_alone {
+            && injections.is_empty()
+            && !mixed_zero_completion;
+        let shared = if meeting.is_empty()
+            || spelling.is_none()
+            || exact_alone
+            || mixed_colour_groups.is_some()
+        {
             None
         } else {
             let desc_bpp = match spelling {
@@ -7357,7 +7421,10 @@ impl GuestRecorder {
             Some((crops, byte_groups)) => (true, crops, byte_groups),
             None => (false, None, None),
         };
-        let crops = if meeting.is_empty() || spelling.is_none() {
+        let crops = if mixed_colour_groups.is_some()
+            || meeting.is_empty()
+            || spelling.is_none()
+        {
             None
         } else if exact_alone {
             // The exact surface alone: no neighbour
@@ -7392,7 +7459,9 @@ impl GuestRecorder {
             Some(RetainedSpelling::Convert { .. }) => tex.width.saturating_mul(desc_bpp as u32),
             _ => tex.width.saturating_mul(4),
         };
-        let byte_groups = if shared_stands {
+        let byte_groups = if mixed_colour_groups.is_some() {
+            mixed_colour_groups.take()
+        } else if shared_stands {
             if crops.is_none() {
                 shared_groups.take()
             } else {
@@ -7443,6 +7512,7 @@ impl GuestRecorder {
         // refuses inexact below, grace or none.
         let mut row_cover_pricing = PlanListPricing::default();
         let grace = in_chain
+            && !mixed_zero_completion
             && spelling.is_some()
             && crops.as_ref().is_none_or(|crops| {
                 !crops_cover(raw_width, tex.height, crops, &mut row_cover_pricing)
@@ -7516,6 +7586,7 @@ impl GuestRecorder {
         // stale.
         if !injections.is_empty()
             && !meeting.is_empty()
+            && !mixed_zero_completion
             && crops.as_ref().is_none_or(|crops| crops.is_empty())
             && byte_groups.as_ref().is_none_or(|groups| groups.is_empty())
         {
@@ -7583,10 +7654,12 @@ impl GuestRecorder {
             row_cover_pricing.bytes,
             row_cover_pricing.reused,
         );
-        let (source, mut crops, mut overlay_bytes, zero_base) =
-            match (exact, crops, byte_groups) {
+        let (source, mut crops, mut overlay_bytes, zero_base) = match (exact, crops, byte_groups) {
             (Some(key), Some(crops), _)
-                if key != own && crops.len() <= 1 && injections.is_empty() =>
+                if key != own
+                    && crops.len() <= 1
+                    && injections.is_empty()
+                    && !mixed_zero_completion =>
             {
                 // The exact surface binds in place; the
                 // crop shell the overlay spelled returns
@@ -7619,7 +7692,24 @@ impl GuestRecorder {
                 // the segments.
                 (None, Vec::new(), groups, true)
             }
-            _ if meeting.is_empty() => (None, Vec::new(), Vec::new(), grace || !injections.is_empty()),
+            (_, Some(crops), _) if mixed_zero_completion => {
+                // The mixed plan spelled every byte a
+                // writer wrote last that it can spell;
+                // the short bytes - stride padding, a
+                // blocked writer, a tail nothing wrote
+                // over uniform guest bytes - stand zero
+                // over the base under the crops and the
+                // injections whole.
+                (None, crops, Vec::new(), true)
+            }
+            (_, _, Some(groups)) if mixed_zero_completion => (None, Vec::new(), groups, true),
+            _ if mixed_zero_completion => (None, Vec::new(), Vec::new(), true),
+            _ if meeting.is_empty() => (
+                None,
+                Vec::new(),
+                Vec::new(),
+                grace || !injections.is_empty(),
+            ),
             _ => {
                 // No earlier answer spells the window
                 // whole: the attachment as the pass found
@@ -7681,6 +7771,7 @@ impl GuestRecorder {
         // reconstruction there, where no conversion
         // pass stands to gather into.
         let direct_candidate = source.is_none()
+            && !mixed_zero_completion
             && injections.is_empty()
             && (crops_covered
                 || groups_covered

@@ -6067,11 +6067,11 @@ impl Recorder {
                         injection.key.format_word as u32,
                     )
                     .ok_or(RecorderError::Refused(PlanRefusal::GuestShape(format!("record.injection_depth_format;format_word={}", injection.key.format_word))))?;
-                    // The word entries whole in the
+                    // The chunk entries whole in the
                     // standing scratch, reserved exact at
-                    // one entry a destination word the
-                    // segments cover, a thread a word
-                    // where a thread a byte stood.
+                    // one entry a bounded chunk of the
+                    // segments, a thread a chunk where a
+                    // thread a word stood.
                     let entry_count = plane_patch_entry_count(&injection.segments);
                     let mut bytes = self.take_guest_patch_entry_scratch(entry_count * 16);
                     let unique_words = spell_plane_patch_entries(

@@ -6523,12 +6523,15 @@ fn a_sampled_overlay_past_the_crop_cap_paints_in_guest_bytes() {
     );
 
     // A plane tail crossing under a word-splitting
-    // pitch refuses whole under Texture on both,
-    // where no crop spells the colour part: the colour
-    // base stands at 0x4000, the plane writer's depth
-    // rows begin in its tail at 0x4080, and the
-    // descriptor's rows walk thirty-four bytes into
-    // them.
+    // pitch refuses whole under Texture on the
+    // expected chain, where no crop spells the colour
+    // part: the colour base stands at 0x4000, the
+    // plane writer's depth rows begin in its tail at
+    // 0x4080, and the descriptor's rows walk
+    // thirty-four bytes into them. The refounded
+    // chain draws it whole instead: byte segments
+    // spell the colour diagonal, the plane bytes
+    // inject, and the short bytes stand zero.
     let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
     strip.region_clip = vitars_platform::gpu::RegionClip {
         mode: vitars_platform::gpu::RegionClip::INSIDE,
@@ -6567,15 +6570,16 @@ fn a_sampled_overlay_past_the_crop_cap_paints_in_guest_bytes() {
         "plane tail over a splitting pitch expected refuses"
     );
     let mut guest = GuestRecorder::open().expect("guest opens");
+    let ours = guest
+        .execute_chain(&chain, clear, 64)
+        .expect("plane tail over a splitting pitch draws whole");
     assert!(
-        matches!(
-            guest.execute_chain(&chain, clear, 64),
-            Err(GuestError::Refused {
-                reason: IneligibleReason::Texture,
-                ..
-            })
-        ),
-        "plane tail over a splitting pitch refounded refuses under Texture"
+        ours.last()
+            .expect("target")
+            .rgba
+            .chunks_exact(4)
+            .all(|texel| texel != [255, 255, 0, 255]),
+        "stale yellow never paints over the splitting pitch"
     );
 
     // Past the grace the overlay refuses whole on both:

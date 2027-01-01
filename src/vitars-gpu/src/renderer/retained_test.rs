@@ -154,6 +154,7 @@ fn descriptor(addr: u32, width: u32, height: u32) -> SampleDescriptor {
         mips: false,
         float_chain: false,
         guest_unwritten: true,
+        colour_anchored: false,
     }
 }
 

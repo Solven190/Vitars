@@ -908,6 +908,12 @@ pub struct SampleDescriptor {
     /// The guest bytes at the address are unwritten, so
     /// a retained surface may claim them.
     pub guest_unwritten: bool,
+    /// A colour surface stands at the descriptor's
+    /// base, or one a depth store superseded in this
+    /// chain claimed its bytes: the crossing anchors
+    /// on colour even where no standing colour byte
+    /// touches its tight rows.
+    pub colour_anchored: bool,
 }
 
 /// A surface's guest geometry, where its format has an
@@ -1517,13 +1523,39 @@ pub struct PlaneInjection {
     pub segments: Vec<(usize, usize, usize)>,
 }
 
+/// One colour surface's bytes landing in the
+/// descriptor's guest rows where a blocked writer
+/// stands in the byte space: only the bytes this
+/// surface wrote last, so a blocked byte over it
+/// stands on the zero base instead of painting the
+/// colour it replaced. Segments spell as a plane
+/// injection's do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColourInjection {
+    pub key: ColourKey,
+    pub segments: Vec<(usize, usize, usize)>,
+}
+
 /// A descriptor's mixed reconstruction, judged whole:
 /// the plane bytes to inject over the colour overlay.
 /// Empty where the overlay alone is exact and every
-/// plane byte a later colour write overwrote.
+/// plane byte a later colour write overwrote. Where
+/// an unwritten descriptor's byte space stands short
+/// of exact cover - a plane's stride padding, a
+/// blocked writer's bytes, a tail nothing wrote -
+/// `zero_completion` stands and those bytes answer
+/// zero over the base instead of refusing the chain:
+/// the guest bytes there stand uniform, so no writer
+/// the reconstruction cannot spell is being guessed
+/// at, and every byte a writer did spell stands
+/// exact. `colour` then carries the latest-writer
+/// colour segments where a blocked writer stands, so
+/// no earlier colour paints over its bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MixedPlan {
     pub injections: Vec<PlaneInjection>,
+    pub colour: Vec<ColourInjection>,
+    pub zero_completion: bool,
 }
 
 /// One planning fill's list pricing whole: the
@@ -1653,7 +1685,7 @@ pub(super) fn clip_to_rows(
 /// reverse walk: colour cover, plane bytes to inject,
 /// or a span nothing spells.
 enum MixedKind {
-    Colour,
+    Colour(usize),
     Inject(PlaneWriter, bool),
     Blocked,
 }
@@ -1677,6 +1709,7 @@ pub(super) struct MixedScratch {
     claimed: Vec<(u128, u128)>,
     injected: Vec<(u128, u128)>,
     injections: Vec<PlaneInjection>,
+    colour: Vec<ColourInjection>,
     injection_segments: Vec<Vec<(usize, usize, usize)>>,
     /// The standing capacity each injection's segment
     /// shell was taken at, beside the injections it
@@ -1734,10 +1767,24 @@ impl MixedScratch {
                 self.injection_segments.push(shell);
             }
         }
-        if injections.capacity() <= 64
-            && injections.capacity() >= self.injections.capacity()
-        {
+        if injections.capacity() <= 64 && injections.capacity() >= self.injections.capacity() {
             self.injections = injections;
+        }
+    }
+
+    /// Return a plan's colour segments empty whole
+    /// once planning copied them out, as its
+    /// injections return beside them.
+    pub(super) fn return_colour(&mut self, mut colour: Vec<ColourInjection>) {
+        for entry in colour.drain(..) {
+            let mut shell = entry.segments;
+            shell.clear();
+            if shell.capacity() <= 4096 && self.injection_segments.len() < 64 {
+                self.injection_segments.push(shell);
+            }
+        }
+        if colour.capacity() <= 64 && colour.capacity() >= self.colour.capacity() {
+            self.colour = colour;
         }
     }
 
@@ -1769,6 +1816,8 @@ impl MixedScratch {
         self.injected = std::mem::take(&mut work.injected);
         let injections = std::mem::take(&mut work.injections);
         self.return_injections(injections);
+        let colour = std::mem::take(&mut work.colour);
+        self.return_colour(colour);
         work.injection_caps.clear();
         self.injection_caps = std::mem::take(&mut work.injection_caps);
     }
@@ -1783,6 +1832,7 @@ struct MixedWork {
     claimed: Vec<(u128, u128)>,
     injected: Vec<(u128, u128)>,
     injections: Vec<PlaneInjection>,
+    colour: Vec<ColourInjection>,
     injection_caps: Vec<usize>,
 }
 
@@ -1831,16 +1881,66 @@ fn merge_claimed(claimed: &mut Vec<(u128, u128)>) {
     claimed.truncate(write + 1);
 }
 
+/// The unclaimed pieces of `segment` against the
+/// sorted merged `claimed` intervals, in guest order
+/// whole: the bytes this writer wrote last.
+fn for_each_unclaimed_piece(
+    segment: &WriterSegment,
+    claimed: &[(u128, u128)],
+    mut piece: impl FnMut(u128, u128) -> Result<(), MixedRefusal>,
+) -> Result<(), MixedRefusal> {
+    let mut from = segment.start;
+    let mut claimed_at = 0;
+    loop {
+        let mut found = None;
+        while claimed_at < claimed.len() {
+            let (start, end) = claimed[claimed_at];
+            if end <= from {
+                claimed_at += 1;
+                continue;
+            }
+            if start >= segment.end {
+                break;
+            }
+            if start > from {
+                found = Some((from, start.min(segment.end)));
+                from = end;
+                break;
+            }
+            from = from.max(end);
+            claimed_at += 1;
+            if from >= segment.end {
+                break;
+            }
+        }
+        if found.is_none() && from < segment.end {
+            found = Some((from, segment.end));
+            from = segment.end;
+        }
+        let Some((start, end)) = found else {
+            return Ok(());
+        };
+        piece(start, end)?;
+    }
+}
+
 /// Judge `descriptor` against the mixed byte space
 /// `writers` left in pass order over the overlay's
 /// `surfaces`: exact where every tight byte is covered
 /// by a colour tight row, the anchored zero grace, or
 /// a plane byte the plan injects, and the latest writer
 /// of every byte is one the reconstruction can spell.
-/// A byte a non-injectable plane wrote last, a byte
-/// nothing covers, a descriptor no colour byte touches
-/// (a plane reinterpretation, not a mixed tail), and an
-/// intersection past the cap all refuse. A linear
+/// Where a colour-anchored descriptor's guest bytes
+/// stand unwritten - uniform under every writer - a
+/// byte a non-injectable plane wrote last and a byte
+/// nothing covers stand on the zero base instead of
+/// refusing the chain whole, as the plan's
+/// `zero_completion` spells; written guest bytes and
+/// a descriptor no colour byte touches keep refusing
+/// those shapes, since their uncovered bytes hold
+/// data no zero may stand for or name a plane
+/// reinterpretation no colour crossing anchors, and
+/// an intersection past the cap refuses either way. A linear
 /// plane's stride padding is no writer's byte: the
 /// store lands tight rows there, so a descriptor byte
 /// in the padding keeps the earlier writer or grace it
@@ -1912,6 +2012,7 @@ pub(super) fn mixed_overlay_plan_scratch(
         claimed: std::mem::take(&mut scratch.claimed),
         injected: std::mem::take(&mut scratch.injected),
         injections: std::mem::take(&mut scratch.injections),
+        colour: std::mem::take(&mut scratch.colour),
         injection_caps: std::mem::take(&mut scratch.injection_caps),
     };
     let judged = mixed_judgement(
@@ -1956,10 +2057,42 @@ fn mixed_judgement(
             ByteWriter::Colour(index) => {
                 let key = surfaces.get(*index).ok_or(MixedRefusal::Shape)?;
                 let geometry = SurfaceGeometry::new(*key);
-                let tight = tight_intervals(key, geometry.as_ref(), lo, hi, &mut budget).ok_or(MixedRefusal::Cap)?;
+                let tight = tight_intervals(key, geometry.as_ref(), lo, hi, &mut budget)
+                    .ok_or(MixedRefusal::Cap)?;
                 let Some(geometry) = geometry else {
-                    if intervals_intersect(tight, rows) {
+                    // A surface no guest form spells
+                    // blocks the bytes it wrote last
+                    // where the descriptor stands
+                    // unwritten, as a blocked plane
+                    // does; written bytes keep the
+                    // shape refusal whole.
+                    if !intervals_intersect(tight, rows) {
+                        continue;
+                    }
+                    if !descriptor.guest_unwritten {
                         return Err(MixedRefusal::Shape);
+                    }
+                    let mut segments = scratch.take_segment();
+                    let stood = segments.capacity();
+                    if clip_to_rows(
+                        tight,
+                        tight.count(),
+                        0,
+                        &shape,
+                        desc_tight,
+                        &mut segments,
+                        pricing,
+                    )
+                    .is_none()
+                    {
+                        scratch.return_segment(segments);
+                        return Err(MixedRefusal::Shape);
+                    }
+                    if segments.is_empty() {
+                        scratch.return_segment(segments);
+                    } else {
+                        pricing.stood(&segments, stood);
+                        pricing.push(&mut work.ordered, (MixedKind::Blocked, segments));
                     }
                     continue;
                 };
@@ -1983,7 +2116,7 @@ fn mixed_judgement(
                     pricing.stood(&segments, stood);
                 }
                 colour_touches |= !segments.is_empty();
-                pricing.push(&mut work.ordered, (MixedKind::Colour, segments));
+                pricing.push(&mut work.ordered, (MixedKind::Colour(*index), segments));
             }
             ByteWriter::Plane {
                 writer: Some(plane),
@@ -2160,56 +2293,41 @@ fn mixed_judgement(
     // by piece in place where they stand.
     let mut total = 0usize;
     let mut segment_count = 0usize;
+    let mut zero_completion = false;
+    let mut blocked_latest = false;
     for at in (0..work.ordered.len()).rev() {
         match &work.ordered[at].0 {
-            MixedKind::Colour => {}
+            MixedKind::Colour(_) => {}
             MixedKind::Blocked => {
                 if work.ordered[at]
                     .1
                     .iter()
                     .any(|segment| segment_unclaimed(segment, &work.claimed))
                 {
-                    return Err(MixedRefusal::Blocked);
+                    if !descriptor.guest_unwritten
+                        || !(colour_touches || descriptor.colour_anchored)
+                    {
+                        return Err(MixedRefusal::Blocked);
+                    }
+                    // The blocked bytes stand zero over
+                    // the base; the colour segments
+                    // below spell only what colour
+                    // wrote last, so nothing earlier
+                    // paints over them.
+                    zero_completion = true;
+                    blocked_latest = true;
                 }
             }
             MixedKind::Inject(plane, stencil) => {
                 let (plane, stencil) = (*plane, *stencil);
                 for index in 0..work.ordered[at].1.len() {
                     let segment = work.ordered[at].1[index];
-                    let mut from = segment.start;
-                    let mut claimed_at = 0;
-                    loop {
-                        // The next unclaimed piece of the
-                        // segment past `from`, in claimed
-                        // order whole.
-                        let mut piece = None;
-                        while claimed_at < work.claimed.len() {
-                            let (start, end) = work.claimed[claimed_at];
-                            if end <= from {
-                                claimed_at += 1;
-                                continue;
-                            }
-                            if start >= segment.end {
-                                break;
-                            }
-                            if start > from {
-                                piece = Some((from, start.min(segment.end)));
-                                from = end;
-                                break;
-                            }
-                            from = from.max(end);
-                            claimed_at += 1;
-                            if from >= segment.end {
-                                break;
-                            }
-                        }
-                        if piece.is_none() && from < segment.end {
-                            piece = Some((from, segment.end));
-                            from = segment.end;
-                        }
-                        let Some((start, end)) = piece else {
-                            break;
-                        };
+                    // The claimed list stands beside the
+                    // injections the pieces fill, so the
+                    // walk borrows it whole while the
+                    // closure prices each piece in place.
+                    let claimed = std::mem::take(&mut work.claimed);
+                    let walked = for_each_unclaimed_piece(&segment, &claimed, |start, end| {
                         let len = usize::try_from(end - start).map_err(|_| MixedRefusal::Cap)?;
                         total = total.checked_add(len).ok_or(MixedRefusal::Cap)?;
                         segment_count += 1;
@@ -2243,7 +2361,10 @@ fn mixed_judgement(
                             &mut work.injections[entry_at].segments,
                             (segment.dst + offset, segment.src + offset, len),
                         );
-                    }
+                        Ok(())
+                    });
+                    work.claimed = claimed;
+                    walked?;
                 }
             }
         }
@@ -2284,11 +2405,94 @@ fn mixed_judgement(
         row_cover,
         row_cover_pricing,
     ) {
-        return Err(MixedRefusal::Coverage);
+        if !descriptor.guest_unwritten || !(colour_touches || descriptor.colour_anchored) {
+            return Err(MixedRefusal::Coverage);
+        }
+        // Stride padding, a tail past every writer and
+        // a blocked byte stand zero over the base: the
+        // guest bytes there stand uniform, and every
+        // byte a writer spelled stands exact beside
+        // them instead of the chain refusing whole.
+        zero_completion = true;
+    }
+    if blocked_latest {
+        // Spell the colour bytes each surface wrote
+        // last whole, walked in reverse over a fresh
+        // claimed list in the shell the first walk
+        // left: the overlay downstream paints these
+        // segments alone, so no earlier colour stands
+        // over a blocked byte.
+        work.claimed.clear();
+        let colour_stood = work.colour.capacity();
+        let mut colour_segments = 0usize;
+        for at in (0..work.ordered.len()).rev() {
+            if let MixedKind::Colour(index) = work.ordered[at].0 {
+                let key = surfaces[index];
+                for index in 0..work.ordered[at].1.len() {
+                    let segment = work.ordered[at].1[index];
+                    let claimed = std::mem::take(&mut work.claimed);
+                    let walked = for_each_unclaimed_piece(&segment, &claimed, |start, end| {
+                        let len = usize::try_from(end - start).map_err(|_| MixedRefusal::Cap)?;
+                        colour_segments += 1;
+                        if colour_segments > MIXED_PLANE_MAX_SEGMENTS {
+                            return Err(MixedRefusal::Cap);
+                        }
+                        let offset = usize::try_from(start - segment.start)
+                            .map_err(|_| MixedRefusal::Cap)?;
+                        let entry_at = match work.colour.iter().position(|held| held.key == key) {
+                            Some(entry_at) => entry_at,
+                            None => {
+                                let segments = scratch.take_injection_segment();
+                                pricing.push(&mut work.colour, ColourInjection { key, segments });
+                                work.colour.len() - 1
+                            }
+                        };
+                        pricing.push(
+                            &mut work.colour[entry_at].segments,
+                            (segment.dst + offset, segment.src + offset, len),
+                        );
+                        Ok(())
+                    });
+                    work.claimed = claimed;
+                    walked?;
+                }
+            }
+            for index in 0..work.ordered[at].1.len() {
+                let segment = work.ordered[at].1[index];
+                pricing.push(&mut work.claimed, (segment.start, segment.end));
+            }
+            merge_claimed(&mut work.claimed);
+        }
+        // Consecutive pieces stand as one segment
+        // whole where they meet, so the patch walks
+        // rows, not pieces.
+        for entry in &mut work.colour {
+            entry.segments.sort_unstable();
+            let mut write = 0usize;
+            for read in 1..entry.segments.len() {
+                let segment = entry.segments[read];
+                let last = &mut entry.segments[write];
+                if last.0 + last.2 == segment.0 && last.1 + last.2 == segment.1 {
+                    last.2 += segment.2;
+                } else {
+                    write += 1;
+                    entry.segments[write] = segment;
+                }
+            }
+            if !entry.segments.is_empty() {
+                entry.segments.truncate(write + 1);
+            }
+        }
+        work.colour.retain(|entry| !entry.segments.is_empty());
+        if !work.colour.is_empty() {
+            pricing.stood(&work.colour, colour_stood);
+        }
     }
     Ok((
         MixedPlan {
             injections: std::mem::take(&mut work.injections),
+            colour: std::mem::take(&mut work.colour),
+            zero_completion,
         },
         shape,
     ))

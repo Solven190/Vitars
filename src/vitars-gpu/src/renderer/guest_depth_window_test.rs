@@ -153,19 +153,17 @@ fn drawn_same(device: &GuestRecorder, what: &str, chain: &[RenderScene], want: O
 /// Both chains refuse whole under Texture.
 fn refused_same(device: &GuestRecorder, what: &str, chain: &[RenderScene]) {
     let renderer = GoldenRenderer::new(device);
-    match renderer
-        .draw_chain(device, chain, CLEAR, 64)
-        
-    {
+    match renderer.draw_chain(device, chain, CLEAR, 64) {
         ExpectedChain::Drawn(_) => panic!("{what}: expected drew"),
         ExpectedChain::Ineligible(reason) => {
             assert_eq!(reason, IneligibleReason::Texture, "{what} expected family")
         }
     }
     let mut guest = GuestRecorder::open().expect("guest opens");
-    let refused = guest
-        .execute_chain(chain, CLEAR, 64)
-        .expect_err("refounded refuses whole");
+    let refused = match guest.execute_chain(chain, CLEAR, 64) {
+        Ok(_) => panic!("{what}: refounded drew"),
+        Err(refused) => refused,
+    };
     assert!(
         matches!(
             refused,
@@ -176,6 +174,22 @@ fn refused_same(device: &GuestRecorder, what: &str, chain: &[RenderScene]) {
         ),
         "{what} refusal names the texture family: {refused:?}"
     );
+}
+
+/// The expected chain refuses whole under Texture,
+/// consuming its recorded answer in order, where the
+/// refounded chain now draws the crossing whole
+/// beside it: the record stream stands in asking
+/// order, so a shape drawn beyond the proven chain
+/// still answers its record here.
+fn golden_refused(device: &GuestRecorder, what: &str, chain: &[RenderScene]) {
+    let renderer = GoldenRenderer::new(device);
+    match renderer.draw_chain(device, chain, CLEAR, 64) {
+        ExpectedChain::Drawn(_) => panic!("{what}: expected drew"),
+        ExpectedChain::Ineligible(reason) => {
+            assert_eq!(reason, IneligibleReason::Texture, "{what} expected family")
+        }
+    }
 }
 
 /// Two chains in sequence on both renderers: the first
@@ -584,7 +598,8 @@ fn a_plane_spelling_at_a_colour_base_overlays() {
     }
     // The stencil tail under a packed spelling at the
     // base draws; depth and stencil tails one
-    // descriptor cannot cover refuse whole.
+    // descriptor cannot cover whole stand zero past
+    // the injected tail instead of refusing.
     drawn_same(
         &device,
         "stencil tail x8u24 at base",
@@ -595,7 +610,7 @@ fn a_plane_spelling_at_a_colour_base_overlays() {
         ],
         None,
     );
-    refused_same(
+    golden_refused(
         &device,
         "depth and stencil tails",
         &[
@@ -603,6 +618,21 @@ fn a_plane_spelling_at_a_colour_base_overlays() {
             writer(0x1000, 0x4080, 0x4100, DF32_S8_STORE, 1.0),
             reader(0x4000, 8, 6, 32, 0x0c, 0, 0.9167),
         ],
+    );
+    let tails = drawn_bytes(
+        &[
+            colour_at(0x4000),
+            writer(0x1000, 0x4080, 0x4100, DF32_S8_STORE, 1.0),
+            reader(0x4000, 8, 6, 32, 0x0c, 0, 0.9167),
+        ],
+        "depth and stencil tails",
+    );
+    assert!(
+        tails
+            .chunks_exact(4)
+            .take(8)
+            .all(|texel| texel == [0, 0, 0, 0]),
+        "the uncovered tail row stands zero whole: {tails:?}"
     );
     // Away from the base, a plane-shaped window
     // touching standing colour refuses whole whatever
@@ -624,15 +654,27 @@ fn a_plane_spelling_at_a_colour_base_overlays() {
         ),
         (
             "colour last x8u24 win",
-            vec![w(), colour_at(0x4000), reader(0x4010, 4, 4, 32, 0x15, 0, 0.125)],
+            vec![
+                w(),
+                colour_at(0x4000),
+                reader(0x4010, 4, 4, 32, 0x15, 0, 0.125),
+            ],
         ),
         (
             "colour last u16 win",
-            vec![w(), colour_at(0x4000), reader(0x4010, 4, 4, 32, 0x09, 0, 0.125)],
+            vec![
+                w(),
+                colour_at(0x4000),
+                reader(0x4010, 4, 4, 32, 0x09, 0, 0.125),
+            ],
         ),
         (
             "plane last x8u24 win",
-            vec![colour_at(0x4000), w(), reader(0x4010, 4, 4, 32, 0x15, 0, 0.125)],
+            vec![
+                colour_at(0x4000),
+                w(),
+                reader(0x4010, 4, 4, 32, 0x15, 0, 0.125),
+            ],
         ),
         (
             "grace plane x8u24 offset",
@@ -642,35 +684,78 @@ fn a_plane_spelling_at_a_colour_base_overlays() {
                 reader(0x4010, 4, 5, 32, 0x15, 0, 0.9),
             ],
         ),
-        (
-            "diag colour plane",
-            vec![
-                colour_at(0x4000),
-                writer(0x1000, 0x4080, 0x5000, DF32_S8_STORE, 1.0),
-                reader(0x4000, 8, 4, 64, 0x0c, 0, 0.875),
-            ],
-        ),
     ] {
         refused_same(&device, what, &chain);
     }
+    golden_refused(
+        &device,
+        "diag colour plane",
+        &[
+            colour_at(0x4000),
+            writer(0x1000, 0x4080, 0x5000, DF32_S8_STORE, 1.0),
+            reader(0x4000, 8, 4, 64, 0x0c, 0, 0.875),
+        ],
+    );
     refused_same(
         &device,
         "f32 win colour only",
         &[colour_at(0x4000), f32_reader(0x4010, 4, 4, 32, 0.125)],
     );
     // The colour-spelled window over the same bytes
-    // draws where colour wrote last and refuses where
-    // the plane did and no mixed plan covers it.
+    // draws where colour wrote last, and where the
+    // plane did it injects the plane bytes it spells
+    // and stands zero over the padding between them.
+    // A diagonal colour descriptor crossing the plane
+    // draws the same way, its last row in the plane's
+    // stride padding standing zero whole.
     drawn_same(
         &device,
         "colour last colour desc win",
-        &[w(), colour_at(0x4000), reader(0x4010, 4, 4, 32, 0x0c, 0, 0.125)],
+        &[
+            w(),
+            colour_at(0x4000),
+            reader(0x4010, 4, 4, 32, 0x0c, 0, 0.125),
+        ],
         Some([0, 255, 0, 255]),
     );
-    refused_same(
+    let diag = drawn_bytes(
+        &[
+            colour_at(0x4000),
+            writer(0x1000, 0x4080, 0x5000, DF32_S8_STORE, 1.0),
+            reader(0x4000, 8, 4, 64, 0x0c, 0, 0.875),
+        ],
+        "diag colour plane",
+    );
+    assert!(
+        diag.chunks_exact(4)
+            .take(8)
+            .all(|texel| texel == [0, 0, 0, 0]),
+        "the diagonal padding row stands zero whole: {diag:?}"
+    );
+    golden_refused(
         &device,
         "plane last colour desc win",
-        &[colour_at(0x4000), w(), reader(0x4010, 4, 4, 32, 0x0c, 0, 0.125)],
+        &[
+            colour_at(0x4000),
+            w(),
+            reader(0x4010, 4, 4, 32, 0x0c, 0, 0.125),
+        ],
+    );
+    let plane_last = drawn_bytes(
+        &[
+            colour_at(0x4000),
+            w(),
+            reader(0x4010, 4, 4, 32, 0x0c, 0, 0.125),
+        ],
+        "plane last colour desc win",
+    );
+    assert!(
+        plane_last
+            .chunks_exact(4)
+            .take(8)
+            .all(|texel| texel != [255, 255, 0, 255] && texel != [0, 255, 0, 255])
+            && plane_last.chunks_exact(4).take(8).any(|texel| texel[2] > 0),
+        "the plane bytes stand injected, never stale or colour: {plane_last:?}"
     );
 }
 
@@ -1297,7 +1382,192 @@ fn a_large_crossing_draws_its_plane_bytes() {
             .any(|texel| texel == cleared_texel),
         "the large crossing serves the cleared depth bytes: {large:?}"
     );
+}
 
+#[test]
+fn a_gameplay_crossing_draws_over_padding_and_blocked_planes() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    // The logged gameplay shape whole: a 1440x408
+    // descriptor at row 5760 in format 0x0c over a
+    // 720x408 colour surface, crossing past its end
+    // into the retained depth plane standing after it,
+    // nine writers in the byte space. The plane's
+    // stride padding and a tiled plane's bytes past its
+    // origin spell no injection, and neither may refuse
+    // the chain whole: the colour rows and the plane
+    // bytes an injection spells stand exact, the rest
+    // stands on the zero base, never the stale captured
+    // yellow and never a repeated picture.
+    const BASE: u32 = 0x8ac5_fec0;
+    const PLANE: u32 = BASE + 720 * 408 * 4;
+    let full = |shape: RenderScene| {
+        let mut shape = resized(shape, 720, 408);
+        for draw in &mut shape.draws {
+            draw.viewport = [360.0, 360.0, 204.0, -204.0, 0.5, 0.5];
+            if let Some(gxp) = draw.gxp.as_mut() {
+                gxp.viewport = draw.viewport;
+            }
+        }
+        shape
+    };
+    let chain = |zls: u32, stencil_at_plane: bool, msaa: bool, read: RenderScene| {
+        let mut plane_writer = full(writer(
+            0x200_0000,
+            if stencil_at_plane { 0x300_0000 } else { PLANE },
+            if stencil_at_plane { PLANE } else { 0x300_0000 },
+            zls,
+            1.0,
+        ));
+        if msaa {
+            let target = plane_writer.target.as_mut().expect("target");
+            target.multisample = 2;
+            target.msaa_downscale = true;
+        }
+        vec![
+            colour_at(0x1000),
+            colour_at(0x2000),
+            colour_at(0x3000),
+            colour_at(0x4000),
+            colour_at(0x5000),
+            colour_at(0x6000),
+            full(colour_at(BASE)),
+            plane_writer,
+            read,
+        ]
+    };
+    // A 736-sample plane stride: tight rows inject,
+    // the 64 padding bytes a row stand zero.
+    let strided = DF32_S8_STORE | (22 << 3);
+    for (what, zls, stencil_at_plane, msaa) in [
+        ("stride padding", strided, false, false),
+        ("tiled plane", strided | 0x0001_1000, false, false),
+        ("stencil plane", strided, true, false),
+        ("msaa writer", DF32_S8_STORE, false, true),
+    ] {
+        let colour_row = drawn_bytes(
+            &chain(
+                zls,
+                stencil_at_plane,
+                msaa,
+                reader(BASE, 1440, 408, 5760, 0x0c, 0, 0.25),
+            ),
+            what,
+        );
+        assert!(
+            colour_row
+                .chunks_exact(4)
+                .take(8)
+                .all(|texel| texel == [0, 255, 0, 255]),
+            "{what}: the colour rows stand exact green: {colour_row:?}"
+        );
+        let plane_row = drawn_bytes(
+            &chain(
+                zls,
+                stencil_at_plane,
+                msaa,
+                reader(BASE, 1440, 408, 5760, 0x0c, 0, 0.75),
+            ),
+            what,
+        );
+        assert!(
+            plane_row
+                .chunks_exact(4)
+                .take(8)
+                .all(|texel| texel != [255, 255, 0, 255]),
+            "{what}: the plane rows never stand stale yellow: {plane_row:?}"
+        );
+        assert!(
+            plane_row
+                .chunks_exact(4)
+                .take(8)
+                .any(|texel| texel[2] > 0 || texel == [0, 0, 0, 0]),
+            "{what}: the plane rows stand injected or zero: {plane_row:?}"
+        );
+    }
+    // The same crossing under a blending reader: alpha
+    // from the injected depth bytes blends over the
+    // clear instead of refusing the chain.
+    let mut blended = reader(BASE, 1440, 408, 5760, 0x0c, 0, 0.75);
+    {
+        let gxp = blended.draws[0].gxp.as_mut().expect("gxp");
+        gxp.blend = true;
+        gxp.blend_state = [15, 1, 1, 4, 5, 1, 5];
+    }
+    let blended_row = drawn_bytes(&chain(strided, false, false, blended), "blended crossing");
+    assert!(
+        blended_row
+            .chunks_exact(4)
+            .take(8)
+            .all(|texel| texel != [255, 255, 0, 255]),
+        "blended crossing never stands stale yellow: {blended_row:?}"
+    );
+    // A tiled plane standing over the colour surface
+    // itself: its blocked bytes stand zero whole, and
+    // the green it replaced never paints through them.
+    let blocked_over = drawn_bytes(
+        &[
+            full(colour_at(BASE)),
+            full(writer(
+                0x200_0000,
+                BASE,
+                0x300_0000,
+                DF32_S8_STORE | (22 << 3) | 0x0001_1000,
+                1.0,
+            )),
+            reader(BASE, 1440, 408, 5760, 0x0c, 0, 0.25),
+        ],
+        "blocked over colour",
+    );
+    assert!(
+        blocked_over
+            .chunks_exact(4)
+            .take(8)
+            .all(|texel| texel == [0, 0, 0, 0]),
+        "blocked bytes stand zero, never the colour under them: {blocked_over:?}"
+    );
+    // A packed conversion spelling crosses the same
+    // byte space at its own texel width and draws.
+    let packed = drawn_bytes(
+        &chain(
+            strided,
+            false,
+            false,
+            reader(BASE, 2880, 408, 5760, 0x02, 0, 0.25),
+        ),
+        "packed crossing",
+    );
+    assert!(
+        packed
+            .chunks_exact(4)
+            .take(8)
+            .all(|texel| texel != [255, 255, 0, 255])
+            && packed
+                .chunks_exact(4)
+                .take(8)
+                .any(|texel| texel != [0, 0, 0, 0]),
+        "packed crossing draws its colour bytes: {packed:?}"
+    );
+    // Written guest bytes keep refusing the short
+    // crossing whole: their uncovered bytes hold data
+    // no zero base may stand for.
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let refused = guest
+        .execute_chain(
+            &chain(
+                strided,
+                false,
+                false,
+                written(reader(BASE, 1440, 408, 5760, 0x0c, 0, 0.25)),
+            ),
+            CLEAR,
+            64,
+        )
+        .expect_err("written crossing refuses whole");
+    assert!(
+        format!("{refused:?}").contains("coverage-short"),
+        "written crossing names its family: {refused:?}"
+    );
 }
 
 #[test]
