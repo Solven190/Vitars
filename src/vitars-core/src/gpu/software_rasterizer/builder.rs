@@ -1048,6 +1048,67 @@ pub(super) fn tex_unwritten_samples_prefix_only() -> bool {
     *ON.get_or_init(|| crate::knobs::var("VITARS_GXM_TEX_UNWRITTEN").as_deref() == Ok("prefix"))
 }
 
+/// Whether every guest word is one uniform fill.
+///
+/// The strided sample is only a cheap rejection: a
+/// real texture differs inside it and costs at most
+/// 1024 comparisons. A uniform sample is not proof,
+/// because detail between stride points would let a
+/// retained surface claim a live guest texture and
+/// zero-fill its uncovered bytes, drawing black
+/// cut-outs with no refusal. So a uniform sample is
+/// verified over every word before the verdict
+/// stands; only a truly uniform buffer pays the
+/// full scan, and it is the buffer the verdict
+/// exists to recognise.
+pub(super) fn guest_bytes_unwritten(pixels: &[u8], any_uniform: bool, prefix_only: bool) -> bool {
+    const SAMPLE_WORDS: usize = 1024;
+    let words = pixels.len() / 4;
+    if words == 0 {
+        return false;
+    }
+    let word = |i: usize| &pixels[i * 4..i * 4 + 4];
+    let first = word(0);
+    if !any_uniform && first != [0, 0, 0, 0] {
+        return false;
+    }
+    let stride = if prefix_only {
+        1
+    } else {
+        (words / SAMPLE_WORDS).max(1)
+    };
+    let sampled = (0..words)
+        .step_by(stride)
+        .take(SAMPLE_WORDS)
+        .all(|i| word(i) == first);
+    sampled && (0..words).all(|i| word(i) == first)
+}
+
+#[cfg(test)]
+mod unwritten_tests {
+    use super::guest_bytes_unwritten;
+
+    #[test]
+    fn detail_between_stride_points_is_written() {
+        // 1440x408 crossing shape: stride 573, so a
+        // detail word off the sample grid must still
+        // reject the unwritten verdict.
+        let mut pixels = vec![0u8; 1440 * 408 * 4];
+        pixels[100 * 4] = 0xff;
+        assert!(!guest_bytes_unwritten(&pixels, true, false));
+        assert!(!guest_bytes_unwritten(&pixels, false, false));
+    }
+
+    #[test]
+    fn uniform_poison_and_zero_are_unwritten() {
+        let poison: Vec<u8> = [0xfe, 0xca, 0xad, 0xba].repeat(4096);
+        assert!(guest_bytes_unwritten(&poison, true, false));
+        assert!(!guest_bytes_unwritten(&poison, false, false));
+        assert!(guest_bytes_unwritten(&vec![0u8; 4096], false, false));
+        assert!(!guest_bytes_unwritten(&[], true, false));
+    }
+}
+
 /// Budget for the decode cache, in BYTES of decoded RGBA8, before it is cleared wholesale.
 ///
 /// # In bytes, because a count of entries bounded nothing
@@ -1754,35 +1815,11 @@ impl RenderSceneBuilder {
             // most `SAMPLE_WORDS` words however large the texture is, so the unbounded per-draw
             // byte scan that moved a golf title's animation phase does not come back
             // [[vitars-inline-ab-moves-the-animation-phase]].
-            guest_bytes_unwritten: {
-                // 1024 words = the same 4 KB the prefix read.
-                const SAMPLE_WORDS: usize = 1024;
-                let words = t.pixels.len() / 4;
-                // The stride that spreads `SAMPLE_WORDS` over `words`, never zero: a buffer
-                // with fewer words than the sample is read whole, which is what a stride of 1
-                // does. `VITARS_GXM_TEX_UNWRITTEN=prefix` pins it to 1 and so reads the old
-                // contiguous prefix - see `tex_unwritten_samples_prefix_only`.
-                let stride = if tex_unwritten_samples_prefix_only() {
-                    1
-                } else {
-                    (words / SAMPLE_WORDS).max(1)
-                };
-                let mut it = (0..words).step_by(stride).take(SAMPLE_WORDS).map(|i| {
-                    let b = i * 4;
-                    &t.pixels[b..b + 4]
-                });
-                if tex_unwritten_is_any_uniform_fill() {
-                    match it.next() {
-                        // `all` short-circuits on the first word that differs, so a real
-                        // texture still costs one comparison in the overwhelming majority of
-                        // cases - the property the prefix bound was protecting.
-                        Some(first) => it.all(|w| w == first),
-                        None => false,
-                    }
-                } else {
-                    it.all(|w| w == [0, 0, 0, 0])
-                }
-            },
+            guest_bytes_unwritten: guest_bytes_unwritten(
+                &t.pixels,
+                tex_unwritten_is_any_uniform_fill(),
+                tex_unwritten_samples_prefix_only(),
+            ),
             min_filter_linear,
             mag_filter_linear,
             addr_mode_u: t.u_addr_mode,

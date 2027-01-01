@@ -359,11 +359,10 @@ impl RefoundedGfx {
 
     /// Draw one fresh guest frame whole, or software
     /// render it whole: never part refounded and part
-    /// software. The held chain finishes after building
-    /// this frame's scenes, so the builder work and the
-    /// guest frame behind it overlapped its GPU work,
-    /// and its writebacks land before this frame
-    /// submits. A deferrable chain then holds across
+    /// software. The held chain finishes before this
+    /// frame's scenes build, so its writebacks land
+    /// before snapshots read guest memory. A
+    /// deferrable chain then holds across
     /// the next guest frame, its predicted final image
     /// in `last_image` presenting queued behind it and
     /// its small targets writing back at the next head;
@@ -378,9 +377,15 @@ impl RefoundedGfx {
         read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
         write_guest: &mut impl FnMut(u32, &[u8]),
     ) -> Result<(), String> {
+        // The held chain finishes before this frame's
+        // scenes build, so its writebacks land in guest
+        // memory before texture snapshots and unwritten
+        // verdicts read that memory. Building first
+        // judged this frame against bytes the held
+        // chain was about to overwrite.
+        self.finish_held(read_guest, write_guest)?;
         let render_scenes: Vec<RenderScene> =
             scenes.iter().map(|scene| self.scene_builder.build(scene)).collect();
-        self.finish_held(read_guest, write_guest)?;
         let Some(recorder) = self.recorder.as_mut() else {
             return Err("refounded renderer was released".to_string());
         };
