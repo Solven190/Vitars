@@ -1071,9 +1071,11 @@ fn msaa_seed_in_pass_matches_golden_and_counts_aux_by_kind() {
         "msaa seed in pass mid-chain",
     );
     let summary = guest.summary();
+    // Two seed pipelines: the passes rest for different
+    // readers, and compatibility keys on dependencies.
     for needle in [
         "aux_seed=2",
-        "aux_pipelines=1",
+        "aux_pipelines=2",
         "aux_expand=0",
         "aux_resolve=0",
         "aux_convert=0",

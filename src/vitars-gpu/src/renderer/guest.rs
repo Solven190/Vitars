@@ -1797,7 +1797,7 @@ fn retain_depth_flags(scenes: &[RenderScene], setting: Setting) -> Vec<bool> {
             // does.
             if tex.faces == 1
                 && tex.compressed.is_none()
-                && tex.raw.is_none()
+                && tex.raw_identity_layout()
                 && tex.planar_yuv.is_none()
                 && retained_spelling(tex.base_format, tex.swizzle).is_some()
                 && !later_mixed.iter().any(|held| {
@@ -6180,7 +6180,7 @@ impl GuestRecorder {
                 || (wide_convert && tex.texel == TexelSeam::Rgba16Float))
             && spelling.is_some()
             && tex.compressed.is_none()
-            && tex.raw.is_none()
+            && tex.raw_identity_layout()
             && tex.planar_yuv.is_none()
             && self_window_may_convert(
                 crate::renderer::knobs::self_window_sampling(),
@@ -6413,7 +6413,7 @@ impl GuestRecorder {
             faces: tex.faces,
             compressed: tex.compressed.is_some(),
             planar_yuv: tex.planar_yuv.is_some(),
-            raw_identity: tex.raw.is_none(),
+            raw_identity: tex.raw_identity_layout(),
             supported: true,
             row_bytes: tex.row_bytes,
             base_format: tex.base_format,
@@ -7042,7 +7042,7 @@ impl GuestRecorder {
             faces: tex.faces,
             compressed: tex.compressed.is_some(),
             planar_yuv: tex.planar_yuv.is_some(),
-            raw_identity: tex.raw.is_none(),
+            raw_identity: tex.raw_identity_layout(),
             supported: spelling.is_some(),
             row_bytes: tex.row_bytes,
             base_format: tex.base_format,
@@ -7127,14 +7127,22 @@ impl GuestRecorder {
                         return Err(GuestError::Refused {
                             reason: IneligibleReason::Texture,
                             detail: format!(
-                                "texture samples a retained depth plane in a crossing no mixed plan spells: {} addr={:#x} {}x{} row={} format={:#04x} writers={}",
+                                "texture samples a retained depth plane in a crossing no mixed plan spells: {} addr={:#x} {}x{} row={} format={:#04x} writers={} raw={} swizzled={} faces={} unwritten={}",
                                 why.as_str(),
                                 tex.data_addr,
                                 tex.width,
                                 tex.height,
                                 tex.row_bytes,
                                 tex.base_format,
-                                writers.len()
+                                writers.len(),
+                                u8::from(tex.raw.is_some()),
+                                u8::from(
+                                    tex.raw.as_ref().is_some_and(|raw| {
+                                        raw.src_levels.iter().any(|level| level.swizzled)
+                                    })
+                                ),
+                                tex.faces,
+                                u8::from(tex.guest_bytes_unwritten)
                             ),
                         });
                     }

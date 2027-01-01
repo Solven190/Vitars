@@ -5366,7 +5366,7 @@ fn judge_bound_texture(
             || (wide_convert && tex.texel == TexelSeam::Rgba16Float))
         && spelling.is_some()
         && tex.compressed.is_none()
-        && tex.raw.is_none()
+        && tex.raw_identity_layout()
         && tex.planar_yuv.is_none();
     let rect_shape = own.and_then(|own| {
         if !self_shape_base {
@@ -5447,7 +5447,7 @@ fn judge_bound_texture(
         faces: tex.faces,
         compressed: tex.compressed.is_some(),
         planar_yuv: tex.planar_yuv.is_some(),
-        raw_identity: tex.raw.is_none(),
+        raw_identity: tex.raw_identity_layout(),
         supported: spelling.is_some(),
         row_bytes: tex.row_bytes,
         base_format: tex.base_format,

@@ -2345,6 +2345,25 @@ pub(super) fn guest_dependencies(
     ]
 }
 
+/// The dependency words one cached pass stands, entry
+/// and exit whole: render passes are pipeline-compatible
+/// only where their dependencies match, so a pipeline
+/// cache key names these beside the attachment spelling
+/// and never serves a pipeline created against a pass
+/// resting for another reader.
+pub(super) fn dependency_words(
+    dependencies: &[vk::SubpassDependency],
+) -> [u32; 8] {
+    let mut words = [0u32; 8];
+    for (at, dependency) in dependencies.iter().take(2).enumerate() {
+        words[at * 4] = dependency.src_stage_mask.as_raw();
+        words[at * 4 + 1] = dependency.dst_stage_mask.as_raw();
+        words[at * 4 + 2] = dependency.src_access_mask.as_raw();
+        words[at * 4 + 3] = dependency.dst_access_mask.as_raw();
+    }
+    words
+}
+
 fn store_op(op: StoreOp) -> vk::AttachmentStoreOp {
     match op {
         StoreOp::Store => vk::AttachmentStoreOp::STORE,
@@ -2610,6 +2629,75 @@ impl Recorder {
     /// its samples for the expansion instead, and depth
     /// loads only where a retained surface seeded it and
     /// stores only where a retained store follows.
+    /// The dependency words of one cached pass by its
+    /// handle, guest or auxiliary: the pipeline caches
+    /// key on them whole, as compatibility spells.
+    pub(super) fn pass_dependency_words(&self, pass: vk::RenderPass) -> [u32; 8] {
+        if let Some(held) = self.guest_passes.iter().find(|held| held.pass == pass) {
+            let mut attachments = Vec::new();
+            if !held.depth_only {
+                attachments.push(
+                    vk::AttachmentDescription::default()
+                        .store_op(if held.store_colour {
+                            vk::AttachmentStoreOp::STORE
+                        } else {
+                            vk::AttachmentStoreOp::DONT_CARE
+                        })
+                        .final_layout(held.layouts.colour_final),
+                );
+            }
+            if held.depth_format.is_some() {
+                attachments.push(
+                    vk::AttachmentDescription::default()
+                        .store_op(if held.store_depth {
+                            vk::AttachmentStoreOp::STORE
+                        } else {
+                            vk::AttachmentStoreOp::DONT_CARE
+                        })
+                        .stencil_store_op(if held.store_depth {
+                            vk::AttachmentStoreOp::STORE
+                        } else {
+                            vk::AttachmentStoreOp::DONT_CARE
+                        })
+                        .final_layout(held.layouts.depth_final),
+                );
+            }
+            if held.samples > 1 && !held.raw && !held.depth_only {
+                attachments.push(
+                    vk::AttachmentDescription::default()
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .final_layout(held.layouts.resolve_final),
+                );
+            }
+            return dependency_words(&guest_dependencies(
+                !held.depth_only,
+                held.depth_format.is_some(),
+                &attachments,
+            ));
+        }
+        if let Some(held) = self
+            .guest_surfaces
+            .aux_passes
+            .iter()
+            .find(|held| held.pass == pass)
+        {
+            return dependency_words(&super::guest_surface_aux::aux_dependencies(
+                held.final_layout,
+            ));
+        }
+        if let Some(held) = self
+            .guest_surfaces
+            .depth_aux_passes
+            .iter()
+            .find(|held| held.pass == pass)
+        {
+            return dependency_words(&super::guest_surface_aux::aux_dependencies(
+                held.final_layout,
+            ));
+        }
+        [0; 8]
+    }
+
     pub(super) fn guest_pass(
         &mut self,
         plan: &GuestScenePlan,

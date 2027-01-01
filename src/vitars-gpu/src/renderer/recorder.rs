@@ -1799,7 +1799,8 @@ impl Recorder {
         let mut float16_features = vk::PhysicalDeviceShaderFloat16Int8Features::default()
             .shader_float16(enabled.shader_float16);
         let mut vulkan12_features = vk::PhysicalDeviceVulkan12Features::default()
-            .sampler_mirror_clamp_to_edge(enabled.sampler_mirror_clamp_to_edge);
+            .sampler_mirror_clamp_to_edge(enabled.sampler_mirror_clamp_to_edge)
+            .shader_float16(enabled.shader_float16);
         let queue_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priorities)];
@@ -1807,20 +1808,18 @@ impl Recorder {
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&device_extensions)
             .enabled_features(&features);
-        // Chain the feature struct only where it is
-        // valid: core at effective 1.2, or behind the
-        // extension enabled above. Elsewhere its mere
-        // presence in the chain is invalid, feature off
-        // or not.
-        if enabled.shader_float16 {
-            create_info = create_info.push_next(&mut float16_features);
-        }
         // The 1.2 feature struct chains only at the
         // promotion; below it the extension enabled
-        // above carries mirror clamp whole.
-        if enabled.sampler_mirror_clamp_to_edge
-            && !enabled.sampler_mirror_clamp_to_edge_extension
-        {
+        // above carries mirror clamp whole. Where the
+        // 1.2 struct stands it carries float16 too: the
+        // promoted struct beside it is invalid, so the
+        // separate struct chains only without it.
+        let vulkan12_chained = enabled.sampler_mirror_clamp_to_edge
+            && !enabled.sampler_mirror_clamp_to_edge_extension;
+        if enabled.shader_float16 && !vulkan12_chained {
+            create_info = create_info.push_next(&mut float16_features);
+        }
+        if vulkan12_chained {
             create_info = create_info.push_next(&mut vulkan12_features);
         }
         let device = match unsafe { instance.create_device(physical, &create_info, None) } {

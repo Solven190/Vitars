@@ -87,6 +87,32 @@ fn reader(
     tex.swizzle = selector << 12;
     tex.guest_bytes_unwritten = true;
     tex.rgba = Texels::ready([255, 255, 0, 255].repeat((width * height) as usize));
+    // The builder attaches a linear raw payload to every
+    // plain four-byte descriptor it can expand on the GPU,
+    // the logged 0x0c crossing included: model that payload
+    // whole, never a bare descriptor the phone never sends.
+    if matches!(base, 0x0c | 0x14 | 0x16) && row.is_multiple_of(4) {
+        tex.raw = Some(vitars_platform::gpu::GpuRawExpand {
+            src: [255, 255, 0, 255]
+                .repeat((row as usize / 4) * height as usize)
+                .into(),
+            width,
+            height,
+            levels: 1,
+            swizzle: selector,
+            src_levels: vec![vitars_platform::gpu::SrcLevel {
+                byte_offset: 0,
+                width,
+                height,
+                blocks_x: row / 4,
+                blocks_y: height,
+                padded_x: width,
+                padded_y: height,
+                swizzled: false,
+            }],
+            codec: None,
+        });
+    }
     at_addr(scene(vec![sample]), 0x80000)
 }
 
@@ -1567,6 +1593,29 @@ fn a_gameplay_crossing_draws_over_padding_and_blocked_planes() {
     assert!(
         format!("{refused:?}").contains("coverage-short"),
         "written crossing names its family: {refused:?}"
+    );
+    // A swizzled raw payload is no identity layout: its
+    // Morton order still refuses whole named, never a
+    // row-linear reconstruction over permuted texels.
+    let mut swizzled = reader(BASE, 1440, 408, 5760, 0x0c, 0, 0.25);
+    {
+        let tex =
+            &mut std::sync::Arc::make_mut(&mut swizzled.draws[0].gxp.as_mut().expect("gxp").textures)
+                [0]
+                .tex;
+        let raw = tex.raw.as_mut().expect("raw payload");
+        raw.src_levels[0].swizzled = true;
+        raw.src_levels[0].padded_x = 2048;
+        raw.src_levels[0].padded_y = 512;
+    }
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let refused = guest
+        .execute_chain(&chain(strided, false, false, swizzled), CLEAR, 64)
+        .expect_err("swizzled crossing refuses whole");
+    assert!(
+        format!("{refused:?}").contains("shape")
+            && format!("{refused:?}").contains("swizzled=1"),
+        "swizzled crossing names its layout: {refused:?}"
     );
 }
 

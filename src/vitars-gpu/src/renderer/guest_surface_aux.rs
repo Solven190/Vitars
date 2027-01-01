@@ -213,7 +213,7 @@ impl AuxCount {
 pub(super) struct AuxPass {
     kind: AuxKind,
     samples: u32,
-    final_layout: vk::ImageLayout,
+    pub(super) final_layout: vk::ImageLayout,
     pub(super) pass: vk::RenderPass,
 }
 
@@ -336,6 +336,7 @@ pub(super) struct AuxPipeline {
     samples: u32,
     raw: bool,
     spelling: AuxPassSpelling,
+    pass_dependencies: [u32; 8],
     pub(super) set_layout: vk::DescriptorSetLayout,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
@@ -812,11 +813,13 @@ impl Recorder {
         pass: vk::RenderPass,
         spelling: AuxPassSpelling,
     ) -> Result<usize, RecorderError> {
+        let pass_dependencies = self.pass_dependency_words(pass);
         if let Some(at) = self.guest_surfaces.aux_pipelines.iter().position(|held| {
             held.kind == kind
                 && held.samples == samples
                 && held.raw == raw
                 && held.spelling == spelling
+                && held.pass_dependencies == pass_dependencies
         }) {
             return Ok(at);
         }
@@ -922,6 +925,7 @@ impl Recorder {
             samples,
             raw,
             spelling,
+            pass_dependencies,
             set_layout,
             layout,
             pipeline,

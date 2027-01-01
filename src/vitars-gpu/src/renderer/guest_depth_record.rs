@@ -39,7 +39,7 @@ use super::{HostBuffer, Recorder, RecorderError};
 /// whole by a fullscreen triangle.
 pub(super) struct DepthAuxPass {
     format_word: u32,
-    final_layout: vk::ImageLayout,
+    pub(super) final_layout: vk::ImageLayout,
     pub(super) pass: vk::RenderPass,
 }
 

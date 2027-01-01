@@ -1570,6 +1570,27 @@ pub struct GxmTexture {
 
 
 impl GxmTexture {
+    /// Whether guest rows stand in the identity linear
+    /// layout a row reconstruction may walk: no raw
+    /// payload names another layout, or its payload is
+    /// an uncompressed linear level at this descriptor's
+    /// own extent and pitch. A swizzled or block payload
+    /// permutes texels, so its rows spell no identity.
+    pub fn raw_identity_layout(&self) -> bool {
+        let Some(raw) = &self.raw else { return true };
+        raw.codec.is_none()
+            && raw.width == self.width
+            && raw.height == self.height
+            && raw.src_levels.first().is_some_and(|level| {
+                level.byte_offset == 0
+                    && level.width == self.width
+                    && level.height == self.height
+                    && (self.row_bytes == 0
+                        || level.blocks_x.saturating_mul(4) == self.row_bytes)
+            })
+            && raw.src_levels.iter().all(|level| !level.swizzled)
+    }
+
     /// Sampler-cache key bits: bit 0 minification LINEAR, bit 1 magnification LINEAR.
     pub fn filter_bits(&self) -> u8 {
         self.min_filter_linear as u8 | (self.mag_filter_linear as u8) << 1

@@ -483,6 +483,10 @@ struct GuestPipelineState {
     colour_format: u32,
     depth_only: bool,
     fragment_elided: bool,
+    /// The pass dependencies whole: compatibility
+    /// spells them, so a pipeline resting for a
+    /// transfer reader never serves a shader reader.
+    pass_dependencies: [u32; 8],
 }
 
 impl GuestPipelineKey {
@@ -603,6 +607,7 @@ impl GuestPipelineState {
             colour_format: plan.colour_kind.format_word(),
             depth_only: plan.depth_only,
             fragment_elided: draw.fragment_elided,
+            pass_dependencies: [0; 8],
         }
     }
 }
@@ -661,6 +666,7 @@ impl GuestPipelineState {
             .iter()
             .chain(&self.depth_words)
             .chain(&self.bias_bits)
+            .chain(&self.pass_dependencies)
             .chain(self.stencil_faces.iter().flatten())
             .enumerate()
         {
@@ -3329,7 +3335,8 @@ impl Recorder {
         // created pipeline stands under, so the refusal
         // names its site exactly as it stood and a
         // refused draw spells nothing beside it.
-        let state = GuestPipelineState::of(plan, draw);
+        let mut state = GuestPipelineState::of(plan, draw);
+        state.pass_dependencies = self.pass_dependency_words(pass);
         if sample_shaded(plan, draw) {
             self.guest_sample_shaded_draws += 1;
         }
