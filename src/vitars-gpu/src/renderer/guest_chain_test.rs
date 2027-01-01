@@ -10817,3 +10817,35 @@ fn bench_plan_families_at_phone_load() {
         per_chain("device_format_queries"),
     );
 }
+
+#[test]
+fn a_presented_buffer_wins_over_a_trailing_intermediate_pass() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    // The guest flips the red display buffer, then
+    // draws a green intermediate for the next frame
+    // before the present takes the chain. The flipped
+    // buffer presents, not the last colour pass, and
+    // the trailing pass still records whole.
+    let chain = vec![
+        at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x1000),
+        at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x2000),
+    ];
+    let pending = guest
+        .submit_chain_presenting(&chain, [0.0, 0.0, 1.0, 1.0], 0, Some(0x1000))
+        .expect("presented chain draws whole");
+    assert_eq!(pending.presented_target(), 0);
+    let predicted = pending
+        .predicted_final_image()
+        .expect("presented image predicted");
+    assert_eq!(predicted.data_addr, 0x1000);
+    let targets = guest.finish_chain(pending, false).expect("finish");
+    assert_eq!(targets.len(), 2, "trailing intermediate recorded");
+    assert_eq!(targets[0].data_addr, 0x1000);
+    let pixels = final_pixels(&mut guest, &targets[0]);
+    assert!(
+        pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]),
+        "flipped red buffer presents, not trailing green"
+    );
+}

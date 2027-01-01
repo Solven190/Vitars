@@ -36,9 +36,11 @@
 //!   orientation in flag order; inherit alone names no
 //!   geometry and refuses.
 //! - The surface's current extent is authoritative
-//!   where it states one, in display orientation; the
-//!   stored image extent is that extent turned by the
-//!   orientation. Where the surface leaves the extent
+//!   where it states one. Under a quarter turn a
+//!   driver may state it in display orientation or
+//!   in the image's native one; the wanted display's
+//!   shape decides which, and the stored image extent
+//!   is the display extent turned by the orientation. Where the surface leaves the extent
 //!   to the swapchain, the wanted display extent turns
 //!   into image orientation and clamps to the surface's
 //!   allowed range there.
@@ -150,9 +152,11 @@ pub enum CompositeAlpha {
 /// as plain values read off the driver once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SurfaceCaps {
-    /// The extent the surface states, in display
-    /// orientation, or `None` where it leaves the
-    /// extent to the swapchain.
+    /// The extent the surface states, or `None` where
+    /// it leaves the extent to the swapchain. Under a
+    /// quarter turn it may stand in either orientation;
+    /// `choose_extents` reads it against the wanted
+    /// display's shape.
     pub current_extent: Option<(u32, u32)>,
     pub min_extent: (u32, u32),
     pub max_extent: (u32, u32),
@@ -307,7 +311,25 @@ fn choose_extents(
     wanted_display: (u32, u32),
     orientation: Orientation,
 ) -> ((u32, u32), (u32, u32)) {
-    if let Some(display) = caps.current_extent {
+    if let Some(current) = caps.current_extent {
+        // Drivers disagree on the stated extent under a
+        // quarter turn: some state it in display
+        // orientation, some in the image's native one.
+        // The wanted display's shape decides: where the
+        // stated shape disagrees with it, the stated
+        // extent already stands in image orientation
+        // and turns back to the display.
+        let stated_in_image = orientation.swaps_axes()
+            && current.0 != 0
+            && current.1 != 0
+            && current.0 != current.1
+            && wanted_display.0 != wanted_display.1
+            && (current.0 > current.1) != (wanted_display.0 > wanted_display.1);
+        let display = if stated_in_image {
+            orientation.display_extent(current)
+        } else {
+            current
+        };
         return (orientation.image_extent(display), display);
     }
     let wanted = orientation.image_extent(wanted_display);

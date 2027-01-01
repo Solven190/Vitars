@@ -151,6 +151,44 @@ fn a_quarter_turn_stores_the_image_swapped_against_the_display() {
     assert_eq!(terms.display_extent, (1920, 1200));
     assert_eq!(terms.image_extent, (1200, 1920));
 
+    // A driver may state the extent in the image's
+    // native orientation instead: a portrait extent
+    // under a quarter turn, wanted landscape, is the
+    // same surface as the landscape statement, and
+    // both judge to one display and one image. The
+    // wanted size supplies only its shape.
+    for orientation in [
+        Orientation::Rotate90,
+        Orientation::Rotate270,
+        Orientation::MirrorRotate90,
+    ] {
+        for (current, wanted) in [
+            ((1080, 2340), (2340, 1080)),
+            ((2340, 1080), (2340, 1080)),
+            ((1080, 2340), (2340, 1020)),
+        ] {
+            let mut phone = caps();
+            phone.current_extent = Some(current);
+            phone.current_transform = Some(orientation);
+            phone.supported_transforms = orientation.flag_bits();
+            let terms = judge_terms(
+                &phone,
+                &[offered(SurfaceFormat::Rgba8Unorm)],
+                &[PresentMode::Fifo],
+                &[CompositeAlpha::Opaque],
+                wanted,
+                true,
+            )
+            .expect("phone terms");
+            assert_eq!(terms.display_extent, (2340, 1080), "{orientation:?} {current:?}");
+            assert_eq!(terms.image_extent, (1080, 2340), "{orientation:?} {current:?}");
+            assert_eq!(
+                scale_rect(Scaling::Fit, (960, 544), terms.display_extent),
+                (217, 0, 1905, 1080)
+            );
+        }
+    }
+
     // Current transform unsupported: identity where
     // supported, else the first geometric orientation.
     turned.supported_transforms = Orientation::Identity.flag_bits();

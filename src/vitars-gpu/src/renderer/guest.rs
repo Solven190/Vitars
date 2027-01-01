@@ -3737,6 +3737,25 @@ impl GuestRecorder {
         clear: [f32; 4],
         writeback_texels: u32,
     ) -> Result<GuestPendingChain, GuestError> {
+        self.submit_chain_presenting(scenes, clear, writeback_texels, None)
+    }
+
+    /// [`Self::submit_chain`] presenting the buffer
+    /// the guest flipped (`presented`), where a pass
+    /// wrote it: that pass is the presented pass even
+    /// where intermediate passes for the next frame
+    /// record after it, and those trailing passes
+    /// record whole without presenting or refusing
+    /// the chain. Where no pass wrote the flipped
+    /// buffer, the last recording colour pass presents
+    /// as before.
+    pub fn submit_chain_presenting(
+        &mut self,
+        scenes: &[RenderScene],
+        clear: [f32; 4],
+        writeback_texels: u32,
+        presented: Option<u32>,
+    ) -> Result<GuestPendingChain, GuestError> {
         self.refuse_while_pending()?;
         let submitted = std::time::Instant::now();
         // The previous present may still sample the
@@ -3802,15 +3821,28 @@ impl GuestRecorder {
             .collect();
         let drawn: Vec<bool> = passes.iter().map(|pass| pass.records()).collect();
         // The presented pass is the last recording pass
-        // naming a colour surface; a clear pass records
+        // into the buffer the guest flipped, where it
+        // named one; otherwise the last recording pass
+        // naming a colour surface. A clear pass records
         // only where a later pass reads it, so it never
         // presents alone past that reader.
-        let final_drawn = passes.iter().zip(scenes).rposition(|(pass, scene)| {
-            pass.records()
-                && scene
-                    .target
-                    .as_ref()
-                    .is_some_and(|target| target.data_addr != 0)
+        let flipped_drawn = presented.and_then(|addr| {
+            passes.iter().zip(scenes).rposition(|(pass, scene)| {
+                pass.records()
+                    && scene
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| target.data_addr == addr && addr != 0)
+            })
+        });
+        let final_drawn = flipped_drawn.or_else(|| {
+            passes.iter().zip(scenes).rposition(|(pass, scene)| {
+                pass.records()
+                    && scene
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| target.data_addr != 0)
+            })
         });
         let shape_refusal = |detail: &str| GuestError::Refused {
             reason: IneligibleReason::ChainShape,
@@ -3824,7 +3856,7 @@ impl GuestRecorder {
             refusal = Some(shape_refusal("chain has no drawn pass"));
         }
         let presented = final_drawn.and_then(|at| scenes[at].target.as_ref());
-        if refusal.is_none() {
+        if refusal.is_none() && flipped_drawn.is_none() {
             let final_at = final_drawn.expect("drawn pass judged");
             for (offset, scene) in scenes[final_at + 1..].iter().enumerate() {
                 let unnamed = scene
@@ -3858,6 +3890,20 @@ impl GuestRecorder {
             return Err(why);
         }
         let final_drawn = final_drawn.expect("drawn pass judged");
+        // The presented pass's entry among the colour
+        // entries the chain hands back, in guest order.
+        let presented_target = scenes[..=final_drawn]
+            .iter()
+            .zip(&drawn)
+            .filter(|(scene, drawn)| {
+                **drawn
+                    && scene
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| target.data_addr != 0)
+            })
+            .count()
+            - 1;
         // Depth writebacks judged whole before any pass
         // records, superseded plans dropped: each
         // standing plan's copy queues in its own pass,
@@ -3941,17 +3987,6 @@ impl GuestRecorder {
         let mut targets: Vec<GuestChainTarget> = Vec::new();
         let mut depth_named: Vec<bool> = Vec::new();
         let mut diag_named: Vec<bool> = Vec::new();
-        let colour_entries = scenes
-            .iter()
-            .zip(&drawn)
-            .filter(|(scene, drawn)| {
-                **drawn
-                    && scene
-                        .target
-                        .as_ref()
-                        .is_some_and(|target| target.data_addr != 0)
-            })
-            .count();
         let mut target_at: Vec<usize> = Vec::new();
         let mut next_entry = 0usize;
         for (scene, drawn) in scenes.iter().zip(&drawn) {
@@ -3966,7 +4001,7 @@ impl GuestRecorder {
                 target_at.push(next_entry);
                 next_entry += 1;
             } else {
-                target_at.push(colour_entries - 1);
+                target_at.push(presented_target);
             }
         }
         let mut readback_owed = false;
@@ -4276,12 +4311,13 @@ impl GuestRecorder {
                 if readback_owed {
                     self.chains_deferred_readback += 1;
                 }
-                let predicted = targets.last().and_then(|target| target.final_image);
+                let predicted = targets.get(presented_target).and_then(|target| target.final_image);
                 Ok(GuestPendingChain {
                     targets,
                     flight: Some(flight),
                     refusal: None,
                     predicted,
+                    presented_target,
                     metas,
                     slot: Some(slot),
                     fence_generation: Some(fence),
@@ -4308,6 +4344,7 @@ impl GuestRecorder {
                     flight: Some(flight),
                     refusal: Some(refusal),
                     predicted: None,
+                    presented_target,
                     metas,
                     slot: Some(slot),
                     fence_generation: Some(fence),
@@ -4328,6 +4365,7 @@ impl GuestRecorder {
                     flight: None,
                     refusal: Some(refusal),
                     predicted: None,
+                    presented_target,
                     metas: pending.metas,
                     slot: None,
                     fence_generation: None,
@@ -4433,7 +4471,10 @@ impl GuestRecorder {
                     diag.grid_bytes = grid_bytes;
                     log_surface_stats(&mut pending.targets, diag);
                 }
-                if let Some(image) = pending.targets.last().and_then(|target| target.final_image)
+                if let Some(image) = pending
+                    .targets
+                    .get(pending.presented_target)
+                    .and_then(|target| target.final_image)
                     && self.recorder.guest_final_generation(image.key()) != Some(image.generation)
                 {
                     // The surface moved under the hold:
@@ -4443,8 +4484,8 @@ impl GuestRecorder {
                     // retained surface stand beside it
                     // instead of invalidating whole.
                     self.final_image_gone += 1;
-                    if let Some(last) = pending.targets.last_mut() {
-                        last.final_image = None;
+                    if let Some(presented) = pending.targets.get_mut(pending.presented_target) {
+                        presented.final_image = None;
                     }
                 }
                 Ok(std::mem::take(&mut pending.targets))

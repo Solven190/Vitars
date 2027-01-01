@@ -1165,6 +1165,12 @@ pub struct Capture {
     /// reads it - there, the next frame's scenes can already be arriving when this one is
     /// taken - and every ordinary take clears it.
     flip_ends: std::collections::VecDeque<u64>,
+    /// `presents.len()` at each flip in `flip_ends`, oldest
+    /// first: which display buffers that flip named, so a
+    /// presenter taking the oldest flip presents its buffer
+    /// and never the next frame's, however far behind it
+    /// stands.
+    present_ends: std::collections::VecDeque<usize>,
     /// At most this many flipped-but-untaken frames keep their scenes; an older one's are
     /// retired as the next frame flips. Set by the parallel scheduler's late present, where the
     /// guest can run many frames on through a slow present: the catch-up renders the last few
@@ -1646,6 +1652,7 @@ impl Capture {
     pub fn take_frame_scenes(&mut self) -> Vec<Scene> {
         // Every recorded flip is covered by a take of everything.
         self.flip_ends.clear();
+        self.present_ends.clear();
         // A scene whose geometry is still pending (`deferred_id != 0`) is NOT taken: its
         // bytes are read at the guest's flip, which on some titles comes after this frame
         // boundary. It stays for the next take - see the desktop's twin in `retail.rs`.
@@ -1723,6 +1730,7 @@ impl Capture {
         self.prev_frame_scenes = self.frame_scenes;
         self.frame_scenes = 0;
         self.flip_ends.push_back(self.scenes_pushed);
+        self.present_ends.push_back(self.presents.len());
         if let Some(keep) = self.untaken_frame_limit {
             while self.flip_ends.len() > keep.max(1) {
                 self.retire_oldest_untaken_frame();
@@ -1732,6 +1740,11 @@ impl Capture {
         // grow this for the life of the run. Its ordinary take clears it anyway.
         if self.flip_ends.len() > 16 {
             self.flip_ends.pop_front();
+            // The oldest flip's presents retire with it, so
+            // the next take's buffers stay its own frame's.
+            if let Some(end) = self.present_ends.pop_front() {
+                self.drain_presents(end);
+            }
         }
     }
 
@@ -1760,6 +1773,9 @@ impl Capture {
         let Some(end) = self.flip_ends.pop_front() else {
             return;
         };
+        if let Some(present_end) = self.present_ends.pop_front() {
+            self.drain_presents(present_end);
+        }
         let first = self.scenes_pushed - self.scenes.len() as u64;
         let n = end.saturating_sub(first).min(self.scenes.len() as u64) as usize;
         let rest = self.scenes.split_off(n);
@@ -1818,6 +1834,40 @@ impl Capture {
         self.dropped_pending.remove(&id)
     }
 
+    /// Drop the first `end` presents, shifting every
+    /// recorded flip's present end down by what left.
+    fn drain_presents(&mut self, end: usize) {
+        let n = end.min(self.presents.len());
+        self.presents.drain(..n);
+        for present_end in &mut self.present_ends {
+            *present_end = present_end.saturating_sub(n);
+        }
+    }
+
+    /// The display buffers the OLDEST untaken flip named,
+    /// in order, leaving later flips' buffers standing.
+    /// With no flip recorded, every present standing.
+    pub fn take_presents_through_flip(&mut self) -> Vec<u32> {
+        let Some(end) = self.present_ends.pop_front() else {
+            return std::mem::take(&mut self.presents);
+        };
+        let n = end.min(self.presents.len());
+        let taken: Vec<u32> = self.presents.drain(..n).collect();
+        for present_end in &mut self.present_ends {
+            *present_end = present_end.saturating_sub(n);
+        }
+        taken
+    }
+
+    /// Bound retained presents to the newest `cap`,
+    /// keeping each flip's present end aligned.
+    pub fn bound_presents(&mut self, cap: usize) {
+        if self.presents.len() > cap {
+            let excess = self.presents.len() - cap;
+            self.drain_presents(excess);
+        }
+    }
+
     /// Completed flips not yet taken, oldest first. A presenter that
     /// pipelines one frame behind the guest reads this before taking:
     /// no flip is a mid-frame slice it must not join its job for, one
@@ -1851,6 +1901,7 @@ impl Capture {
     pub fn take_completed_frame_scenes(&mut self) -> Option<Vec<Scene>> {
         let end = *self.flip_ends.back()?;
         self.flip_ends.clear();
+        self.present_ends.clear();
         let first = self.scenes_pushed - self.scenes.len() as u64;
         let n = end.saturating_sub(first).min(self.scenes.len() as u64) as usize;
         let next = self.scenes.split_off(n);
@@ -1875,6 +1926,10 @@ impl Capture {
         for _ in 1..frames {
             if self.flip_ends.len() > 1 {
                 self.flip_ends.pop_front();
+                // Merged flips present through the last
+                // one's buffers, whose end already covers
+                // the skipped flips' presents.
+                self.present_ends.pop_front();
             }
         }
         let Some(end) = self.flip_ends.pop_front() else {
@@ -1889,11 +1944,13 @@ impl Capture {
         // `self.scenes` keeps this frame's scenes; `next` holds the next frame's so far.
         let next = self.scenes.split_off(n);
         let flips = std::mem::take(&mut self.flip_ends);
+        let present_ends = std::mem::take(&mut self.present_ends);
         // Through the ordinary path, so the fold and the pending rule are one piece of code.
         let taken = self.take_frame_scenes();
         // Pending scenes it left behind go back IN FRONT of the next frame's.
         self.scenes.extend(next);
         self.flip_ends = flips;
+        self.present_ends = present_ends;
         taken
     }
 
@@ -2417,6 +2474,26 @@ mod flip_take_tests {
         // With no flip recorded it is the ordinary take.
         c.push_scene(Scene::default());
         assert_eq!(c.take_scenes_through_flip().len(), 1);
+    }
+
+    #[test]
+    fn presents_take_through_the_oldest_flip_only() {
+        let mut c = Capture::new();
+        c.set_signature_wanted(false);
+        // Two flips accumulate before a present takes
+        // either: each take names its own frame's
+        // buffer, never the next frame's early.
+        c.push_scene(Scene::default());
+        c.presents.push(0x1000);
+        c.end_frame();
+        c.push_scene(Scene::default());
+        c.presents.push(0x2000);
+        c.end_frame();
+        assert_eq!(c.take_presents_through_flip(), vec![0x1000]);
+        assert_eq!(c.take_scenes_through_flip().len(), 1);
+        assert_eq!(c.take_presents_through_flip(), vec![0x2000]);
+        assert_eq!(c.take_scenes_through_flip().len(), 1);
+        assert!(c.presents.is_empty());
     }
 
     #[test]

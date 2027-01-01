@@ -1537,18 +1537,15 @@ struct TakenFrame {
     flipped: bool,
 }
 
-/// Take one frame's scenes, presents and CPU frame. Pipelined, the
-/// oldest flip only, so a frame is never merged with the next;
-/// synchronous, through the last flip, catching a backlog up in
-/// one present as before. Either way every present the capture
-/// holds goes with the taken scenes: pipelined there is exactly
-/// one untaken flip, so they are that frame's, and synchronous
-/// they belong to the merged frames or earlier ones.
+/// Take one frame's scenes, presents and CPU frame: the
+/// oldest flip only, so accumulated flips never merge
+/// into one present and a timing card never skips to
+/// the scene behind it. The presents taken are that
+/// flip's own display buffers, never a later frame's.
 fn take_frame(
     sched: &Arc<Mutex<ThreadedScheduler<VitaEnv>>>,
     retained_cpu: Option<vitars_core::capture::DisplayFrame>,
     gfx_existed: bool,
-    oldest_only: bool,
 ) -> TakenFrame {
     let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
     // A queued flip job must land before its frame is
@@ -1573,26 +1570,15 @@ fn take_frame(
     // until its flip. A CPU display frame is its own present event
     // (a title that never queues a GXM flip still shows), and a new
     // or resized surface re-presents the retained picture once.
-    let (scenes, flipped) = if oldest_only {
-        // The caller peeked exactly one untaken flip with the guest
-        // stopped, so the oldest take is that frame whole.
-        (host.state.capture.take_scenes_through_flip(), true)
+    let (scenes, presents, flipped) = if host.state.capture.untaken_flips() > 0 {
+        let presents = host.state.capture.take_presents_through_flip();
+        let scenes = host.state.capture.take_scenes_through_flip();
+        (scenes, presents, true)
     } else {
-        let completed = host.state.capture.take_completed_frame_scenes();
-        let flipped = completed.is_some();
-        (completed.unwrap_or_default(), flipped)
-    };
-    // Bound retained presents: a scene-less title must not grow this
-    // without limit while waiting for scenes that may never come.
-    if scenes.is_empty() {
-        bound_presents(&mut host.state.capture.presents);
-    }
-    let presents = if scenes.is_empty() {
-        Vec::new()
-    } else {
-        let presents = host.state.capture.presents.clone();
-        host.state.capture.presents.clear();
-        presents
+        // Bound retained presents: a scene-less title must not grow
+        // this without limit while waiting for a flip.
+        host.state.capture.bound_presents(4096);
+        (Vec::new(), Vec::new(), false)
     };
     let cpu_frame = host.state.capture.take_display_frame();
     // A rebuilt Gfx has no retained picture; refill it from the bridge
@@ -1608,18 +1594,6 @@ fn take_frame(
         display,
         cpu_frame,
         flipped,
-    }
-}
-
-/// Bound the capture's presents list to its newest entries. The
-/// take bounds it where scenes are empty, and the present peek
-/// bounds it before deciding mid-frame: a title presenting
-/// buffers without flipping would otherwise grow it without
-/// limit behind mid-frame slices that never take a frame.
-fn bound_presents(presents: &mut Vec<u32>) {
-    if presents.len() > 4096 {
-        let excess = presents.len() - 4096;
-        presents.drain(..excess);
     }
 }
 
@@ -1856,7 +1830,7 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
     let (flips, oldest_scenes, cpu_ready) = {
         let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = sched.host();
-        bound_presents(&mut host.state.capture.presents);
+        host.state.capture.bound_presents(4096);
         let capture = &host.state.capture;
         (
             capture.untaken_flips(),
@@ -1947,7 +1921,7 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
     let resized = gfx.resize(width, height);
     gfx.set_scaling(scaling);
     let scaling_changed = presented_scaling != Some(scaling);
-    let taken = take_frame(&sched, retained_cpu, gfx_existed, false);
+    let taken = take_frame(&sched, retained_cpu, gfx_existed);
     if !taken.flipped
         && taken.cpu_frame.is_none()
         && gfx_existed
@@ -3010,13 +2984,14 @@ mod stall_tests {
 
     #[test]
     fn presents_bound_keeps_the_newest() {
-        let mut presents: Vec<u32> = (0..5000).collect();
-        bound_presents(&mut presents);
-        assert_eq!(presents.len(), 4096);
-        assert_eq!(presents.first(), Some(&904));
-        assert_eq!(presents.last(), Some(&4999));
-        bound_presents(&mut presents);
-        assert_eq!(presents.len(), 4096);
+        let mut capture = vitars_core::capture::Capture::new();
+        capture.presents = (0..5000).collect();
+        capture.bound_presents(4096);
+        assert_eq!(capture.presents.len(), 4096);
+        assert_eq!(capture.presents.first(), Some(&904));
+        assert_eq!(capture.presents.last(), Some(&4999));
+        capture.bound_presents(4096);
+        assert_eq!(capture.presents.len(), 4096);
     }
 
     #[test]

@@ -167,7 +167,7 @@ impl Gfx {
     pub fn present(
         &mut self,
         scenes: &[Scene],
-        _presents: &[u32],
+        presents: &[u32],
         display: (u32, u32),
         fresh: bool,
         cpu_frame: Option<DisplayFrame>,
@@ -177,6 +177,7 @@ impl Gfx {
         crate::frame_timing::drain_guest();
         match self.0.present(
             scenes,
+            presents,
             display,
             fresh,
             cpu_frame.as_ref(),
@@ -1333,7 +1334,26 @@ fn apply_depth_writeback_refs(
 /// composite instead of doubling an accumulating target. A corrupt
 /// display extent falls back to the panel rather than allocating from
 /// guest geometry. Alpha is forced opaque, as scanout presents it.
-pub(crate) fn render_gxm_frame(scenes: &[Scene], display: (u32, u32)) -> DisplayFrame {
+/// The software picture of the buffer the guest
+/// flipped: scenes through the last pass into that
+/// buffer, so a trailing intermediate pass for the
+/// next frame never paints over the flipped picture.
+pub(crate) fn render_gxm_frame_presenting(
+    scenes: &[Scene],
+    display: (u32, u32),
+    presented: Option<u32>,
+) -> DisplayFrame {
+    let scenes = match presented.and_then(|addr| {
+        scenes.iter().rposition(|scene| {
+            scene
+                .color
+                .as_ref()
+                .is_some_and(|color| color.data_addr == addr && addr != 0)
+        })
+    }) {
+        Some(at) => &scenes[..=at],
+        None => scenes,
+    };
     let (width, height) = scene_frame_extent(display);
     let mut fb = vitars_core::software_rasterizer::render_frame_chain(scenes, width, height, CLEAR, 1);
     for px in fb.rgba.chunks_exact_mut(4) {
@@ -1436,7 +1456,7 @@ mod tests {
         let mut completed = Scene::default();
         completed.completed_early = true;
         completed.draws = vec![draw];
-        let frame = render_gxm_frame(&[completed], (4, 2));
+        let frame = render_gxm_frame_presenting(&[completed], (4, 2), None);
         assert_eq!((frame.width, frame.height), (4, 2));
         assert_eq!(frame.rgba.len(), 4 * 2 * 4);
         assert!(

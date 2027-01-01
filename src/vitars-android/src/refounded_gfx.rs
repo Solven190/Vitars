@@ -30,7 +30,7 @@ use crate::gfx::{
     apply_depth_writebacks, clear_colour, drawn_picture, frame_path,
     land_owed_writebacks, plan_depth_writebacks, plan_writebacks,
     select_writebacks, stash_owed_writebacks,
-    release_window, render_gxm_frame, retained_skip_allowed,
+    release_window, render_gxm_frame_presenting, retained_skip_allowed,
 };
 
 /// Admit one refusal line to the log: once per
@@ -275,6 +275,7 @@ impl RefoundedGfx {
     pub(crate) fn present(
         &mut self,
         scenes: &[Scene],
+        presents: &[u32],
         display: (u32, u32),
         fresh: bool,
         cpu_frame: Option<&DisplayFrame>,
@@ -320,12 +321,12 @@ impl RefoundedGfx {
             }
             FramePath::Software => {
                 self.last_image = None;
-                self.last_picture = Some(render_gxm_frame(scenes, display));
+                self.last_picture = Some(render_gxm_frame_presenting(scenes, display, presents.last().copied()));
                 self.picture_seq = self.picture_seq.wrapping_add(1);
             }
             FramePath::Retained => {}
             FramePath::EligibleScenes => {
-                self.draw_chain(scenes, display, read_guest, write_guest)?;
+                self.draw_chain(scenes, presents.last().copied(), display, read_guest, write_guest)?;
                 self.picture_seq = self.picture_seq.wrapping_add(1);
             }
         }
@@ -372,6 +373,7 @@ impl RefoundedGfx {
     fn draw_chain(
         &mut self,
         scenes: &[Scene],
+        presented: Option<u32>,
         display: (u32, u32),
         read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
         write_guest: &mut impl FnMut(u32, &[u8]),
@@ -382,10 +384,29 @@ impl RefoundedGfx {
         let Some(recorder) = self.recorder.as_mut() else {
             return Err("refounded renderer was released".to_string());
         };
-        let outcome = recorder.submit_chain(
+        if let Some(addr) = presented {
+            let last_target = scenes
+                .iter()
+                .rev()
+                .find_map(|scene| scene.color.as_ref().map(|color| color.data_addr));
+            if last_target.is_some_and(|last| last != addr)
+                && refusal_log_admit(
+                    &mut self.refusal_logged,
+                    "presented-buffer",
+                    &format!("presented {addr:#x} over trailing {last_target:#x?}"),
+                )
+            {
+                tracing::info!(
+                    target: "vitars::gxm",
+                    "refounded Vulkan renderer: presenting flipped buffer {addr:#x},                      trailing pass target {last_target:#x?} stands unpresented"
+                );
+            }
+        }
+        let outcome = recorder.submit_chain_presenting(
             &render_scenes,
             clear_colour(),
             vitars_core::rtt_writeback::rtt_writeback_texels(),
+            presented,
         );
         // A deferrable chain holds across the guest's
         // next frame: its predicted final image presents
@@ -422,15 +443,18 @@ impl RefoundedGfx {
                 return Ok(());
             }
             Ok(pending) => {
+                let presented_target = pending.presented_target();
                 let Some(recorder) = self.recorder.as_mut() else {
                     return Err("refounded renderer was released".to_string());
                 };
-                recorder.finish_chain(pending, false)
+                recorder
+                    .finish_chain(pending, false)
+                    .map(|targets| (targets, presented_target))
             }
             Err(why) => Err(why),
         };
         match outcome {
-            Ok(targets) => {
+            Ok((targets, presented_target)) => {
                 let writebacks = select_writebacks(&targets, scenes);
                 if !writebacks.is_empty() {
                     apply_rtt_writebacks(&writebacks, scenes, read_guest, &mut *write_guest);
@@ -438,7 +462,7 @@ impl RefoundedGfx {
                 if !vitars_core::rtt_writeback::writeback_skips_write() {
                     apply_depth_writebacks(&targets, write_guest);
                 }
-                let Some(last) = targets.last() else {
+                let Some(last) = targets.get(presented_target) else {
                     return Err("refounded chain drew no targets".to_string());
                 };
                 match last.final_image {
@@ -462,7 +486,7 @@ impl RefoundedGfx {
                         self.last_image = None;
                         self.last_picture =
                             drawn_picture(Some((last.width, last.height)), last.rgba.clone())
-                                .or_else(|| Some(render_gxm_frame(scenes, display)));
+                                .or_else(|| Some(render_gxm_frame_presenting(scenes, display, presented)));
                     }
                 }
                 Ok(())
@@ -481,7 +505,7 @@ impl RefoundedGfx {
                 // written by that path either. Software
                 // stands only where no picture stands yet.
                 if refusal_needs_software(self.last_image.is_some(), self.last_picture.is_some()) {
-                    self.last_picture = Some(render_gxm_frame(scenes, display));
+                    self.last_picture = Some(render_gxm_frame_presenting(scenes, display, presented));
                 }
                 Ok(())
             }
@@ -496,7 +520,7 @@ impl RefoundedGfx {
                 // written by that path either. Software
                 // stands only where no picture stands yet.
                 if refusal_needs_software(self.last_image.is_some(), self.last_picture.is_some()) {
-                    self.last_picture = Some(render_gxm_frame(scenes, display));
+                    self.last_picture = Some(render_gxm_frame_presenting(scenes, display, presented));
                 }
                 Ok(())
             }
@@ -514,7 +538,7 @@ impl RefoundedGfx {
                 // written by that path either. Software
                 // stands only where no picture stands yet.
                 if refusal_needs_software(self.last_image.is_some(), self.last_picture.is_some()) {
-                    self.last_picture = Some(render_gxm_frame(scenes, display));
+                    self.last_picture = Some(render_gxm_frame_presenting(scenes, display, presented));
                 }
                 Ok(())
             }
@@ -536,7 +560,7 @@ impl RefoundedGfx {
                 // written by that path either. Software
                 // stands only where no picture stands yet.
                 if refusal_needs_software(self.last_image.is_some(), self.last_picture.is_some()) {
-                    self.last_picture = Some(render_gxm_frame(scenes, display));
+                    self.last_picture = Some(render_gxm_frame_presenting(scenes, display, presented));
                 }
                 Ok(())
             }
@@ -638,6 +662,7 @@ impl RefoundedGfx {
             self.last_image = None;
             return Err("held refounded chain outlived its recorder".to_string());
         };
+        let presented_target = pending.presented_target();
         let targets = match recorder.finish_chain(pending, true) {
             Ok(targets) => targets,
             Err(why) => {
@@ -648,7 +673,7 @@ impl RefoundedGfx {
         };
         if self.last_image.is_some()
             && targets
-                .last()
+                .get(presented_target)
                 .and_then(|last| last.final_image)
                 .map(|image| image.generation)
                 != self.last_image.map(|image| image.generation)

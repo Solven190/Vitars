@@ -141,6 +141,11 @@ pub struct GuestPendingChain {
     pub(super) flight: Option<GuestFlight>,
     pub(super) refusal: Option<DeferRefusal>,
     pub(super) predicted: Option<GuestFinalImage>,
+    /// The target entry the guest flipped to the
+    /// display, where it named one a pass wrote; the
+    /// last colour entry otherwise. Trailing passes
+    /// after it record whole and present nothing.
+    pub(super) presented_target: usize,
     pub(super) metas: Vec<ChainSceneMeta>,
     pub(super) slot: Option<SlotId>,
     pub(super) fence_generation: Option<u64>,
@@ -422,11 +427,18 @@ impl GuestPendingChain {
     /// submission already knows it: the present quad
     /// samples it queued behind the chain, at the
     /// generation its submission commit recorded.
-    /// `Some` exactly where the finished chain's last
+    /// `Some` exactly where the finished chain's presented
     /// target carries that final image; the finish
     /// confirms the same identity.
     pub fn predicted_final_image(&self) -> Option<GuestFinalImage> {
         self.predicted
+    }
+
+    /// The target entry that presents: the flipped
+    /// display buffer's entry, not the last pass's
+    /// where a trailing intermediate recorded after it.
+    pub fn presented_target(&self) -> usize {
+        self.presented_target
     }
 
     /// A small target's colour readback or a depth
