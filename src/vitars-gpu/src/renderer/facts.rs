@@ -142,11 +142,16 @@ pub struct ColourFormatFacts {
     pub features: Option<FormatFacts>,
     pub attachment_counts: Option<u32>,
     pub sampled_counts: Option<u32>,
-    /// Whether the colour image creates with
-    /// input-attachment usage beside every use the
-    /// retained colour image already carries, the
-    /// destination in-place spelling's whole ask.
-    pub dest_input_offered: Option<bool>,
+    /// Counts the destination in-place spelling
+    /// creates at over a retained or resolved picture,
+    /// as a mask: the retained image's exact uses at
+    /// one sample, the transient attachment's at two
+    /// and four, input attachment beside each whole.
+    pub dest_input_counts: Option<u32>,
+    /// Counts the in-place spelling creates at over a
+    /// raw stored grid, as a mask: the pending
+    /// attachment's exact uses, input beside them.
+    pub dest_input_raw_counts: Option<u32>,
     /// Whether the retained colour image creates
     /// whole at one sample with every use it always
     /// carries: colour attachment, sampled and
@@ -309,7 +314,8 @@ impl ExtractionDevice {
             features: None,
             attachment_counts: None,
             sampled_counts: None,
-            dest_input_offered: None,
+            dest_input_counts: None,
+            dest_input_raw_counts: None,
             retained_offered: None,
         }; 4],
         depth_formats: [DepthFormatFacts {
@@ -4375,35 +4381,45 @@ fn extract_linked(
     } else if linked.reads_dest_color && !fragment_elided && !linked.dual_source {
         // The in-place spelling where the gate allows
         // it whole - one, two or four samples over a
-        // resolved picture, a blending kind,
-        // the knob on, the format carrying input
-        // attachment beside its other uses, and the
-        // descriptor limits binding one - else the
-        // copy, which asks the colour format to sample
-        // and transfer both ways.
+        // resolved picture or a raw grid alike, a
+        // blending kind, the knob on, the format
+        // carrying input attachment beside exactly the
+        // uses that shape's attachment image is created
+        // with at this count, and the descriptor limits
+        // binding one - else the copy, which asks the
+        // colour format to sample and transfer both
+        // ways. A raw grid is a multisample guest mode
+        // without the downscale; a forced count over a
+        // single-sample target resolves in-pass
+        // whatever the downscale bit spells.
         let (kind, kind_name) = target.map_or((0, "R8G8B8A8_UNORM"), |target| {
             colour_kind(target.format, target.gamma)
         });
         let colour_facts = device.colour_formats[kind];
         let limits_carry = device.max_per_stage_input_attachments >= 1
             && device.max_set_input_attachments >= 1;
+        let raw_grid = samples > 1
+            && target.is_some_and(|target| target.multisample != 0 && !target.msaa_downscale);
+        let dest_counts = if raw_grid {
+            colour_facts.dest_input_raw_counts
+        } else {
+            colour_facts.dest_input_counts
+        };
         let in_place_certain = matches!(samples, 1 | 2 | 4)
             && colour_facts
                 .attachment_counts
                 .is_some_and(|counts| counts & (1 << samples) != 0)
             && !raw64
-            && !(samples > 1 && target.is_some_and(|target| !target.msaa_downscale))
             && context.dest_input_enabled == Some(true)
-            && colour_facts.dest_input_offered == Some(true)
+            && dest_counts.is_some_and(|counts| counts & (1 << samples) != 0)
             && limits_carry;
         let in_place_possible = matches!(samples, 1 | 2 | 4)
             && colour_facts
                 .attachment_counts
                 .is_none_or(|counts| counts & (1 << samples) != 0)
             && !raw64
-            && !(samples > 1 && target.is_some_and(|target| !target.msaa_downscale))
             && context.dest_input_enabled != Some(false)
-            && colour_facts.dest_input_offered != Some(false)
+            && dest_counts.is_none_or(|counts| counts & (1 << samples) != 0)
             && limits_carry;
         dest_sampled_certain = !in_place_possible && !dual_unknown;
         dest_sampled_possible = !in_place_certain || dual_unknown;

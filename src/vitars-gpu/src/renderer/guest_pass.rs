@@ -27,7 +27,7 @@ use std::sync::Arc;
 use ash::vk;
 
 use super::super::guest_window::WindowBlock;
-use super::super::input::{Accesses, Layout, PassSpelling, Stages};
+use super::super::input::{Accesses, ColourUsage, Layout, PassSpelling, Stages};
 use super::super::msaa::{DepthWriteback, colour_attachments, grid_scale, sample_flag_word};
 use super::super::pipeline::Topology;
 use super::super::retained::{
@@ -45,7 +45,7 @@ use super::super::texture::{
 use super::super::vertex::{FetchFormat, FetchKind, IndexWidth, PackedAttribute};
 use super::guest_surface::{GuestImage, ImageShape};
 use super::guest_surface_aux::AuxPassSpelling;
-use super::{PlanRefusal, Recorder, RecorderError, colour_format};
+use super::{PlanRefusal, Recorder, RecorderError, colour_format, vk_colour_usage};
 
 /// The most retained-surface crops one texture's
 /// overlay reconstruction records: past it the scene
@@ -1115,9 +1115,10 @@ pub struct GuestScenePlan {
     /// Destination reads stand in place: the colour
     /// attachment is its own input attachment in the
     /// general layout, with the self-dependency and
-    /// reader barrier the `input` judgement spells.
-    /// Single-sample only; a reader where this stands
-    /// false takes the copy split instead.
+    /// reader barrier the `input` judgement spells, at
+    /// one, two or four samples over a resolved
+    /// picture or a raw grid alike. A reader where
+    /// this stands false takes the copy split instead.
     pub dest_input: bool,
     /// The guest ranges this pass's depth and stencil
     /// planes name, priced as the guest format lays
@@ -1388,7 +1389,6 @@ pub(crate) fn judge_guest_plan(
         })
         || (plan.dest_input
             && (!matches!(plan.samples, 1 | 2 | 4)
-                || plan.raw
                 || plan.colour_kind.is_raw64()
                 || !plan.retain_colour
                 || !plan.draws.iter().any(|draw| draw.needs_dest)))
@@ -2479,20 +2479,22 @@ impl Recorder {
     }
 
     /// Whether the colour format carries input-attachment
-    /// usage beside every use the retained colour image
-    /// already has, asked whole: a format that cannot
+    /// usage beside exactly the uses the attachment
+    /// image of this shape is created with, asked whole
+    /// at the pass's sample count: a format that cannot
     /// carry them together keeps the reader off the
-    /// in-place path however well it carries each alone.
-    pub(crate) fn dest_input_format_offered(&self, kind: ColourKind, samples: u32) -> bool {
-        self.image_sample_flags(
-            colour_format(kind),
-            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                | vk::ImageUsageFlags::INPUT_ATTACHMENT
-                | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST
-                | vk::ImageUsageFlags::SAMPLED,
-        )
-        .is_some_and(|flags| flags.contains(vk::SampleCountFlags::from_raw(samples)))
+    /// in-place path however well it carries each alone,
+    /// and a use the image never carries never denies
+    /// it. `input` judges the set per shape.
+    pub(crate) fn dest_input_format_offered(
+        &self,
+        kind: ColourKind,
+        samples: u32,
+        raw_grid: bool,
+    ) -> bool {
+        let usage = vk_colour_usage(ColourUsage::required_for_input(samples, raw_grid));
+        self.image_sample_flags(colour_format(kind), usage)
+            .is_some_and(|flags| flags.contains(vk::SampleCountFlags::from_raw(samples)))
     }
 
     /// Whether the colour format samples and transfers

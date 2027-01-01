@@ -3,9 +3,9 @@
 //! colour the pass is writing, served in place as the
 //! attachment's own input attachment where the gate
 //! allows - one, two or four samples over a resolved
-//! picture - and by the copy split where it denies
-//! (the raw grid, or the in-place spelling denied
-//! whole), beside the dual-source and recovered-blend
+//! picture or a raw stored grid alike - and by the
+//! copy split where it denies the in-place spelling
+//! whole, beside the dual-source and recovered-blend
 //! lowerings that blend in the unit and read nothing.
 //! Compared byte for byte against the expected renderer's
 //! picture of the same scene on lavapipe. Skips where no
@@ -199,10 +199,11 @@ fn a_multisampled_destination_reader_reads_in_place_pixel_exact() {
     // fragment reading its own sample in place. Two
     // readers read in turn, the second what the first
     // wrote; a reader beside depth and texture keeps
-    // both whole; a raw grid keeps its split and
-    // expands the samples the reader left. Where the
-    // device cannot shade per sample, both renderers
-    // refuse the reader under DestinationBlend instead.
+    // both whole; a raw grid reads in place beside
+    // them and expands the samples the reader left.
+    // Where the device cannot shade per sample, both
+    // renderers refuse the reader under
+    // DestinationBlend instead.
     let mut depth_reader = draw([0.0, 1.0, 0.0, 0.0]);
     depth_reader.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
     let shapes: Vec<(&str, RenderScene)> = vec![
@@ -283,12 +284,12 @@ fn a_multisampled_destination_reader_reads_in_place_pixel_exact() {
         "composed msaa picture stands yellow whole"
     );
 
-    // The raw grid through the copy: the named bytes
-    // are the resolved picture at the raster extent,
-    // every texel the reader's yellow, exact against
-    // the expected single-scene entry.
+    // The raw grid in place: the named bytes are the
+    // resolved picture at the raster extent, every
+    // texel the reader's yellow, exact against the
+    // expected single-scene entry.
     let raw = at_addr(multisampled(over_red(dest_fragment()), false), 0x9000);
-    let recorded = guest.execute_scene(&raw, clear).expect("raw copy records");
+    let recorded = guest.execute_scene(&raw, clear).expect("raw reader records");
     assert_eq!(recorded.len(), 8 * 4 * 4, "raw resolved extent");
     assert!(
         recorded.chunks_exact(4).all(|px| px == [255, 255, 0, 255]),
@@ -303,7 +304,8 @@ fn a_multisampled_destination_reader_reads_in_place_pixel_exact() {
     assert_eq!(guest.scenes_recorded(), shapes.len() as u64 + 3);
     assert_eq!(guest.scenes_refused(), 0);
     // Every multisampled reader above reads the samples
-    // in place; the raw grid alone keeps its split.
+    // in place, the raw grid beside the resolved
+    // picture: no segment split stands for any of them.
     let summary = guest.summary();
     let splits: u64 = summary
         .split_whitespace()
@@ -311,7 +313,7 @@ fn a_multisampled_destination_reader_reads_in_place_pixel_exact() {
         .expect("summary split count")
         .parse()
         .expect("summary split number");
-    assert_eq!(splits, 1, "{summary}");
+    assert_eq!(splits, 0, "{summary}");
 }
 
 #[test]
@@ -371,6 +373,95 @@ fn a_multisampled_reader_shades_each_sample_at_an_edge() {
         }
         Err(why) => panic!("edge reader records: {why:?}"),
     }
+}
+
+#[test]
+fn a_raw_grid_reader_reads_each_sample_in_place() {
+    let _knob = knob_read_lock();
+    let Some(_device) = open_device() else { return };
+    let mut guest = GuestRecorder::open().expect("guest opens");
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // The stored grid is no reason to split: the raw
+    // attachment is the same multisample image the
+    // resolved spelling reads in place, and only its
+    // store differs - the expansion writes each sample
+    // to its grid texel instead of the resolve
+    // averaging them. A slanted red edge makes the
+    // samples inside one pixel disagree, so a reader
+    // shading once a pixel or reading one sample for
+    // every covered sample stands wrong however exact
+    // a uniform raw picture stood.
+    let mut edge = eligible(draw([1.0, 0.0, 0.0, 1.0]));
+    edge.gxp.as_mut().expect("gxp").vertices = vertices_at(
+        [
+            [-1.0, -1.0, 0.0, 1.0],
+            [0.13, -1.0, 0.0, 1.0],
+            [-1.0, 3.0, 0.0, 1.0],
+        ],
+        [1.0, 0.0, 0.0, 1.0],
+    )
+    .into();
+    let shape = at_addr(
+        multisampled(scene(vec![edge, reader_draw()]), false),
+        0x1000,
+    );
+    match guest.execute_scene(&shape, clear) {
+        Ok(recorded) => {
+            // The reader squares the destination and adds
+            // green whole: a covered sample stands yellow,
+            // an uncovered one green over the black clear,
+            // so every resolved texel carries green 255,
+            // blue 0, alpha 255, and red exactly the
+            // covered share of its four samples. An
+            // intermediate red stands only where each
+            // sample read its own destination; shading
+            // once a pixel would leave red at 0 or 255
+            // everywhere.
+            assert_eq!(recorded.len(), 8 * 4 * 4, "raw edge extent");
+            let mut intermediate = false;
+            for px in recorded.chunks_exact(4) {
+                assert_eq!(&px[1..], &[255, 0, 255], "raw edge texel {px:?}");
+                assert!(
+                    [0, 63, 64, 127, 128, 191, 192, 255].contains(&px[0]),
+                    "raw edge red is a covered share: {px:?}"
+                );
+                intermediate |= px[0] != 0 && px[0] != 255;
+            }
+            assert!(intermediate, "raw edge crosses a pixel: {recorded:?}");
+        }
+        Err(GuestError::Refused { reason, .. }) => {
+            assert_eq!(reason, IneligibleReason::DestinationBlend);
+            return;
+        }
+        Err(why) => panic!("raw edge reader records: {why:?}"),
+    }
+
+    // Composing onto the retained raw picture: red
+    // retained in its pending attachment, then a reader
+    // alone adopts those samples and reads each in
+    // place, standing yellow whole. The pending image
+    // the first scene created must already carry the
+    // input usage the second scene's descriptor names.
+    let first = at_addr(
+        multisampled(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), false),
+        0x8000,
+    );
+    guest.execute_scene(&first, clear).expect("retained raw red");
+    let second = at_addr(multisampled(scene(vec![reader_draw()]), false), 0x8000);
+    let recorded = guest
+        .execute_scene(&second, clear)
+        .expect("raw reader composes in place");
+    assert!(
+        recorded.chunks_exact(4).all(|px| px == [255, 255, 0, 255]),
+        "composed raw picture stands yellow whole"
+    );
+    // Three scenes, three attachment passes, no split:
+    // the reader never paid a segment end, a whole
+    // attachment copy and a continuation load.
+    let summary = guest.summary();
+    assert!(summary.contains("aux_split=0"), "{summary}");
+    assert!(summary.contains("attachment_passes=3"), "{summary}");
 }
 
 #[test]

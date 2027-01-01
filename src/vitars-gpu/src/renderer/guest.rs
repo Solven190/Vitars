@@ -5046,19 +5046,38 @@ impl GuestRecorder {
                 detail: format!("multisample detail {}", refusal.detail),
             }
         })?;
+        // The stored grid shape whole, judged before the
+        // destination gate beside the retained identity
+        // below: whether this target stores raw samples
+        // decides which attachment image the pass draws
+        // into, and so which exact uses its format query
+        // names. A forced count over a single-sample
+        // guest target resolves in-pass whatever the
+        // downscale bit spells; only a multisample guest
+        // mode without the downscale stands raw.
+        let grid = TargetGrid {
+            width,
+            height,
+            guest_mode,
+            downscale,
+            raw64,
+            setting,
+        };
         // Destination readers the dual-source lowering
         // does not take read the colour attachment in
         // place where the gate allows it, judged whole
         // before any draw plans so every pipeline builds
         // against the pass variant the scene draws in.
+        // The raw grid reads in place beside the resolved
+        // picture: the attachment is the same multisample
+        // image either way, and only raw colour words,
+        // which do not blend, keep the copy split whole.
         let (per_stage, per_set) = self.recorder.input_attachment_limits();
         let device_dual = self.recorder.decision().features.dual_source_blend;
         let gate = InputGate {
             depth_only,
             samples,
-            // Raw colour words and the raw sample grid
-            // keep the copy split whole.
-            raw_colour: raw64 || (samples > 1 && !downscale),
+            raw_colour: raw64,
             per_stage_input_attachments: per_stage,
             set_input_attachments: per_set,
         };
@@ -5067,7 +5086,10 @@ impl GuestRecorder {
         // still allows, exactly as `allows` judges it.
         let mut dest_input = gate.allows(
             dest_input_enabled,
-            || self.recorder.dest_input_format_offered(colour_kind, samples),
+            || {
+                self.recorder
+                    .dest_input_format_offered(colour_kind, samples, grid.raw())
+            },
             || true,
         );
         #[cfg(test)]
@@ -5098,14 +5120,6 @@ impl GuestRecorder {
         // chain prices it. A raw grid's pitch may stand
         // past its stored width whole, as the proven
         // chain prices it.
-        let grid = TargetGrid {
-            width,
-            height,
-            guest_mode,
-            downscale,
-            raw64,
-            setting,
-        };
         let retain_colour = draws_anything && !depth_only;
         let raw = grid.raw() && retain_colour;
         let mut colour_key = ColourKey::of_target(&TargetFacts {

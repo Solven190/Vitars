@@ -11,18 +11,25 @@
 //! place judges the whole spelling, so no recording
 //! site re-derives a piece of it:
 //!
-//! - the gate: single-sample only (a multisampled read
-//!   keeps its per-sample copy, because the guest reads
-//!   one texel where the pass holds several samples), a
-//!   colour kind that blends (raw words keep their
-//!   copy), a device that binds input attachments in a
-//!   stage and in a set, the colour format carrying
-//!   input-attachment usage beside every use the colour
-//!   image already has, the opt-out knob, and a reader
-//!   actually standing in the scene. The seams run in
-//!   that order and only where the facts before them
-//!   still allow, so no device query or draw scan runs
-//!   where the chain already denied;
+//! - the gate: one, two or four samples (a
+//!   multisampled reader shades per sample and reads
+//!   its own sample, over a resolved picture and over
+//!   a raw stored grid alike - only the store after
+//!   the pass differs), a colour kind that blends (raw
+//!   words keep their copy), a device that binds input
+//!   attachments in a stage and in a set, the colour
+//!   format carrying input-attachment usage beside
+//!   exactly the uses the attachment image of this
+//!   shape is created with, the opt-out knob, and a
+//!   reader actually standing in the scene. Asking the
+//!   format for uses the image never carries - sampled
+//!   and transfer beside a transient multisample
+//!   attachment - denies the in-place read on a device
+//!   that spells the attachment itself whole, and
+//!   every reader then pays the split. The seams run
+//!   in that order and only where the facts before
+//!   them still allow, so no device query or draw scan
+//!   runs where the chain already denied;
 //! - the pass spelling: the colour attachment named as
 //!   its own input attachment, both references in the
 //!   general layout (the one layout a feedback loop may
@@ -135,18 +142,46 @@ impl ColourUsage {
     pub const TRANSFER_SRC: Self = Self(1 << 2);
     pub const TRANSFER_DST: Self = Self(1 << 3);
     pub const SAMPLED: Self = Self(1 << 4);
+    pub const TRANSIENT_ATTACHMENT: Self = Self(1 << 5);
 
-    /// Every use the retained and pooled colour images
-    /// already carry, with the input attachment beside
-    /// them: the exact set the format query must answer
-    /// for before the gate may allow.
-    pub const REQUIRED_FOR_INPUT: Self = Self(
-        Self::COLOUR_ATTACHMENT.0
-            | Self::INPUT_ATTACHMENT.0
-            | Self::TRANSFER_SRC.0
-            | Self::TRANSFER_DST.0
-            | Self::SAMPLED.0,
-    );
+    /// The exact uses the colour attachment image of
+    /// one shape is created with, input attachment
+    /// included: the set the format query must answer
+    /// for at the pass's sample count before the gate
+    /// may allow, no wider. A single-sample pass draws
+    /// into its retained picture, which later readers
+    /// sample and seed copies transfer both ways. A
+    /// raw grid's pending attachment stands sampled
+    /// for its expansion and transfer-source beside
+    /// it. A resolved multisample attachment lives
+    /// and dies inside its pass as a transient image:
+    /// nothing samples or transfers it, and asking the
+    /// format for those uses at a multisample count
+    /// denies a spelling the device carries whole.
+    pub fn required_for_input(samples: u32, raw_grid: bool) -> Self {
+        if samples <= 1 {
+            Self(
+                Self::COLOUR_ATTACHMENT.0
+                    | Self::INPUT_ATTACHMENT.0
+                    | Self::TRANSFER_SRC.0
+                    | Self::TRANSFER_DST.0
+                    | Self::SAMPLED.0,
+            )
+        } else if raw_grid {
+            Self(
+                Self::COLOUR_ATTACHMENT.0
+                    | Self::INPUT_ATTACHMENT.0
+                    | Self::TRANSFER_SRC.0
+                    | Self::SAMPLED.0,
+            )
+        } else {
+            Self(
+                Self::COLOUR_ATTACHMENT.0
+                    | Self::INPUT_ATTACHMENT.0
+                    | Self::TRANSIENT_ATTACHMENT.0,
+            )
+        }
+    }
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -983,8 +1018,29 @@ mod tests {
         ] {
             assert!(!deny.allows(|| true, || true, || panic!("reader scan reached")));
         }
-        assert!(ColourUsage::REQUIRED_FOR_INPUT.contains(ColourUsage::INPUT_ATTACHMENT));
-        assert!(ColourUsage::REQUIRED_FOR_INPUT.contains(ColourUsage::SAMPLED));
+        // The format ask is the attachment image's own
+        // creation uses per shape, never wider: the
+        // retained picture single-sample, the pending
+        // attachment over a raw grid, and the transient
+        // attachment resolving in-pass, which nothing
+        // samples or transfers.
+        let retained = ColourUsage::required_for_input(1, false);
+        assert!(retained.contains(ColourUsage::INPUT_ATTACHMENT));
+        assert!(retained.contains(ColourUsage::SAMPLED));
+        assert!(retained.contains(ColourUsage::TRANSFER_DST));
+        assert!(!retained.contains(ColourUsage::TRANSIENT_ATTACHMENT));
+        let raw = ColourUsage::required_for_input(4, true);
+        assert!(raw.contains(ColourUsage::INPUT_ATTACHMENT));
+        assert!(raw.contains(ColourUsage::SAMPLED));
+        assert!(raw.contains(ColourUsage::TRANSFER_SRC));
+        assert!(!raw.contains(ColourUsage::TRANSFER_DST));
+        assert!(!raw.contains(ColourUsage::TRANSIENT_ATTACHMENT));
+        let resolved = ColourUsage::required_for_input(4, false);
+        assert!(resolved.contains(ColourUsage::INPUT_ATTACHMENT));
+        assert!(resolved.contains(ColourUsage::TRANSIENT_ATTACHMENT));
+        assert!(!resolved.contains(ColourUsage::SAMPLED));
+        assert!(!resolved.contains(ColourUsage::TRANSFER_SRC));
+        assert!(!resolved.contains(ColourUsage::TRANSFER_DST));
     }
 
     #[test]

@@ -320,6 +320,43 @@ pub(super) fn colour_format(kind: ColourKind) -> vk::Format {
     vk::Format::from_raw(kind.format_word() as i32)
 }
 
+/// The Vulkan usage spelling of the destination
+/// judgement's colour uses, whole: the format query
+/// and the attachment creation read the same named
+/// set, so neither drifts past the other.
+pub(super) fn vk_colour_usage(required: super::input::ColourUsage) -> vk::ImageUsageFlags {
+    use super::input::ColourUsage;
+    let mut usage = vk::ImageUsageFlags::empty();
+    for (bit, flag) in [
+        (
+            ColourUsage::COLOUR_ATTACHMENT,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        ),
+        (
+            ColourUsage::INPUT_ATTACHMENT,
+            vk::ImageUsageFlags::INPUT_ATTACHMENT,
+        ),
+        (
+            ColourUsage::TRANSFER_SRC,
+            vk::ImageUsageFlags::TRANSFER_SRC,
+        ),
+        (
+            ColourUsage::TRANSFER_DST,
+            vk::ImageUsageFlags::TRANSFER_DST,
+        ),
+        (ColourUsage::SAMPLED, vk::ImageUsageFlags::SAMPLED),
+        (
+            ColourUsage::TRANSIENT_ATTACHMENT,
+            vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+        ),
+    ] {
+        if required.contains(bit) {
+            usage |= flag;
+        }
+    }
+    usage
+}
+
 /// The Vulkan spelling of one judged upload format.
 pub(super) fn vk_upload_format(format: UploadFormat) -> vk::Format {
     match format {
@@ -422,18 +459,36 @@ fn extraction_device(
             features: features(format),
             attachment_counts: counts(format, vk::ImageUsageFlags::COLOR_ATTACHMENT),
             sampled_counts: counts(format, vk::ImageUsageFlags::SAMPLED),
-            dest_input_offered: Some(
-                image_properties(
+            // The in-place spelling's exact asks, as
+            // `input` judges them per shape: the retained
+            // picture's uses at one sample beside the
+            // transient attachment's at two and four, and
+            // the raw pending attachment's beside them.
+            // A query refusing its usage whole answers
+            // no count for that shape, never a wider ask
+            // standing in for it.
+            dest_input_counts: {
+                let retained = counts(
                     format,
-                    vk::ImageUsageFlags::COLOR_ATTACHMENT
-                        | vk::ImageUsageFlags::INPUT_ATTACHMENT
-                        | vk::ImageUsageFlags::TRANSFER_SRC
-                        | vk::ImageUsageFlags::TRANSFER_DST
-                        | vk::ImageUsageFlags::SAMPLED,
-                    vk::ImageCreateFlags::empty(),
-                )
-                .is_some(),
-            ),
+                    vk_colour_usage(super::input::ColourUsage::required_for_input(1, false)),
+                );
+                let transient = counts(
+                    format,
+                    vk_colour_usage(super::input::ColourUsage::required_for_input(4, false)),
+                );
+                match (retained, transient) {
+                    (None, None) => None,
+                    (retained, transient) => Some(
+                        (retained.unwrap_or(0) & (1 << 1))
+                            | (transient.unwrap_or(0) & ((1 << 2) | (1 << 4))),
+                    ),
+                }
+            },
+            dest_input_raw_counts: counts(
+                format,
+                vk_colour_usage(super::input::ColourUsage::required_for_input(4, true)),
+            )
+            .map(|mask| mask & ((1 << 2) | (1 << 4))),
             retained_offered: Some(
                 image_properties(
                     format,

@@ -1329,7 +1329,7 @@ impl Recorder {
         // stands whole either way: an overlapping chain
         // pass seeds its picture by copying the overlay
         // crops into it.
-        let input_usage = if self.dest_input_format_offered(plan.colour_kind, 1) {
+        let input_usage = if self.dest_input_format_offered(plan.colour_kind, 1, false) {
             vk::ImageUsageFlags::INPUT_ATTACHMENT
         } else {
             vk::ImageUsageFlags::empty()
@@ -1620,6 +1620,18 @@ impl Recorder {
                         && pending.image.shape.width == plan.width
                         && pending.image.shape.height == plan.height
                         && pending.image.shape.format == colour_format(plan.colour_kind)
+                        // A reader in place names this image
+                        // as its input attachment whole: a
+                        // pending image created without that
+                        // usage cannot stand for it, so the
+                        // grid materialises and a spelling
+                        // carrying the usage replaces it.
+                        && (!plan.dest_input
+                            || pending
+                                .image
+                                .shape
+                                .usage
+                                .contains(vk::ImageUsageFlags::INPUT_ATTACHMENT))
                 })
             };
             // The overlay seed crops paint into the
@@ -1846,6 +1858,19 @@ impl Recorder {
                     self.guest_surfaces.graveyard.push(pending.image);
                 }
                 if self.guest_surfaces.colour[at].pending.is_none() {
+                    // A later raw scene may read this
+                    // attachment in place as its own input
+                    // attachment, so it carries that usage
+                    // exactly where the device offers the
+                    // raw spelling whole; where it does
+                    // not, the gate denies the in-place
+                    // read and the copy split stands.
+                    let input_usage =
+                        if self.dest_input_format_offered(plan.colour_kind, plan.samples, true) {
+                            vk::ImageUsageFlags::INPUT_ATTACHMENT
+                        } else {
+                            vk::ImageUsageFlags::empty()
+                        };
                     let image = self.guest_image(
                         colour_format(plan.colour_kind),
                         plan.width,
@@ -1853,7 +1878,8 @@ impl Recorder {
                         plan.samples,
                         vk::ImageUsageFlags::COLOR_ATTACHMENT
                             | vk::ImageUsageFlags::SAMPLED
-                            | vk::ImageUsageFlags::TRANSFER_SRC,
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | input_usage,
                         vk::ImageAspectFlags::COLOR,
                         matches!(
                             plan.colour_kind,

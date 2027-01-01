@@ -879,7 +879,8 @@ fn serving_device() -> ExtractionDevice {
             features: Some(features),
             attachment_counts: counts,
             sampled_counts: counts,
-            dest_input_offered: Some(true),
+            dest_input_counts: counts,
+            dest_input_raw_counts: counts,
             retained_offered: Some(true),
         }; 4],
         depth_formats: [DepthFormatFacts {
