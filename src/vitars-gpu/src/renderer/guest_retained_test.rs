@@ -136,6 +136,33 @@ fn retained_colour_composes_and_the_raw_grid_keeps_its_samples() {
         !pixels.chunks_exact(4).any(|texel| texel == BLUE),
         "no clear texel in the composed picture"
     );
+    // A colour-masked pass owns no colour: a smaller
+    // neighbour stands latest over the red, the masked
+    // exact pass paints nothing, and the composition
+    // after it still loads the picture instead of the
+    // clear the masked pass would have committed.
+    let first = at_addr(scene(vec![eligible(draw([1.0, 0.0, 0.0, 1.0]))]), 0x4000);
+    let mut neighbour = at_addr(scene(vec![eligible(draw([0.0, 1.0, 0.0, 1.0]))]), 0x4000);
+    {
+        let target = neighbour.target.as_mut().expect("target");
+        target.width = 4;
+        target.height = 4;
+        target.stride_px = 4;
+    }
+    let mut masked = eligible(draw([1.0, 1.0, 1.0, 1.0]));
+    masked.gxp.as_mut().expect("gxp").blend_state[0] = 0;
+    let masked = at_addr(scene(vec![masked]), 0x4000);
+    let after = at_addr(scene(strip([0.0, 0.0, 1.0, 1.0], false)), 0x4000);
+    let targets = guest
+        .execute_chain(&[first, neighbour, masked, after], [0.0, 0.0, 0.0, 1.0], 64)
+        .expect("masked chain");
+    let pixels = &targets.last().expect("chain target").rgba;
+    assert_ne!(
+        pixel(pixels, 8, 0, 0),
+        BLACK,
+        "masked pass cleared the retained picture"
+    );
+    assert_eq!(pixel(pixels, 8, 7, 0), BLUE);
     eprintln!("{}", guest.summary());
 }
 

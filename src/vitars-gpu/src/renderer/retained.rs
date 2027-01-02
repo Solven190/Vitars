@@ -972,9 +972,14 @@ pub struct OverlayShape {
     pub row_bytes: u32,
     pub tight_row: u128,
     /// Starts at a surface's base or within the alias
-    /// slack past it, so the zero grace applies. Past
-    /// the slack only tight-row coverage answers.
+    /// slack past it. Past the slack only tight-row
+    /// coverage answers.
     pub anchored: bool,
+    /// The guest bytes stand unwritten, so pitch
+    /// padding and the row past a surface's end answer
+    /// zero. Without that witness those bytes may hold
+    /// guest data and no grace covers them.
+    pub grace_zero: bool,
 }
 
 impl OverlayShape {
@@ -1025,6 +1030,7 @@ pub fn overlay_shape(
         row_bytes: descriptor.row_bytes,
         tight_row,
         anchored,
+        grace_zero: descriptor.guest_unwritten,
     })
 }
 
@@ -1253,7 +1259,7 @@ pub(super) fn overlay_covers_scratch(
             continue;
         };
         needed += tight.count();
-        if !shape.anchored {
+        if !shape.anchored || !shape.grace_zero {
             continue;
         }
         if geometry.pitch > geometry.tight {
@@ -1289,7 +1295,7 @@ pub(super) fn overlay_covers_scratch(
             continue;
         };
         covered.extend(tight.map(|(start, end, _)| (start, end)));
-        if !shape.anchored {
+        if !shape.anchored || !shape.grace_zero {
             continue;
         }
         // The zero grace: pitch padding, and one guest row

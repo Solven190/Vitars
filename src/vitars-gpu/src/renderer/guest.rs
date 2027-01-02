@@ -5162,7 +5162,31 @@ impl GuestRecorder {
         // chain prices it. A raw grid's pitch may stand
         // past its stored width whole, as the proven
         // chain prices it.
-        let retain_colour = draws_anything && !depth_only;
+        // A pass whose draws all write no colour (masked
+        // off or fragment-disabled) owns no colour: it
+        // must not clear, commit or invalidate the
+        // retained picture it never painted, as an empty
+        // scene disturbs nothing. Depth still commits.
+        let probe_key = ColourKey {
+            addr: target_addr,
+            width,
+            height,
+            stride_px,
+            format: target_format,
+            gamma: target_gamma,
+        };
+        let paints_colour = clear_pass
+            || rasterising.iter().any(|draw| {
+                draw.gxp.as_ref().is_some_and(|gxp| {
+                    target_write_mask(
+                        gxp.blend_state[0],
+                        gxp.fragment_program_enabled,
+                        probe_key.alpha_single(),
+                        probe_key.alpha_fix(),
+                    ) != 0
+                })
+            });
+        let retain_colour = draws_anything && paints_colour && !depth_only;
         let raw = grid.raw() && retain_colour;
         let mut colour_key = ColourKey::of_target(&TargetFacts {
             addr: target_addr,
@@ -5277,7 +5301,8 @@ impl GuestRecorder {
                     gamma: false,
                     mips: false,
                     float_chain: false,
-                    guest_unwritten: false,
+                    // Seed base: allocation padding answers zero.
+                    guest_unwritten: true,
                     colour_anchored: false,
                 };
                 let mut row_cover_pricing = PlanListPricing::default();

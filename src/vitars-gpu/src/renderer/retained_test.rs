@@ -158,6 +158,26 @@ fn descriptor(addr: u32, width: u32, height: u32) -> SampleDescriptor {
     }
 }
 
+#[test]
+fn grace_covers_padding_only_with_unwritten_witness() {
+    // Writer 8 wide at stride 16; descriptor reads the
+    // tight half and the pitch padding whole.
+    let writer = ColourKey {
+        stride_px: 16,
+        ..key(0x1000, 8, 4)
+    };
+    let mut desc = descriptor(0x1000, 16, 4);
+    desc.row_bytes = 64;
+    let shape = overlay_shape(&desc, &[writer]).expect("shape");
+    assert!(overlay_covers(&shape, &[writer], &[]), "unwritten grace");
+    desc.guest_unwritten = false;
+    let shape = overlay_shape(&desc, &[writer]).expect("shape");
+    assert!(
+        !overlay_covers(&shape, &[writer], &[]),
+        "written padding is guest data, never zero grace"
+    );
+}
+
 fn held(key: ColourKey) -> HeldColour {
     HeldColour {
         key,

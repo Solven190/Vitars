@@ -1506,7 +1506,8 @@ fn seed_verdict(
         gamma: false,
         mips: false,
         float_chain: false,
-        guest_unwritten: false,
+        // Seed base: allocation padding answers zero.
+        guest_unwritten: true,
         colour_anchored: false,
     };
     let mut pricing = PlanListPricing::default();
